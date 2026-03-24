@@ -10,6 +10,7 @@ use crate::error::Result;
 use crate::reactor::Reactor;
 use futures_util::stream::Stream;
 use serde_json::Value;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -49,13 +50,13 @@ impl InstantAsync {
     /// Subscribe to a query. Returns a Stream of query results.
     pub async fn subscribe(&self, q: &Value) -> QueryStream {
         let rx = self.reactor.subscribe(q.clone()).await;
-        QueryStream { rx }
+        QueryStream::new(rx)
     }
 
     /// Join a room and get a stream of presence updates.
     pub async fn join_room(&self, room_type: &str, room_id: &str) -> PresenceStream {
         let rx = self.reactor.join_room(room_type, room_id).await;
-        PresenceStream { rx }
+        PresenceStream::new(rx)
     }
 
     /// Leave a room.
@@ -98,8 +99,21 @@ impl InstantAsync {
 // ---------------------------------------------------------------------------
 
 /// A stream of query results that updates when the server pushes new data.
+///
+/// Wraps a `watch::Receiver` and yields each new `Value` when the reactor
+/// pushes a processed query result. Uses `watch::Receiver::changed()` to
+/// properly register the waker instead of busy-looping.
 pub struct QueryStream {
     rx: tokio::sync::watch::Receiver<Option<Value>>,
+    /// Boxed future for the next `changed()` notification. We store it so the
+    /// waker stays registered across poll calls.
+    pending: Option<Pin<Box<dyn Future<Output = std::result::Result<(), tokio::sync::watch::error::RecvError>> + Send>>>,
+}
+
+impl QueryStream {
+    pub(crate) fn new(rx: tokio::sync::watch::Receiver<Option<Value>>) -> Self {
+        Self { rx, pending: None }
+    }
 }
 
 impl Stream for QueryStream {
@@ -107,22 +121,36 @@ impl Stream for QueryStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        match this.rx.has_changed() {
-            Ok(true) => {
-                this.rx.mark_changed();
-                match this.rx.borrow().clone() {
+
+        // Check if data is already available.
+        if this.rx.has_changed().unwrap_or(false) {
+            this.pending = None; // discard any pending future
+            match this.rx.borrow_and_update().clone() {
+                Some(data) => return Poll::Ready(Some(data)),
+                None => {} // initial None — fall through to wait
+            }
+        }
+
+        // No data yet — poll the changed() future to register our waker.
+        let fut = this.pending.get_or_insert_with(|| {
+            let mut rx = this.rx.clone();
+            Box::pin(async move { rx.changed().await })
+        });
+
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(())) => {
+                this.pending = None;
+                // Data arrived — read it.
+                match this.rx.borrow_and_update().clone() {
                     Some(data) => Poll::Ready(Some(data)),
-                    None => {
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    }
+                    None => Poll::Pending,
                 }
             }
-            Ok(false) => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
+            Poll::Ready(Err(_)) => {
+                this.pending = None;
+                Poll::Ready(None) // sender dropped
             }
-            Err(_) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -130,6 +158,13 @@ impl Stream for QueryStream {
 /// A stream of presence updates for a room.
 pub struct PresenceStream {
     rx: tokio::sync::watch::Receiver<Option<Value>>,
+    pending: Option<Pin<Box<dyn Future<Output = std::result::Result<(), tokio::sync::watch::error::RecvError>> + Send>>>,
+}
+
+impl PresenceStream {
+    pub(crate) fn new(rx: tokio::sync::watch::Receiver<Option<Value>>) -> Self {
+        Self { rx, pending: None }
+    }
 }
 
 impl Stream for PresenceStream {
@@ -137,22 +172,33 @@ impl Stream for PresenceStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        match this.rx.has_changed() {
-            Ok(true) => {
-                this.rx.mark_changed();
-                match this.rx.borrow().clone() {
+
+        if this.rx.has_changed().unwrap_or(false) {
+            this.pending = None;
+            match this.rx.borrow_and_update().clone() {
+                Some(data) => return Poll::Ready(Some(data)),
+                None => {}
+            }
+        }
+
+        let fut = this.pending.get_or_insert_with(|| {
+            let mut rx = this.rx.clone();
+            Box::pin(async move { rx.changed().await })
+        });
+
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(())) => {
+                this.pending = None;
+                match this.rx.borrow_and_update().clone() {
                     Some(data) => Poll::Ready(Some(data)),
-                    None => {
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    }
+                    None => Poll::Pending,
                 }
             }
-            Ok(false) => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
+            Poll::Ready(Err(_)) => {
+                this.pending = None;
+                Poll::Ready(None)
             }
-            Err(_) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
