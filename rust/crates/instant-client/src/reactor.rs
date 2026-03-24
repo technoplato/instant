@@ -772,4 +772,333 @@ mod tests {
         let store = store.expect("should parse");
         assert!(store.get_attr("attr-1").is_some());
     }
+
+    // -----------------------------------------------------------------------
+    // Helpers for behavioral tests
+    // -----------------------------------------------------------------------
+
+    /// Load the zeneca attrs fixture into an AttrsStore.
+    fn load_zeneca_attrs() -> AttrsStore {
+        let json_str =
+            include_str!("../../instant-core/tests/fixtures/zeneca/attrs.json");
+        let attrs: Vec<InstantDBAttr> =
+            serde_json::from_str(json_str).expect("zeneca attrs.json should parse");
+        let mut map = HashMap::new();
+        for attr in attrs {
+            map.insert(attr.id.clone(), attr);
+        }
+        AttrsStore::new(map, None)
+    }
+
+    /// Wrap flat `[e, a, v, t]` triples into the server idNode tree format
+    /// that `extract_triples` expects:
+    /// `[{ "data": { "datalog-result": { "join-rows": [[triple, ...]] } }, "child-nodes": children }]`
+    fn wrap_triples(triples: Vec<Value>, children: Vec<Value>) -> Value {
+        serde_json::json!([{
+            "data": {
+                "datalog-result": {
+                    "join-rows": [ triples ]
+                }
+            },
+            "child-nodes": children
+        }])
+    }
+
+    // -----------------------------------------------------------------------
+    // Behavioral tests
+    // -----------------------------------------------------------------------
+
+    /// End-to-end: server result with real zeneca triples through the full
+    /// processing pipeline should produce user-facing JSON with actual field
+    /// values (handle, email, fullName, etc.).
+    #[test]
+    fn process_query_result_produces_user_facing_json() {
+        let mut attrs_store = load_zeneca_attrs();
+
+        // Attr IDs from zeneca attrs.json for the "users" entity:
+        let aid_id = "5a4f5a6d-ba83-4bf0-ae78-27a863300224";
+        let aid_handle = "6a089759-2a2f-4898-9bb8-a7bc9f6f791a";
+        let aid_full_name = "6aa0c9c1-24f3-469d-9f73-e7c2d058f16b";
+        let aid_email = "20b65ea3-faad-4e80-863e-87468ff7792f";
+        let aid_created_at = "2ffdf0fc-1561-4fc5-96db-2210a41adfa6";
+
+        // Two user entities from the fixture: joe and stopa.
+        let joe_eid = "ce942051-2d74-404a-9c7d-4aa3f2d54ae4";
+        let stopa_eid = "a55a5231-5c4d-4033-b859-7790c45c22d5";
+        let ts: i64 = 1718117800976;
+
+        let triples = vec![
+            // Joe's blob triples
+            serde_json::json!([joe_eid, aid_id, joe_eid, ts]),
+            serde_json::json!([joe_eid, aid_handle, "joe", ts]),
+            serde_json::json!([joe_eid, aid_full_name, "Joe Averbukh", ts]),
+            serde_json::json!([joe_eid, aid_email, "joe@instantdb.com", ts]),
+            serde_json::json!([joe_eid, aid_created_at, "2021-01-07 18:51:23.742637", ts]),
+            // Stopa's blob triples
+            serde_json::json!([stopa_eid, aid_id, stopa_eid, ts]),
+            serde_json::json!([stopa_eid, aid_handle, "stopa", ts]),
+            serde_json::json!([stopa_eid, aid_full_name, "Stepan Parunashvili", ts]),
+            serde_json::json!([stopa_eid, aid_email, "stopa@instantdb.com", ts]),
+            serde_json::json!([stopa_eid, aid_created_at, "2021-01-07 18:50:43.447955", ts]),
+        ];
+
+        let server_result = wrap_triples(triples, vec![]);
+        let query = serde_json::json!({"users": {}});
+
+        let output = process_query_result(&mut attrs_store, &query, &server_result, None);
+
+        // The output should be an object with a "users" key containing an array.
+        let users = output
+            .get("users")
+            .expect("output should have 'users' key")
+            .as_array()
+            .expect("'users' should be an array");
+
+        assert_eq!(users.len(), 2, "should contain exactly 2 users");
+
+        // Collect handles for deterministic assertions (order may vary).
+        let mut handles: Vec<&str> = users
+            .iter()
+            .filter_map(|u| u.get("handle").and_then(|h| h.as_str()))
+            .collect();
+        handles.sort();
+        assert_eq!(handles, vec!["joe", "stopa"]);
+
+        // Verify all blob fields are present on each user object.
+        for user in users {
+            let handle = user
+                .get("handle")
+                .and_then(|h| h.as_str())
+                .expect("user should have 'handle'");
+
+            assert!(
+                user.get("id").is_some(),
+                "user '{}' should have 'id' field",
+                handle
+            );
+            assert!(
+                user.get("email").is_some(),
+                "user '{}' should have 'email' field",
+                handle
+            );
+            assert!(
+                user.get("fullName").is_some(),
+                "user '{}' should have 'fullName' field",
+                handle
+            );
+            assert!(
+                user.get("createdAt").is_some(),
+                "user '{}' should have 'createdAt' field",
+                handle
+            );
+
+            // Spot-check actual values.
+            if handle == "joe" {
+                assert_eq!(
+                    user.get("email").and_then(|v| v.as_str()),
+                    Some("joe@instantdb.com")
+                );
+                assert_eq!(
+                    user.get("fullName").and_then(|v| v.as_str()),
+                    Some("Joe Averbukh")
+                );
+            } else if handle == "stopa" {
+                assert_eq!(
+                    user.get("email").and_then(|v| v.as_str()),
+                    Some("stopa@instantdb.com")
+                );
+                assert_eq!(
+                    user.get("fullName").and_then(|v| v.as_str()),
+                    Some("Stepan Parunashvili")
+                );
+            }
+        }
+    }
+
+    /// Verify that `extract_triples` recurses through 3 levels of nesting:
+    /// root → child → grandchild, collecting triples from every level.
+    #[test]
+    fn extract_triples_deeply_nested() {
+        let grandchild = serde_json::json!({
+            "data": {
+                "datalog-result": {
+                    "join-rows": [
+                        [["gc-e1", "gc-a1", "grandchild-val", 3000]]
+                    ]
+                }
+            },
+            "child-nodes": []
+        });
+
+        let child = serde_json::json!({
+            "data": {
+                "datalog-result": {
+                    "join-rows": [
+                        [
+                            ["c-e1", "c-a1", "child-val-1", 2000],
+                            ["c-e1", "c-a2", "child-val-2", 2001]
+                        ]
+                    ]
+                }
+            },
+            "child-nodes": [grandchild]
+        });
+
+        let root = serde_json::json!([{
+            "data": {
+                "datalog-result": {
+                    "join-rows": [
+                        [["r-e1", "r-a1", "root-val", 1000]]
+                    ]
+                }
+            },
+            "child-nodes": [child]
+        }]);
+
+        let triples = extract_triples(&root);
+
+        // 1 from root + 2 from child + 1 from grandchild = 4
+        assert_eq!(triples.len(), 4, "should collect triples from all 3 levels");
+
+        // Verify values from each level are present.
+        let values: Vec<&str> = triples
+            .iter()
+            .filter_map(|t| t.get(2).and_then(|v| v.as_str()))
+            .collect();
+        assert!(
+            values.contains(&"root-val"),
+            "should contain root-level triple"
+        );
+        assert!(
+            values.contains(&"child-val-1"),
+            "should contain child-level triple"
+        );
+        assert!(
+            values.contains(&"child-val-2"),
+            "should contain second child-level triple"
+        );
+        assert!(
+            values.contains(&"grandchild-val"),
+            "should contain grandchild-level triple"
+        );
+
+        // Verify ordering: root first, then child, then grandchild (depth-first).
+        assert_eq!(triples[0][2], serde_json::json!("root-val"));
+        assert_eq!(triples[1][2], serde_json::json!("child-val-1"));
+        assert_eq!(triples[2][2], serde_json::json!("child-val-2"));
+        assert_eq!(triples[3][2], serde_json::json!("grandchild-val"));
+    }
+
+    /// Verify `parse_attrs` correctly handles all field types: refs, blobs,
+    /// unique, indexed, and checked-data-type.
+    #[test]
+    fn parse_attrs_handles_all_field_types() {
+        let attrs_val = serde_json::json!([
+            {
+                "id": "blob-plain",
+                "value-type": "blob",
+                "cardinality": "one",
+                "forward-identity": ["fwd-1", "users", "name"],
+                "unique?": false,
+                "index?": false
+            },
+            {
+                "id": "blob-unique-indexed",
+                "value-type": "blob",
+                "cardinality": "one",
+                "forward-identity": ["fwd-2", "users", "email"],
+                "unique?": true,
+                "index?": true
+            },
+            {
+                "id": "ref-many",
+                "value-type": "ref",
+                "cardinality": "many",
+                "forward-identity": ["fwd-3", "users", "posts"],
+                "reverse-identity": ["rev-3", "posts", "author"],
+                "unique?": false,
+                "index?": false
+            },
+            {
+                "id": "blob-checked-type",
+                "value-type": "blob",
+                "cardinality": "one",
+                "forward-identity": ["fwd-4", "events", "startDate"],
+                "unique?": false,
+                "index?": false,
+                "checked-data-type": "date"
+            },
+            {
+                "id": "ref-with-cascade",
+                "value-type": "ref",
+                "cardinality": "one",
+                "forward-identity": ["fwd-5", "books", "prequel"],
+                "reverse-identity": ["rev-5", "books", "sequels"],
+                "unique?": false,
+                "index?": false,
+                "on-delete": "cascade"
+            }
+        ]);
+
+        let store = parse_attrs(&attrs_val).expect("should parse all attr types");
+
+        // Plain blob attr
+        let blob_plain = store.get_attr("blob-plain").expect("should have blob-plain");
+        assert!(blob_plain.is_blob());
+        assert!(!blob_plain.unique);
+        assert!(!blob_plain.index);
+        assert_eq!(blob_plain.fwd_etype(), "users");
+        assert_eq!(blob_plain.fwd_label(), "name");
+        assert!(blob_plain.reverse_identity.is_none());
+        assert!(blob_plain.checked_data_type.is_none());
+
+        // Unique + indexed blob attr
+        let blob_ui = store
+            .get_attr("blob-unique-indexed")
+            .expect("should have blob-unique-indexed");
+        assert!(blob_ui.is_blob());
+        assert!(blob_ui.unique);
+        assert!(blob_ui.index);
+        assert_eq!(blob_ui.fwd_etype(), "users");
+        assert_eq!(blob_ui.fwd_label(), "email");
+
+        // Ref attr with reverse identity
+        let ref_many = store.get_attr("ref-many").expect("should have ref-many");
+        assert!(ref_many.is_ref());
+        assert!(!ref_many.is_blob());
+        assert_eq!(ref_many.cardinality, "many");
+        assert_eq!(ref_many.fwd_etype(), "users");
+        assert_eq!(ref_many.fwd_label(), "posts");
+        assert_eq!(ref_many.rev_etype(), Some("posts"));
+        assert_eq!(ref_many.rev_label(), Some("author"));
+
+        // Blob attr with checked-data-type
+        let blob_checked = store
+            .get_attr("blob-checked-type")
+            .expect("should have blob-checked-type");
+        assert!(blob_checked.is_blob());
+        assert_eq!(
+            blob_checked.checked_data_type.as_deref(),
+            Some("date"),
+            "should preserve checked-data-type"
+        );
+        assert_eq!(blob_checked.fwd_etype(), "events");
+        assert_eq!(blob_checked.fwd_label(), "startDate");
+
+        // Ref attr with on-delete cascade
+        let ref_cascade = store
+            .get_attr("ref-with-cascade")
+            .expect("should have ref-with-cascade");
+        assert!(ref_cascade.is_ref());
+        assert_eq!(ref_cascade.cardinality, "one");
+        assert_eq!(
+            ref_cascade.on_delete.as_deref(),
+            Some("cascade"),
+            "should preserve on-delete"
+        );
+        assert_eq!(ref_cascade.fwd_etype(), "books");
+        assert_eq!(ref_cascade.fwd_label(), "prequel");
+        assert_eq!(ref_cascade.rev_etype(), Some("books"));
+        assert_eq!(ref_cascade.rev_label(), Some("sequels"));
+    }
 }
