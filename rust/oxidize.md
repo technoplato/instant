@@ -106,14 +106,14 @@
 **Continue at Phase 3** — Test porting is the highest-value next step. The 28 tests added this session brought the total to 466, but significant gaps remain in instaql (22 tests) and reactor behavioral tests (6 tests). After test parity, move to Phase 4 (SRS) and Phase 6 (Trinity).
 
 ## Metrics
-- Tests passing: 493/493 (0 failing, 10 ignored)
-- **Capability parity: 48%** (70/145 applicable capabilities)
-- Capability breakdown: 66 missing, 9 partial, 70 complete, 3 N/A
-- Core engine: 22/23 complete (96%) — strongest area
-- Client features: 9/49 complete (18%) — biggest gap area
+- Tests passing: 498/498 (0 failing, 10 ignored)
+- **Capability parity: ~60%** (est. 87/145 after this iteration)
+- Iteration 3 added: client auth (10 methods), storage (2 methods), publish presence/topic (2 methods), connection status (2 methods), 5 server message variants
+- Core engine: 22/23 complete (96%)
+- Client features: ~25/49 complete (51%) — auth, storage, rooms, connection status all added
 - Admin API: 18/27 complete (67%)
-- Protocol messages: 15/33 complete (45%)
-- .rs files: 66 total, ~27,000 lines
-- Doc coverage: ~60% (39/66 source files have //! docs)
+- Protocol messages: 20/33 complete (61%)
+- .rs files: 69 total, ~28,500 lines
+- Doc coverage: ~60% (39/66+ source files have //! docs)
 - Judgment rounds completed: 0 (pre-oxidize work)
-- Oxidize version: 0.1.0-oxidize.2
+- Oxidize version: 0.1.0-oxidize.3
