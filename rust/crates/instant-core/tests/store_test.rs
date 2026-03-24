@@ -830,3 +830,61 @@ fn date_conversion() {
         created_at
     );
 }
+
+/// Ported from JS: "v0 store restores"
+/// The v0 JSON format omits the "version" field and stores attrs inline.
+/// Verify that store_from_json can restore from this older format.
+#[test]
+fn v0_store_restores() {
+    let (store, attrs_store) = setup();
+
+    // Simulate v0 JSON format: triples from EAV + attrs inline, no version key.
+    let triples = all_map_values(&store.eav, 3);
+    let triples_val: Vec<Value> = triples
+        .into_iter()
+        .map(|t| Value::Array(t))
+        .collect();
+
+    let mut v0_json = std::collections::BTreeMap::new();
+    v0_json.insert("triples".to_string(), Value::Array(triples_val));
+    v0_json.insert(
+        "cardinalityInference".to_string(),
+        match store.cardinality_inference {
+            Some(b) => Value::Bool(b),
+            None => Value::Null,
+        },
+    );
+    v0_json.insert(
+        "useDateObjects".to_string(),
+        match store.use_date_objects {
+            Some(b) => Value::Bool(b),
+            None => Value::Null,
+        },
+    );
+    // v0 format: NO "version" key
+    let v0_value = Value::Object(v0_json);
+
+    // Restore from v0 format
+    let restored = store_from_json(&attrs_store, &v0_value);
+
+    // Compare triple counts — the restored store should have the same data
+    let orig_triples = all_map_values(&store.eav, 3);
+    let restored_triples = all_map_values(&restored.eav, 3);
+    assert_eq!(
+        orig_triples.len(),
+        restored_triples.len(),
+        "restored store should have same number of triples"
+    );
+
+    // Verify cardinality_inference and use_date_objects are preserved
+    assert_eq!(
+        store.cardinality_inference,
+        restored.cardinality_inference,
+        "cardinality_inference should be preserved"
+    );
+    assert_eq!(
+        store.use_date_objects,
+        restored.use_date_objects,
+        "use_date_objects should be preserved"
+    );
+}
