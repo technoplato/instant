@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod connection;
 pub mod reactor;
 pub mod storage;
+pub mod streams;
 pub mod sync_api;
 pub mod async_api;
 pub mod rooms;

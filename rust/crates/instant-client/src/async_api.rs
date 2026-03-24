@@ -9,6 +9,7 @@ use crate::auth::Auth;
 use crate::connection::ConnectionConfig;
 use crate::error::Result;
 use crate::reactor::Reactor;
+use crate::streams::Streams;
 use futures_util::stream::Stream;
 use instant_core::instatx::TransactionChunk;
 use serde_json::Value;
@@ -22,6 +23,8 @@ pub struct InstantAsync {
     reactor: Arc<Reactor>,
     /// Client-side authentication handle.
     pub auth: Auth,
+    /// Streaming data handle (read/write streams).
+    pub streams: Streams,
 }
 
 impl InstantAsync {
@@ -30,7 +33,12 @@ impl InstantAsync {
         let auth = Auth::new(&config.app_id);
         let reactor = Arc::new(Reactor::new(config));
         reactor.start().await?;
-        Ok(Self { reactor, auth })
+        let streams = Streams::new(reactor.clone());
+        Ok(Self {
+            reactor,
+            auth,
+            streams,
+        })
     }
 
     /// Execute a one-shot query.

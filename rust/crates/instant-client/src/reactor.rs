@@ -78,6 +78,10 @@ pub struct ReactorState {
     pending_mutations: Vec<PendingMutation>,
     /// Counter for assigning unique event IDs and ordering.
     next_event_id: u64,
+    /// Active write streams awaiting start-stream-ok.
+    pending_streams: HashMap<String, tokio::sync::oneshot::Sender<String>>,
+    /// Active read stream subscriptions.
+    stream_subs: HashMap<String, mpsc::UnboundedSender<StreamEvent>>,
 }
 
 struct RoomState {
@@ -279,6 +283,17 @@ fn core_value_to_json(v: &instant_core::value::Value) -> serde_json::Value {
 /// 3. `store::create_store()` builds EAV/AEV/VAE indexes
 /// 4. `instaql::query()` runs the original query against the store
 /// 5. User-facing JSON like `{"todos": [{id, text, done}]}` is sent to subscribers
+/// An event from a read stream subscription.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    /// A chunk of content from the stream.
+    Data(String),
+    /// The stream is complete (no more data).
+    Done,
+    /// An error occurred on the stream.
+    Error(String),
+}
+
 /// Connection status, matching the JS SDK's status values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -319,6 +334,8 @@ impl Reactor {
                 server_store: None,
                 pending_mutations: Vec::new(),
                 next_event_id: 1,
+                pending_streams: HashMap::new(),
+                stream_subs: HashMap::new(),
             })),
             shutdown_tx: Mutex::new(None),
             outgoing_tx,
@@ -690,6 +707,71 @@ impl Reactor {
         self.status_rx.borrow().clone()
     }
 
+    /// Start a write stream. Returns the server-assigned stream ID.
+    pub async fn start_write_stream(
+        &self,
+        client_id: &str,
+        rule_params: Option<Value>,
+    ) -> Result<String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut s = self.state.write().await;
+            s.pending_streams.insert(client_id.to_string(), tx);
+        }
+
+        let _ = self.outgoing_tx.send(ClientMessage::StartStream {
+            client_id: client_id.to_string(),
+            reconnect_token: None,
+            rule_params,
+        });
+
+        rx.await.map_err(|_| ClientError::ConnectionClosed)
+    }
+
+    /// Append chunks to a write stream.
+    pub async fn append_stream(
+        &self,
+        stream_id: &str,
+        chunks: Vec<String>,
+        offset: u64,
+        done: bool,
+    ) {
+        let _ = self.outgoing_tx.send(ClientMessage::AppendStream {
+            stream_id: stream_id.to_string(),
+            chunks,
+            offset,
+            done: if done { Some(true) } else { None },
+        });
+    }
+
+    /// Subscribe to a read stream. Returns a receiver for stream events.
+    pub async fn subscribe_stream(
+        &self,
+        stream_id: Option<&str>,
+        client_id: Option<&str>,
+        offset: Option<u64>,
+    ) -> mpsc::UnboundedReceiver<StreamEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let sub_key = stream_id
+            .or(client_id)
+            .unwrap_or("unknown")
+            .to_string();
+
+        {
+            let mut s = self.state.write().await;
+            s.stream_subs.insert(sub_key, tx);
+        }
+
+        let _ = self.outgoing_tx.send(ClientMessage::SubscribeStream {
+            stream_id: stream_id.map(|s| s.to_string()),
+            client_id: client_id.map(|s| s.to_string()),
+            offset,
+        });
+
+        rx
+    }
+
     // -----------------------------------------------------------------------
     // Optimistic update helpers
     // -----------------------------------------------------------------------
@@ -1009,6 +1091,67 @@ impl Reactor {
             | ServerMessage::JoinRoomOk { .. }
             | ServerMessage::LeaveRoomOk { .. }
             | ServerMessage::SetPresenceOk { .. } => {}
+
+            // Stream messages.
+            ServerMessage::StartStreamOk {
+                stream_id,
+                client_event_id,
+                ..
+            } => {
+                let mut s = state.write().await;
+                // Find the pending stream by client_event_id or first available.
+                let key = client_event_id.clone().unwrap_or_default();
+                if let Some(sender) = s.pending_streams.remove(&key) {
+                    let _ = sender.send(stream_id.clone());
+                }
+                // Also try matching on any pending stream (fallback).
+                if !s.pending_streams.is_empty() {
+                    if let Some((k, sender)) = s.pending_streams.drain().next() {
+                        let _ = sender.send(stream_id);
+                        drop(k);
+                    }
+                }
+            }
+
+            ServerMessage::StreamAppend {
+                stream_id,
+                content,
+                done,
+                error,
+                ..
+            } => {
+                let s = state.read().await;
+                if let Some(tx) = s.stream_subs.get(&stream_id) {
+                    if let Some(err) = error {
+                        let _ = tx.send(StreamEvent::Error(err));
+                    } else if let Some(text) = content {
+                        let _ = tx.send(StreamEvent::Data(text));
+                    }
+                    if done == Some(true) {
+                        let _ = tx.send(StreamEvent::Done);
+                    }
+                }
+            }
+
+            ServerMessage::StreamFlushed {
+                stream_id, done, ..
+            } => {
+                if done {
+                    let s = state.read().await;
+                    if let Some(tx) = s.stream_subs.get(&stream_id) {
+                        let _ = tx.send(StreamEvent::Done);
+                    }
+                }
+            }
+
+            ServerMessage::AppendFailed { stream_id } => {
+                let s = state.read().await;
+                if let Some(tx) = s.stream_subs.get(&stream_id) {
+                    let _ = tx.send(StreamEvent::Error(
+                        "append failed".to_string(),
+                    ));
+                }
+            }
 
             ServerMessage::JoinRoomError { room_id, error } => {
                 // Remove the room state on error.

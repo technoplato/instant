@@ -75,6 +75,42 @@ pub enum ClientMessage {
         topic: String,
         data: Value,
     },
+
+    #[serde(rename = "start-stream")]
+    StartStream {
+        #[serde(rename = "client-id")]
+        client_id: String,
+        #[serde(rename = "reconnect-token", skip_serializing_if = "Option::is_none")]
+        reconnect_token: Option<String>,
+        #[serde(rename = "rule-params", skip_serializing_if = "Option::is_none")]
+        rule_params: Option<Value>,
+    },
+
+    #[serde(rename = "append-stream")]
+    AppendStream {
+        #[serde(rename = "stream-id")]
+        stream_id: String,
+        chunks: Vec<String>,
+        offset: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        done: Option<bool>,
+    },
+
+    #[serde(rename = "subscribe-stream")]
+    SubscribeStream {
+        #[serde(rename = "stream-id", skip_serializing_if = "Option::is_none")]
+        stream_id: Option<String>,
+        #[serde(rename = "client-id", skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+    },
+
+    #[serde(rename = "unsubscribe-stream")]
+    UnsubscribeStream {
+        #[serde(rename = "subscribe-event-id")]
+        subscribe_event_id: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -180,6 +216,47 @@ pub enum ServerMessage {
     SetPresenceOk {
         #[serde(rename = "room-id")]
         room_id: String,
+    },
+
+    #[serde(rename = "start-stream-ok")]
+    StartStreamOk {
+        #[serde(rename = "client-event-id", default)]
+        client_event_id: Option<String>,
+        #[serde(rename = "stream-id")]
+        stream_id: String,
+        #[serde(default)]
+        offset: u64,
+    },
+
+    #[serde(rename = "append-failed")]
+    AppendFailed {
+        #[serde(rename = "stream-id")]
+        stream_id: String,
+    },
+
+    #[serde(rename = "stream-flushed")]
+    StreamFlushed {
+        #[serde(rename = "stream-id")]
+        stream_id: String,
+        offset: u64,
+        #[serde(default)]
+        done: bool,
+    },
+
+    #[serde(rename = "stream-append")]
+    StreamAppend {
+        #[serde(rename = "client-event-id", default)]
+        client_event_id: Option<String>,
+        #[serde(rename = "stream-id")]
+        stream_id: String,
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        offset: u64,
+        #[serde(default)]
+        done: Option<bool>,
+        #[serde(default)]
+        error: Option<String>,
     },
 
     #[serde(rename = "error")]
