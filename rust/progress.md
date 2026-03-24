@@ -30,6 +30,32 @@
 - Generated `oxidize.md`, `tasks.md`, `progress.md`
 
 ### Metrics
-- Tests: 438 → 466 (+28)
-- Lines of Rust: ~26,667
+- Tests: 438 → 487 (+49)
+- Lines of Rust: ~28,000+
 - Crates: 6 library + 12 examples
+
+## Sunday, March 23rd 2026 — Phase 3 Continued (Iteration 1)
+
+### Tests Ported (21 more)
+- 7 instaql: fields_projection, forward/reverse ref queries, etype isolation, create+update, isNull with relations
+- 3 reactor behavioral: end-to-end pipeline with zeneca data, deep nesting, comprehensive attrs
+- 8 instaml: all Schema: tests (schema-aware transforms, checked-data-type)
+- 3 instaql: cardinality inference (many-to-many, one-to-one, without inference)
+
+### Admin API Additions
+- verify_token(refresh_token) — validate against server
+- push_perms(perms) — push permission rules
+- get/delete/sign_out by_refresh_token variants
+
+### Documentation
+- Added //! module docs to 39 source files (was 1)
+
+### Commits
+- af9bdd0: 3 reactor behavioral tests
+- 2def038: 7 instaql tests
+- caca1e2: Admin API additions (verify_token, push_perms, by_refresh_token)
+- eba533d: Module documentation (39 files)
+
+### Metrics
+- Tests: 466 → 487 (+21)
+- Source files with //! docs: 1 → 39

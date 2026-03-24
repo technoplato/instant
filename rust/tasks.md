@@ -3,7 +3,33 @@
 ## Current Phase: Phase 3 — Port Tests First
 
 ## In Progress
-- [ ] Commit all untracked work to git (critical — most code not committed)
+- [x] Commit all untracked work to git — DONE (4 commits: ab06cd5, 13fc261, 01cf6d9)
+- [ ] Port remaining instaql tests (7 gaps — agent running)
+- [ ] Add reactor behavioral tests (3 tests — agent running)
+
+## Downstream Consumer Blockers (downstream consumer crate — 75 ignored tests)
+
+### P0: Reactor Triple Processing — DONE (unblocks 17 tests)
+- [x] extract_triples → create_store → instaql::query pipeline
+- [x] InitOk attrs, RefreshOk computations, outgoing message channel
+
+### P1: Link API — NOT DONE (unblocks 15 tests)
+- [ ] Expose link/unlink through InstantAsync client transact
+- [ ] InstaQL nested queries that traverse links: {"authors": {"books": {}}}
+
+### P2: Schema Management — NOT DONE (unblocks 19 tests)
+- [ ] add-attr operation through client
+- [ ] delete-attr operation through client
+- [ ] Schema validation (naming rules, reserved names, duplicates)
+
+### P3: Permissions — NOT DONE (unblocks 8 tests)
+- [ ] CEL permission rules through transact
+
+### P3: Auth — NOT DONE (unblocks 4 tests)
+- [ ] Token auth flow (refresh token → session token → WS handshake)
+
+### P4: Live Server Features — NOT DONE (unblocks 6 tests)
+- [ ] Reconnect, tx-ids, cross-client sync
 
 ## Up Next (Phase 3 — Test Gaps)
 
