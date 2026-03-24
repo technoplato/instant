@@ -49,7 +49,11 @@ impl NativeTransport {
 
         let (tx, rx) = mpsc::unbounded_channel();
 
-        // Spawn a task to read incoming messages
+        // Share the write half so the read task can send Pong responses.
+        let write = Arc::new(Mutex::new(Some(write)));
+        let write_for_pong = write.clone();
+
+        // Spawn a task to read incoming messages and respond to Pings.
         tokio::spawn(async move {
             let mut read = read;
             while let Some(msg_result) = read.next().await {
@@ -64,6 +68,13 @@ impl NativeTransport {
                             Err(_e) => {
                                 // Unknown message format, skip
                             }
+                        }
+                    }
+                    Ok(Message::Ping(payload)) => {
+                        // Respond to server Ping with Pong to keep connection alive.
+                        let mut guard = write_for_pong.lock().await;
+                        if let Some(ref mut w) = *guard {
+                            let _ = w.send(Message::Pong(payload)).await;
                         }
                     }
                     Ok(Message::Close(_)) => {
@@ -81,7 +92,7 @@ impl NativeTransport {
 
         Ok((
             NativeTransport {
-                write: Arc::new(Mutex::new(Some(write))),
+                write,
                 open,
             },
             rx,
