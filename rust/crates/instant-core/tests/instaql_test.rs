@@ -1646,3 +1646,447 @@ fn is_null_with_reverse_relations() {
         "bookshelf 'Lonely shelf' with no users should appear for $isNull on reverse link"
     );
 }
+
+// ===========================================================================
+// Cardinality inference tests
+// Ported from: reference/client/packages/core/__tests__/src/instaqlInference.test.js
+// ===========================================================================
+
+/// Build a custom AttrsStore + Store for cardinality inference tests.
+///
+/// `attrs` - raw InstantDBAttr definitions
+/// `triples` - raw triples as [entity_id, attr_id, value]
+/// `link_index` - optional LinkIndex built from a schema (needed for inference)
+/// `cardinality_inference` - whether inference is enabled on the store
+fn setup_inference(
+    attrs: Vec<instant_core::attrs::InstantDBAttr>,
+    triples: Vec<Vec<Value>>,
+    link_index: Option<instant_core::schema::LinkIndex>,
+    cardinality_inference: bool,
+) -> (instant_core::store::Store, instant_core::attrs::AttrsStore) {
+    let mut map = std::collections::HashMap::new();
+    for attr in attrs {
+        map.insert(attr.id.clone(), attr);
+    }
+    let attrs_store = instant_core::attrs::AttrsStore::new(map, link_index);
+    let store = instant_core::store::create_store(
+        &attrs_store,
+        &triples,
+        Some(cardinality_inference),
+        None,
+    );
+    (store, attrs_store)
+}
+
+/// Helper to build a blob attr (entity id attr).
+fn make_blob_attr(
+    id: &str,
+    etype: &str,
+    label: &str,
+    unique: bool,
+    index: bool,
+) -> instant_core::attrs::InstantDBAttr {
+    instant_core::attrs::InstantDBAttr {
+        id: id.to_string(),
+        value_type: "blob".to_string(),
+        cardinality: "one".to_string(),
+        forward_identity: (
+            instant_core::utils::id::uuid_v4(),
+            etype.to_string(),
+            label.to_string(),
+        ),
+        reverse_identity: None,
+        unique,
+        index,
+        required: false,
+        primary: false,
+        inferred_types: None,
+        catalog: None,
+        on_delete: None,
+        on_delete_reverse: None,
+        checked_data_type: None,
+        indexing: None,
+        setting_unique: None,
+        is_unsynced: None,
+    }
+}
+
+/// Helper to build a ref attr (link between entities).
+fn make_ref_attr(
+    id: &str,
+    fwd_etype: &str,
+    fwd_label: &str,
+    rev_etype: &str,
+    rev_label: &str,
+    cardinality: &str,
+    unique: bool,
+) -> instant_core::attrs::InstantDBAttr {
+    instant_core::attrs::InstantDBAttr {
+        id: id.to_string(),
+        value_type: "ref".to_string(),
+        cardinality: cardinality.to_string(),
+        forward_identity: (
+            instant_core::utils::id::uuid_v4(),
+            fwd_etype.to_string(),
+            fwd_label.to_string(),
+        ),
+        reverse_identity: Some((
+            instant_core::utils::id::uuid_v4(),
+            rev_etype.to_string(),
+            rev_label.to_string(),
+        )),
+        unique,
+        index: false,
+        required: false,
+        primary: false,
+        inferred_types: None,
+        catalog: None,
+        on_delete: None,
+        on_delete_reverse: None,
+        checked_data_type: None,
+        indexing: None,
+        setting_unique: None,
+        is_unsynced: None,
+    }
+}
+
+#[test]
+fn cardinality_inference_many_to_many() {
+    // Many-to-many: posts <-> tags. With inference enabled, both sides
+    // should still return arrays because cardinality is "many" on both ends.
+    use instant_core::schema::{
+        LinkDef, LinkSide, InstantSchemaDef, create_link_index,
+    };
+
+    let posts_tags_link_id = instant_core::utils::id::uuid_v4();
+    let posts_entity_id = instant_core::utils::id::uuid_v4();
+    let tags_entity_id = instant_core::utils::id::uuid_v4();
+    let post1 = instant_core::utils::id::uuid_v4();
+    let tag1 = instant_core::utils::id::uuid_v4();
+
+    let attrs = vec![
+        make_ref_attr(
+            &posts_tags_link_id,
+            "posts", "tags",
+            "tags", "posts",
+            "many",  // cardinality=many for many-to-many ref
+            false,
+        ),
+        make_blob_attr(&posts_entity_id, "posts", "id", true, true),
+        make_blob_attr(&tags_entity_id, "tags", "id", true, true),
+    ];
+
+    let triples = vec![
+        vec![val!(post1.as_str()), val!(posts_entity_id.as_str()), val!(post1.as_str())],
+        vec![val!(tag1.as_str()), val!(tags_entity_id.as_str()), val!(tag1.as_str())],
+        vec![val!(post1.as_str()), val!(posts_tags_link_id.as_str()), val!(tag1.as_str())],
+    ];
+
+    // Build a schema with many-to-many link so the LinkIndex marks both sides as non-singular
+    let mut links = std::collections::HashMap::new();
+    links.insert(
+        "postsTags".to_string(),
+        LinkDef {
+            forward: LinkSide {
+                on: "posts".into(),
+                has: "many".into(),
+                label: "tags".into(),
+                on_delete: None,
+            },
+            reverse: LinkSide {
+                on: "tags".into(),
+                has: "many".into(),
+                label: "posts".into(),
+                on_delete: None,
+            },
+        },
+    );
+    let schema_def = InstantSchemaDef {
+        entities: std::collections::HashMap::new(),
+        links,
+    };
+    let link_index = create_link_index(&schema_def);
+
+    let (store, attrs_store) = setup_inference(
+        attrs,
+        triples,
+        Some(link_index),
+        true, // cardinality_inference enabled
+    );
+
+    // Query posts with nested tags, and tags with nested posts
+    let result = run_query(
+        &store,
+        &attrs_store,
+        val!({
+            "posts": {"tags": {}},
+            "tags": {"posts": {}}
+        }),
+    );
+
+    // posts side
+    let posts = result.data.get("posts")
+        .and_then(|v| v.as_array())
+        .expect("posts should be an array");
+    assert_eq!(posts.len(), 1, "should have 1 post");
+    assert_eq!(
+        posts[0].get("id").and_then(|v| v.as_str()),
+        Some(post1.as_str()),
+    );
+    // With many-to-many, tags should be an array even with inference on
+    let tags_on_post = posts[0].get("tags")
+        .and_then(|v| v.as_array())
+        .expect("posts[0].tags should be an array (many-to-many)");
+    assert_eq!(tags_on_post.len(), 1);
+    assert_eq!(
+        tags_on_post[0].get("id").and_then(|v| v.as_str()),
+        Some(tag1.as_str()),
+    );
+
+    // tags side
+    let tags = result.data.get("tags")
+        .and_then(|v| v.as_array())
+        .expect("tags should be an array");
+    assert_eq!(tags.len(), 1, "should have 1 tag");
+    assert_eq!(
+        tags[0].get("id").and_then(|v| v.as_str()),
+        Some(tag1.as_str()),
+    );
+    // With many-to-many, posts should be an array
+    let posts_on_tag = tags[0].get("posts")
+        .and_then(|v| v.as_array())
+        .expect("tags[0].posts should be an array (many-to-many)");
+    assert_eq!(posts_on_tag.len(), 1);
+    assert_eq!(
+        posts_on_tag[0].get("id").and_then(|v| v.as_str()),
+        Some(post1.as_str()),
+    );
+}
+
+#[test]
+fn cardinality_inference_one_to_one() {
+    // One-to-one: users <-> profiles. With inference enabled, both sides
+    // should return single objects (not arrays) because cardinality is "one".
+    use instant_core::schema::{
+        LinkDef, LinkSide, InstantSchemaDef, create_link_index,
+    };
+
+    let users_profiles_link_id = instant_core::utils::id::uuid_v4();
+    let users_entity_id = instant_core::utils::id::uuid_v4();
+    let profiles_entity_id = instant_core::utils::id::uuid_v4();
+    let user1 = instant_core::utils::id::uuid_v4();
+    let profile1 = instant_core::utils::id::uuid_v4();
+
+    let attrs = vec![
+        make_ref_attr(
+            &users_profiles_link_id,
+            "users", "profile",
+            "profiles", "user",
+            "one",  // cardinality=one for one-to-one ref
+            true,   // unique
+        ),
+        make_blob_attr(&users_entity_id, "users", "id", true, true),
+        make_blob_attr(&profiles_entity_id, "profiles", "id", true, true),
+    ];
+
+    let triples = vec![
+        vec![val!(user1.as_str()), val!(users_entity_id.as_str()), val!(user1.as_str())],
+        vec![val!(profile1.as_str()), val!(profiles_entity_id.as_str()), val!(profile1.as_str())],
+        vec![val!(user1.as_str()), val!(users_profiles_link_id.as_str()), val!(profile1.as_str())],
+    ];
+
+    // Build a schema with one-to-one link so the LinkIndex marks both sides as singular
+    let mut links = std::collections::HashMap::new();
+    links.insert(
+        "usersProfiles".to_string(),
+        LinkDef {
+            forward: LinkSide {
+                on: "users".into(),
+                has: "one".into(),
+                label: "profile".into(),
+                on_delete: None,
+            },
+            reverse: LinkSide {
+                on: "profiles".into(),
+                has: "one".into(),
+                label: "user".into(),
+                on_delete: None,
+            },
+        },
+    );
+    let schema_def = InstantSchemaDef {
+        entities: std::collections::HashMap::new(),
+        links,
+    };
+    let link_index = create_link_index(&schema_def);
+
+    let (store, attrs_store) = setup_inference(
+        attrs,
+        triples,
+        Some(link_index),
+        true, // cardinality_inference enabled
+    );
+
+    // Query users with nested profile, and profiles with nested user
+    let result = run_query(
+        &store,
+        &attrs_store,
+        val!({
+            "users": {"profile": {}},
+            "profiles": {"user": {}}
+        }),
+    );
+
+    // users side
+    let users = result.data.get("users")
+        .and_then(|v| v.as_array())
+        .expect("users should be an array");
+    assert_eq!(users.len(), 1, "should have 1 user");
+    assert_eq!(
+        users[0].get("id").and_then(|v| v.as_str()),
+        Some(user1.as_str()),
+    );
+    // With one-to-one + inference, profile should be a single object, NOT an array
+    assert!(
+        users[0].get("profile").and_then(|v| v.as_array()).is_none(),
+        "users[0].profile should NOT be an array (one-to-one with inference)"
+    );
+    let profile_obj = users[0].get("profile")
+        .expect("users[0].profile should exist");
+    assert_eq!(
+        profile_obj.get("id").and_then(|v| v.as_str()),
+        Some(profile1.as_str()),
+    );
+
+    // profiles side
+    let profiles = result.data.get("profiles")
+        .and_then(|v| v.as_array())
+        .expect("profiles should be an array");
+    assert_eq!(profiles.len(), 1, "should have 1 profile");
+    assert_eq!(
+        profiles[0].get("id").and_then(|v| v.as_str()),
+        Some(profile1.as_str()),
+    );
+    // With one-to-one + inference, user should be a single object, NOT an array
+    assert!(
+        profiles[0].get("user").and_then(|v| v.as_array()).is_none(),
+        "profiles[0].user should NOT be an array (one-to-one with inference)"
+    );
+    let user_obj = profiles[0].get("user")
+        .expect("profiles[0].user should exist");
+    assert_eq!(
+        user_obj.get("id").and_then(|v| v.as_str()),
+        Some(user1.as_str()),
+    );
+}
+
+#[test]
+fn cardinality_inference_one_to_one_without_inference() {
+    // Same one-to-one schema as above, but with inference DISABLED.
+    // Without inference, even one-to-one links should still return arrays.
+    use instant_core::schema::{
+        LinkDef, LinkSide, InstantSchemaDef, create_link_index,
+    };
+
+    let users_profiles_link_id = instant_core::utils::id::uuid_v4();
+    let users_entity_id = instant_core::utils::id::uuid_v4();
+    let profiles_entity_id = instant_core::utils::id::uuid_v4();
+    let user1 = instant_core::utils::id::uuid_v4();
+    let profile1 = instant_core::utils::id::uuid_v4();
+
+    let attrs = vec![
+        make_ref_attr(
+            &users_profiles_link_id,
+            "users", "profile",
+            "profiles", "user",
+            "one",
+            true,
+        ),
+        make_blob_attr(&users_entity_id, "users", "id", true, true),
+        make_blob_attr(&profiles_entity_id, "profiles", "id", true, true),
+    ];
+
+    let triples = vec![
+        vec![val!(user1.as_str()), val!(users_entity_id.as_str()), val!(user1.as_str())],
+        vec![val!(profile1.as_str()), val!(profiles_entity_id.as_str()), val!(profile1.as_str())],
+        vec![val!(user1.as_str()), val!(users_profiles_link_id.as_str()), val!(profile1.as_str())],
+    ];
+
+    // Build a schema with one-to-one link, but inference will be OFF
+    let mut links = std::collections::HashMap::new();
+    links.insert(
+        "usersProfiles".to_string(),
+        LinkDef {
+            forward: LinkSide {
+                on: "users".into(),
+                has: "one".into(),
+                label: "profile".into(),
+                on_delete: None,
+            },
+            reverse: LinkSide {
+                on: "profiles".into(),
+                has: "one".into(),
+                label: "user".into(),
+                on_delete: None,
+            },
+        },
+    );
+    let schema_def = InstantSchemaDef {
+        entities: std::collections::HashMap::new(),
+        links,
+    };
+    let link_index = create_link_index(&schema_def);
+
+    let (store, attrs_store) = setup_inference(
+        attrs,
+        triples,
+        Some(link_index),
+        false, // cardinality_inference DISABLED
+    );
+
+    // Query users with nested profile, and profiles with nested user
+    let result = run_query(
+        &store,
+        &attrs_store,
+        val!({
+            "users": {"profile": {}},
+            "profiles": {"user": {}}
+        }),
+    );
+
+    // users side - without inference, profile should be an array
+    let users = result.data.get("users")
+        .and_then(|v| v.as_array())
+        .expect("users should be an array");
+    assert_eq!(users.len(), 1, "should have 1 user");
+    assert_eq!(
+        users[0].get("id").and_then(|v| v.as_str()),
+        Some(user1.as_str()),
+    );
+    let profile_arr = users[0].get("profile")
+        .and_then(|v| v.as_array())
+        .expect("users[0].profile should be an array when inference is off");
+    assert_eq!(profile_arr.len(), 1);
+    assert_eq!(
+        profile_arr[0].get("id").and_then(|v| v.as_str()),
+        Some(profile1.as_str()),
+    );
+
+    // profiles side - without inference, user should be an array
+    let profiles = result.data.get("profiles")
+        .and_then(|v| v.as_array())
+        .expect("profiles should be an array");
+    assert_eq!(profiles.len(), 1, "should have 1 profile");
+    assert_eq!(
+        profiles[0].get("id").and_then(|v| v.as_str()),
+        Some(profile1.as_str()),
+    );
+    let user_arr = profiles[0].get("user")
+        .and_then(|v| v.as_array())
+        .expect("profiles[0].user should be an array when inference is off");
+    assert_eq!(user_arr.len(), 1);
+    assert_eq!(
+        user_arr[0].get("id").and_then(|v| v.as_str()),
+        Some(user1.as_str()),
+    );
+}

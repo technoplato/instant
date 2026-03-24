@@ -1,3 +1,12 @@
+//! Attribute catalog -- metadata about every attribute in an InstantDB app.
+//!
+//! Rust port of `attrs.ts` from the InstantDB JS client SDK.
+//! Each attribute has an id, value type (blob or ref), cardinality,
+//! forward/reverse identities, and constraint flags. The [`AttrsStore`]
+//! indexes these for fast lookup by id, name, or (etype, label) pair.
+//!
+//! Key types: [`InstantDBAttr`], [`AttrsStore`].
+
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use crate::schema::LinkIndex;

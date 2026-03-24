@@ -1,3 +1,9 @@
+//! String comparison utilities.
+//!
+//! Provides [`string_compare`] for case-sensitive lexicographic ordering,
+//! matching the default comparison behavior of the JS SDK when
+//! `Intl.Collator` is unavailable. Used by InstaQL for sorting results.
+
 use std::cmp::Ordering;
 
 /// Case-sensitive string comparison.

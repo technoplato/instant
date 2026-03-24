@@ -1,3 +1,9 @@
+//! Proc-macro crate providing the `#[instant_test]` attribute macro.
+//!
+//! Wraps async test functions with pool initialization, schema deployment,
+//! database checkout, and cleanup. This eliminates boilerplate in
+//! integration tests that need an ephemeral InstantDB app.
+
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{parse_macro_input, ItemFn};

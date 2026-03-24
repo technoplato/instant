@@ -1,3 +1,12 @@
+//! Datalog pattern matching engine.
+//!
+//! Rust port of `datalog.ts` from the InstantDB JS client SDK.
+//! Provides variable-based pattern matching over triples, with support
+//! for `or` and `and` compound patterns. InstaQL compiles its queries
+//! into datalog patterns that this module evaluates.
+//!
+//! Key types/functions: [`DatalogQuery`], [`query`], [`query_where`].
+
 use std::collections::HashMap;
 
 use crate::store::{get_triples, Store, Triple};

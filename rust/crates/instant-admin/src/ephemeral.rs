@@ -1,3 +1,10 @@
+//! Ephemeral app creation for testing and development.
+//!
+//! Creates short-lived InstantDB apps (14-day TTL) with no authentication
+//! required. Useful for integration tests and CI pipelines. Returns an
+//! [`EphemeralApp`] containing the app id and admin token, or a ready-to-use
+//! [`AdminClient`] via [`create_ephemeral_client`].
+
 use crate::client::{AdminClient, DEFAULT_API_URI};
 use crate::error::Result;
 use serde::{Deserialize, Serialize};

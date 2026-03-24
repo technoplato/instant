@@ -1,3 +1,9 @@
+//! Admin query methods -- run InstaQL queries via the REST API.
+//!
+//! Extends [`AdminClient`](crate::AdminClient) with `query` and `query_as`
+//! methods that hit `/admin/query`. Supports impersonation via
+//! [`Impersonate`] (as email, token, or guest).
+
 use crate::client::AdminClient;
 use crate::error::Result;
 use serde_json::{json, Value};

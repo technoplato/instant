@@ -1,3 +1,11 @@
+//! TypeScript cross-language test harness.
+//!
+//! Spawns a Node.js subprocess running a TS harness wrapping `@instantdb/core`
+//! and communicates via JSON-lines over stdin/stdout. Used for round-trip
+//! testing to verify Rust/JS parity on queries, transactions, and data shapes.
+//!
+//! Key type: [`TsClient`].
+
 use serde_json::Value;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

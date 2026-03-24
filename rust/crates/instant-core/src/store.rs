@@ -1,3 +1,11 @@
+//! In-memory triple store with EAV, AEV, and VAE indexes.
+//!
+//! This is the Rust port of `store.ts` from the InstantDB JS client SDK.
+//! All entity data is stored as `(entity, attribute, value)` triples.
+//! Three redundant indexes allow efficient lookup by any key ordering.
+//!
+//! Key functions: [`create_store`], [`add_triple`], [`get_triples`].
+
 use std::collections::HashMap;
 
 use crate::attrs::{AttrsStore, InstantDBAttr};

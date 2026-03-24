@@ -1,3 +1,11 @@
+//! Transaction builder API for constructing mutations.
+//!
+//! Rust port of `instatx.ts` from the InstantDB JS client SDK.
+//! Where JS uses `tx.users[id].update({...})` via Proxy objects, Rust
+//! uses a builder pattern: `tx("users", id).update(val!({...}))`.
+//!
+//! Key types/functions: [`tx`], [`TransactionChunk`], [`lookup`].
+
 use std::collections::BTreeMap;
 use crate::value::Value;
 

@@ -1,3 +1,10 @@
+//! Tuple-based triple type and constructor.
+//!
+//! Defines [`Triple`] as a `(Value, Value, Value, Value)` tuple representing
+//! `(entity_id, attr_id, value, created_at)`. This is the basic fact unit
+//! in the triple store. Note: [`crate::store`] uses a Vec-based triple
+//! representation internally; this module provides a named-tuple alternative.
+
 use crate::value::Value;
 
 /// A triple: [entity_id, attr_id, value, created_at]

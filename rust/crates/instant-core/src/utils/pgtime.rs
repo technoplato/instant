@@ -1,3 +1,11 @@
+//! Postgres timezone abbreviation table.
+//!
+//! Ported from InstantDB's `pgtime.ts`. Maps timezone abbreviation strings
+//! (e.g. "EST", "CET") to their UTC offset in seconds. Used by the date
+//! parser in [`super::dates`] to resolve timezone suffixes on timestamps.
+//!
+//! Key function: [`find_tz_offset`].
+
 /// Timezone abbreviation table ported from InstantDB's pgtime.ts.
 /// Maps uppercase timezone abbreviation strings to their UTC offset in seconds.
 

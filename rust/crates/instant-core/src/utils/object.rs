@@ -1,3 +1,10 @@
+//! Nested object manipulation helpers.
+//!
+//! Provides [`assoc_in_mutative`] for setting values at deep paths and
+//! [`immutable_deep_merge`] for recursively merging objects. These mirror
+//! the utility functions in InstantDB's JS client SDK used by the store
+//! and transaction layers.
+
 use std::collections::BTreeMap;
 use crate::value::Value;
 

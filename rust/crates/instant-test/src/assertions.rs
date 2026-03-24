@@ -1,3 +1,9 @@
+//! Assertion helpers for InstantDB integration tests.
+//!
+//! Provides convenience functions like [`assert_query_contains`] and
+//! [`assert_eventually`] that query the admin API and check results,
+//! reducing boilerplate in test cases.
+
 use instant_admin::AdminClient;
 use serde_json::Value;
 use std::time::Duration;

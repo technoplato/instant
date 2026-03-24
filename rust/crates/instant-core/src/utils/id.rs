@@ -1,3 +1,9 @@
+//! UUID generation and comparison utilities.
+//!
+//! Provides [`uuid_v4`] for generating random UUID v4 strings and
+//! [`uuid_compare`] for deterministic byte-level UUID ordering.
+//! Used throughout the SDK for entity id generation.
+
 use std::cmp::Ordering;
 
 /// Generate a UUID v4 (random) string.

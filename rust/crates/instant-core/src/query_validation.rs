@@ -1,3 +1,12 @@
+//! InstaQL query validation against a schema.
+//!
+//! Before executing a query, this module checks that referenced entity types,
+//! attributes, and links actually exist in the schema. It enriches the raw
+//! schema with pre-computed link lookups ([`EnrichedSchema`]) to make
+//! validation efficient.
+//!
+//! Key function: [`validate_query`].
+
 use std::collections::HashMap;
 use std::fmt;
 

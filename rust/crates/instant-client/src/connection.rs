@@ -1,3 +1,10 @@
+//! WebSocket connection management and transport abstraction.
+//!
+//! Provides [`ConnectionConfig`] for connection parameters, the [`Transport`]
+//! trait for platform-agnostic WebSocket I/O, and [`NativeTransport`] which
+//! implements it using tokio-tungstenite. Also includes [`Backoff`] for
+//! reconnection with exponential backoff.
+
 use crate::error::{ClientError, Result};
 use crate::protocol::{ClientMessage, ServerMessage};
 use futures_util::{SinkExt, StreamExt};

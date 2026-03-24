@@ -1,3 +1,12 @@
+//! WebSocket client for real-time InstantDB subscriptions.
+//!
+//! Provides both async ([`InstantAsync`]) and blocking ([`InstantSync`]) APIs
+//! for subscribing to InstaQL queries, executing transactions, and using
+//! rooms (presence + topics). The [`Reactor`] manages the WebSocket connection,
+//! applies server deltas to a local triple store, and re-evaluates queries.
+//!
+//! Corresponds to the `@instantdb/core` Reactor in the JS SDK.
+
 pub mod error;
 pub mod protocol;
 pub mod connection;

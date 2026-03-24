@@ -1,3 +1,10 @@
+//! Error types for the admin client.
+//!
+//! [`AdminError`] covers HTTP transport failures, API-level errors (with
+//! status code and message), JSON serialization issues, and missing fields.
+//! All public methods in this crate return `Result<T>` which is an alias
+//! for `std::result::Result<T, AdminError>`.
+
 use thiserror::Error;
 
 #[derive(Error, Debug)]

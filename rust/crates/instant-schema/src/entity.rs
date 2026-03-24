@@ -1,3 +1,10 @@
+//! `#[derive(InstantEntity)]` implementation.
+//!
+//! Generates [`InstantEntity`](instant_core::typed::InstantEntity) from a
+//! struct with named fields. Maps Rust types to InstantDB attribute types
+//! (String -> attr_string, f64 -> attr_number, etc.) and generates
+//! `to_value`, `from_value`, `entity_def`, and `query` implementations.
+
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{parse_macro_input, Data, DeriveInput, Fields, Type};

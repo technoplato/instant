@@ -1,3 +1,13 @@
+//! WebSocket reactor -- manages the connection, subscriptions, and local store.
+//!
+//! Rust port of the `Reactor` class from the InstantDB JS client SDK.
+//! Maintains a WebSocket connection to the server, receives triple deltas,
+//! rebuilds the local [`Store`](instant_core::store::Store), and re-evaluates
+//! all active InstaQL subscriptions whenever data changes. Also handles
+//! rooms (presence + topic broadcast).
+//!
+//! Key type: [`Reactor`].
+
 use crate::connection::{Backoff, ConnectionConfig, NativeTransport, Transport};
 use crate::error::{ClientError, Result};
 use crate::protocol::{ClientMessage, ServerMessage};

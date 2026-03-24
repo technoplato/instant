@@ -1,3 +1,10 @@
+//! Implementation of the `instant_schema!` procedural macro.
+//!
+//! Parses a declaration block listing entity types and an optional links
+//! enum, then generates an [`InstantSchema`](instant_core::typed::InstantSchema)
+//! implementation that combines them into a full schema definition
+//! suitable for deployment via the admin API.
+
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::parse::{Parse, ParseStream};

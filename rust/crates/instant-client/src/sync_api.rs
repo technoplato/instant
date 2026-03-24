@@ -1,3 +1,10 @@
+//! Blocking (synchronous) API for InstantDB.
+//!
+//! [`InstantSync`] wraps a [`Reactor`](crate::reactor::Reactor) running on
+//! a background tokio task and exposes blocking methods for queries,
+//! transactions, and subscriptions. Suitable for non-async code, CLI tools,
+//! and TUI applications.
+
 use crate::connection::ConnectionConfig;
 use crate::error::{ClientError, Result};
 use crate::reactor::Reactor;

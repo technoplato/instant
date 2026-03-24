@@ -1192,3 +1192,686 @@ fn it_doesnt_create_duplicate_ref_attrs() {
     let add_triples = count_action(&result, "add-triple");
     assert_eq!(add_triples, 4, "Should have 4 add-triple steps, got {}", add_triples);
 }
+
+// ===========================================================================
+// Schema: tests (schema context set to Some(...))
+// ===========================================================================
+
+use instant_core::schema::{
+    self, AttrDef, EntityDef, InstantSchemaDef, LinkDef, LinkSide,
+};
+
+/// Helper: build an InstantSchemaDef from entity and link tuples.
+fn build_schema(
+    entities: Vec<(&str, Vec<(&str, AttrDef)>)>,
+    links: Vec<(&str, LinkDef)>,
+) -> InstantSchemaDef {
+    let mut ent_map = std::collections::HashMap::new();
+    for (name, attrs_vec) in entities {
+        let mut attrs = std::collections::HashMap::new();
+        for (attr_name, attr_def) in attrs_vec {
+            attrs.insert(attr_name.to_string(), attr_def);
+        }
+        ent_map.insert(name.to_string(), EntityDef { attrs });
+    }
+    let mut link_map = std::collections::HashMap::new();
+    for (name, link_def) in links {
+        link_map.insert(name.to_string(), link_def);
+    }
+    schema::schema(ent_map, link_map)
+}
+
+/// Helper: find an add-attr step by forward-identity (etype, label) and return the attr def.
+fn find_add_attr_def<'a>(result: &'a [Vec<Value>], etype: &str, label: &str) -> Option<&'a Value> {
+    get_add_attr_steps(result).into_iter().find_map(|step| {
+        let attr_def = &step[1];
+        let fwd = attr_def.get("forward-identity").and_then(|v| v.as_array());
+        if let Some(fwd) = fwd {
+            if fwd[1].as_str() == Some(etype) && fwd[2].as_str() == Some(label) {
+                return Some(attr_def);
+            }
+        }
+        None
+    })
+}
+
+/// Helper: check if an add-attr has the expected checked-data-type.
+fn has_checked_data_type(result: &[Vec<Value>], etype: &str, label: &str, expected: Option<&str>) -> bool {
+    if let Some(attr_def) = find_add_attr_def(result, etype, label) {
+        let actual = attr_def.get("checked-data-type").and_then(|v| v.as_str());
+        actual == expected
+    } else {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema 1: uses info in `attrs` and `links`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_uses_info_in_attrs_and_links() {
+    // JS: schema with comments entity (slug: string, unique, indexed) and
+    // commentBooks link (comments.book -> books.comments).
+    let s = build_schema(
+        vec![
+            ("comments", vec![
+                ("slug", schema::attr_string().unique().indexed()),
+            ]),
+            ("books", vec![]),
+        ],
+        vec![
+            ("commentBooks", LinkDef {
+                forward: LinkSide {
+                    on: "comments".into(),
+                    has: "one".into(),
+                    label: "book".into(),
+                    on_delete: None,
+                },
+                reverse: LinkSide {
+                    on: "books".into(),
+                    has: "many".into(),
+                    label: "comments".into(),
+                    on_delete: None,
+                },
+            }),
+        ],
+    );
+
+    let attrs_store = setup();
+    let comment_id = uuid_v4();
+    let book_id = uuid_v4();
+
+    let ops = tx("comments", comment_id.as_str())
+        .update(val!({"slug": "test-slug"}))
+        .link(obj1("book", book_id.as_str()));
+
+    let ctx = TransformCtx {
+        attrs_store: &attrs_store,
+        schema: Some(&s),
+        stores: None,
+    };
+    let result = instaml::transform(&ctx, &[ops]);
+
+    // Should have 6 steps: 3 add-attr + 3 add-triple
+    assert_eq!(result.len(), 6, "Expected 6 tx steps, got {}: {:?}", result.len(), result);
+
+    let add_attrs = get_add_attr_steps(&result);
+    assert_eq!(add_attrs.len(), 3, "Expected 3 add-attr steps");
+
+    // add-attr for comments.slug: blob, unique, indexed, checked-data-type=string
+    let slug_def = find_add_attr_def(&result, "comments", "slug")
+        .expect("should have add-attr for comments.slug");
+    assert_eq!(slug_def.get("value-type").and_then(|v| v.as_str()), Some("blob"));
+    assert_eq!(slug_def.get("unique?").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(slug_def.get("index?").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(slug_def.get("checked-data-type").and_then(|v| v.as_str()), Some("string"));
+    assert_eq!(slug_def.get("isUnsynced").and_then(|v| v.as_bool()), Some(true));
+
+    // add-attr for comments.id: blob, unique
+    let id_def = find_add_attr_def(&result, "comments", "id")
+        .expect("should have add-attr for comments.id");
+    assert_eq!(id_def.get("value-type").and_then(|v| v.as_str()), Some("blob"));
+    assert_eq!(id_def.get("unique?").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(id_def.get("index?").and_then(|v| v.as_bool()), Some(false));
+
+    // add-attr for comments.book: ref, cardinality one, with reverse-identity books.comments
+    let book_def = find_add_attr_def(&result, "comments", "book")
+        .expect("should have add-attr for comments.book");
+    assert_eq!(book_def.get("value-type").and_then(|v| v.as_str()), Some("ref"));
+    assert_eq!(book_def.get("cardinality").and_then(|v| v.as_str()), Some("one"));
+    assert_eq!(book_def.get("unique?").and_then(|v| v.as_bool()), Some(false));
+
+    let rev_ident = book_def.get("reverse-identity").and_then(|v| v.as_array())
+        .expect("book ref attr should have reverse-identity");
+    assert_eq!(rev_ident[1].as_str(), Some("books"));
+    assert_eq!(rev_ident[2].as_str(), Some("comments"));
+
+    // 3 add-triple steps: id, slug, book link
+    let add_triples = count_action(&result, "add-triple");
+    assert_eq!(add_triples, 3, "Expected 3 add-triple steps");
+}
+
+// ---------------------------------------------------------------------------
+// Schema 2: doesn't create duplicate ref attrs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_doesnt_create_duplicate_ref_attrs() {
+    // JS: two ops through both sides of the same link.
+    // tx.comments[commentId].update({}).link({ book: bookId })
+    // tx.books[bookId].update({}).link({ comments: commentId })
+    // Should only create ONE ref attr, not two.
+    let s = build_schema(
+        vec![
+            ("comments", vec![]),
+            ("books", vec![]),
+        ],
+        vec![
+            ("commentBooks", LinkDef {
+                forward: LinkSide {
+                    on: "comments".into(),
+                    has: "one".into(),
+                    label: "book".into(),
+                    on_delete: None,
+                },
+                reverse: LinkSide {
+                    on: "books".into(),
+                    has: "many".into(),
+                    label: "comments".into(),
+                    on_delete: None,
+                },
+            }),
+        ],
+    );
+
+    let attrs_store = setup();
+    let comment_id = uuid_v4();
+    let book_id = uuid_v4();
+
+    let ops1 = tx("comments", comment_id.as_str())
+        .update(val!({}))
+        .link(obj1("book", book_id.as_str()));
+    let ops2 = tx("books", book_id.as_str())
+        .update(val!({}))
+        .link(obj1("comments", comment_id.as_str()));
+
+    let ctx = TransformCtx {
+        attrs_store: &attrs_store,
+        schema: Some(&s),
+        stores: None,
+    };
+    let result = instaml::transform(&ctx, &[ops1, ops2]);
+
+    // Count ref add-attr steps -- should be exactly 1
+    let ref_add_attrs: Vec<_> = get_add_attr_steps(&result).iter().filter(|s| {
+        s[1].get("value-type").and_then(|v| v.as_str()) == Some("ref")
+    }).cloned().collect();
+    assert_eq!(
+        ref_add_attrs.len(),
+        1,
+        "Should create exactly 1 ref attr (not duplicated with schema), got {}: {:?}",
+        ref_add_attrs.len(),
+        ref_add_attrs
+    );
+
+    // The ref attr should have correct forward/reverse identity from schema
+    let ref_def = &ref_add_attrs[0][1];
+    let fwd = ref_def.get("forward-identity").and_then(|v| v.as_array())
+        .expect("ref attr should have forward-identity");
+    assert_eq!(fwd[1].as_str(), Some("comments"));
+    assert_eq!(fwd[2].as_str(), Some("book"));
+
+    let rev = ref_def.get("reverse-identity").and_then(|v| v.as_array())
+        .expect("ref attr should have reverse-identity");
+    assert_eq!(rev[1].as_str(), Some("books"));
+    assert_eq!(rev[2].as_str(), Some("comments"));
+
+    // Should have 4 add-triple steps: comment id, comment->book link, book id, book->comment link
+    let add_triples = count_action(&result, "add-triple");
+    assert_eq!(add_triples, 4, "Expected 4 add-triple steps, got {}", add_triples);
+}
+
+// ---------------------------------------------------------------------------
+// Schema 3: lookup creates unique attrs for custom lookups
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_lookup_creates_unique_attrs_for_custom_lookups() {
+    // JS: schema has users entity with nickname (string, unique, indexed).
+    // tx.users[lookup('nickname', 'stopanator')].update({ handle: 'stopa' })
+    let s = build_schema(
+        vec![
+            ("users", vec![
+                ("nickname", schema::attr_string().unique().indexed()),
+            ]),
+        ],
+        vec![],
+    );
+
+    let attrs_store = setup();
+    let attr_map = zeneca_aid(&attrs_store);
+
+    let ops = tx("users", lookup("nickname", "stopanator"))
+        .update(val!({"handle": "stopa"}));
+
+    let ctx = TransformCtx {
+        attrs_store: &attrs_store,
+        schema: Some(&s),
+        stores: None,
+    };
+    let result = instaml::transform(&ctx, &[ops]);
+
+    // Should have 1 add-attr (nickname) + 2 add-triple (handle + id)
+    assert_eq!(result.len(), 3, "Expected 3 tx steps, got {}: {:?}", result.len(), result);
+
+    // The nickname attr should be unique, indexed, checked-data-type=string
+    let nick_def = find_add_attr_def(&result, "users", "nickname")
+        .expect("should have add-attr for users.nickname");
+    assert_eq!(nick_def.get("unique?").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(nick_def.get("index?").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(nick_def.get("checked-data-type").and_then(|v| v.as_str()), Some("string"));
+
+    // add-triple steps should use lookup as entity
+    let add_triples: Vec<_> = result.iter().filter(|s| s[0].as_str() == Some("add-triple")).collect();
+    assert_eq!(add_triples.len(), 2, "Expected 2 add-triple steps");
+
+    // Both triples should have a lookup array as entity
+    for triple in &add_triples {
+        assert!(triple[1].is_array(), "Entity should be a lookup array, got: {:?}", triple[1]);
+    }
+
+    // The handle triple should use the existing users/handle attr
+    let users_handle_id = attr_map.get("users/handle").expect("users/handle attr not found");
+    let has_handle = add_triples.iter().any(|s| {
+        s[2].as_str() == Some(users_handle_id.as_str())
+            && s[3].as_str() == Some("stopa")
+    });
+    assert!(has_handle, "Should have add-triple for handle='stopa'");
+}
+
+// ---------------------------------------------------------------------------
+// Schema 4: lookup creates unique attrs for lookups in link values
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_lookup_creates_unique_attrs_for_lookups_in_link_values() {
+    // JS: schema with posts (slug: string, unique, indexed) + users,
+    // link postUsers: fwd=users.authoredPosts, rev=posts.author.
+    // tx.users[uid].update({}).link({ authoredPosts: lookup('slug', 'life-is-good') })
+    // Uses empty attrs store.
+    let s = build_schema(
+        vec![
+            ("posts", vec![
+                ("slug", schema::attr_string().unique().indexed()),
+            ]),
+            ("users", vec![]),
+        ],
+        vec![
+            ("postUsers", LinkDef {
+                forward: LinkSide {
+                    on: "users".into(),
+                    has: "many".into(),
+                    label: "authoredPosts".into(),
+                    on_delete: None,
+                },
+                reverse: LinkSide {
+                    on: "posts".into(),
+                    has: "one".into(),
+                    label: "author".into(),
+                    on_delete: None,
+                },
+            }),
+        ],
+    );
+
+    let uid = uuid_v4();
+    let empty_store = instant_core::attrs::AttrsStore::new(std::collections::HashMap::new(), None);
+
+    let ops = tx("users", uid.as_str())
+        .update(val!({}))
+        .link(obj1("authoredPosts", lookup("slug", "life-is-good")));
+
+    let ctx = TransformCtx {
+        attrs_store: &empty_store,
+        schema: Some(&s),
+        stores: None,
+    };
+    let result = instaml::transform(&ctx, &[ops]);
+
+    // Expected: 3 add-attr (ref authoredPosts, blob posts.slug, blob users.id) + 2 add-triple (id + link)
+    assert_eq!(result.len(), 5, "Expected 5 tx steps, got {}: {:?}", result.len(), result);
+
+    let add_attrs = get_add_attr_steps(&result);
+    assert_eq!(add_attrs.len(), 3, "Expected 3 add-attr steps");
+
+    // Ref attr for users.authoredPosts with reverse posts.author (from schema)
+    let ref_def = find_add_attr_def(&result, "users", "authoredPosts")
+        .expect("should have add-attr for users.authoredPosts");
+    assert_eq!(ref_def.get("value-type").and_then(|v| v.as_str()), Some("ref"));
+    let rev_ident = ref_def.get("reverse-identity").and_then(|v| v.as_array())
+        .expect("ref attr should have reverse-identity");
+    assert_eq!(rev_ident[1].as_str(), Some("posts"));
+    assert_eq!(rev_ident[2].as_str(), Some("author"));
+
+    // Blob attr for posts.slug: unique, indexed, checked-data-type=string
+    let slug_def = find_add_attr_def(&result, "posts", "slug")
+        .expect("should have add-attr for posts.slug");
+    assert_eq!(slug_def.get("unique?").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(slug_def.get("index?").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(slug_def.get("checked-data-type").and_then(|v| v.as_str()), Some("string"));
+
+    // Blob attr for users.id
+    assert!(
+        has_add_attr_fwd(&result, "users", "id"),
+        "Should create blob attr for users.id"
+    );
+
+    // 2 add-triple steps: id + link
+    let add_triples: Vec<_> = result.iter().filter(|s| s[0].as_str() == Some("add-triple")).collect();
+    assert_eq!(add_triples.len(), 2, "Expected 2 add-triple steps");
+
+    // The link triple value should be a lookup array [slug_attr_id, "life-is-good"]
+    let link_triple = add_triples.iter().find(|s| s[3].is_array());
+    assert!(link_triple.is_some(), "Should have link triple with lookup value");
+    let link_val = link_triple.expect("link triple")[3].as_array().expect("lookup array");
+    assert_eq!(link_val[1].as_str(), Some("life-is-good"));
+}
+
+// ---------------------------------------------------------------------------
+// Schema 5: lookup creates unique attrs for lookups in link values with arrays
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_lookup_creates_unique_attrs_for_lookups_in_link_values_with_arrays() {
+    // Same schema as test 4, but link value is an array of two lookups.
+    let s = build_schema(
+        vec![
+            ("posts", vec![
+                ("slug", schema::attr_string().unique().indexed()),
+            ]),
+            ("users", vec![]),
+        ],
+        vec![
+            ("postUsers", LinkDef {
+                forward: LinkSide {
+                    on: "users".into(),
+                    has: "many".into(),
+                    label: "authoredPosts".into(),
+                    on_delete: None,
+                },
+                reverse: LinkSide {
+                    on: "posts".into(),
+                    has: "one".into(),
+                    label: "author".into(),
+                    on_delete: None,
+                },
+            }),
+        ],
+    );
+
+    let uid = uuid_v4();
+    let empty_store = instant_core::attrs::AttrsStore::new(std::collections::HashMap::new(), None);
+
+    let lookup1 = lookup("slug", "life-is-good");
+    let lookup2 = lookup("slug", "check-this-out");
+    let link_val = Value::Array(vec![lookup1, lookup2]);
+    let ops = tx("users", uid.as_str())
+        .update(val!({}))
+        .link(obj1("authoredPosts", link_val));
+
+    let ctx = TransformCtx {
+        attrs_store: &empty_store,
+        schema: Some(&s),
+        stores: None,
+    };
+    let result = instaml::transform(&ctx, &[ops]);
+
+    // Expected: 3 add-attr + 3 add-triple (id + 2 links)
+    assert_eq!(result.len(), 6, "Expected 6 tx steps, got {}: {:?}", result.len(), result);
+
+    let add_attrs = get_add_attr_steps(&result);
+    assert_eq!(add_attrs.len(), 3, "Expected 3 add-attr steps");
+
+    // Ref attr for users.authoredPosts with reverse posts.author
+    let ref_def = find_add_attr_def(&result, "users", "authoredPosts")
+        .expect("should have add-attr for users.authoredPosts");
+    assert_eq!(ref_def.get("value-type").and_then(|v| v.as_str()), Some("ref"));
+
+    // Blob attr for posts.slug with checked-data-type=string
+    let slug_def = find_add_attr_def(&result, "posts", "slug")
+        .expect("should have add-attr for posts.slug");
+    assert_eq!(slug_def.get("checked-data-type").and_then(|v| v.as_str()), Some("string"));
+
+    // users.id
+    assert!(has_add_attr_fwd(&result, "users", "id"), "Should create users.id attr");
+
+    // 3 add-triples: id + 2 link triples (both lookups)
+    let add_triples: Vec<_> = result.iter().filter(|s| s[0].as_str() == Some("add-triple")).collect();
+    assert_eq!(add_triples.len(), 3, "Expected 3 add-triple steps");
+
+    let link_triples: Vec<_> = add_triples.iter().filter(|s| s[3].is_array()).collect();
+    assert_eq!(link_triples.len(), 2, "Should have 2 link triples with lookup values");
+}
+
+// ---------------------------------------------------------------------------
+// Schema 6: lookup creates unique ref attrs for ref lookup
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_lookup_creates_unique_ref_attrs_for_ref_lookup() {
+    // JS: schema with users + user_prefs, link user_user_prefs:
+    //   fwd: user_prefs.user, rev: users.user_pref
+    // ops: [tx.users[uid].update({}), tx.user_prefs[lookup('user.id', uid)].update({})]
+    let s = build_schema(
+        vec![
+            ("users", vec![]),
+            ("user_prefs", vec![]),
+        ],
+        vec![
+            ("user_user_prefs", LinkDef {
+                forward: LinkSide {
+                    on: "user_prefs".into(),
+                    has: "one".into(),
+                    label: "user".into(),
+                    on_delete: None,
+                },
+                reverse: LinkSide {
+                    on: "users".into(),
+                    has: "one".into(),
+                    label: "user_pref".into(),
+                    on_delete: None,
+                },
+            }),
+        ],
+    );
+
+    let uid = uuid_v4();
+    let empty_store = instant_core::attrs::AttrsStore::new(std::collections::HashMap::new(), None);
+
+    let ops1 = tx("users", uid.as_str()).update(val!({}));
+    let ops2 = tx("user_prefs", lookup("user.id", uid.as_str())).update(val!({}));
+
+    let ctx = TransformCtx {
+        attrs_store: &empty_store,
+        schema: Some(&s),
+        stores: None,
+    };
+    let result = instaml::transform(&ctx, &[ops1, ops2]);
+
+    // Expected: 3 add-attr (users.id, user_prefs.id, ref user_prefs.user) + 2 add-triple
+    assert_eq!(result.len(), 5, "Expected 5 tx steps, got {}: {:?}", result.len(), result);
+
+    let add_attrs = get_add_attr_steps(&result);
+    assert_eq!(add_attrs.len(), 3, "Expected 3 add-attr steps");
+
+    // users.id blob attr
+    assert!(has_add_attr_fwd(&result, "users", "id"), "Should create users.id attr");
+
+    // user_prefs.id blob attr
+    assert!(has_add_attr_fwd(&result, "user_prefs", "id"), "Should create user_prefs.id attr");
+
+    // Ref attr: fwd=user_prefs.user, rev=users.user_pref (from schema)
+    let ref_def = find_add_attr_def(&result, "user_prefs", "user")
+        .expect("should have add-attr for user_prefs.user");
+    assert_eq!(ref_def.get("value-type").and_then(|v| v.as_str()), Some("ref"));
+    let rev_ident = ref_def.get("reverse-identity").and_then(|v| v.as_array())
+        .expect("ref attr should have reverse-identity");
+    assert_eq!(rev_ident[1].as_str(), Some("users"));
+    assert_eq!(rev_ident[2].as_str(), Some("user_pref"));
+
+    // 2 add-triple steps: users id + user_prefs id (with lookup entity)
+    let add_triples: Vec<_> = result.iter().filter(|s| s[0].as_str() == Some("add-triple")).collect();
+    assert_eq!(add_triples.len(), 2, "Expected 2 add-triple steps");
+}
+
+// ---------------------------------------------------------------------------
+// Schema 7: lookup creates unique ref attrs for ref lookup in link value
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_lookup_creates_unique_ref_attrs_for_ref_lookup_in_link_value() {
+    // JS: schema with users + user_prefs, link user_user_prefs:
+    //   fwd: users.user_pref, rev: user_prefs.user
+    // ops: [tx.users[uid].update({}).link({ user_pref: lookup('user.id', uid) })]
+    let s = build_schema(
+        vec![
+            ("users", vec![]),
+            ("user_prefs", vec![]),
+        ],
+        vec![
+            ("user_user_prefs", LinkDef {
+                forward: LinkSide {
+                    on: "users".into(),
+                    has: "one".into(),
+                    label: "user_pref".into(),
+                    on_delete: None,
+                },
+                reverse: LinkSide {
+                    on: "user_prefs".into(),
+                    has: "one".into(),
+                    label: "user".into(),
+                    on_delete: None,
+                },
+            }),
+        ],
+    );
+
+    let uid = uuid_v4();
+    let empty_store = instant_core::attrs::AttrsStore::new(std::collections::HashMap::new(), None);
+
+    let ops = tx("users", uid.as_str())
+        .update(val!({}))
+        .link(obj1("user_pref", lookup("user.id", uid.as_str())));
+
+    let ctx = TransformCtx {
+        attrs_store: &empty_store,
+        schema: Some(&s),
+        stores: None,
+    };
+    let result = instaml::transform(&ctx, &[ops]);
+
+    // Expected: 2 add-attr (ref users.user_pref, blob users.id) + 2 add-triple (id + link)
+    assert_eq!(result.len(), 4, "Expected 4 tx steps, got {}: {:?}", result.len(), result);
+
+    let add_attrs = get_add_attr_steps(&result);
+    assert_eq!(add_attrs.len(), 2, "Expected 2 add-attr steps");
+
+    // Ref attr: fwd=users.user_pref, rev=user_prefs.user (from schema)
+    let ref_def = find_add_attr_def(&result, "users", "user_pref")
+        .expect("should have add-attr for users.user_pref");
+    assert_eq!(ref_def.get("value-type").and_then(|v| v.as_str()), Some("ref"));
+    let rev_ident = ref_def.get("reverse-identity").and_then(|v| v.as_array())
+        .expect("ref attr should have reverse-identity");
+    assert_eq!(rev_ident[1].as_str(), Some("user_prefs"));
+    assert_eq!(rev_ident[2].as_str(), Some("user"));
+
+    // Blob attr: users.id
+    assert!(has_add_attr_fwd(&result, "users", "id"), "Should create users.id attr");
+
+    // 2 add-triple steps: id + link (with lookup value)
+    let add_triples: Vec<_> = result.iter().filter(|s| s[0].as_str() == Some("add-triple")).collect();
+    assert_eq!(add_triples.len(), 2, "Expected 2 add-triple steps");
+
+    // The link triple should have a lookup array as value
+    let link_triple = add_triples.iter().find(|s| s[3].is_array());
+    assert!(link_triple.is_some(), "Should have link triple with lookup value");
+}
+
+// ---------------------------------------------------------------------------
+// Schema 8: populates checked-data-type
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_populates_checked_data_type() {
+    // JS: schema with comments entity having s(string), n(number), d(date),
+    // b(boolean), a(any), j(json). Checks that add-attr steps have correct
+    // checked-data-type for each.
+    let s = build_schema(
+        vec![
+            ("comments", vec![
+                ("s", schema::attr_string()),
+                ("n", schema::attr_number()),
+                ("d", schema::attr_date()),
+                ("b", schema::attr_boolean()),
+                ("a", schema::attr_any()),
+                ("j", schema::attr_json()),
+            ]),
+        ],
+        vec![],
+    );
+
+    let attrs_store = setup();
+    let comment_id = uuid_v4();
+
+    let ops = tx("comments", comment_id.as_str())
+        .update(val!({"s": "str", "n": "num", "d": "date", "b": "bool", "a": "any", "j": "json"}));
+
+    let ctx = TransformCtx {
+        attrs_store: &attrs_store,
+        schema: Some(&s),
+        stores: None,
+    };
+    let result = instaml::transform(&ctx, &[ops]);
+
+    // Should have 7 add-attr (s, n, d, b, a, j, id) + 7 add-triple (s, n, d, b, a, j, id)
+    assert_eq!(result.len(), 14, "Expected 14 tx steps, got {}: {:?}", result.len(), result);
+
+    let add_attrs = get_add_attr_steps(&result);
+    assert_eq!(add_attrs.len(), 7, "Expected 7 add-attr steps (6 fields + id)");
+
+    // string -> checked-data-type = "string"
+    assert!(
+        has_checked_data_type(&result, "comments", "s", Some("string")),
+        "comments.s should have checked-data-type=string"
+    );
+
+    // number -> checked-data-type = "number"
+    assert!(
+        has_checked_data_type(&result, "comments", "n", Some("number")),
+        "comments.n should have checked-data-type=number"
+    );
+
+    // date -> checked-data-type = "date"
+    assert!(
+        has_checked_data_type(&result, "comments", "d", Some("date")),
+        "comments.d should have checked-data-type=date"
+    );
+
+    // boolean -> checked-data-type = "boolean"
+    assert!(
+        has_checked_data_type(&result, "comments", "b", Some("boolean")),
+        "comments.b should have checked-data-type=boolean"
+    );
+
+    // any -> no checked-data-type
+    assert!(
+        has_checked_data_type(&result, "comments", "a", None),
+        "comments.a should NOT have checked-data-type (any type)"
+    );
+
+    // json -> no checked-data-type
+    assert!(
+        has_checked_data_type(&result, "comments", "j", None),
+        "comments.j should NOT have checked-data-type (json type)"
+    );
+
+    // id -> no checked-data-type, but unique
+    let id_def = find_add_attr_def(&result, "comments", "id")
+        .expect("should have add-attr for comments.id");
+    assert_eq!(id_def.get("unique?").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(id_def.get("index?").and_then(|v| v.as_bool()), Some(false));
+
+    // All add-attr steps should have isUnsynced=true
+    for attr_step in &add_attrs {
+        assert_eq!(
+            attr_step[1].get("isUnsynced").and_then(|v| v.as_bool()),
+            Some(true),
+            "All add-attr steps should have isUnsynced=true"
+        );
+    }
+
+    // 7 add-triple steps
+    let add_triples = count_action(&result, "add-triple");
+    assert_eq!(add_triples, 7, "Expected 7 add-triple steps (6 fields + id)");
+}

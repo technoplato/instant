@@ -1,3 +1,11 @@
+//! Core value type used throughout the InstantDB Rust SDK.
+//!
+//! [`Value`] is a JSON-like enum (Null, Bool, Int, Float, String, Array,
+//! Object) that supports total ordering and hashing -- unlike
+//! `serde_json::Value` -- so it can be used as a HashMap key in indexes.
+//!
+//! Also provides the [`val!`](crate::val) macro for concise literal construction.
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};

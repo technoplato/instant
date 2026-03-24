@@ -1,3 +1,12 @@
+//! InstaQL query engine -- translates JSON queries into datalog and resolves results.
+//!
+//! This is the Rust port of `instaql.ts` from the InstantDB JS client SDK.
+//! It takes a high-level JSON query (e.g. `{"users": {"$": {"where": ...}}}`)
+//! and compiles it into datalog patterns, executes them against the triple
+//! [`Store`](crate::store::Store), then assembles the results into nested JSON.
+//!
+//! Key function: [`query`].
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};

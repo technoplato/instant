@@ -1,3 +1,12 @@
+//! Ephemeral database pool for integration tests.
+//!
+//! Manages a pool of ephemeral InstantDB apps (14-day TTL) persisted to
+//! `.instant-test-pool.json`. Tests check out a database, run against it,
+//! and check it back in -- avoiding the overhead of creating a fresh app
+//! for every test.
+//!
+//! Key types: [`DbPool`], [`EphemeralDb`].
+
 use instant_admin::AdminClient;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

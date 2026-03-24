@@ -1,3 +1,9 @@
+//! Admin transaction methods -- execute mutations via the REST API.
+//!
+//! Extends [`AdminClient`](crate::AdminClient) with `transact` (raw JSON
+//! steps) and `transact_chunks` (from [`TransactionChunk`] builders).
+//! Hits the `/admin/transact` endpoint.
+
 use crate::client::AdminClient;
 use crate::error::Result;
 use instant_core::instatx::TransactionChunk;

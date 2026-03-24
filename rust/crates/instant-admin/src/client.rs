@@ -1,3 +1,9 @@
+//! Core [`AdminClient`] struct and HTTP transport.
+//!
+//! Holds the app id, admin token, and base URL for the InstantDB admin API.
+//! Provides authenticated `post` and `get` helpers that other modules
+//! (query, transact, auth, schema_deploy) extend via `impl AdminClient`.
+
 use crate::error::{AdminError, Result};
 use reqwest::Client;
 use serde_json::Value;

@@ -1,8 +1,15 @@
+//! WebSocket protocol message types (client <-> server).
+//!
+//! Defines [`ClientMessage`] (init, add-query, transact, join-room, etc.)
+//! and [`ServerMessage`] (init-ok, add-query-ok, refresh, error, etc.)
+//! as serde-tagged enums that serialize to the JSON format expected by
+//! the InstantDB WebSocket runtime.
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------
-// Client → Server messages
+// Client -> Server messages
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]

@@ -1,3 +1,10 @@
+//! Error types for the WebSocket client.
+//!
+//! [`ClientError`] covers WebSocket transport failures, connection lifecycle
+//! events (closed, not connected), authentication errors, server-reported
+//! errors, and timeouts. All public methods in this crate return `Result<T>`
+//! which is an alias for `std::result::Result<T, ClientError>`.
+
 use thiserror::Error;
 
 #[derive(Error, Debug)]

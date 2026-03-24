@@ -1,3 +1,12 @@
+//! Transaction validation against a schema.
+//!
+//! Validates that transaction operations (create, update, link, delete, etc.)
+//! reference valid entity types, attributes, and link labels, and that entity
+//! ids are well-formed UUIDs or lookup refs. Runs before mutations reach the
+//! store or the server.
+//!
+//! Key function: [`validate_tx_steps`].
+
 use std::fmt;
 
 use crate::instatx::is_lookup;

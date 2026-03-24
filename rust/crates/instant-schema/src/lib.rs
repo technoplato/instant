@@ -1,3 +1,11 @@
+//! Proc-macro crate for deriving InstantDB schema types.
+//!
+//! Provides `#[derive(InstantEntity)]` and `#[derive(InstantLinks)]` for
+//! generating [`InstantEntity`](instant_core::typed::InstantEntity) and
+//! [`InstantLinks`](instant_core::typed::InstantLinks) trait implementations
+//! from Rust structs/enums. Also provides the `instant_schema!` macro
+//! for combining entities and links into a full schema definition.
+
 use proc_macro::TokenStream;
 
 mod entity;

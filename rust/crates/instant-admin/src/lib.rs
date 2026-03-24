@@ -1,3 +1,11 @@
+//! HTTP admin client for InstantDB server operations.
+//!
+//! Wraps the InstantDB REST admin API (`/admin/*` and `/dash/*` endpoints)
+//! with typed Rust methods for querying, transacting, auth (magic codes and
+//! tokens), schema deployment, and ephemeral app management.
+//!
+//! Corresponds to the `@instantdb/admin` npm package in the JS SDK.
+
 pub mod error;
 pub mod client;
 pub mod ephemeral;

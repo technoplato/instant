@@ -1,3 +1,10 @@
+//! `#[derive(InstantLinks)]` implementation.
+//!
+//! Generates [`InstantLinks`](instant_core::typed::InstantLinks) from an
+//! enum where each unit variant represents a link relationship. Link
+//! metadata (forward/reverse entity, cardinality, label) is specified
+//! via `#[instant(forward(...))]` and `#[instant(reverse(...))]` attributes.
+
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{parse_macro_input, Data, DeriveInput, Fields};

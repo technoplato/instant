@@ -1,3 +1,12 @@
+//! Permission rules engine for InstantDB apps.
+//!
+//! Mirrors the `rules` / `perms` system from the JS SDK where each entity
+//! type can have `allow` expressions for view/create/update/delete, plus
+//! `bind` variable definitions. Expressions are evaluated by the CEL-like
+//! evaluator in [`eval`].
+//!
+//! Key types: [`InstantRules`], [`EntityRule`], [`check_permission`].
+
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------

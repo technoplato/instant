@@ -1,3 +1,10 @@
+//! Room abstraction for presence and topic-based messaging.
+//!
+//! Mirrors the `room` API from the InstantDB JS SDK. A [`Room`] handle
+//! provides methods for subscribing to presence updates and topic messages.
+//! [`RoomConfig`] and [`PeerPresence`] carry room metadata and per-peer
+//! presence data.
+
 use crate::async_api::InstantAsync;
 use serde_json::Value;
 

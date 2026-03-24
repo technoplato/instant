@@ -1,3 +1,11 @@
+//! Schema definition types for InstantDB apps.
+//!
+//! Mirrors the `i.schema()` / `i.entity()` / `i.graph()` API from
+//! the JS SDK's `@instantdb/core` schema module. Provides builder
+//! functions (`attr_string`, `attr_number`, etc.) and container types
+//! ([`EntityDef`], [`LinkDef`], [`InstantSchemaDef`]) that describe
+//! an app's entities, attributes, and relationships.
+
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------

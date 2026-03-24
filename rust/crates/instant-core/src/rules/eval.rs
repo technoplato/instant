@@ -1,3 +1,12 @@
+//! CEL-like expression evaluator for permission rule strings.
+//!
+//! Tokenizes and parses expressions such as `"auth.id == data.creatorId"`
+//! against auth/data/newData JSON contexts. Supports property access,
+//! comparisons (`==`, `!=`, `<`, `>`), logical operators (`&&`, `||`, `!`),
+//! the `in` operator, and variable binds.
+//!
+//! Entry point: [`evaluate`].
+
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------

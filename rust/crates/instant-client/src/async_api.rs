@@ -1,3 +1,10 @@
+//! Async (tokio) API for InstantDB -- the primary client interface.
+//!
+//! [`InstantAsync`] wraps a [`Reactor`](crate::reactor::Reactor) and
+//! exposes async methods for one-shot queries, streaming subscriptions
+//! ([`QueryStream`]), transactions, and rooms (presence/topics).
+//! This is the Rust equivalent of the JS `db` object from `@instantdb/core`.
+
 use crate::connection::ConnectionConfig;
 use crate::error::Result;
 use crate::reactor::Reactor;

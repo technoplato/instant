@@ -1,3 +1,12 @@
+//! Date parsing and coercion utilities.
+//!
+//! Rust port of `dates.ts` from the InstantDB JS client SDK.
+//! Parses a wide range of date string formats (ISO 8601, RFC 1123,
+//! US datetime, Postgres timestamps, etc.) into milliseconds since
+//! the Unix epoch.
+//!
+//! Key function: [`coerce_to_date_ms`].
+
 use crate::utils::pgtime;
 
 /// Parse a date-like value to milliseconds since Unix epoch.
