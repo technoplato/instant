@@ -256,6 +256,16 @@ fn core_value_to_json(v: &instant_core::value::Value) -> serde_json::Value {
 /// 3. `store::create_store()` builds EAV/AEV/VAE indexes
 /// 4. `instaql::query()` runs the original query against the store
 /// 5. User-facing JSON like `{"todos": [{id, text, done}]}` is sent to subscribers
+/// Connection status, matching the JS SDK's status values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    Connecting,
+    Opened,
+    Authenticated,
+    Closed,
+    Errored(String),
+}
+
 pub struct Reactor {
     state: Arc<RwLock<ReactorState>>,
     shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
@@ -263,12 +273,16 @@ pub struct Reactor {
     /// reads from this and writes to the WebSocket.
     outgoing_tx: mpsc::UnboundedSender<ClientMessage>,
     outgoing_rx: Mutex<Option<mpsc::UnboundedReceiver<ClientMessage>>>,
+    /// Connection status for subscribers.
+    status_tx: watch::Sender<ConnectionStatus>,
+    status_rx: watch::Receiver<ConnectionStatus>,
 }
 
 impl Reactor {
     /// Create a new Reactor with the given connection config.
     pub fn new(config: ConnectionConfig) -> Self {
         let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
+        let (status_tx, status_rx) = watch::channel(ConnectionStatus::Connecting);
         Self {
             state: Arc::new(RwLock::new(ReactorState {
                 config,
@@ -283,6 +297,8 @@ impl Reactor {
             shutdown_tx: Mutex::new(None),
             outgoing_tx,
             outgoing_rx: Mutex::new(Some(outgoing_rx)),
+            status_tx,
+            status_rx,
         }
     }
 
@@ -300,9 +316,11 @@ impl Reactor {
             .expect("start() called more than once");
 
         let state = self.state.clone();
+        let status_tx = self.status_tx.clone();
         tokio::spawn(async move {
             let mut backoff = Backoff::new();
             loop {
+                let _ = status_tx.send(ConnectionStatus::Connecting);
                 let config = {
                     let s = state.read().await;
                     s.config.clone()
@@ -311,6 +329,7 @@ impl Reactor {
                 match NativeTransport::connect(&config.ws_uri).await {
                     Ok((transport, mut rx)) => {
                         backoff.reset();
+                        let _ = status_tx.send(ConnectionStatus::Opened);
 
                         // Send init message
                         if let Err(_e) = transport.send(config.init_message()).await {
@@ -341,12 +360,13 @@ impl Reactor {
                         loop {
                             tokio::select! {
                                 Some(server_msg) = rx.recv() => {
-                                    Self::handle_server_message(&state, &transport, server_msg).await;
+                                    Self::handle_server_message(&state, &transport, &status_tx, server_msg).await;
                                 }
                                 Some(out_msg) = outgoing_rx.recv() => {
                                     let _ = transport.send(out_msg).await;
                                 }
                                 _ = shutdown_rx.recv() => {
+                                    let _ = status_tx.send(ConnectionStatus::Closed);
                                     let _ = transport.close().await;
                                     return;
                                 }
@@ -590,6 +610,16 @@ impl Reactor {
         self.state.read().await.user.clone()
     }
 
+    /// Subscribe to connection status changes.
+    pub fn subscribe_connection_status(&self) -> watch::Receiver<ConnectionStatus> {
+        self.status_rx.clone()
+    }
+
+    /// Get the current connection status.
+    pub fn connection_status(&self) -> ConnectionStatus {
+        self.status_rx.borrow().clone()
+    }
+
     // -----------------------------------------------------------------------
     // Internal message handling
     // -----------------------------------------------------------------------
@@ -597,6 +627,7 @@ impl Reactor {
     async fn handle_server_message(
         state: &Arc<RwLock<ReactorState>>,
         _transport: &NativeTransport,
+        status_tx: &watch::Sender<ConnectionStatus>,
         msg: ServerMessage,
     ) {
         match msg {
@@ -617,6 +648,8 @@ impl Reactor {
                         s.attrs_store = Some(parsed);
                     }
                 }
+
+                let _ = status_tx.send(ConnectionStatus::Authenticated);
             }
 
             ServerMessage::AddQueryOk { q, result, .. } => {

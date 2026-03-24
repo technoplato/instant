@@ -12,6 +12,7 @@ pub mod error;
 pub mod protocol;
 pub mod connection;
 pub mod reactor;
+pub mod storage;
 pub mod sync_api;
 pub mod async_api;
 pub mod rooms;

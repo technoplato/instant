@@ -109,6 +109,18 @@ impl InstantAsync {
             .await
     }
 
+    /// Subscribe to connection status changes.
+    pub fn subscribe_connection_status(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::reactor::ConnectionStatus> {
+        self.reactor.subscribe_connection_status()
+    }
+
+    /// Get the current connection status.
+    pub fn connection_status(&self) -> crate::reactor::ConnectionStatus {
+        self.reactor.connection_status()
+    }
+
     /// Get the session ID.
     pub async fn session_id(&self) -> Option<String> {
         self.reactor.session_id().await
