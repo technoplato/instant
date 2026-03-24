@@ -151,6 +151,37 @@ pub enum ServerMessage {
         data: Value,
     },
 
+    #[serde(rename = "add-query-exists")]
+    AddQueryExists {
+        #[serde(rename = "client-event-id", default)]
+        client_event_id: Option<String>,
+    },
+
+    #[serde(rename = "join-room-ok")]
+    JoinRoomOk {
+        #[serde(rename = "room-id")]
+        room_id: String,
+    },
+
+    #[serde(rename = "join-room-error")]
+    JoinRoomError {
+        #[serde(rename = "room-id")]
+        room_id: String,
+        error: String,
+    },
+
+    #[serde(rename = "leave-room-ok")]
+    LeaveRoomOk {
+        #[serde(rename = "room-id")]
+        room_id: String,
+    },
+
+    #[serde(rename = "set-presence-ok")]
+    SetPresenceOk {
+        #[serde(rename = "room-id")]
+        room_id: String,
+    },
+
     #[serde(rename = "error")]
     Error {
         message: String,
@@ -308,6 +339,41 @@ mod tests {
             }
             _ => panic!("expected Error"),
         }
+    }
+
+    #[test]
+    fn deserialize_join_room_ok() {
+        let json = serde_json::json!({"op": "join-room-ok", "room-id": "room-1"});
+        let msg: ServerMessage = serde_json::from_value(json).expect("should parse join-room-ok");
+        assert!(matches!(msg, ServerMessage::JoinRoomOk { room_id } if room_id == "room-1"));
+    }
+
+    #[test]
+    fn deserialize_join_room_error() {
+        let json = serde_json::json!({"op": "join-room-error", "room-id": "room-1", "error": "forbidden"});
+        let msg: ServerMessage = serde_json::from_value(json).expect("should parse join-room-error");
+        assert!(matches!(msg, ServerMessage::JoinRoomError { error, .. } if error == "forbidden"));
+    }
+
+    #[test]
+    fn deserialize_leave_room_ok() {
+        let json = serde_json::json!({"op": "leave-room-ok", "room-id": "room-1"});
+        let msg: ServerMessage = serde_json::from_value(json).expect("should parse leave-room-ok");
+        assert!(matches!(msg, ServerMessage::LeaveRoomOk { room_id } if room_id == "room-1"));
+    }
+
+    #[test]
+    fn deserialize_set_presence_ok() {
+        let json = serde_json::json!({"op": "set-presence-ok", "room-id": "room-1"});
+        let msg: ServerMessage = serde_json::from_value(json).expect("should parse set-presence-ok");
+        assert!(matches!(msg, ServerMessage::SetPresenceOk { room_id } if room_id == "room-1"));
+    }
+
+    #[test]
+    fn deserialize_add_query_exists() {
+        let json = serde_json::json!({"op": "add-query-exists", "client-event-id": "evt-1"});
+        let msg: ServerMessage = serde_json::from_value(json).expect("should parse add-query-exists");
+        assert!(matches!(msg, ServerMessage::AddQueryExists { .. }));
     }
 
     #[test]

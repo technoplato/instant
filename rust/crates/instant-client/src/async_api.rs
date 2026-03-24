@@ -85,6 +85,26 @@ impl InstantAsync {
         TopicStream { rx }
     }
 
+    /// Publish this client's presence data in a room.
+    pub async fn publish_presence(&self, room_type: &str, room_id: &str, data: &Value) {
+        self.reactor
+            .set_presence(room_type, room_id, data.clone())
+            .await;
+    }
+
+    /// Broadcast a message to all peers on a topic within a room.
+    pub async fn publish_topic(
+        &self,
+        room_type: &str,
+        room_id: &str,
+        topic: &str,
+        data: &Value,
+    ) -> crate::error::Result<()> {
+        self.reactor
+            .broadcast(room_type, room_id, topic, data.clone())
+            .await
+    }
+
     /// Get the session ID.
     pub async fn session_id(&self) -> Option<String> {
         self.reactor.session_id().await

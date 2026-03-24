@@ -553,6 +553,33 @@ impl Reactor {
         rx
     }
 
+    /// Set this client's presence data in a room.
+    pub async fn set_presence(&self, room_type: &str, room_id: &str, data: Value) {
+        let _ = self.outgoing_tx.send(ClientMessage::SetPresence {
+            room_type: room_type.to_string(),
+            room_id: room_id.to_string(),
+            data,
+        });
+    }
+
+    /// Broadcast a message to all peers on a topic within a room.
+    pub async fn broadcast(
+        &self,
+        room_type: &str,
+        room_id: &str,
+        topic: &str,
+        data: Value,
+    ) -> Result<()> {
+        self.outgoing_tx
+            .send(ClientMessage::ClientBroadcast {
+                room_type: room_type.to_string(),
+                room_id: room_id.to_string(),
+                topic: topic.to_string(),
+                data,
+            })
+            .map_err(|_| ClientError::Other("failed to send broadcast message".to_string()))
+    }
+
     /// Get the current session ID.
     pub async fn session_id(&self) -> Option<String> {
         self.state.read().await.session_id.clone()
@@ -735,6 +762,24 @@ impl Reactor {
                         let _ = tx.send(data);
                     }
                 }
+            }
+
+            // Room acknowledgement messages — no action needed.
+            ServerMessage::AddQueryExists { .. }
+            | ServerMessage::JoinRoomOk { .. }
+            | ServerMessage::LeaveRoomOk { .. }
+            | ServerMessage::SetPresenceOk { .. } => {}
+
+            ServerMessage::JoinRoomError { room_id, error } => {
+                // Remove the room state on error.
+                let mut s = state.write().await;
+                s.rooms.retain(|_, room| {
+                    !(room.room_id == room_id)
+                });
+                // If there's a pending tx, resolve with error in case
+                // the join was part of a broader flow.
+                drop(s);
+                eprintln!("join-room-error for {}: {}", room_id, error);
             }
 
             ServerMessage::Error { message, .. } => {

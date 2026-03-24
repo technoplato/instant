@@ -130,6 +130,24 @@ impl InstantSync {
         }
     }
 
+    /// Publish this client's presence data in a room (blocking).
+    pub fn publish_presence(&self, room_type: &str, room_id: &str, data: &Value) {
+        self.runtime
+            .block_on(self.reactor.set_presence(room_type, room_id, data.clone()));
+    }
+
+    /// Broadcast a message to all peers on a topic within a room (blocking).
+    pub fn publish_topic(
+        &self,
+        room_type: &str,
+        room_id: &str,
+        topic: &str,
+        data: &Value,
+    ) -> Result<()> {
+        self.runtime
+            .block_on(self.reactor.broadcast(room_type, room_id, topic, data.clone()))
+    }
+
     /// Stop the client and close the connection.
     pub fn close(&self) {
         let reactor = self.reactor.clone();
