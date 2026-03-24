@@ -12,7 +12,9 @@ use crate::connection::{Backoff, ConnectionConfig, NativeTransport, Transport};
 use crate::error::{ClientError, Result};
 use crate::protocol::{ClientMessage, ServerMessage};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
+use instant_core::instaml::{self, TransformCtx};
 use instant_core::instaql::{self, QueryCtx};
+use instant_core::instatx::TransactionChunk;
 use instant_core::store;
 use instant_core::value::OrderedFloat;
 use serde_json::Value;
@@ -419,7 +421,14 @@ impl Reactor {
         });
     }
 
-    /// Send a transaction and wait for the result.
+    /// Get a clone of the current attrs store, if the server has sent InitOk.
+    pub async fn attrs_store(&self) -> Option<AttrsStore> {
+        self.state.read().await.attrs_store.clone()
+    }
+
+    /// Send pre-transformed tx steps (low-level `add-triple`, `retract-triple`,
+    /// etc.) directly to the server. Use [`transact_chunks`](Self::transact_chunks)
+    /// for high-level ops (`update`, `create`, `delete`, `link`, `unlink`).
     pub async fn transact(&self, tx_steps: Value) -> Result<Option<i64>> {
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         {
@@ -437,6 +446,39 @@ impl Reactor {
         result_rx
             .await
             .map_err(|_| ClientError::ConnectionClosed)?
+    }
+
+    /// Transform high-level transaction chunks (`update`, `create`, `delete`,
+    /// `link`, `unlink`) into low-level tx steps and send them to the server.
+    ///
+    /// Returns `Err(AttrsNotReady)` if the server hasn't sent InitOk yet
+    /// (the attrs catalog is required for the transform).
+    pub async fn transact_chunks(
+        &self,
+        chunks: &[TransactionChunk],
+    ) -> Result<Option<i64>> {
+        let attrs_store = self
+            .attrs_store()
+            .await
+            .ok_or(ClientError::AttrsNotReady)?;
+
+        let ctx = TransformCtx {
+            attrs_store: &attrs_store,
+            schema: None,
+            stores: None,
+        };
+
+        let steps = instaml::transform(&ctx, chunks);
+
+        // Convert Vec<Vec<instant_core::value::Value>> → serde_json::Value
+        let json_steps: Vec<Value> = steps
+            .into_iter()
+            .map(|step| {
+                Value::Array(step.into_iter().map(|v| core_value_to_json(&v)).collect())
+            })
+            .collect();
+
+        self.transact(Value::Array(json_steps)).await
     }
 
     /// Join a room and subscribe to presence updates.
@@ -1110,5 +1152,79 @@ mod tests {
         assert_eq!(ref_cascade.fwd_label(), "prequel");
         assert_eq!(ref_cascade.rev_etype(), Some("books"));
         assert_eq!(ref_cascade.rev_label(), Some("sequels"));
+    }
+
+    // -----------------------------------------------------------------------
+    // transact_chunks tests
+    // -----------------------------------------------------------------------
+
+    /// Build an update TransactionChunk, run `instaml::transform` through
+    /// the same path as `transact_chunks`, and verify the output contains
+    /// `add-triple` steps (not high-level "update" ops).
+    #[test]
+    fn transact_chunks_transforms_update_op() {
+        use instant_core::instatx::tx;
+        use instant_core::val;
+
+        let attrs_store = load_zeneca_attrs();
+        let chunks = vec![tx("todos", "todo-1").update(val!({"title": "Buy milk"}))];
+
+        let ctx = TransformCtx {
+            attrs_store: &attrs_store,
+            schema: None,
+            stores: None,
+        };
+        let steps = instaml::transform(&ctx, &chunks);
+
+        // The transform should produce at least one step.
+        assert!(!steps.is_empty(), "transform should produce tx steps");
+
+        // All steps should be low-level ops (add-attr or add-triple),
+        // never the high-level "update".
+        for step in &steps {
+            let action = step[0]
+                .as_str()
+                .expect("first element of tx step should be a string");
+            assert!(
+                matches!(action, "add-attr" | "add-triple" | "retract-triple" | "deep-merge-triple" | "delete-entity"),
+                "expected low-level op, got '{}'",
+                action
+            );
+        }
+
+        // Verify we see an add-triple for the "title" value.
+        let has_title_triple = steps.iter().any(|step| {
+            step[0].as_str() == Some("add-triple")
+                && step.last().map(|v| v.as_str() == Some("Buy milk")).unwrap_or(false)
+        });
+        assert!(has_title_triple, "should contain add-triple for title value");
+    }
+
+    /// Verify that `transact_chunks` returns `AttrsNotReady` when the
+    /// reactor has no attrs_store (server hasn't sent InitOk).
+    #[tokio::test]
+    async fn transact_chunks_errors_without_attrs() {
+        use instant_core::instatx::tx;
+        use instant_core::val;
+
+        let config = ConnectionConfig {
+            app_id: "test-app".to_string(),
+            ws_uri: "ws://localhost:0".to_string(),
+            refresh_token: None,
+            admin_token: None,
+        };
+        let reactor = Reactor::new(config);
+        // Don't call start() — attrs_store will be None.
+
+        let chunks = vec![tx("todos", "todo-1").update(val!({"title": "test"}))];
+        let result = reactor.transact_chunks(&chunks).await;
+
+        assert!(result.is_err(), "should error without attrs");
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, ClientError::AttrsNotReady),
+            "expected AttrsNotReady, got: {}",
+            err
+        );
     }
 }

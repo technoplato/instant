@@ -9,6 +9,7 @@ use crate::connection::ConnectionConfig;
 use crate::error::Result;
 use crate::reactor::Reactor;
 use futures_util::stream::Stream;
+use instant_core::instatx::TransactionChunk;
 use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
@@ -42,9 +43,15 @@ impl InstantAsync {
         }
     }
 
-    /// Execute a transaction.
+    /// Execute pre-transformed tx steps. See [`transact_chunks`](Self::transact_chunks)
+    /// for high-level ops.
     pub async fn transact(&self, tx_steps: &Value) -> Result<Option<i64>> {
         self.reactor.transact(tx_steps.clone()).await
+    }
+
+    /// Transform high-level transaction chunks and send to the server.
+    pub async fn transact_chunks(&self, chunks: &[TransactionChunk]) -> Result<Option<i64>> {
+        self.reactor.transact_chunks(chunks).await
     }
 
     /// Subscribe to a query. Returns a Stream of query results.

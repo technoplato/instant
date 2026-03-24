@@ -18,6 +18,9 @@ pub enum ClientError {
     #[error("Not connected")]
     NotConnected,
 
+    #[error("Attrs not ready: server has not sent InitOk yet")]
+    AttrsNotReady,
+
     #[error("Authentication failed: {0}")]
     AuthFailed(String),
 

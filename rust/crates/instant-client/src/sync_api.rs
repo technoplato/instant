@@ -8,9 +8,9 @@
 use crate::connection::ConnectionConfig;
 use crate::error::{ClientError, Result};
 use crate::reactor::Reactor;
+use instant_core::instatx::TransactionChunk;
 use serde_json::Value;
 use std::sync::Arc;
-use tokio::sync::watch;
 
 /// Thread-safe synchronous InstantDB client.
 ///
@@ -89,10 +89,17 @@ impl InstantSync {
         result
     }
 
-    /// Execute a transaction synchronously.
+    /// Execute pre-transformed tx steps synchronously. See
+    /// [`transact_chunks`](Self::transact_chunks) for high-level ops.
     pub fn transact(&self, tx_steps: &Value) -> Result<Option<i64>> {
         self.runtime
             .block_on(self.reactor.transact(tx_steps.clone()))
+    }
+
+    /// Transform high-level transaction chunks and send to the server (blocking).
+    pub fn transact_chunks(&self, chunks: &[TransactionChunk]) -> Result<Option<i64>> {
+        self.runtime
+            .block_on(self.reactor.transact_chunks(chunks))
     }
 
     /// Subscribe to a query. The callback is called each time results change.
