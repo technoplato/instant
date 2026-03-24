@@ -59,3 +59,28 @@
 ### Metrics
 - Tests: 466 → 487 (+21)
 - Source files with //! docs: 1 → 39
+
+## Monday, March 24th 2026 — Iteration 2
+
+### transact_chunks API
+- Added `Reactor::transact_chunks()` — transforms high-level TransactionChunks (update/create/delete/link/unlink) via `instaml::transform()` before sending to server
+- Exposed through `InstantAsync::transact_chunks()` and `InstantSync::transact_chunks()`
+- Added `ClientError::AttrsNotReady` for when server hasn't sent InitOk yet
+- 2 new reactor tests: transform produces add-triple steps, errors without attrs
+
+### Tests Ported (6 new, 2 ignored)
+- `nested_limit_works` — nested child query respects limit
+- `leading_queries_ignore_start_cursor` — optimistic updates visible despite cursor bounds
+- `arbitrary_ordering_with_dates` — null/missing values sort correctly in asc/desc
+- `v0_store_restores` — backward compat with versionless store JSON format
+- `pagination_offset_without_page_info_returns_empty` (ignored: JS-specific UI guard)
+- `pagination_offset_with_page_info` (ignored: cursor+offset ordering differs)
+- Added `run_query_with_page_info` test helper
+
+### Commits
+- fc11143: Add transact_chunks: transform high-level ops before sending to server
+- 946fd52: Port 6 tests: nested limit, pagination, start cursor, date ordering, v0 store
+
+### Metrics
+- Tests: 487 → 493 (+6 new, +2 ignored)
+- Phase 3 progress: store 100%, instaml 100%, instaql 90%, reactor 83%

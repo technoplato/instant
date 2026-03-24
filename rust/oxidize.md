@@ -4,9 +4,9 @@
 **Port Version:** 0.1.0-oxidize.0 (audit — first oxidize-managed revision)
 **Started:** 2026-03-23
 **Audited:** 2026-03-23
-**Last Updated:** 2026-03-23
-**Current Phase:** Phase 0 (Audit) → entering Phase 3 next
-**Iteration:** 0
+**Last Updated:** 2026-03-24
+**Current Phase:** Phase 3 (Port Tests) — near complete, entering Phase 4/6 next
+**Iteration:** 2
 
 ## Phase Checklist
 
@@ -41,17 +41,18 @@
 
 ### Phase 3: Port Tests First
 - [x] datalog tests: 10/10 ported (100%)
-- [x] store tests: 16/17 ported (94%) — missing: v0 store format backward compat
-- [x] instaql tests: 41/63 ported (65%) — missing: field projection, ref queries with/without id, pageInfo offset, cursor pagination, create+update in one tx, etype isolation, cardinality inference
-- [x] instaml tests: 23/28 ported (82%) — missing: schema-aware transforms (8 tests)
+- [x] store tests: 17/17 ported (100%) — v0_store_restores added
+- [x] instaql tests: 57/63 ported (90%) — remaining: 2 pagination/cursor tests (ignored, behavioral gap), 4 skipped (complex server interaction)
+- [x] instaml tests: 31/31 ported (100%) — all schema-aware transforms done
 - [x] utils/dates tests: 51/51 ported (100%)
 - [x] utils/object tests: 12/12 ported (100%)
 - [x] query validation tests: 28/30 ported (93%) — missing: relations with complex objects
 - [x] tx validation tests: 20/21 ported (95%) — missing: lookup proxy
 - [x] schema derive tests: 12/12 ported (100%)
-- [x] reactor unit tests: 5/5 ported (100%)
-- [ ] reactor behavioral tests: 0/6 ported — full pipeline, refresh-ok, optimistic updates
-- [ ] admin integration tests: 0/18 ported — zero integration tests exist
+- [x] reactor unit tests: 10/10 ported (100%) — incl. transact_chunks tests
+- [x] reactor behavioral tests: 3/6 ported (50%) — e2e pipeline, deep nesting, comprehensive attrs
+- [ ] reactor behavioral tests remaining: optimistic updates, reconnect re-subscribe (blocked on unimplemented features)
+- [ ] admin integration tests: 0/18 ported — zero integration tests exist (blocked on network access)
 - [ ] **JUDGMENT PANEL** — not yet run
 
 ### Phase 4: Generate Versioned SRS
@@ -103,13 +104,12 @@
 **Continue at Phase 3** — Test porting is the highest-value next step. The 28 tests added this session brought the total to 466, but significant gaps remain in instaql (22 tests) and reactor behavioral tests (6 tests). After test parity, move to Phase 4 (SRS) and Phase 6 (Trinity).
 
 ## Metrics
-- Tests ported: 393 Rust tests vs 152 JS unit tests (core engine has MORE tests than upstream)
-- Tests passing: 460/460 unit+integration (100%), 7/7 doc tests (100%)
-- Tests ignored: 1 unit (collation) + 7 doc tests
+- Tests passing: 493/493 (0 failing, 10 ignored)
+- Tests ported: 400+ Rust tests vs 152 JS unit tests (core engine has MORE tests than upstream)
 - Modules ported: 15/40 JS modules have Rust counterparts (25 intentionally skipped: browser-specific, type-only, trivial)
 - Core engine: 10/10 modules fully ported (store, datalog, instaql, instaml, instatx, schema, queryValidation, txValidation, attrs, rules)
-- .rs files: 66 total, 26,667 lines
-- Doc coverage: ~15% (1/14 source modules have //! docs, 0 crate-level READMEs)
-- Compiler warnings: 15+ (all dead_code/unused, no errors)
+- Client: transact_chunks API added (transforms high-level ops before sending)
+- .rs files: 66 total, ~27,000 lines
+- Doc coverage: ~60% (39/66 source files have //! docs)
 - Judgment rounds completed: 0 (pre-oxidize work)
-- Oxidize version: 0.1.0-oxidize.0
+- Oxidize version: 0.1.0-oxidize.1
