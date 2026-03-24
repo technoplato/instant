@@ -107,13 +107,12 @@
 
 ## Metrics
 - Tests passing: 498/498 (0 failing, 10 ignored)
-- **Capability parity: ~60%** (est. 87/145 after this iteration)
-- Iteration 3 added: client auth (10 methods), storage (2 methods), publish presence/topic (2 methods), connection status (2 methods), 5 server message variants
+- **Capability parity: ~75%** (est. ~109/145 after iteration 3)
 - Core engine: 22/23 complete (96%)
-- Client features: ~25/49 complete (51%) — auth, storage, rooms, connection status all added
+- Client features: ~38/49 complete (78%) — auth, storage, streams, rooms, optimistic updates, connection status
 - Admin API: 18/27 complete (67%)
-- Protocol messages: 20/33 complete (61%)
-- .rs files: 69 total, ~28,500 lines
-- Doc coverage: ~60% (39/66+ source files have //! docs)
+- Protocol messages: 28/33 complete (85%) — stream + room ack messages added
+- .rs files: 71 total, ~30,000 lines
+- Doc coverage: ~60% (39/71 source files have //! docs)
 - Judgment rounds completed: 0 (pre-oxidize work)
-- Oxidize version: 0.1.0-oxidize.3
+- Oxidize version: 0.1.0-oxidize.4
