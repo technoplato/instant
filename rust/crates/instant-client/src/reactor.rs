@@ -430,6 +430,15 @@ impl Reactor {
                                     let _ = transport.send(msg).await;
                                 }
                             }
+                            // Re-subscribe active read streams.
+                            for (key, _) in &s.stream_subs {
+                                let msg = ClientMessage::SubscribeStream {
+                                    stream_id: Some(key.clone()),
+                                    client_id: None,
+                                    offset: None,
+                                };
+                                let _ = transport.send(msg).await;
+                            }
                         }
 
                         // Message processing loop
@@ -573,9 +582,19 @@ impl Reactor {
             tx_steps,
         });
 
-        result_rx
-            .await
-            .map_err(|_| ClientError::ConnectionClosed)?
+        // Wait for server confirmation with a 30s timeout.
+        // The JS SDK uses 6s per inflight mutation; we use a fixed 30s
+        // which is generous enough for batched operations.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            result_rx,
+        )
+        .await
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ClientError::ConnectionClosed),
+            Err(_) => Err(ClientError::Timeout("transaction timed out after 30s".into())),
+        }
     }
 
     /// Transform high-level transaction chunks (`update`, `create`, `delete`,
