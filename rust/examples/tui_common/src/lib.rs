@@ -81,12 +81,67 @@ pub async fn get_or_create_app(title: &str) -> Result<AppSetup, Box<dyn std::err
         return create_fresh_app(title, false).await;
     }
 
-    // Try to load saved credentials.
+    // Priority 1: Check environment variables (for cross-machine use).
+    if let (Ok(app_id), Ok(admin_token)) = (
+        std::env::var("INSTANT_APP_ID"),
+        std::env::var("INSTANT_ADMIN_TOKEN"),
+    ) {
+        let client = AdminClient::new(&app_id, &admin_token);
+        match client.query(&serde_json::json!({"_ping": {}})).await {
+            Ok(_) => {
+                return Ok(AppSetup {
+                    client,
+                    app_id,
+                    admin_token,
+                    is_new: false,
+                    is_ephemeral: false,
+                });
+            }
+            Err(_) => {
+                // Env vars present but app unreachable — fall through.
+            }
+        }
+    }
+
+    // Priority 2: Check .env file in the project directory.
+    if let Ok(env_contents) = std::fs::read_to_string(".env") {
+        let mut app_id = None;
+        let mut admin_token = None;
+        for line in env_contents.lines() {
+            let line = line.trim();
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            if let Some(val) = line.strip_prefix("INSTANT_APP_ID=") {
+                app_id = Some(val.trim().to_string());
+            } else if let Some(val) = line.strip_prefix("INSTANT_ADMIN_TOKEN=") {
+                admin_token = Some(val.trim().to_string());
+            }
+        }
+        if let (Some(app_id), Some(admin_token)) = (app_id, admin_token) {
+            let client = AdminClient::new(&app_id, &admin_token);
+            match client.query(&serde_json::json!({"_ping": {}})).await {
+                Ok(_) => {
+                    return Ok(AppSetup {
+                        client,
+                        app_id,
+                        admin_token,
+                        is_new: false,
+                        is_ephemeral: false,
+                    });
+                }
+                Err(_) => {
+                    // .env present but app unreachable — fall through.
+                }
+            }
+        }
+    }
+
+    // Priority 3: Check temp file (local machine credential sharing).
     let path = credentials_path();
     if path.exists() {
         if let Ok(contents) = std::fs::read_to_string(&path) {
             if let Ok(saved) = serde_json::from_str::<SavedApp>(&contents) {
-                // Verify the app is still reachable by running a simple query.
                 let client = AdminClient::new(&saved.app_id, &saved.admin_token);
                 match client.query(&serde_json::json!({"_ping": {}})).await {
                     Ok(_) => {
@@ -106,7 +161,7 @@ pub async fn get_or_create_app(title: &str) -> Result<AppSetup, Box<dyn std::err
         }
     }
 
-    // No valid saved app — create a new one and save it.
+    // No valid app found — create a new one and save it.
     create_fresh_app(title, true).await
 }
 
