@@ -111,6 +111,28 @@ pub enum ClientMessage {
         #[serde(rename = "subscribe-event-id")]
         subscribe_event_id: String,
     },
+
+    #[serde(rename = "start-sync")]
+    StartSync {
+        q: Value,
+    },
+
+    #[serde(rename = "remove-sync")]
+    RemoveSync {
+        #[serde(rename = "subscription-id")]
+        subscription_id: String,
+        #[serde(rename = "keep-subscription")]
+        keep_subscription: bool,
+    },
+
+    #[serde(rename = "resync-table")]
+    ResyncTable {
+        #[serde(rename = "subscription-id")]
+        subscription_id: String,
+        #[serde(rename = "tx-id")]
+        tx_id: i64,
+        token: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -257,6 +279,41 @@ pub enum ServerMessage {
         done: Option<bool>,
         #[serde(default)]
         error: Option<String>,
+    },
+
+    #[serde(rename = "start-sync-ok")]
+    StartSyncOk {
+        #[serde(rename = "client-event-id", default)]
+        client_event_id: Option<String>,
+        #[serde(rename = "subscription-id")]
+        subscription_id: String,
+        q: Value,
+        #[serde(default)]
+        token: Option<String>,
+    },
+
+    #[serde(rename = "sync-load-batch")]
+    SyncLoadBatch {
+        #[serde(rename = "subscription-id")]
+        subscription_id: String,
+        #[serde(rename = "join-rows", default)]
+        join_rows: Value,
+    },
+
+    #[serde(rename = "sync-init-finish")]
+    SyncInitFinish {
+        #[serde(rename = "subscription-id")]
+        subscription_id: String,
+        #[serde(rename = "tx-id", default)]
+        tx_id: Option<i64>,
+    },
+
+    #[serde(rename = "sync-update-triples")]
+    SyncUpdateTriples {
+        #[serde(rename = "subscription-id")]
+        subscription_id: String,
+        #[serde(default)]
+        txes: Value,
     },
 
     #[serde(rename = "error")]

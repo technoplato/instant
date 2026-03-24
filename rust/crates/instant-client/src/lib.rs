@@ -9,6 +9,7 @@
 
 pub mod auth;
 pub mod error;
+pub mod persistence;
 pub mod protocol;
 pub mod connection;
 pub mod reactor;

@@ -1274,11 +1274,15 @@ impl Reactor {
                 }
             }
 
-            // Room acknowledgement messages — no action needed.
+            // Acknowledgement messages — no action needed.
             ServerMessage::AddQueryExists { .. }
             | ServerMessage::JoinRoomOk { .. }
             | ServerMessage::LeaveRoomOk { .. }
-            | ServerMessage::SetPresenceOk { .. } => {}
+            | ServerMessage::SetPresenceOk { .. }
+            | ServerMessage::StartSyncOk { .. }
+            | ServerMessage::SyncLoadBatch { .. }
+            | ServerMessage::SyncInitFinish { .. }
+            | ServerMessage::SyncUpdateTriples { .. } => {}
 
             // Stream messages.
             ServerMessage::StartStreamOk {
