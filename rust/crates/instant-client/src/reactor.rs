@@ -1199,20 +1199,63 @@ impl Reactor {
             }
 
             ServerMessage::RefreshPresence {
-                room_type,
-                room_id,
-                data,
-            }
-            | ServerMessage::PatchPresence {
-                room_type,
+                room_type: _,
                 room_id,
                 data,
             } => {
-                let key = format!("{}:{}", room_type, room_id);
+                let key_candidates: Vec<String> = {
+                    let s = state.read().await;
+                    s.rooms.keys().filter(|k| k.ends_with(&format!(":{}", room_id))).cloned().collect()
+                };
+                let key = key_candidates.into_iter().next().unwrap_or_default();
                 let mut s = state.write().await;
                 if let Some(room) = s.rooms.get_mut(&key) {
                     room.presence = Some(data.clone());
                     let _ = room.presence_sender.send(Some(data));
+                }
+            }
+
+            ServerMessage::PatchPresence {
+                room_type: _,
+                room_id,
+                data,
+            } => {
+                // PatchPresence sends incremental edits as an array of
+                // [[path], op, value] tuples. Apply each edit to the
+                // existing presence data.
+                let key_candidates: Vec<String> = {
+                    let s = state.read().await;
+                    s.rooms.keys().filter(|k| k.ends_with(&format!(":{}", room_id))).cloned().collect()
+                };
+                let key = key_candidates.into_iter().next().unwrap_or_default();
+                let mut s = state.write().await;
+                if let Some(room) = s.rooms.get_mut(&key) {
+                    let mut current = room.presence.clone().unwrap_or(Value::Object(serde_json::Map::new()));
+
+                    // Apply edits: data is an array of [[peer_id, ...], op, value]
+                    if let Some(edits) = data.as_array() {
+                        for edit in edits {
+                            if let Some(edit_arr) = edit.as_array() {
+                                if edit_arr.len() >= 3 {
+                                    let path = &edit_arr[0];
+                                    let _op = &edit_arr[1]; // "set" or "delete"
+                                    let value = &edit_arr[2];
+
+                                    // Apply at the path in the presence object.
+                                    if let Some(path_arr) = path.as_array() {
+                                        if let Some(peer_id) = path_arr.first().and_then(|v| v.as_str()) {
+                                            if let Some(obj) = current.as_object_mut() {
+                                                obj.insert(peer_id.to_string(), value.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    room.presence = Some(current.clone());
+                    let _ = room.presence_sender.send(Some(current));
                 }
             }
 

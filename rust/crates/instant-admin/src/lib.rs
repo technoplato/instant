@@ -8,8 +8,11 @@
 
 pub mod error;
 pub mod client;
+pub mod debug;
 pub mod ephemeral;
 pub mod query;
+pub mod rooms;
+pub mod storage;
 pub mod transact;
 pub mod auth;
 pub mod schema_deploy;

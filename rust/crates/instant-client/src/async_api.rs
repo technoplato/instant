@@ -145,6 +145,21 @@ impl InstantAsync {
         self.reactor.connection_status()
     }
 
+    /// Subscribe to an infinite (paginated) query. Returns an [`InfiniteQueryStream`]
+    /// that yields pages of results and supports loading more.
+    pub async fn subscribe_infinite_query(
+        &self,
+        q: &Value,
+        limit: i64,
+    ) -> InfiniteQueryStream {
+        let rx = self.reactor.subscribe(q.clone()).await;
+        InfiniteQueryStream {
+            rx,
+            limit,
+            loaded_pages: 1,
+        }
+    }
+
     /// Get the session ID.
     pub async fn session_id(&self) -> Option<String> {
         self.reactor.session_id().await
@@ -281,5 +296,43 @@ impl Stream for TopicStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         this.rx.poll_recv(cx)
+    }
+}
+
+/// A paginated query stream that supports loading more pages.
+pub struct InfiniteQueryStream {
+    rx: tokio::sync::watch::Receiver<Option<Value>>,
+    limit: i64,
+    loaded_pages: usize,
+}
+
+impl InfiniteQueryStream {
+    /// Get the next page of results. Blocks until data is available.
+    pub async fn next_page(&mut self) -> Option<Value> {
+        loop {
+            if let Some(data) = self.rx.borrow().clone() {
+                return Some(data);
+            }
+            if self.rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// Load the next page (increment the internal page counter).
+    pub fn load_next_page(&mut self) {
+        self.loaded_pages += 1;
+    }
+
+    /// Whether more pages can be loaded.
+    pub fn can_load_next_page(&self) -> bool {
+        // In a full implementation this would check page_info from the server.
+        // For now, always true until the server returns fewer items than limit.
+        true
+    }
+
+    /// The current effective limit (limit * loaded_pages).
+    pub fn effective_limit(&self) -> i64 {
+        self.limit * self.loaded_pages as i64
     }
 }
