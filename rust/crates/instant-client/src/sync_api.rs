@@ -1,0 +1,126 @@
+use crate::connection::ConnectionConfig;
+use crate::error::{ClientError, Result};
+use crate::reactor::Reactor;
+use serde_json::Value;
+use std::sync::Arc;
+use tokio::sync::watch;
+
+/// Thread-safe synchronous InstantDB client.
+///
+/// Wraps a Reactor running on a background tokio task. All methods are
+/// blocking-safe and can be called from non-async code.
+pub struct InstantSync {
+    reactor: Arc<Reactor>,
+    runtime: tokio::runtime::Handle,
+}
+
+/// A subscription handle that can be used to stop watching a query.
+pub struct Subscription {
+    query: Value,
+    reactor: Arc<Reactor>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let reactor = self.reactor.clone();
+        let query = self.query.clone();
+        let rt = self.runtime.clone();
+        rt.spawn(async move {
+            reactor.unsubscribe(&query).await;
+        });
+    }
+}
+
+/// The result of a query, containing the data or an error.
+#[derive(Debug, Clone)]
+pub struct QueryResult {
+    pub data: Option<Value>,
+    pub error: Option<String>,
+}
+
+impl InstantSync {
+    /// Create and start a new synchronous client.
+    ///
+    /// This spawns a background tokio runtime if one is not already running.
+    pub fn new(config: ConnectionConfig) -> Result<Self> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| ClientError::Other("No tokio runtime available. Use InstantAsync or create a tokio runtime.".into()))?;
+
+        let reactor = Arc::new(Reactor::new(config));
+        let reactor_clone = reactor.clone();
+        runtime.spawn(async move {
+            let _ = reactor_clone.start().await;
+        });
+
+        Ok(Self { reactor, runtime })
+    }
+
+    /// Execute a one-shot query and return the result.
+    pub fn query(&self, q: &Value) -> QueryResult {
+        let reactor = self.reactor.clone();
+        let q = q.clone();
+        let result = self.runtime.block_on(async {
+            let mut rx = reactor.subscribe(q.clone()).await;
+            // Wait for first non-None result
+            loop {
+                if let Some(data) = rx.borrow().clone() {
+                    reactor.unsubscribe(&q).await;
+                    return QueryResult {
+                        data: Some(data),
+                        error: None,
+                    };
+                }
+                if rx.changed().await.is_err() {
+                    return QueryResult {
+                        data: None,
+                        error: Some("subscription closed".to_string()),
+                    };
+                }
+            }
+        });
+        result
+    }
+
+    /// Execute a transaction synchronously.
+    pub fn transact(&self, tx_steps: &Value) -> Result<Option<i64>> {
+        self.runtime
+            .block_on(self.reactor.transact(tx_steps.clone()))
+    }
+
+    /// Subscribe to a query. The callback is called each time results change.
+    ///
+    /// Returns a `Subscription` handle. Dropping it unsubscribes.
+    pub fn subscribe(
+        &self,
+        q: &Value,
+        cb: impl Fn(QueryResult) + Send + 'static,
+    ) -> Subscription {
+        let reactor = self.reactor.clone();
+        let q_clone = q.clone();
+        self.runtime.spawn(async move {
+            let mut rx = reactor.subscribe(q_clone).await;
+            while rx.changed().await.is_ok() {
+                let data = rx.borrow().clone();
+                cb(QueryResult {
+                    data,
+                    error: None,
+                });
+            }
+        });
+
+        Subscription {
+            query: q.clone(),
+            reactor: self.reactor.clone(),
+            runtime: self.runtime.clone(),
+        }
+    }
+
+    /// Stop the client and close the connection.
+    pub fn close(&self) {
+        let reactor = self.reactor.clone();
+        self.runtime.spawn(async move {
+            reactor.stop().await;
+        });
+    }
+}
