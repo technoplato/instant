@@ -32,11 +32,28 @@ struct QuerySub {
     query: Value,
     /// Channel to send processed, user-facing results to subscribers.
     result: watch::Sender<Option<Value>>,
+    /// The last processedTxId from the server for this query.
+    processed_tx_id: Option<i64>,
 }
 
-/// State of a pending transaction.
+/// State of a pending transaction awaiting server confirmation.
 struct PendingTx {
     result_sender: tokio::sync::oneshot::Sender<Result<Option<i64>>>,
+}
+
+/// A mutation that has been applied optimistically but not yet confirmed
+/// by the server. Stored in order so they can be replayed on reconnect.
+struct PendingMutation {
+    /// Unique event ID for this mutation.
+    event_id: u64,
+    /// The low-level tx steps (add-triple, retract-triple, etc.) in core Value format.
+    tx_steps: Vec<Vec<instant_core::value::Value>>,
+    /// The JSON tx steps sent to the server (for re-sending on reconnect).
+    tx_steps_json: Value,
+    /// Server-assigned tx-id, set when TransactOk arrives.
+    tx_id: Option<i64>,
+    /// Ordering key for FIFO replay.
+    order: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -55,6 +72,12 @@ pub struct ReactorState {
     queries: HashMap<String, QuerySub>,
     pending_txs: Vec<PendingTx>,
     rooms: HashMap<String, RoomState>,
+    /// The base store built from server query results (before optimistic updates).
+    server_store: Option<store::Store>,
+    /// Pending mutations applied optimistically but not yet confirmed.
+    pending_mutations: Vec<PendingMutation>,
+    /// Counter for assigning unique event IDs and ordering.
+    next_event_id: u64,
 }
 
 struct RoomState {
@@ -293,6 +316,9 @@ impl Reactor {
                 queries: HashMap::new(),
                 pending_txs: Vec::new(),
                 rooms: HashMap::new(),
+                server_store: None,
+                pending_mutations: Vec::new(),
+                next_event_id: 1,
             })),
             shutdown_tx: Mutex::new(None),
             outgoing_tx,
@@ -336,7 +362,8 @@ impl Reactor {
                             continue;
                         }
 
-                        // Re-subscribe existing queries
+                        // Re-subscribe existing queries, re-join rooms,
+                        // and re-flush unconfirmed mutations.
                         {
                             let s = state.read().await;
                             for sub in s.queries.values() {
@@ -346,13 +373,21 @@ impl Reactor {
                                 };
                                 let _ = transport.send(msg).await;
                             }
-                            // Re-join rooms
                             for room in s.rooms.values() {
                                 let msg = ClientMessage::JoinRoom {
                                     room_type: room.room_type.clone(),
                                     room_id: room.room_id.clone(),
                                 };
                                 let _ = transport.send(msg).await;
+                            }
+                            // Re-flush pending mutations that weren't confirmed.
+                            for mutation in &s.pending_mutations {
+                                if mutation.tx_id.is_none() {
+                                    let msg = ClientMessage::Transact {
+                                        tx_steps: mutation.tx_steps_json.clone(),
+                                    };
+                                    let _ = transport.send(msg).await;
+                                }
                             }
                         }
 
@@ -413,6 +448,7 @@ impl Reactor {
             QuerySub {
                 query: query.clone(),
                 result: tx,
+                processed_tx_id: None,
             },
         );
 
@@ -447,15 +483,48 @@ impl Reactor {
     }
 
     /// Send pre-transformed tx steps (low-level `add-triple`, `retract-triple`,
-    /// etc.) directly to the server. Use [`transact_chunks`](Self::transact_chunks)
-    /// for high-level ops (`update`, `create`, `delete`, `link`, `unlink`).
+    /// etc.) directly to the server. Applies optimistically to the local store
+    /// before server confirmation, then updates all query subscribers.
+    ///
+    /// Use [`transact_chunks`](Self::transact_chunks) for high-level ops
+    /// (`update`, `create`, `delete`, `link`, `unlink`).
     pub async fn transact(&self, tx_steps: Value) -> Result<Option<i64>> {
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+
+        // Convert JSON tx steps to core Value for optimistic application.
+        let core_steps: Vec<Vec<instant_core::value::Value>> = tx_steps
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|step| {
+                        step.as_array().map(|s| {
+                            s.iter().map(|v| json_to_core_value(v.clone())).collect()
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         {
             let mut s = self.state.write().await;
+            let event_id = s.next_event_id;
+            s.next_event_id += 1;
+
+            // Store the pending mutation for optimistic application.
+            s.pending_mutations.push(PendingMutation {
+                event_id,
+                tx_steps: core_steps,
+                tx_steps_json: tx_steps.clone(),
+                tx_id: None,
+                order: event_id,
+            });
+
             s.pending_txs.push(PendingTx {
                 result_sender: result_tx,
             });
+
+            // Re-evaluate all queries with optimistic updates applied.
+            Self::recompute_queries_with_optimistic(&mut s);
         }
 
         // Send the transact message to the server via the outgoing channel.
@@ -471,6 +540,7 @@ impl Reactor {
     /// Transform high-level transaction chunks (`update`, `create`, `delete`,
     /// `link`, `unlink`) into low-level tx steps and send them to the server.
     ///
+    /// Applies optimistically to the local store before server confirmation.
     /// Returns `Err(AttrsNotReady)` if the server hasn't sent InitOk yet
     /// (the attrs catalog is required for the transform).
     pub async fn transact_chunks(
@@ -621,6 +691,83 @@ impl Reactor {
     }
 
     // -----------------------------------------------------------------------
+    // Optimistic update helpers
+    // -----------------------------------------------------------------------
+
+    /// Apply all pending mutations to the server store and re-evaluate all
+    /// query subscriptions. Called after any local mutation or server update.
+    fn recompute_queries_with_optimistic(s: &mut ReactorState) {
+        let attrs_store = match s.attrs_store {
+            Some(ref a) => a.clone(),
+            None => return,
+        };
+        let server_store = match s.server_store {
+            Some(ref st) => st,
+            None => return,
+        };
+
+        // Apply each pending mutation on top of the server store.
+        let mut optimistic_store = store::Store {
+            eav: server_store.eav.clone(),
+            aev: server_store.aev.clone(),
+            vae: server_store.vae.clone(),
+            cardinality_inference: server_store.cardinality_inference,
+            use_date_objects: server_store.use_date_objects,
+        };
+        let mut optimistic_attrs = attrs_store.clone();
+        for mutation in &s.pending_mutations {
+            let result =
+                store::transact(&optimistic_store, &optimistic_attrs, &mutation.tx_steps);
+            optimistic_store = result.store;
+            optimistic_attrs = result.attrs_store;
+        }
+
+        // Re-evaluate every active query against the optimistic store.
+        for sub in s.queries.values() {
+            let core_query = json_to_core_value(sub.query.clone());
+            let mut ctx = QueryCtx {
+                store: store::Store {
+                    eav: optimistic_store.eav.clone(),
+                    aev: optimistic_store.aev.clone(),
+                    vae: optimistic_store.vae.clone(),
+                    cardinality_inference: optimistic_store.cardinality_inference,
+                    use_date_objects: optimistic_store.use_date_objects,
+                },
+                attrs_store: optimistic_attrs.clone(),
+                page_info: None,
+            };
+            let result = instaql::query(&mut ctx, &core_query);
+            let _ = sub.result.send(Some(core_value_to_json(&result.data)));
+        }
+    }
+
+    /// Remove pending mutations that have been confirmed by the server and
+    /// processed by all active queries.
+    fn cleanup_confirmed_mutations(s: &mut ReactorState) {
+        if s.pending_mutations.is_empty() {
+            return;
+        }
+
+        // Find the minimum processedTxId across all queries.
+        let min_processed = s
+            .queries
+            .values()
+            .filter_map(|sub| sub.processed_tx_id)
+            .min();
+
+        if let Some(min_tx_id) = min_processed {
+            s.pending_mutations.retain(|m| {
+                // Keep mutations that haven't been confirmed yet,
+                // or whose tx_id is above the min processed.
+                match m.tx_id {
+                    Some(tx_id) => tx_id > min_tx_id,
+                    None => true, // Unconfirmed — keep.
+                }
+            });
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Internal message handling
     // -----------------------------------------------------------------------
 
@@ -652,7 +799,11 @@ impl Reactor {
                 let _ = status_tx.send(ConnectionStatus::Authenticated);
             }
 
-            ServerMessage::AddQueryOk { q, result, .. } => {
+            ServerMessage::AddQueryOk {
+                q,
+                result,
+                processed_tx_id,
+            } => {
                 let hash = ReactorState::query_hash(&q);
                 let mut s = state.write().await;
 
@@ -665,20 +816,32 @@ impl Reactor {
                     .cloned();
 
                 if let Some(ref mut attrs_store) = s.attrs_store {
-                    // Full processing: triples → store → instaql → user-facing JSON
-                    let processed = process_query_result(
-                        attrs_store,
-                        &q,
-                        &result,
-                        page_info.as_ref(),
-                    );
-                    if let Some(sub) = s.queries.get(&hash) {
-                        let _ = sub.result.send(Some(processed));
+                    // Build the server store from triples.
+                    let triples = extract_triples(&result);
+                    let core_triples: Vec<Vec<instant_core::value::Value>> = triples
+                        .into_iter()
+                        .map(|t| t.into_iter().map(json_to_core_value).collect())
+                        .collect();
+                    let new_server_store =
+                        store::create_store(attrs_store, &core_triples, None, None);
+
+                    // Merge into the reactor's server store.
+                    // For simplicity, we replace the store with the latest
+                    // query result. A full implementation would merge EAV indexes.
+                    s.server_store = Some(new_server_store);
+
+                    // Track processedTxId for mutation cleanup.
+                    if let Some(sub) = s.queries.get_mut(&hash) {
+                        sub.processed_tx_id = processed_tx_id;
                     }
+
+                    // Clean up confirmed mutations.
+                    Self::cleanup_confirmed_mutations(&mut s);
+
+                    // Recompute all queries with optimistic updates on top.
+                    Self::recompute_queries_with_optimistic(&mut s);
                 } else {
                     // No attrs yet — pass raw result as fallback.
-                    // This shouldn't happen in normal operation since InitOk
-                    // arrives before AddQueryOk.
                     if let Some(sub) = s.queries.get(&hash) {
                         let _ = sub.result.send(Some(result));
                     }
@@ -688,7 +851,7 @@ impl Reactor {
             ServerMessage::RefreshOk {
                 computations,
                 attrs,
-                ..
+                processed_tx_id,
             } => {
                 let mut s = state.write().await;
 
@@ -699,19 +862,15 @@ impl Reactor {
                     }
                 }
 
-                // Process each computation.
+                // Process each computation and update the server store.
                 if let Some(comps) = computations.and_then(|c| {
-                    // computations can be an array or an object keyed by query hash
-                    if c.is_array() {
-                        Some(c)
-                    } else if c.is_object() {
+                    if c.is_array() || c.is_object() {
                         Some(c)
                     } else {
                         None
                     }
                 }) {
                     if let Some(arr) = comps.as_array() {
-                        // Array of {instaql-query, instaql-result, ...}
                         for comp in arr {
                             let query = match comp.get("instaql-query") {
                                 Some(q) => q,
@@ -725,16 +884,30 @@ impl Reactor {
                             let hash = ReactorState::query_hash(query);
 
                             if let Some(ref mut attrs_store) = s.attrs_store {
-                                let processed =
-                                    process_query_result(attrs_store, query, result, None);
-                                if let Some(sub) = s.queries.get(&hash) {
-                                    let _ = sub.result.send(Some(processed));
+                                // Update server store from fresh triples.
+                                let triples = extract_triples(result);
+                                let core_triples: Vec<Vec<instant_core::value::Value>> =
+                                    triples
+                                        .into_iter()
+                                        .map(|t| {
+                                            t.into_iter().map(json_to_core_value).collect()
+                                        })
+                                        .collect();
+                                let new_store = store::create_store(
+                                    attrs_store,
+                                    &core_triples,
+                                    None,
+                                    None,
+                                );
+                                s.server_store = Some(new_store);
+
+                                // Track processedTxId for mutation cleanup.
+                                if let Some(sub) = s.queries.get_mut(&hash) {
+                                    sub.processed_tx_id = processed_tx_id;
                                 }
                             }
                         }
                     } else if let Some(obj) = comps.as_object() {
-                        // Object keyed by query hash → result
-                        // (older protocol format, handle for compatibility)
                         for (hash, comp) in obj {
                             let query = match comp.get("instaql-query") {
                                 Some(q) => q,
@@ -746,22 +919,56 @@ impl Reactor {
                             };
 
                             if let Some(ref mut attrs_store) = s.attrs_store {
-                                let processed =
-                                    process_query_result(attrs_store, query, result, None);
-                                if let Some(sub) = s.queries.get(hash) {
-                                    let _ = sub.result.send(Some(processed));
+                                let triples = extract_triples(result);
+                                let core_triples: Vec<Vec<instant_core::value::Value>> =
+                                    triples
+                                        .into_iter()
+                                        .map(|t| {
+                                            t.into_iter().map(json_to_core_value).collect()
+                                        })
+                                        .collect();
+                                let new_store = store::create_store(
+                                    attrs_store,
+                                    &core_triples,
+                                    None,
+                                    None,
+                                );
+                                s.server_store = Some(new_store);
+
+                                if let Some(sub) = s.queries.get_mut(hash) {
+                                    sub.processed_tx_id = processed_tx_id;
                                 }
                             }
                         }
                     }
                 }
+
+                // Clean up confirmed mutations and recompute with optimistic.
+                Self::cleanup_confirmed_mutations(&mut s);
+                Self::recompute_queries_with_optimistic(&mut s);
             }
 
             ServerMessage::TransactOk { tx_id } => {
                 let mut s = state.write().await;
+
+                // Mark the oldest unconfirmed pending mutation with the server tx_id.
+                if let Some(tx_id_val) = tx_id {
+                    if let Some(mutation) = s
+                        .pending_mutations
+                        .iter_mut()
+                        .find(|m| m.tx_id.is_none())
+                    {
+                        mutation.tx_id = Some(tx_id_val);
+                    }
+                }
+
+                // Resolve the pending oneshot.
                 if let Some(pending) = s.pending_txs.pop() {
                     let _ = pending.result_sender.send(Ok(tx_id));
                 }
+
+                // Clean up mutations that have been processed by all queries.
+                Self::cleanup_confirmed_mutations(&mut s);
             }
 
             ServerMessage::RefreshPresence {
