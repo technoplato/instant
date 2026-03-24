@@ -137,7 +137,27 @@ pub async fn get_or_create_app(title: &str) -> Result<AppSetup, Box<dyn std::err
         }
     }
 
-    // Priority 3: Check temp file (local machine credential sharing).
+    // Priority 3: Check rust-instantdb-tui-app.json in the project directory
+    // (local gitignored credentials file).
+    if let Ok(contents) = std::fs::read_to_string("rust-instantdb-tui-app.json") {
+        if let Ok(saved) = serde_json::from_str::<SavedApp>(&contents) {
+            let client = AdminClient::new(&saved.app_id, &saved.admin_token);
+            match client.query(&serde_json::json!({"_ping": {}})).await {
+                Ok(_) => {
+                    return Ok(AppSetup {
+                        client,
+                        app_id: saved.app_id,
+                        admin_token: saved.admin_token,
+                        is_new: false,
+                        is_ephemeral: false,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Priority 4: Check temp file (local machine credential sharing).
     let path = credentials_path();
     if path.exists() {
         if let Ok(contents) = std::fs::read_to_string(&path) {
