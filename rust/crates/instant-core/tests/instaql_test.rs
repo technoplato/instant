@@ -1221,3 +1221,428 @@ fn pagination_first() {
         .expect("books should be an array");
     assert_eq!(books.len(), 10);
 }
+
+// ===========================================================================
+// Ported tests: fields projection, forward/reverse ref id queries,
+// etype isolation, create+update, isNull with relations
+// ===========================================================================
+
+#[test]
+fn fields_projection() {
+    let (store, attrs_store) = setup();
+
+    // Query users with only 'handle' field -- should return handle + id
+    let result = run_query(
+        &store,
+        &attrs_store,
+        val!({"users": {"$": {"fields": ["handle"]}}}),
+    );
+    let users = result
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .expect("users should be an array");
+    // Each user object should have exactly 2 keys: "handle" and "id"
+    for user in users {
+        let obj = user.as_object().expect("user should be an object");
+        let mut keys: Vec<String> = obj.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["handle", "id"],
+            "fields=['handle'] should return only handle + id, got {:?}",
+            keys
+        );
+    }
+    let mut handles: Vec<&str> = users
+        .iter()
+        .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
+        .collect();
+    handles.sort();
+    assert_eq!(handles, vec!["alex", "joe", "nicolegf", "stopa"]);
+
+    // Query with where + fields on both users and nested bookshelves
+    let result2 = run_query(
+        &store,
+        &attrs_store,
+        val!({"users": {
+            "$": {"where": {"handle": "alex"}, "fields": ["handle"]},
+            "bookshelves": {"$": {"fields": ["name"]}}
+        }}),
+    );
+    let users2 = result2
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .expect("users should be an array");
+    assert_eq!(users2.len(), 1);
+    let alex = &users2[0];
+    let alex_obj = alex.as_object().expect("alex should be an object");
+    // Should have handle, id, and bookshelves
+    assert!(alex_obj.contains_key("handle"), "should have handle");
+    assert!(alex_obj.contains_key("id"), "should have id");
+    assert!(alex_obj.contains_key("bookshelves"), "should have bookshelves");
+    // Should NOT have email, fullName, createdAt
+    assert!(!alex_obj.contains_key("email"), "should not have email");
+    assert!(!alex_obj.contains_key("fullName"), "should not have fullName");
+
+    let shelves = alex
+        .get("bookshelves")
+        .and_then(|v| v.as_array())
+        .expect("bookshelves should be an array");
+    for shelf in shelves {
+        let shelf_obj = shelf.as_object().expect("shelf should be an object");
+        let mut keys: Vec<String> = shelf_obj.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["id", "name"],
+            "bookshelves fields=['name'] should return only name + id, got {:?}",
+            keys
+        );
+    }
+
+    // Empty fields array should return only id
+    let result3 = run_query(
+        &store,
+        &attrs_store,
+        val!({"users": {"$": {"fields": []}}}),
+    );
+    let users3 = result3
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .expect("users should be an array");
+    for user in users3 {
+        let obj = user.as_object().expect("user should be an object");
+        let keys: Vec<String> = obj.keys().cloned().collect();
+        assert_eq!(
+            keys,
+            vec!["id"],
+            "fields=[] should return only id, got {:?}",
+            keys
+        );
+    }
+}
+
+#[test]
+fn query_forward_references_with_and_without_id() {
+    let (store, attrs_store) = setup();
+
+    // Find a bookshelf belonging to stopa
+    let shelf_result = run_query(
+        &store,
+        &attrs_store,
+        val!({"bookshelves": {"$": {"where": {"users.handle": "stopa"}}}}),
+    );
+    let shelves = shelf_result
+        .data
+        .get("bookshelves")
+        .and_then(|v| v.as_array())
+        .expect("bookshelves should be an array");
+    assert!(
+        !shelves.is_empty(),
+        "stopa should have at least one bookshelf"
+    );
+    let bookshelf_id = shelves[0]
+        .get("id")
+        .and_then(|v| v.as_str())
+        .expect("bookshelf should have id");
+
+    // Query users by bookshelves.id = bookshelf_id (deep path with .id)
+    let by_id_result = run_query(
+        &store,
+        &attrs_store,
+        val!({"users": {"$": {"where": {"bookshelves.id": (Value::from(bookshelf_id))}}}}),
+    );
+    let users_by_id: Vec<&str> = by_id_result
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .expect("users should be an array")
+        .iter()
+        .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
+        .collect();
+
+    // Query users by bookshelves = bookshelf_id (link field shorthand)
+    let by_link_result = run_query(
+        &store,
+        &attrs_store,
+        val!({"users": {"$": {"where": {"bookshelves": (Value::from(bookshelf_id))}}}}),
+    );
+    let users_by_link: Vec<&str> = by_link_result
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .expect("users should be an array")
+        .iter()
+        .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
+        .collect();
+
+    assert_eq!(users_by_id, vec!["stopa"]);
+    assert_eq!(users_by_link, vec!["stopa"]);
+}
+
+#[test]
+fn query_reverse_references_with_and_without_id() {
+    let (store, attrs_store) = setup();
+
+    // Get stopa's id
+    let stopa_result = run_query(
+        &store,
+        &attrs_store,
+        val!({"users": {"$": {"where": {"handle": "stopa"}}}}),
+    );
+    let stopa_id = stopa_result
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|u| u.get("id"))
+        .and_then(|v| v.as_str())
+        .expect("stopa should have an id");
+
+    // Get bookshelves by users.handle (baseline)
+    let by_handle_result = run_query(
+        &store,
+        &attrs_store,
+        val!({"bookshelves": {"$": {"where": {"users.handle": "stopa"}}}}),
+    );
+    let by_handle = by_handle_result
+        .data
+        .get("bookshelves")
+        .and_then(|v| v.as_array())
+        .expect("bookshelves should be an array");
+
+    // Get bookshelves by users.id = stopa_id
+    let by_user_id_result = run_query(
+        &store,
+        &attrs_store,
+        val!({"bookshelves": {"$": {"where": {"users.id": (Value::from(stopa_id))}}}}),
+    );
+    let by_user_id = by_user_id_result
+        .data
+        .get("bookshelves")
+        .and_then(|v| v.as_array())
+        .expect("bookshelves should be an array");
+
+    // Get bookshelves by users = stopa_id (link field shorthand)
+    let by_link_result = run_query(
+        &store,
+        &attrs_store,
+        val!({"bookshelves": {"$": {"where": {"users": (Value::from(stopa_id))}}}}),
+    );
+    let by_link = by_link_result
+        .data
+        .get("bookshelves")
+        .and_then(|v| v.as_array())
+        .expect("bookshelves should be an array");
+
+    // JS test expects 16 bookshelves for stopa
+    assert_eq!(by_handle.len(), 16, "stopa should have 16 bookshelves via handle");
+    assert_eq!(
+        by_handle.len(),
+        by_user_id.len(),
+        "bookshelves by users.id should match bookshelves by users.handle"
+    );
+    assert_eq!(
+        by_handle.len(),
+        by_link.len(),
+        "bookshelves by users (link) should match bookshelves by users.handle"
+    );
+}
+
+#[test]
+fn objects_are_created_by_etype() {
+    let (store, attrs_store) = setup();
+
+    // Get stopa's current email
+    let stopa_result = run_query(
+        &store,
+        &attrs_store,
+        val!({"users": {"$": {"where": {"handle": "stopa"}}}}),
+    );
+    let stopa = stopa_result
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .expect("stopa should exist");
+    let stopa_id = stopa
+        .get("id")
+        .and_then(|v| v.as_str())
+        .expect("stopa should have id");
+    assert_eq!(
+        stopa.get("email").and_then(|v| v.as_str()),
+        Some("stopa@instantdb.com")
+    );
+
+    // Update a DIFFERENT etype ("not_users") with the same id -- should not change users
+    let chunk = tx("not_users", stopa_id)
+        .update(val!({"email": "this-should-not-change-users-stopa@example.com"}));
+    let result = transact_chunks(&store, &attrs_store, &[chunk]);
+
+    // Query users again -- stopa's email should be unchanged
+    let new_result = run_query(
+        &result.store,
+        &result.attrs_store,
+        val!({"users": {"$": {"where": {"handle": "stopa"}}}}),
+    );
+    let new_stopa = new_result
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .expect("stopa should still exist");
+    assert_eq!(
+        new_stopa.get("email").and_then(|v| v.as_str()),
+        Some("stopa@instantdb.com"),
+        "updating not_users with stopa's id should not affect users/stopa"
+    );
+}
+
+#[test]
+fn create_and_update_triples_in_one_tx() {
+    let (store, attrs_store) = setup();
+    let user_id = instant_core::utils::id::uuid_v4();
+
+    // Step 1: Create a new user
+    let chunk1 = tx("users", user_id.as_str())
+        .create(val!({"email": "e@mail", "handle": "handle"}));
+    let result1 = transact_chunks(&store, &attrs_store, &[chunk1]);
+
+    let user1_result = run_query(
+        &result1.store,
+        &result1.attrs_store,
+        val!({"users": {"$": {"where": {"id": (Value::from(user_id.as_str()))}}}}),
+    );
+    let user1 = user1_result
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .expect("user should exist after create");
+    assert_eq!(
+        user1.get("email").and_then(|v| v.as_str()),
+        Some("e@mail"),
+        "email should be 'e@mail' after create"
+    );
+    // fullName should not exist (undefined in JS)
+    assert!(
+        user1.get("fullName").is_none()
+            || user1.get("fullName").map(|v| v.is_null()) == Some(true),
+        "fullName should be absent or null after create"
+    );
+
+    // Step 2: Update the user with new email and add fullName
+    let chunk2 = tx("users", user_id.as_str())
+        .update(val!({"email": "e@mail 2", "fullName": "Full Name"}));
+    let result2 = transact_chunks(&result1.store, &result1.attrs_store, &[chunk2]);
+
+    let user2_result = run_query(
+        &result2.store,
+        &result2.attrs_store,
+        val!({"users": {"$": {"where": {"id": (Value::from(user_id.as_str()))}}}}),
+    );
+    let user2 = user2_result
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .expect("user should exist after update");
+    assert_eq!(
+        user2.get("email").and_then(|v| v.as_str()),
+        Some("e@mail 2"),
+        "email should be 'e@mail 2' after update"
+    );
+    assert_eq!(
+        user2.get("fullName").and_then(|v| v.as_str()),
+        Some("Full Name"),
+        "fullName should be 'Full Name' after update"
+    );
+}
+
+#[test]
+fn is_null_with_relations() {
+    let (store, attrs_store) = setup();
+
+    // Initially no users with null bookshelves (all zeneca users have bookshelves)
+    let q = val!({"users": {"$": {"where": {"bookshelves": {"$isNull": true}}}}});
+    let initial = run_query(&store, &attrs_store, q.clone());
+    let initial_users = initial
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .expect("users should be an array");
+    assert_eq!(
+        initial_users.len(),
+        0,
+        "initially no users with null bookshelves"
+    );
+
+    // Add a user with no bookshelves
+    let new_user_id = instant_core::utils::id::uuid_v4();
+    let chunk = tx("users", new_user_id.as_str())
+        .update(val!({"handle": "dww"}));
+    let result = transact_chunks(&store, &attrs_store, &[chunk]);
+
+    let after = run_query(&result.store, &result.attrs_store, q);
+    let after_handles: Vec<&str> = after
+        .data
+        .get("users")
+        .and_then(|v| v.as_array())
+        .expect("users should be an array")
+        .iter()
+        .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(
+        after_handles,
+        vec!["dww"],
+        "user 'dww' with no bookshelves should appear for $isNull on forward link"
+    );
+}
+
+#[test]
+fn is_null_with_reverse_relations() {
+    let (store, attrs_store) = setup();
+
+    // Initially no bookshelves with null users.id (all zeneca bookshelves have users)
+    let q = val!({
+        "bookshelves": {
+            "$": {"where": {"users.id": {"$isNull": true}}},
+            "users": {}
+        }
+    });
+    let initial = run_query(&store, &attrs_store, q.clone());
+    let initial_shelves = initial
+        .data
+        .get("bookshelves")
+        .and_then(|v| v.as_array())
+        .expect("bookshelves should be an array");
+    assert_eq!(
+        initial_shelves.len(),
+        0,
+        "initially no bookshelves with null users"
+    );
+
+    // Add a bookshelf with no users
+    let new_shelf_id = instant_core::utils::id::uuid_v4();
+    let chunk = tx("bookshelves", new_shelf_id.as_str())
+        .update(val!({"name": "Lonely shelf"}));
+    let result = transact_chunks(&store, &attrs_store, &[chunk]);
+
+    let after = run_query(&result.store, &result.attrs_store, q);
+    let after_names: Vec<&str> = after
+        .data
+        .get("bookshelves")
+        .and_then(|v| v.as_array())
+        .expect("bookshelves should be an array")
+        .iter()
+        .filter_map(|s| s.get("name").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(
+        after_names,
+        vec!["Lonely shelf"],
+        "bookshelf 'Lonely shelf' with no users should appear for $isNull on reverse link"
+    );
+}
