@@ -82,6 +82,8 @@ pub struct ReactorState {
     pending_streams: HashMap<String, tokio::sync::oneshot::Sender<String>>,
     /// Active read stream subscriptions.
     stream_subs: HashMap<String, mpsc::UnboundedSender<StreamEvent>>,
+    /// Device-local IDs (persisted in-memory for the session).
+    local_ids: HashMap<String, String>,
 }
 
 struct RoomState {
@@ -304,6 +306,13 @@ pub enum ConnectionStatus {
     Errored(String),
 }
 
+/// Mutation error reported to subscribers.
+#[derive(Debug, Clone)]
+pub struct MutationError {
+    pub event_id: u64,
+    pub message: String,
+}
+
 pub struct Reactor {
     state: Arc<RwLock<ReactorState>>,
     shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
@@ -314,6 +323,12 @@ pub struct Reactor {
     /// Connection status for subscribers.
     status_tx: watch::Sender<ConnectionStatus>,
     status_rx: watch::Receiver<ConnectionStatus>,
+    /// Auth state for subscribers (None = loading, Some(Value) = user or Null).
+    auth_tx: watch::Sender<Option<Value>>,
+    auth_rx: watch::Receiver<Option<Value>>,
+    /// Mutation error broadcast.
+    mutation_error_tx: mpsc::UnboundedSender<MutationError>,
+    mutation_error_rx: Mutex<Option<mpsc::UnboundedReceiver<MutationError>>>,
 }
 
 impl Reactor {
@@ -321,6 +336,8 @@ impl Reactor {
     pub fn new(config: ConnectionConfig) -> Self {
         let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
         let (status_tx, status_rx) = watch::channel(ConnectionStatus::Connecting);
+        let (auth_tx, auth_rx) = watch::channel(None);
+        let (mutation_error_tx, mutation_error_rx) = mpsc::unbounded_channel();
         Self {
             state: Arc::new(RwLock::new(ReactorState {
                 config,
@@ -336,12 +353,17 @@ impl Reactor {
                 next_event_id: 1,
                 pending_streams: HashMap::new(),
                 stream_subs: HashMap::new(),
+                local_ids: HashMap::new(),
             })),
             shutdown_tx: Mutex::new(None),
             outgoing_tx,
             outgoing_rx: Mutex::new(Some(outgoing_rx)),
             status_tx,
             status_rx,
+            auth_tx,
+            auth_rx,
+            mutation_error_tx,
+            mutation_error_rx: Mutex::new(Some(mutation_error_rx)),
         }
     }
 
@@ -360,6 +382,8 @@ impl Reactor {
 
         let state = self.state.clone();
         let status_tx = self.status_tx.clone();
+        let auth_tx = self.auth_tx.clone();
+        let mutation_error_tx = self.mutation_error_tx.clone();
         tokio::spawn(async move {
             let mut backoff = Backoff::new();
             loop {
@@ -412,7 +436,7 @@ impl Reactor {
                         loop {
                             tokio::select! {
                                 Some(server_msg) = rx.recv() => {
-                                    Self::handle_server_message(&state, &transport, &status_tx, server_msg).await;
+                                    Self::handle_server_message(&state, &transport, &status_tx, &auth_tx, &mutation_error_tx, server_msg).await;
                                 }
                                 Some(out_msg) = outgoing_rx.recv() => {
                                     let _ = transport.send(out_msg).await;
@@ -707,6 +731,35 @@ impl Reactor {
         self.status_rx.borrow().clone()
     }
 
+    /// Subscribe to auth state changes.
+    pub fn subscribe_auth(&self) -> watch::Receiver<Option<Value>> {
+        self.auth_rx.clone()
+    }
+
+    /// Subscribe to mutation errors.
+    pub async fn subscribe_mutation_errors(&self) -> Option<mpsc::UnboundedReceiver<MutationError>> {
+        self.mutation_error_rx.lock().await.take()
+    }
+
+    /// Get a stable device-local ID for the given name.
+    /// Returns the same ID for the same name within a session.
+    pub async fn get_local_id(&self, name: &str) -> String {
+        let mut s = self.state.write().await;
+        if let Some(id) = s.local_ids.get(name) {
+            return id.clone();
+        }
+        let id = instant_core::utils::id::uuid_v4();
+        s.local_ids.insert(name.to_string(), id.clone());
+        id
+    }
+
+    /// Get a snapshot of presence data for a room.
+    pub async fn get_presence(&self, room_type: &str, room_id: &str) -> Option<Value> {
+        let key = format!("{}:{}", room_type, room_id);
+        let s = self.state.read().await;
+        s.rooms.get(&key).and_then(|r| r.presence.clone())
+    }
+
     /// Start a write stream. Returns the server-assigned stream ID.
     pub async fn start_write_stream(
         &self,
@@ -823,6 +876,86 @@ impl Reactor {
         }
     }
 
+    /// Rewrite pending mutations to use canonical server attr IDs.
+    /// Removes add-attr steps for attrs that already exist on the server.
+    /// Remaps attr IDs in add-triple/retract-triple steps.
+    fn rewrite_pending_mutations(
+        mutations: &mut Vec<PendingMutation>,
+        server_attrs: &mut AttrsStore,
+    ) {
+        use instant_core::value::Value as CoreValue;
+
+        for mutation in mutations.iter_mut() {
+            // Build a mapping from optimistic attr IDs to server attr IDs.
+            let mut id_mapping: HashMap<String, String> = HashMap::new();
+            let mut steps_to_keep = Vec::new();
+
+            for step in &mutation.tx_steps {
+                let action = match step.first().and_then(|v| v.as_str()) {
+                    Some(a) => a,
+                    None => {
+                        steps_to_keep.push(step.clone());
+                        continue;
+                    }
+                };
+
+                if action == "add-attr" {
+                    // Check if this attr already exists on the server.
+                    // If so, skip it and record the ID mapping.
+                    if let Some(attr_obj) = step.get(1).and_then(|v| v.as_object()) {
+                        let opt_id = attr_obj.get("id").and_then(|v| v.as_str());
+                        let fwd = attr_obj.get("forward-identity").and_then(|v| v.as_array());
+
+                        if let (Some(optimistic_id), Some(fwd_arr)) = (opt_id, fwd) {
+                            let etype = fwd_arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                            let label = fwd_arr.get(2).and_then(|v| v.as_str()).unwrap_or("");
+
+                            if let Some(server_attr) =
+                                server_attrs.get_attr_by_fwd_ident(etype, label)
+                            {
+                                // Server already has this attr — map the ID.
+                                id_mapping.insert(
+                                    optimistic_id.to_string(),
+                                    server_attr.id.clone(),
+                                );
+                                continue; // Skip the add-attr step.
+                            }
+                        }
+                    }
+                    steps_to_keep.push(step.clone());
+                } else {
+                    steps_to_keep.push(step.clone());
+                }
+            }
+
+            // Apply ID mappings to remaining steps.
+            if !id_mapping.is_empty() {
+                for step in &mut steps_to_keep {
+                    // step[2] is typically the attr_id in add-triple/retract-triple.
+                    if step.len() >= 3 {
+                        if let Some(attr_id_str) = step[2].as_str() {
+                            if let Some(server_id) = id_mapping.get(attr_id_str) {
+                                step[2] = CoreValue::String(server_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            mutation.tx_steps = steps_to_keep;
+
+            // Also rewrite the JSON version for re-sending on reconnect.
+            let json_steps: Vec<Value> = mutation
+                .tx_steps
+                .iter()
+                .map(|step| {
+                    Value::Array(step.iter().map(|v| core_value_to_json(v)).collect())
+                })
+                .collect();
+            mutation.tx_steps_json = Value::Array(json_steps);
+        }
+    }
+
     /// Remove pending mutations that have been confirmed by the server and
     /// processed by all active queries.
     fn cleanup_confirmed_mutations(s: &mut ReactorState) {
@@ -857,6 +990,8 @@ impl Reactor {
         state: &Arc<RwLock<ReactorState>>,
         _transport: &NativeTransport,
         status_tx: &watch::Sender<ConnectionStatus>,
+        auth_tx: &watch::Sender<Option<Value>>,
+        mutation_error_tx: &mpsc::UnboundedSender<MutationError>,
         msg: ServerMessage,
     ) {
         match msg {
@@ -877,6 +1012,16 @@ impl Reactor {
                         s.attrs_store = Some(parsed);
                     }
                 }
+
+                // Rewrite pending mutations: remove add-attr steps for attrs
+                // that now exist on the server, and remap attr IDs.
+                if let Some(ref attrs_store) = s.attrs_store {
+                    let mut attrs_clone = attrs_store.clone();
+                    Self::rewrite_pending_mutations(&mut s.pending_mutations, &mut attrs_clone);
+                }
+
+                // Broadcast auth state to subscribers.
+                let _ = auth_tx.send(s.user.clone());
 
                 let _ = status_tx.send(ConnectionStatus::Authenticated);
             }
@@ -1166,8 +1311,20 @@ impl Reactor {
             }
 
             ServerMessage::Error { message, .. } => {
-                // Resolve any pending transactions with error
                 let mut s = state.write().await;
+
+                // Remove the failed mutation from the pending queue.
+                if let Some(failed) = s.pending_mutations.iter().position(|m| m.tx_id.is_none()) {
+                    let removed = s.pending_mutations.remove(failed);
+                    let _ = mutation_error_tx.send(MutationError {
+                        event_id: removed.event_id,
+                        message: message.clone(),
+                    });
+                    // Recompute queries without the failed mutation.
+                    Self::recompute_queries_with_optimistic(&mut s);
+                }
+
+                // Resolve the pending oneshot with error.
                 if let Some(pending) = s.pending_txs.pop() {
                     let _ = pending
                         .result_sender

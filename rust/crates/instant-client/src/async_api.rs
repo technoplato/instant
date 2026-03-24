@@ -117,6 +117,22 @@ impl InstantAsync {
             .await
     }
 
+    /// Subscribe to auth state changes. Yields `None` while loading,
+    /// `Some(user_value)` when authenticated, `Some(Value::Null)` when not.
+    pub fn subscribe_auth(&self) -> tokio::sync::watch::Receiver<Option<Value>> {
+        self.reactor.subscribe_auth()
+    }
+
+    /// Get a stable device-local ID for the given name.
+    pub async fn get_local_id(&self, name: &str) -> String {
+        self.reactor.get_local_id(name).await
+    }
+
+    /// Get a snapshot of presence data for a room.
+    pub async fn get_presence(&self, room_type: &str, room_id: &str) -> Option<Value> {
+        self.reactor.get_presence(room_type, room_id).await
+    }
+
     /// Subscribe to connection status changes.
     pub fn subscribe_connection_status(
         &self,
