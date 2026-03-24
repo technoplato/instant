@@ -147,3 +147,54 @@ impl PersistenceStore for FileStore {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_store_basic_operations() {
+        let store = InMemoryStore::new();
+
+        assert!(store.get("key1").is_none());
+
+        store.set("key1", serde_json::json!("hello"));
+        assert_eq!(store.get("key1"), Some(serde_json::json!("hello")));
+
+        store.set("key1", serde_json::json!(42));
+        assert_eq!(store.get("key1"), Some(serde_json::json!(42)));
+
+        store.remove("key1");
+        assert!(store.get("key1").is_none());
+    }
+
+    #[test]
+    fn in_memory_store_keys_with_prefix() {
+        let store = InMemoryStore::new();
+        store.set("query_cache:abc", serde_json::json!(1));
+        store.set("query_cache:def", serde_json::json!(2));
+        store.set("auth_user", serde_json::json!(3));
+
+        let mut keys = store.keys_with_prefix("query_cache:");
+        keys.sort();
+        assert_eq!(keys, vec!["query_cache:abc", "query_cache:def"]);
+    }
+
+    #[test]
+    fn file_store_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "instant_test_{}",
+            instant_core::utils::id::uuid_v4()
+        ));
+        let store = FileStore::new(&dir).expect("should create file store");
+
+        store.set("test_key", serde_json::json!({"nested": true}));
+        let val = store.get("test_key");
+        assert_eq!(val, Some(serde_json::json!({"nested": true})));
+
+        store.remove("test_key");
+        assert!(store.get("test_key").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

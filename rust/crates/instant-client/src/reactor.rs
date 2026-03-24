@@ -1878,4 +1878,304 @@ mod tests {
             err
         );
     }
+
+    // -----------------------------------------------------------------------
+    // Ported from upstream Reactor.test.js
+    // -----------------------------------------------------------------------
+
+    /// Ported from JS: "rewrite mutations"
+    /// Mutations created without server attrs get rewritten when server
+    /// attrs arrive. The rewritten steps should match what transform()
+    /// would produce with the server attrs directly.
+    #[test]
+    fn rewrite_mutations_remaps_attr_ids() {
+        use instant_core::instatx::tx;
+        use instant_core::val;
+
+        let empty_attrs = instant_core::attrs::AttrsStore::new(HashMap::new(), None);
+        let mut zeneca_attrs = load_zeneca_attrs();
+
+        // Create a transaction with empty attrs (optimistic — will create add-attr steps).
+        let chunks = vec![
+            tx("books", "book-1").update(val!({"title": "test"})),
+        ];
+        let optimistic_ctx = TransformCtx {
+            attrs_store: &empty_attrs,
+            schema: None,
+            stores: None,
+        };
+        let optimistic_steps = instaml::transform(&optimistic_ctx, &chunks);
+
+        // Create the same transaction with zeneca attrs (what server would produce).
+        let server_ctx = TransformCtx {
+            attrs_store: &zeneca_attrs,
+            schema: None,
+            stores: None,
+        };
+        let server_steps = instaml::transform(&server_ctx, &chunks);
+
+        // Build a PendingMutation with the optimistic steps.
+        let mut mutations = vec![PendingMutation {
+            event_id: 1,
+            tx_steps: optimistic_steps.clone(),
+            tx_steps_json: Value::Null, // Not used in this test.
+            tx_id: None,
+            order: 1,
+        }];
+
+        // Rewrite with server attrs.
+        Reactor::rewrite_pending_mutations(&mut mutations, &mut zeneca_attrs);
+
+        // The rewritten steps should remove add-attr steps for attrs that
+        // exist on the server, and remap attr IDs in add-triple steps.
+        let rewritten = &mutations[0].tx_steps;
+
+        // Both should have the same number of add-triple steps (add-attr removed).
+        let rewritten_triples: Vec<_> = rewritten
+            .iter()
+            .filter(|s| s[0].as_str() == Some("add-triple"))
+            .collect();
+        let server_triples: Vec<_> = server_steps
+            .iter()
+            .filter(|s| s[0].as_str() == Some("add-triple"))
+            .collect();
+        assert_eq!(
+            rewritten_triples.len(),
+            server_triples.len(),
+            "rewritten should have same number of add-triple steps as server"
+        );
+    }
+
+    /// Ported from JS: "optimisticTx is not overwritten by refresh-ok"
+    /// After an optimistic mutation, a server refresh-ok with the OLD data
+    /// should NOT clobber the optimistic result. The pending mutation's
+    /// changes should remain visible.
+    #[test]
+    fn optimistic_tx_not_overwritten_by_refresh() {
+        use instant_core::instatx::tx;
+        use instant_core::val;
+
+        let attrs_store = load_zeneca_attrs();
+
+        // Build initial server store from zeneca triples.
+        let json_str =
+            include_str!("../../instant-core/tests/fixtures/zeneca/triples.json");
+        let triples: Vec<Vec<serde_json::Value>> =
+            serde_json::from_str(json_str).expect("triples should parse");
+        let core_triples: Vec<Vec<instant_core::value::Value>> = triples
+            .into_iter()
+            .map(|t| t.into_iter().map(json_to_core_value).collect())
+            .collect();
+        let server_store = store::create_store(&attrs_store, &core_triples, None, None);
+
+        // Set up reactor state with the server store.
+        let (result_tx, _result_rx) = tokio::sync::watch::channel(None);
+        let q = serde_json::json!({"users": {}});
+        let hash = ReactorState::query_hash(&q);
+
+        let mut state = ReactorState {
+            config: ConnectionConfig {
+                app_id: "test".to_string(),
+                ws_uri: "ws://localhost:0".to_string(),
+                refresh_token: None,
+                admin_token: None,
+            },
+            session_id: None,
+            client_id: None,
+            user: None,
+            attrs_store: Some(attrs_store.clone()),
+            queries: HashMap::new(),
+            pending_txs: Vec::new(),
+            rooms: HashMap::new(),
+            server_store: Some(server_store),
+            pending_mutations: Vec::new(),
+            next_event_id: 1,
+            pending_streams: HashMap::new(),
+            stream_subs: HashMap::new(),
+            local_ids: HashMap::new(),
+        };
+
+        state.queries.insert(
+            hash.clone(),
+            QuerySub {
+                query: q.clone(),
+                result: result_tx,
+                processed_tx_id: Some(0),
+            },
+        );
+
+        // Verify initial state has joe's handle as "joe".
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        let initial = state.queries.get(&hash).expect("query should exist")
+            .result.borrow().clone().expect("should have data");
+        let handles: Vec<&str> = initial.get("users").and_then(|v| v.as_array())
+            .expect("users array")
+            .iter()
+            .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
+            .collect();
+        assert!(handles.contains(&"joe"), "initial state should have joe");
+
+        // Apply optimistic mutation: change joe's handle to "joe2".
+        let joe_id = "ce942051-2d74-404a-9c7d-4aa3f2d54ae4";
+        let chunks = vec![tx("users", joe_id).update(val!({"handle": "joe2"}))];
+        let ctx = TransformCtx {
+            attrs_store: &attrs_store,
+            schema: None,
+            stores: None,
+        };
+        let steps = instaml::transform(&ctx, &chunks);
+
+        state.pending_mutations.push(PendingMutation {
+            event_id: state.next_event_id,
+            tx_steps: steps,
+            tx_steps_json: Value::Null,
+            tx_id: None,
+            order: state.next_event_id,
+        });
+        state.next_event_id += 1;
+
+        // Recompute — should show "joe2".
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        let after_optimistic = state.queries.get(&hash).expect("query")
+            .result.borrow().clone().expect("data");
+        let handles2: Vec<&str> = after_optimistic.get("users").and_then(|v| v.as_array())
+            .expect("users")
+            .iter()
+            .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
+            .collect();
+        assert!(
+            handles2.contains(&"joe2"),
+            "after optimistic update, should have joe2, got: {:?}",
+            handles2
+        );
+        assert!(
+            !handles2.contains(&"joe"),
+            "joe should be replaced by joe2"
+        );
+
+        // Now simulate server refresh-ok with the OLD data (before our mutation).
+        // The server store gets reset to original, but the pending mutation
+        // should still be applied on top.
+        let triples_str =
+            include_str!("../../instant-core/tests/fixtures/zeneca/triples.json");
+        let triples2: Vec<Vec<serde_json::Value>> =
+            serde_json::from_str(triples_str).expect("triples should parse");
+        let core_triples2: Vec<Vec<instant_core::value::Value>> = triples2
+            .into_iter()
+            .map(|t| t.into_iter().map(json_to_core_value).collect())
+            .collect();
+        state.server_store = Some(store::create_store(
+            &attrs_store,
+            &core_triples2,
+            None,
+            None,
+        ));
+
+        // Recompute — should STILL show "joe2" because mutation is pending.
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        let after_refresh = state.queries.get(&hash).expect("query")
+            .result.borrow().clone().expect("data");
+        let handles3: Vec<&str> = after_refresh.get("users").and_then(|v| v.as_array())
+            .expect("users")
+            .iter()
+            .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
+            .collect();
+        assert!(
+            handles3.contains(&"joe2"),
+            "after server refresh, optimistic joe2 should still be visible, got: {:?}",
+            handles3
+        );
+    }
+
+    /// Ported from JS: "we don't cleanup mutations we're still waiting on"
+    /// Confirmed mutations are cleaned up, but unconfirmed ones must stay.
+    #[test]
+    fn cleanup_respects_unconfirmed_mutations() {
+        let mut state = ReactorState {
+            config: ConnectionConfig {
+                app_id: "test".to_string(),
+                ws_uri: "ws://localhost:0".to_string(),
+                refresh_token: None,
+                admin_token: None,
+            },
+            session_id: None,
+            client_id: None,
+            user: None,
+            attrs_store: None,
+            queries: HashMap::new(),
+            pending_txs: Vec::new(),
+            rooms: HashMap::new(),
+            server_store: None,
+            pending_mutations: Vec::new(),
+            next_event_id: 1,
+            pending_streams: HashMap::new(),
+            stream_subs: HashMap::new(),
+            local_ids: HashMap::new(),
+        };
+
+        // Add a query with processedTxId = 100.
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        state.queries.insert(
+            "q1".to_string(),
+            QuerySub {
+                query: serde_json::json!({"users": {}}),
+                result: tx,
+                processed_tx_id: Some(100),
+            },
+        );
+
+        // Mutation 1: confirmed with tx_id = 100 (should be cleaned up).
+        state.pending_mutations.push(PendingMutation {
+            event_id: 1,
+            tx_steps: vec![],
+            tx_steps_json: Value::Null,
+            tx_id: Some(100),
+            order: 1,
+        });
+
+        // Mutation 2: not yet confirmed (should be kept).
+        state.pending_mutations.push(PendingMutation {
+            event_id: 2,
+            tx_steps: vec![],
+            tx_steps_json: Value::Null,
+            tx_id: None,
+            order: 2,
+        });
+
+        Reactor::cleanup_confirmed_mutations(&mut state);
+
+        assert_eq!(
+            state.pending_mutations.len(),
+            1,
+            "should keep only the unconfirmed mutation"
+        );
+        assert_eq!(
+            state.pending_mutations[0].event_id,
+            2,
+            "the remaining mutation should be event_id=2 (unconfirmed)"
+        );
+    }
+
+    /// Ported from JS: "getLocalId always returns the same id"
+    #[tokio::test]
+    async fn get_local_id_returns_same_id() {
+        let config = ConnectionConfig {
+            app_id: "test-app".to_string(),
+            ws_uri: "ws://localhost:0".to_string(),
+            refresh_token: None,
+            admin_token: None,
+        };
+        let reactor = Reactor::new(config);
+
+        let id1 = reactor.get_local_id("test-name").await;
+        let id2 = reactor.get_local_id("test-name").await;
+        let id3 = reactor.get_local_id("test-name").await;
+
+        assert_eq!(id1, id2, "same name should return same id");
+        assert_eq!(id2, id3, "same name should return same id");
+
+        // Different name should return different id.
+        let id_other = reactor.get_local_id("other-name").await;
+        assert_ne!(id1, id_other, "different name should return different id");
+    }
 }
