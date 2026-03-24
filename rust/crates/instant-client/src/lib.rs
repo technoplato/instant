@@ -7,6 +7,7 @@
 //!
 //! Corresponds to the `@instantdb/core` Reactor in the JS SDK.
 
+pub mod auth;
 pub mod error;
 pub mod protocol;
 pub mod connection;
@@ -15,6 +16,7 @@ pub mod sync_api;
 pub mod async_api;
 pub mod rooms;
 
+pub use auth::Auth;
 pub use async_api::InstantAsync;
 pub use connection::ConnectionConfig;
 pub use error::{ClientError, Result};

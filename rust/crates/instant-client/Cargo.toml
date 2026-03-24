@@ -11,4 +11,5 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
+reqwest = { workspace = true }
 futures-util = "0.3"

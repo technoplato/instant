@@ -1,0 +1,226 @@
+//! Client-side authentication for InstantDB.
+//!
+//! Provides magic code, token-based, and guest authentication flows.
+//! This is the Rust equivalent of `db.auth` in the JS SDK — it lets
+//! end-users authenticate without needing the admin SDK.
+
+use crate::error::{ClientError, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const DEFAULT_API_URI: &str = "https://api.instantdb.com";
+
+/// Client-side auth handle. Communicates with the InstantDB API over HTTP
+/// to manage authentication flows (magic codes, tokens, guests).
+pub struct Auth {
+    app_id: String,
+    api_uri: String,
+    http: reqwest::Client,
+}
+
+/// A user returned from auth operations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct User {
+    pub id: String,
+    pub email: Option<String>,
+    pub refresh_token: String,
+}
+
+/// Result of magic code verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthResult {
+    pub user: User,
+    /// Whether the user was newly created (true) or already existed (false).
+    #[serde(default)]
+    pub created: bool,
+}
+
+impl Auth {
+    /// Create a new auth handle for the given app.
+    pub fn new(app_id: &str) -> Self {
+        Self {
+            app_id: app_id.to_string(),
+            api_uri: DEFAULT_API_URI.to_string(),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    /// Create with a custom API URI.
+    pub fn with_api_uri(app_id: &str, api_uri: &str) -> Self {
+        Self {
+            app_id: app_id.to_string(),
+            api_uri: api_uri.trim_end_matches('/').to_string(),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    /// Send a magic code to the given email address.
+    pub async fn send_magic_code(&self, email: &str) -> Result<()> {
+        let body = serde_json::json!({
+            "app-id": self.app_id,
+            "email": email,
+        });
+        self.post("/runtime/auth/send_magic_code", &body).await?;
+        Ok(())
+    }
+
+    /// Verify a magic code and sign in. Returns the authenticated user.
+    pub async fn sign_in_with_magic_code(
+        &self,
+        email: &str,
+        code: &str,
+    ) -> Result<AuthResult> {
+        let body = serde_json::json!({
+            "app-id": self.app_id,
+            "email": email,
+            "code": code,
+        });
+        let resp = self.post("/runtime/auth/verify_magic_code", &body).await?;
+        let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
+            .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
+        let created = resp.get("created").and_then(|v| v.as_bool()).unwrap_or(false);
+        Ok(AuthResult { user, created })
+    }
+
+    /// Sign in with a refresh token (e.g., one created by the admin SDK).
+    pub async fn sign_in_with_token(&self, refresh_token: &str) -> Result<User> {
+        let body = serde_json::json!({
+            "app-id": self.app_id,
+            "refresh-token": refresh_token,
+        });
+        let resp = self.post("/runtime/auth/verify_refresh_token", &body).await?;
+        let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
+            .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
+        Ok(user)
+    }
+
+    /// Sign in as a guest (anonymous user).
+    pub async fn sign_in_as_guest(&self) -> Result<User> {
+        let body = serde_json::json!({
+            "app-id": self.app_id,
+        });
+        let resp = self.post("/runtime/auth/sign_in_as_guest", &body).await?;
+        let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
+            .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
+        Ok(user)
+    }
+
+    /// Sign out the current user by invalidating the refresh token.
+    pub async fn sign_out(&self, refresh_token: &str) -> Result<()> {
+        let body = serde_json::json!({
+            "app-id": self.app_id,
+            "refresh-token": refresh_token,
+        });
+        self.post("/runtime/auth/sign_out", &body).await?;
+        Ok(())
+    }
+
+    /// Create an OAuth authorization URL for the given client.
+    pub fn create_authorization_url(
+        &self,
+        client_name: &str,
+        redirect_url: &str,
+    ) -> String {
+        // Simple percent-encoding for URL query params.
+        fn encode(s: &str) -> String {
+            s.replace('%', "%25")
+                .replace(' ', "%20")
+                .replace('&', "%26")
+                .replace('=', "%3D")
+                .replace('+', "%2B")
+                .replace('#', "%23")
+        }
+        format!(
+            "{}/runtime/oauth/start?app_id={}&client_name={}&redirect_uri={}",
+            self.api_uri,
+            encode(&self.app_id),
+            encode(client_name),
+            encode(redirect_url),
+        )
+    }
+
+    /// Exchange an OAuth code for a token and sign in.
+    pub async fn exchange_oauth_code(
+        &self,
+        code: &str,
+        code_verifier: Option<&str>,
+    ) -> Result<AuthResult> {
+        let mut body = serde_json::json!({
+            "app-id": self.app_id,
+            "code": code,
+        });
+        if let Some(verifier) = code_verifier {
+            body.as_object_mut()
+                .expect("body should be an object")
+                .insert("code-verifier".to_string(), Value::String(verifier.to_string()));
+        }
+        let resp = self.post("/runtime/oauth/token", &body).await?;
+        let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
+            .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
+        let created = resp.get("created").and_then(|v| v.as_bool()).unwrap_or(false);
+        Ok(AuthResult { user, created })
+    }
+
+    /// Sign in with an external provider's ID token.
+    pub async fn sign_in_with_id_token(
+        &self,
+        client_name: &str,
+        id_token: &str,
+        nonce: Option<&str>,
+    ) -> Result<AuthResult> {
+        let mut body = serde_json::json!({
+            "app-id": self.app_id,
+            "client-name": client_name,
+            "id-token": id_token,
+        });
+        if let Some(n) = nonce {
+            body.as_object_mut()
+                .expect("body should be an object")
+                .insert("nonce".to_string(), Value::String(n.to_string()));
+        }
+        let resp = self.post("/runtime/oauth/id_token", &body).await?;
+        let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
+            .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
+        let created = resp.get("created").and_then(|v| v.as_bool()).unwrap_or(false);
+        Ok(AuthResult { user, created })
+    }
+
+    /// Get the OpenID Connect issuer URI for this app.
+    pub fn issuer_uri(&self) -> String {
+        format!("{}/runtime/oauth/issuer?app_id={}", self.api_uri, self.app_id)
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal HTTP helper
+    // -----------------------------------------------------------------------
+
+    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        let url = format!("{}{}", self.api_uri, path);
+        let resp = self
+            .http
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| ClientError::Other(format!("HTTP request failed: {}", e)))?;
+
+        let status = resp.status();
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| ClientError::Other(format!("failed to read response body: {}", e)))?;
+
+        if !status.is_success() {
+            let message = body
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown error");
+            return Err(ClientError::AuthFailed(format!(
+                "{} (status {})",
+                message, status
+            )));
+        }
+
+        Ok(body)
+    }
+}

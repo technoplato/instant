@@ -5,6 +5,7 @@
 //! ([`QueryStream`]), transactions, and rooms (presence/topics).
 //! This is the Rust equivalent of the JS `db` object from `@instantdb/core`.
 
+use crate::auth::Auth;
 use crate::connection::ConnectionConfig;
 use crate::error::Result;
 use crate::reactor::Reactor;
@@ -19,14 +20,17 @@ use std::task::{Context, Poll};
 /// Async optimistic local-first InstantDB client.
 pub struct InstantAsync {
     reactor: Arc<Reactor>,
+    /// Client-side authentication handle.
+    pub auth: Auth,
 }
 
 impl InstantAsync {
     /// Create and start a new async client.
     pub async fn new(config: ConnectionConfig) -> Result<Self> {
+        let auth = Auth::new(&config.app_id);
         let reactor = Arc::new(Reactor::new(config));
         reactor.start().await?;
-        Ok(Self { reactor })
+        Ok(Self { reactor, auth })
     }
 
     /// Execute a one-shot query.
