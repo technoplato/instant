@@ -1,3 +1,10 @@
+//! Authentication helpers -- magic codes and token management.
+//!
+//! Extends [`AdminClient`](crate::AdminClient) with methods for the
+//! InstantDB auth flow: generating/verifying magic codes and creating
+//! refresh tokens by email or user id. Corresponds to the admin auth
+//! endpoints in the JS SDK.
+
 use crate::client::AdminClient;
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
@@ -106,6 +113,54 @@ impl AdminClient {
     /// Sign out a user by ID.
     pub async fn sign_out_by_id(&self, user_id: &str) -> Result<()> {
         let body = json!({ "id": user_id });
+        self.post("/admin/sign_out", &body).await?;
+        Ok(())
+    }
+
+    /// Verify a refresh token and return the associated user.
+    ///
+    /// This validates the token against the InstantDB server and returns
+    /// the user if valid. Equivalent to the JS SDK's `auth.verifyToken()`.
+    pub async fn verify_token(&self, refresh_token: &str) -> Result<AppUser> {
+        let body = json!({ "app-id": self.app_id, "refresh-token": refresh_token });
+        let resp: serde_json::Value =
+            crate::client::AdminClient::post_unauthed(
+                &self.api_uri, "/runtime/auth/verify_refresh_token", &body
+            ).await?;
+        serde_json::from_value(resp["user"].clone())
+            .map_err(|e| crate::error::AdminError::Api {
+                status: 0,
+                message: format!("Failed to parse user: {}", e),
+            })
+    }
+
+    /// Look up a user by their refresh token.
+    pub async fn get_user_by_refresh_token(&self, token: &str) -> Result<AppUser> {
+        let encoded = urlencoded(token);
+        let resp = self
+            .get(&format!(
+                "/admin/users?app_id={}&refresh_token={}",
+                self.app_id, encoded
+            ))
+            .await?;
+        let user = resp.get("user").cloned().unwrap_or(resp);
+        Ok(serde_json::from_value(user)?)
+    }
+
+    /// Delete a user by their refresh token.
+    pub async fn delete_user_by_refresh_token(&self, token: &str) -> Result<()> {
+        let encoded = urlencoded(token);
+        self.delete(&format!(
+            "/admin/users?app_id={}&refresh_token={}",
+            self.app_id, encoded
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Sign out a user by their refresh token.
+    pub async fn sign_out_by_refresh_token(&self, token: &str) -> Result<()> {
+        let body = json!({ "refresh_token": token });
         self.post("/admin/sign_out", &body).await?;
         Ok(())
     }

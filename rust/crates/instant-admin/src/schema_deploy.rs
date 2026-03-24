@@ -1,3 +1,9 @@
+//! Schema and permissions deployment via the admin API.
+//!
+//! Extends [`AdminClient`](crate::AdminClient) with methods to pull the
+//! current schema, plan/apply schema migrations, and manage permission
+//! rules. Equivalent to the `npx instant-cli push-schema` workflow.
+
 use crate::client::AdminClient;
 use crate::error::Result;
 use serde_json::{json, Value};
@@ -53,6 +59,27 @@ impl AdminClient {
     pub async fn pull_perms(&self) -> Result<Value> {
         self.get(&format!("/dash/apps/{}/perms/pull", self.app_id))
             .await
+    }
+
+    /// Push permission rules to an InstantDB app.
+    ///
+    /// The `perms` value should be a JSON object mapping entity types to
+    /// permission rules. Example:
+    /// ```json
+    /// {
+    ///   "todos": {
+    ///     "allow": { "view": "true", "create": "true" },
+    ///     "bind": ["isOwner", "auth.id == data.ownerId"]
+    ///   }
+    /// }
+    /// ```
+    pub async fn push_perms(&self, perms: &Value) -> Result<Value> {
+        let body = serde_json::json!({ "code": perms });
+        self.post(
+            &format!("/dash/apps/{}/perms", self.app_id),
+            &body,
+        )
+        .await
     }
 
     /// High-level schema deployment: pull current → plan diff → apply steps.
