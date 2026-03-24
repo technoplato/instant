@@ -5,8 +5,8 @@
 **Started:** 2026-03-23
 **Audited:** 2026-03-23
 **Last Updated:** 2026-03-24
-**Current Phase:** Phase 3 (Port Tests) — near complete, entering Phase 4/6 next
-**Iteration:** 2
+**Current Phase:** Phase 3 (Port Tests) — test files ported, capability gaps remain (48% feature parity)
+**Iteration:** 3
 
 ## Phase Checklist
 
@@ -53,6 +53,8 @@
 - [x] reactor behavioral tests: 3/6 ported (50%) — e2e pipeline, deep nesting, comprehensive attrs
 - [ ] reactor behavioral tests remaining: optimistic updates, reconnect re-subscribe (blocked on unimplemented features)
 - [ ] admin integration tests: 0/18 ported — zero integration tests exist (blocked on network access)
+- [x] **Capability matrix built** — 148 capabilities enumerated, 70 complete, 66 missing
+- [ ] Phase 3 Step B: write tests for untested capabilities (client auth, optimistic updates, storage, streams, presence publish, etc.)
 - [ ] **JUDGMENT PANEL** — not yet run
 
 ### Phase 4: Generate Versioned SRS
@@ -105,11 +107,13 @@
 
 ## Metrics
 - Tests passing: 493/493 (0 failing, 10 ignored)
-- Tests ported: 400+ Rust tests vs 152 JS unit tests (core engine has MORE tests than upstream)
-- Modules ported: 15/40 JS modules have Rust counterparts (25 intentionally skipped: browser-specific, type-only, trivial)
-- Core engine: 10/10 modules fully ported (store, datalog, instaql, instaml, instatx, schema, queryValidation, txValidation, attrs, rules)
-- Client: transact_chunks API added (transforms high-level ops before sending)
+- **Capability parity: 48%** (70/145 applicable capabilities)
+- Capability breakdown: 66 missing, 9 partial, 70 complete, 3 N/A
+- Core engine: 22/23 complete (96%) — strongest area
+- Client features: 9/49 complete (18%) — biggest gap area
+- Admin API: 18/27 complete (67%)
+- Protocol messages: 15/33 complete (45%)
 - .rs files: 66 total, ~27,000 lines
 - Doc coverage: ~60% (39/66 source files have //! docs)
 - Judgment rounds completed: 0 (pre-oxidize work)
-- Oxidize version: 0.1.0-oxidize.1
+- Oxidize version: 0.1.0-oxidize.2
