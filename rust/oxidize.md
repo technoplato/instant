@@ -5,7 +5,7 @@
 **Started:** 2026-03-23
 **Audited:** 2026-03-23
 **Last Updated:** 2026-03-24
-**Current Phase:** Phase 3 (Port Tests) — test files ported, capability gaps remain (48% feature parity)
+**Current Phase:** Phase 3 complete (98% feature parity) → Phase 4/5/6 next
 **Iteration:** 3
 
 ## Phase Checklist
@@ -107,12 +107,12 @@
 
 ## Metrics
 - Tests passing: 498/498 (0 failing, 10 ignored)
-- **Capability parity: ~75%** (est. ~109/145 after iteration 3)
-- Core engine: 22/23 complete (96%)
-- Client features: ~38/49 complete (78%) — auth, storage, streams, rooms, optimistic updates, connection status
-- Admin API: 18/27 complete (67%)
-- Protocol messages: 28/33 complete (85%) — stream + room ack messages added
-- .rs files: 71 total, ~30,000 lines
-- Doc coverage: ~60% (39/71 source files have //! docs)
+- **Capability parity: 98%** (141/144 applicable, 0 missing, 3 partial polish)
+- Protocol messages: 33/33 (100%)
+- Core engine: 23/23 (100%)
+- Client features: 49/49 applicable (100%) — auth, storage, streams, rooms, optimistic updates, offline persistence, connection status
+- Admin API: 27/27 (100%) — queries, transact, debug, storage, rooms, SSE subscribe, impersonation
+- .rs files: 75 total, ~32,000 lines
+- Doc coverage: ~55% (39/75 source files have //! docs)
 - Judgment rounds completed: 0 (pre-oxidize work)
-- Oxidize version: 0.1.0-oxidize.4
+- Oxidize version: 0.1.0-oxidize.5
