@@ -76,6 +76,100 @@ async fn main() {
 }
 ```
 
+## Getting Credentials
+
+You need an **App ID** and **Admin Token** to use the SDK. There are three ways to get them.
+
+### Option 1: InstantDB CLI (recommended for development)
+
+Install the official CLI, log in, and create apps from your terminal.
+
+```bash
+# Install
+npm install -g instant-cli
+# or
+npx instant-cli
+
+# Log in to your InstantDB account
+npx instant-cli login
+
+# Create a new app
+npx instant-cli init
+
+# Your app ID and admin token are now in .env or shown in the output
+```
+
+### Option 2: Ephemeral Apps from Code (no signup needed)
+
+Create throwaway apps programmatically. They last 14 days and require no account.
+
+```rust
+use instant_admin::ephemeral::create_ephemeral_app;
+
+let app = create_ephemeral_app("my-test-app").await?;
+println!("App ID:      {}", app.id);
+println!("Admin Token: {}", app.admin_token);
+
+// Use these to create clients:
+let admin = AdminClient::new(&app.id, &app.admin_token);
+let config = ConnectionConfig::admin(&app.id, &app.admin_token);
+let ws = InstantAsync::new(config).await?;
+```
+
+### Option 3: Ephemeral Apps from the CLI
+
+Create an ephemeral app with the CLI and capture the credentials:
+
+```bash
+# Create a temporary app and get credentials as JSON
+npx instant-cli init --temp --title "my-dev-app"
+
+# Output:
+# {
+#   "id": "abc123-...",
+#   "admin_token": "xyz789-...",
+#   "title": "my-dev-app"
+# }
+
+# Use in your shell:
+export INSTANT_APP_ID="abc123-..."
+export INSTANT_ADMIN_TOKEN="xyz789-..."
+
+# Or pipe to a .env file:
+npx instant-cli init --temp --title "dev" | jq -r '"INSTANT_APP_ID=\(.id)\nINSTANT_ADMIN_TOKEN=\(.admin_token)"' > .env
+```
+
+### Option 4: Dashboard
+
+Go to [instantdb.com/dash](https://instantdb.com/dash), create an app, and copy the credentials from the settings page.
+
+### Using Credentials
+
+Once you have an App ID and Admin Token:
+
+```rust
+// Admin client (HTTP, server-side)
+let admin = AdminClient::new("your-app-id", "your-admin-token");
+
+// WebSocket client (real-time, with optimistic updates)
+let config = ConnectionConfig::admin("your-app-id", "your-admin-token");
+let client = InstantAsync::new(config).await?;
+
+// Or for user-authenticated connections:
+let config = ConnectionConfig::user("your-app-id", "user-refresh-token");
+let client = InstantAsync::new(config).await?;
+```
+
+### Environment Variables
+
+The TUI examples look for credentials in `.env` or environment variables:
+
+```bash
+export INSTANT_APP_ID="your-app-id"
+export INSTANT_ADMIN_TOKEN="your-admin-token"
+cargo run -p tui-realtime
+```
+
 ## Schema Definition
 
 Define your data model with derive macros. The schema is deployed to InstantDB and enforced server-side.
