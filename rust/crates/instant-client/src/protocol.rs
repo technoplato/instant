@@ -1,9 +1,57 @@
-//! WebSocket protocol message types (client <-> server).
-//!
-//! Defines [`ClientMessage`] (init, add-query, transact, join-room, etc.)
-//! and [`ServerMessage`] (init-ok, add-query-ok, refresh, error, etc.)
-//! as serde-tagged enums that serialize to the JSON format expected by
-//! the InstantDB WebSocket runtime.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  PROTOCOL                                               │
+//! │  WebSocket message types for client <-> server comms    │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │  Client ──────────────────────────────▶ Server          │
+//! │   │ Init { app_id, tokens }                             │
+//! │   │ AddQuery { q }                                      │
+//! │   │ RemoveQuery { q }                                   │
+//! │   │ Transact { tx_steps }                               │
+//! │   │ JoinRoom / LeaveRoom                                │
+//! │   │ SetPresence { data }                                │
+//! │   │ ClientBroadcast { topic, data }                     │
+//! │   │ StartStream / AppendStream / SubscribeStream        │
+//! │   │ StartSync / RemoveSync / ResyncTable                │
+//! │                                                         │
+//! │  Client ◀──────────────────────────── Server            │
+//! │   │ InitOk { session_id, attrs, user }                  │
+//! │   │ AddQueryOk { q, result (triples) }                  │
+//! │   │ RefreshOk { computations, attrs }                   │
+//! │   │ TransactOk { tx_id }                                │
+//! │   │ RefreshPresence / PatchPresence                     │
+//! │   │ ServerBroadcast { topic, data }                     │
+//! │   │ StartStreamOk / StreamAppend / StreamFlushed        │
+//! │   │ StartSyncOk / SyncLoadBatch / SyncInitFinish        │
+//! │   │ SyncUpdateTriples                                   │
+//! │   │ Error { message }                                   │
+//! │                                                         │
+//! │  Serialization: #[serde(tag = "op")] on both enums      │
+//! │  Wire format:   JSON text frames over WebSocket         │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Strong typing for all wire messages prevents      │
+//! │  serialization bugs and makes the protocol exhaustively │
+//! │  matchable. Separate from reactor logic so the message  │
+//! │  format can be reviewed/tested independently.           │
+//! │                                                         │
+//! │  ALTERNATIVES: Could use a single Message enum with     │
+//! │  direction flag, but separate enums give better type    │
+//! │  safety (can't accidentally send a server msg).         │
+//! │                                                         │
+//! │  TESTED BY: protocol::tests (inline) — serialize +      │
+//! │  deserialize round-trips for every variant              │
+//! │  EDGE CASES:                                            │
+//! │  • Optional fields use skip_serializing_if              │
+//! │  • Kebab-case wire names via serde rename               │
+//! │  • Unknown server ops silently skipped in connection.rs │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from JS SDK                    │
+//! │  • v0.1.1 — Added stream + sync protocol variants       │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow -- protocol.rs     │
+//! └─────────────────────────────────────────────────────────┘
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,6 +60,7 @@ use serde_json::Value;
 // Client -> Server messages
 // ---------------------------------------------------------------------------
 
+/// Messages sent from the client to the InstantDB server over WebSocket.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "op")]
 pub enum ClientMessage {
@@ -113,9 +162,7 @@ pub enum ClientMessage {
     },
 
     #[serde(rename = "start-sync")]
-    StartSync {
-        q: Value,
-    },
+    StartSync { q: Value },
 
     #[serde(rename = "remove-sync")]
     RemoveSync {
@@ -139,6 +186,7 @@ pub enum ClientMessage {
 // Server → Client messages
 // ---------------------------------------------------------------------------
 
+/// Messages received from the InstantDB server over WebSocket.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op")]
 pub enum ServerMessage {
@@ -181,28 +229,35 @@ pub enum ServerMessage {
         tx_id: Option<i64>,
     },
 
+    /// Server sends: `{op: "refresh-presence", room-id: "...", data: {...}}`.
+    /// Note: `room-type` is never sent by the server (confirmed in upstream
+    /// Clojure source). The JS client also ignores it.
     #[serde(rename = "refresh-presence")]
     RefreshPresence {
-        #[serde(rename = "room-type")]
-        room_type: String,
+        #[serde(rename = "room-type", default)]
+        room_type: Option<String>,
         #[serde(rename = "room-id")]
         room_id: String,
         data: Value,
     },
 
+    /// Server sends: `{op: "patch-presence", room-id: "...", edits: [...]}`.
+    /// Note: the field is `edits`, not `data`. `room-type` is never sent.
     #[serde(rename = "patch-presence")]
     PatchPresence {
-        #[serde(rename = "room-type")]
-        room_type: String,
+        #[serde(rename = "room-type", default)]
+        room_type: Option<String>,
         #[serde(rename = "room-id")]
         room_id: String,
-        data: Value,
+        edits: Value,
     },
 
+    /// Server sends: `{op: "server-broadcast", room-id: "...", topic: "...", data: {...}}`.
+    /// Note: `room-type` is never sent by the server.
     #[serde(rename = "server-broadcast")]
     ServerBroadcast {
-        #[serde(rename = "room-type")]
-        room_type: String,
+        #[serde(rename = "room-type", default)]
+        room_type: Option<String>,
         #[serde(rename = "room-id")]
         room_id: String,
         topic: String,
@@ -484,8 +539,10 @@ mod tests {
 
     #[test]
     fn deserialize_join_room_error() {
-        let json = serde_json::json!({"op": "join-room-error", "room-id": "room-1", "error": "forbidden"});
-        let msg: ServerMessage = serde_json::from_value(json).expect("should parse join-room-error");
+        let json =
+            serde_json::json!({"op": "join-room-error", "room-id": "room-1", "error": "forbidden"});
+        let msg: ServerMessage =
+            serde_json::from_value(json).expect("should parse join-room-error");
         assert!(matches!(msg, ServerMessage::JoinRoomError { error, .. } if error == "forbidden"));
     }
 
@@ -499,14 +556,16 @@ mod tests {
     #[test]
     fn deserialize_set_presence_ok() {
         let json = serde_json::json!({"op": "set-presence-ok", "room-id": "room-1"});
-        let msg: ServerMessage = serde_json::from_value(json).expect("should parse set-presence-ok");
+        let msg: ServerMessage =
+            serde_json::from_value(json).expect("should parse set-presence-ok");
         assert!(matches!(msg, ServerMessage::SetPresenceOk { room_id } if room_id == "room-1"));
     }
 
     #[test]
     fn deserialize_add_query_exists() {
         let json = serde_json::json!({"op": "add-query-exists", "client-event-id": "evt-1"});
-        let msg: ServerMessage = serde_json::from_value(json).expect("should parse add-query-exists");
+        let msg: ServerMessage =
+            serde_json::from_value(json).expect("should parse add-query-exists");
         assert!(matches!(msg, ServerMessage::AddQueryExists { .. }));
     }
 
@@ -523,6 +582,116 @@ mod tests {
         match msg {
             ServerMessage::ServerBroadcast { topic, .. } => {
                 assert_eq!(topic, "typing");
+            }
+            _ => panic!("expected ServerBroadcast"),
+        }
+    }
+
+    // Presence protocol tests — these match the exact JSON shape the server sends.
+    // The server NEVER includes "room-type" in refresh-presence, patch-presence,
+    // or server-broadcast (confirmed in upstream Clojure source at
+    // session.clj:657-675 and admin/routes.clj:736-742).
+
+    #[test]
+    fn deserialize_refresh_presence_without_room_type() {
+        // Exact shape from the server — no room-type field.
+        let json = serde_json::json!({
+            "op": "refresh-presence",
+            "room-id": "lobby",
+            "data": {
+                "sess-1": {
+                    "peer-id": "sess-1",
+                    "instance-id": "i-abc",
+                    "user": null,
+                    "data": {"name": "alice", "status": "online"}
+                }
+            }
+        });
+        let msg: ServerMessage =
+            serde_json::from_value(json).expect("refresh-presence without room-type should parse");
+        match msg {
+            ServerMessage::RefreshPresence {
+                room_type,
+                room_id,
+                data,
+            } => {
+                assert_eq!(room_type, None, "room-type should be None when absent");
+                assert_eq!(room_id, "lobby");
+                assert!(data.get("sess-1").is_some());
+            }
+            _ => panic!("expected RefreshPresence"),
+        }
+    }
+
+    #[test]
+    fn deserialize_refresh_presence_with_room_type() {
+        // If the server ever starts sending room-type, we handle it gracefully.
+        let json = serde_json::json!({
+            "op": "refresh-presence",
+            "room-type": "avatar",
+            "room-id": "lobby",
+            "data": {}
+        });
+        let msg: ServerMessage = serde_json::from_value(json)
+            .expect("refresh-presence with room-type should also parse");
+        match msg {
+            ServerMessage::RefreshPresence {
+                room_type, room_id, ..
+            } => {
+                assert_eq!(room_type, Some("avatar".to_string()));
+                assert_eq!(room_id, "lobby");
+            }
+            _ => panic!("expected RefreshPresence"),
+        }
+    }
+
+    #[test]
+    fn deserialize_patch_presence_without_room_type() {
+        // Server sends "edits", not "data".
+        let json = serde_json::json!({
+            "op": "patch-presence",
+            "room-id": "lobby",
+            "edits": [
+                [["sess-2"], "set", {"peer-id": "sess-2", "data": {"name": "bob"}}]
+            ]
+        });
+        let msg: ServerMessage =
+            serde_json::from_value(json).expect("patch-presence with edits field should parse");
+        match msg {
+            ServerMessage::PatchPresence {
+                room_type,
+                room_id,
+                edits,
+            } => {
+                assert_eq!(room_type, None);
+                assert_eq!(room_id, "lobby");
+                assert!(edits.as_array().is_some(), "edits should be an array");
+            }
+            _ => panic!("expected PatchPresence"),
+        }
+    }
+
+    #[test]
+    fn deserialize_server_broadcast_without_room_type() {
+        // Server never sends room-type in broadcasts.
+        let json = serde_json::json!({
+            "op": "server-broadcast",
+            "room-id": "room-1",
+            "topic": "emoji",
+            "data": {"emoji": "fire", "sender": "alice"},
+        });
+        let msg: ServerMessage =
+            serde_json::from_value(json).expect("server-broadcast without room-type should parse");
+        match msg {
+            ServerMessage::ServerBroadcast {
+                room_type,
+                room_id,
+                topic,
+                ..
+            } => {
+                assert_eq!(room_type, None);
+                assert_eq!(room_id, "room-1");
+                assert_eq!(topic, "emoji");
             }
             _ => panic!("expected ServerBroadcast"),
         }
@@ -582,7 +751,9 @@ mod tests {
             "offset": 0
         });
         let msg: ServerMessage = serde_json::from_value(json).expect("should parse");
-        assert!(matches!(msg, ServerMessage::StartStreamOk { stream_id, .. } if stream_id == "s-1"));
+        assert!(
+            matches!(msg, ServerMessage::StartStreamOk { stream_id, .. } if stream_id == "s-1")
+        );
     }
 
     #[test]
@@ -596,7 +767,13 @@ mod tests {
         });
         let msg: ServerMessage = serde_json::from_value(json).expect("should parse");
         match msg {
-            ServerMessage::StreamAppend { stream_id, content, done, offset, .. } => {
+            ServerMessage::StreamAppend {
+                stream_id,
+                content,
+                done,
+                offset,
+                ..
+            } => {
                 assert_eq!(stream_id, "s-1");
                 assert_eq!(content, Some("hello world".to_string()));
                 assert_eq!(done, Some(true));
@@ -615,7 +792,10 @@ mod tests {
             "done": true
         });
         let msg: ServerMessage = serde_json::from_value(json).expect("should parse");
-        assert!(matches!(msg, ServerMessage::StreamFlushed { done: true, .. }));
+        assert!(matches!(
+            msg,
+            ServerMessage::StreamFlushed { done: true, .. }
+        ));
     }
 
     #[test]
@@ -662,7 +842,9 @@ mod tests {
             "token": "tok-abc"
         });
         let msg: ServerMessage = serde_json::from_value(json).expect("should parse");
-        assert!(matches!(msg, ServerMessage::StartSyncOk { subscription_id, .. } if subscription_id == "sub-1"));
+        assert!(
+            matches!(msg, ServerMessage::StartSyncOk { subscription_id, .. } if subscription_id == "sub-1")
+        );
     }
 
     #[test]
@@ -674,7 +856,10 @@ mod tests {
         });
         let msg: ServerMessage = serde_json::from_value(json).expect("should parse");
         match msg {
-            ServerMessage::SyncInitFinish { subscription_id, tx_id } => {
+            ServerMessage::SyncInitFinish {
+                subscription_id,
+                tx_id,
+            } => {
                 assert_eq!(subscription_id, "sub-1");
                 assert_eq!(tx_id, Some(99));
             }

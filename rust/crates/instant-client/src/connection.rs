@@ -1,9 +1,57 @@
-//! WebSocket connection management and transport abstraction.
-//!
-//! Provides [`ConnectionConfig`] for connection parameters, the [`Transport`]
-//! trait for platform-agnostic WebSocket I/O, and [`NativeTransport`] which
-//! implements it using tokio-tungstenite. Also includes [`Backoff`] for
-//! reconnection with exponential backoff.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  CONNECTION                                             │
+//! │  WebSocket transport abstraction and connection config   │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   ConnectionConfig                                      │
+//! │   ┌──────────────┐                                      │
+//! │   │ app_id       │──── .init_message() ──▶ ClientMsg    │
+//! │   │ ws_uri       │                                      │
+//! │   │ refresh_token│                                      │
+//! │   │ admin_token  │                                      │
+//! │   └──────────────┘                                      │
+//! │                                                         │
+//! │   Transport trait (platform-agnostic)                    │
+//! │   ┌──────────────────────────────────────┐              │
+//! │   │  send(ClientMessage) -> Result<()>   │              │
+//! │   │  is_open() -> bool                   │              │
+//! │   │  close() -> Result<()>               │              │
+//! │   └──────────────┬───────────────────────┘              │
+//! │                  │                                       │
+//! │                  ▼                                       │
+//! │   NativeTransport (tokio-tungstenite)                    │
+//! │   ┌──────────────────────────────────────┐              │
+//! │   │  connect(uri) -> (Self, Receiver)    │              │
+//! │   │  write: Arc<Mutex<SplitSink>>        │              │
+//! │   │  spawns read task: Text -> ServerMsg │              │
+//! │   │                    Ping -> Pong      │              │
+//! │   └──────────────────────────────────────┘              │
+//! │                                                         │
+//! │   Backoff (exponential, 500ms..30s)                      │
+//! │   ┌────┐ ┌─────┐ ┌──────┐ ┌──────┐ ... ┌───────┐       │
+//! │   │500 │ │1000 │ │ 2000 │ │ 4000 │     │ 30000 │       │
+//! │   └────┘ └─────┘ └──────┘ └──────┘     └───────┘       │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Decouples the reactor from a specific WebSocket   │
+//! │  implementation. The Transport trait allows mocking in   │
+//! │  tests and swapping to WASM WebSocket for browser use.   │
+//! │                                                         │
+//! │  ALTERNATIVES: Could use a boxed trait object instead   │
+//! │  of generic impl, but static dispatch is cheaper for    │
+//! │  the single-impl case and the trait is not object-safe. │
+//! │                                                         │
+//! │  TESTED BY: connection::tests (inline)                  │
+//! │  EDGE CASES:                                            │
+//! │  • Ping/Pong handled in read task to keep alive         │
+//! │  • Backoff caps at 30s to prevent runaway delays        │
+//! │  • close() drains the write half to avoid panics        │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from JS SDK                    │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow -- connection.rs   │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::error::{ClientError, Result};
 use crate::protocol::{ClientMessage, ServerMessage};
@@ -26,9 +74,8 @@ pub trait Transport: Send + Sync {
 // NativeTransport — tokio-tungstenite WebSocket
 // ---------------------------------------------------------------------------
 
-type WsStream = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// WebSocket transport using tokio-tungstenite.
 pub struct NativeTransport {
@@ -65,8 +112,14 @@ impl NativeTransport {
                                     break;
                                 }
                             }
-                            Err(_e) => {
-                                // Unknown message format, skip
+                            Err(e) => {
+                                // TODO: route through recipe-logs once the
+                                // logging crate exists. For now, log to a
+                                // file if INSTANT_LOG is set.
+                                if std::env::var("INSTANT_LOG").is_ok() {
+                                    eprintln!("[ws] parse error: {e}");
+                                    eprintln!("[ws] raw: {}", &text[..text.len().min(300)]);
+                                }
                             }
                         }
                     }
@@ -90,13 +143,7 @@ impl NativeTransport {
             }
         });
 
-        Ok((
-            NativeTransport {
-                write,
-                open,
-            },
-            rx,
-        ))
+        Ok((NativeTransport { write, open }, rx))
     }
 }
 
@@ -117,8 +164,7 @@ impl Transport for NativeTransport {
     }
 
     async fn close(&self) -> Result<()> {
-        self.open
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.open.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut guard = self.write.lock().await;
         if let Some(mut write) = guard.take() {
             let _ = write.close().await;
@@ -189,6 +235,7 @@ pub struct Backoff {
 }
 
 impl Backoff {
+    /// Create a new backoff starting at 500ms with a 30s cap.
     pub fn new() -> Self {
         Self {
             base_ms: 500,
@@ -197,10 +244,12 @@ impl Backoff {
         }
     }
 
+    /// Reset the attempt counter so the next delay starts from the base.
     pub fn reset(&mut self) {
         self.attempt = 0;
     }
 
+    /// Return the next exponential backoff delay and advance the attempt counter.
     pub fn next_delay(&mut self) -> std::time::Duration {
         let delay_ms = (self.base_ms * 2u64.saturating_pow(self.attempt)).min(self.max_ms);
         self.attempt = self.attempt.saturating_add(1);
@@ -264,6 +313,38 @@ mod tests {
             }
             _ => panic!("expected Init"),
         }
+    }
+
+    #[test]
+    fn with_ws_uri_overrides_default() {
+        let cfg = ConnectionConfig::user("app-1", "tok").with_ws_uri("ws://custom:9000");
+        assert_eq!(cfg.ws_uri, "ws://custom:9000");
+        assert_eq!(cfg.app_id, "app-1");
+    }
+
+    #[test]
+    fn init_message_builds_correct_variant() {
+        let cfg = ConnectionConfig::admin("app-2", "admin-tok");
+        let msg = cfg.init_message();
+        match msg {
+            ClientMessage::Init {
+                app_id,
+                admin_token,
+                refresh_token,
+            } => {
+                assert_eq!(app_id, "app-2");
+                assert_eq!(admin_token.as_deref(), Some("admin-tok"));
+                assert!(refresh_token.is_none());
+            }
+            _ => panic!("expected Init"),
+        }
+    }
+
+    #[test]
+    fn next_delay_returns_base_on_first_call() {
+        let mut b = Backoff::new();
+        let d = b.next_delay();
+        assert_eq!(d, std::time::Duration::from_millis(500));
     }
 
     #[test]

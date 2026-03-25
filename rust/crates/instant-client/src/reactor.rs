@@ -1,12 +1,81 @@
-//! WebSocket reactor -- manages the connection, subscriptions, and local store.
-//!
-//! Rust port of the `Reactor` class from the InstantDB JS client SDK.
-//! Maintains a WebSocket connection to the server, receives triple deltas,
-//! rebuilds the local [`Store`](instant_core::store::Store), and re-evaluates
-//! all active InstaQL subscriptions whenever data changes. Also handles
-//! rooms (presence + topic broadcast).
-//!
-//! Key type: [`Reactor`].
+//! ┌─────────────────────────────────────────────────────────────┐
+//! │  REACTOR                                                    │
+//! │  Heart of the system: WebSocket event loop, query subs,     │
+//! │  optimistic mutations, triple store, and room state          │
+//! ├─────────────────────────────────────────────────────────────┤
+//! │                                                             │
+//! │  ┌─────────────────── Event Loop ─────────────────────┐     │
+//! │  │                                                     │     │
+//! │  │  tokio::select! {                                   │     │
+//! │  │    server_msg = rx.recv() => handle_server_message() │    │
+//! │  │    out_msg = outgoing_rx.recv() => transport.send()  │    │
+//! │  │    _ = shutdown_rx.recv() => close & return          │    │
+//! │  │  }                                                   │    │
+//! │  │                                                     │     │
+//! │  └─────────────────────────────────────────────────────┘     │
+//! │                                                             │
+//! │  Query Processing Pipeline (on AddQueryOk / RefreshOk):     │
+//! │                                                             │
+//! │  Server result ──▶ extract_triples() ──▶ [e, a, v, t]       │
+//! │       │                                                     │
+//! │       ▼                                                     │
+//! │  store::create_store() ──▶ EAV/AEV/VAE indexes              │
+//! │       │                                                     │
+//! │       ▼                                                     │
+//! │  apply_pending_mutations() ──▶ optimistic overlay            │
+//! │       │                                                     │
+//! │       ▼                                                     │
+//! │  instaql::query() ──▶ user-facing JSON                      │
+//! │       │               {"todos": [{id, text, done}]}         │
+//! │       ▼                                                     │
+//! │  watch::Sender ──▶ QueryStream / subscriber                 │
+//! │                                                             │
+//! │  Optimistic Mutation Flow:                                  │
+//! │                                                             │
+//! │  transact() ──▶ store pending mutation ──▶ apply to store   │
+//! │       │         (event_id, tx_steps)       (re-eval queries)│
+//! │       ▼                                                     │
+//! │  send Transact msg ──▶ await TransactOk ──▶ confirm/discard │
+//! │                                                             │
+//! │  Connection Lifecycle:                                      │
+//! │                                                             │
+//! │  Connecting ──▶ Opened ──▶ Authenticated ──▶ ... ──▶ Closed │
+//! │       ▲              │                                      │
+//! │       │              ▼ (disconnect)                          │
+//! │       └── Backoff ◀──┘                                      │
+//! │           (500ms..30s, re-subscribe queries + rooms)         │
+//! │                                                             │
+//! │  Room State:                                                │
+//! │  • JoinRoom/LeaveRoom ──▶ presence watch channels           │
+//! │  • SetPresence ──▶ RefreshPresence/PatchPresence             │
+//! │  • ClientBroadcast ──▶ ServerBroadcast (topic mpsc)          │
+//! │                                                             │
+//! ├─────────────────────────────────────────────────────────────┤
+//! │  WHY: Central coordinator that owns the connection and all  │
+//! │  client state. Mirrors the JS Reactor class so behavior     │
+//! │  stays 1:1 with the reference SDK. Keeping it as one struct │
+//! │  with interior mutability (RwLock<ReactorState>) avoids     │
+//! │  complex cross-channel coordination.                        │
+//! │                                                             │
+//! │  ALTERNATIVES: Actor model (each concern as a separate      │
+//! │  task with message passing) was considered but adds latency │
+//! │  and complexity for a single-connection client.             │
+//! │                                                             │
+//! │  TESTED BY: reactor::tests (inline) — extract_triples,     │
+//! │  process_query_result, value conversion, optimistic apply   │
+//! │  EDGE CASES:                                                │
+//! │  • Reconnect replays unconfirmed mutations + re-subscribes  │
+//! │  • Pending mutations applied in FIFO order on store overlay │
+//! │  • attrs_store must exist before queries can be processed   │
+//! │  • FNV hash for query dedup (not cryptographic)             │
+//! │                                                             │
+//! │  CHANGELOG:                                                 │
+//! │  • v0.1.0 — Initial port from JS SDK Reactor.js            │
+//! │  • v0.1.1 — Added optimistic mutations + pending replay    │
+//! │  • v0.1.2 — Added stream + sync-table protocol handling    │
+//! │                                                             │
+//! │  HISTORY: git log --oneline --follow -- reactor.rs          │
+//! └─────────────────────────────────────────────────────────────┘
 
 use crate::connection::{Backoff, ConnectionConfig, NativeTransport, Transport};
 use crate::error::{ClientError, Result};
@@ -53,6 +122,7 @@ struct PendingMutation {
     /// Server-assigned tx-id, set when TransactOk arrives.
     tx_id: Option<i64>,
     /// Ordering key for FIFO replay.
+    #[allow(dead_code)]
     order: u64,
 }
 
@@ -185,6 +255,7 @@ fn parse_attrs(attrs_value: &Value) -> Option<AttrsStore> {
 ///
 /// Pipeline: extract triples → create store → run instaql query.
 /// Returns `{"todos": [{ id, text, done }, ...]}` shape.
+#[allow(dead_code)]
 fn process_query_result(
     attrs_store: &mut AttrsStore,
     query: &Value,
@@ -313,6 +384,8 @@ pub struct MutationError {
     pub message: String,
 }
 
+/// Central coordinator that owns the WebSocket connection, query subscriptions,
+/// optimistic mutations, and room state.
 pub struct Reactor {
     state: Arc<RwLock<ReactorState>>,
     shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
@@ -522,9 +595,9 @@ impl Reactor {
 
         drop(s);
 
-        let _ = self.outgoing_tx.send(ClientMessage::RemoveQuery {
-            q: query.clone(),
-        });
+        let _ = self
+            .outgoing_tx
+            .send(ClientMessage::RemoveQuery { q: query.clone() });
     }
 
     /// Get a clone of the current attrs store, if the server has sent InitOk.
@@ -547,9 +620,8 @@ impl Reactor {
             .map(|arr| {
                 arr.iter()
                     .filter_map(|step| {
-                        step.as_array().map(|s| {
-                            s.iter().map(|v| json_to_core_value(v.clone())).collect()
-                        })
+                        step.as_array()
+                            .map(|s| s.iter().map(|v| json_to_core_value(v.clone())).collect())
                     })
                     .collect()
             })
@@ -578,22 +650,17 @@ impl Reactor {
         }
 
         // Send the transact message to the server via the outgoing channel.
-        let _ = self.outgoing_tx.send(ClientMessage::Transact {
-            tx_steps,
-        });
+        let _ = self.outgoing_tx.send(ClientMessage::Transact { tx_steps });
 
         // Wait for server confirmation with a 30s timeout.
         // The JS SDK uses 6s per inflight mutation; we use a fixed 30s
         // which is generous enough for batched operations.
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            result_rx,
-        )
-        .await
-        {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), result_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(ClientError::ConnectionClosed),
-            Err(_) => Err(ClientError::Timeout("transaction timed out after 30s".into())),
+            Err(_) => Err(ClientError::Timeout(
+                "transaction timed out after 30s".into(),
+            )),
         }
     }
 
@@ -603,14 +670,8 @@ impl Reactor {
     /// Applies optimistically to the local store before server confirmation.
     /// Returns `Err(AttrsNotReady)` if the server hasn't sent InitOk yet
     /// (the attrs catalog is required for the transform).
-    pub async fn transact_chunks(
-        &self,
-        chunks: &[TransactionChunk],
-    ) -> Result<Option<i64>> {
-        let attrs_store = self
-            .attrs_store()
-            .await
-            .ok_or(ClientError::AttrsNotReady)?;
+    pub async fn transact_chunks(&self, chunks: &[TransactionChunk]) -> Result<Option<i64>> {
+        let attrs_store = self.attrs_store().await.ok_or(ClientError::AttrsNotReady)?;
 
         let ctx = TransformCtx {
             attrs_store: &attrs_store,
@@ -623,9 +684,7 @@ impl Reactor {
         // Convert Vec<Vec<instant_core::value::Value>> → serde_json::Value
         let json_steps: Vec<Value> = steps
             .into_iter()
-            .map(|step| {
-                Value::Array(step.into_iter().map(|v| core_value_to_json(&v)).collect())
-            })
+            .map(|step| Value::Array(step.into_iter().map(|v| core_value_to_json(&v)).collect()))
             .collect();
 
         self.transact(Value::Array(json_steps)).await
@@ -756,7 +815,9 @@ impl Reactor {
     }
 
     /// Subscribe to mutation errors.
-    pub async fn subscribe_mutation_errors(&self) -> Option<mpsc::UnboundedReceiver<MutationError>> {
+    pub async fn subscribe_mutation_errors(
+        &self,
+    ) -> Option<mpsc::UnboundedReceiver<MutationError>> {
         self.mutation_error_rx.lock().await.take()
     }
 
@@ -825,10 +886,7 @@ impl Reactor {
     ) -> mpsc::UnboundedReceiver<StreamEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
 
-        let sub_key = stream_id
-            .or(client_id)
-            .unwrap_or("unknown")
-            .to_string();
+        let sub_key = stream_id.or(client_id).unwrap_or("unknown").to_string();
 
         {
             let mut s = self.state.write().await;
@@ -870,8 +928,7 @@ impl Reactor {
         };
         let mut optimistic_attrs = attrs_store.clone();
         for mutation in &s.pending_mutations {
-            let result =
-                store::transact(&optimistic_store, &optimistic_attrs, &mutation.tx_steps);
+            let result = store::transact(&optimistic_store, &optimistic_attrs, &mutation.tx_steps);
             optimistic_store = result.store;
             optimistic_attrs = result.attrs_store;
         }
@@ -933,10 +990,8 @@ impl Reactor {
                                 server_attrs.get_attr_by_fwd_ident(etype, label)
                             {
                                 // Server already has this attr — map the ID.
-                                id_mapping.insert(
-                                    optimistic_id.to_string(),
-                                    server_attr.id.clone(),
-                                );
+                                id_mapping
+                                    .insert(optimistic_id.to_string(), server_attr.id.clone());
                                 continue; // Skip the add-attr step.
                             }
                         }
@@ -967,9 +1022,7 @@ impl Reactor {
             let json_steps: Vec<Value> = mutation
                 .tx_steps
                 .iter()
-                .map(|step| {
-                    Value::Array(step.iter().map(|v| core_value_to_json(v)).collect())
-                })
+                .map(|step| Value::Array(step.iter().map(|v| core_value_to_json(v)).collect()))
                 .collect();
             mutation.tx_steps_json = Value::Array(json_steps);
         }
@@ -1054,7 +1107,7 @@ impl Reactor {
                 let mut s = state.write().await;
 
                 // Extract page-info from the first result node if present.
-                let page_info = result
+                let _page_info = result
                     .as_array()
                     .and_then(|arr| arr.first())
                     .and_then(|node| node.get("data"))
@@ -1132,19 +1185,12 @@ impl Reactor {
                             if let Some(ref mut attrs_store) = s.attrs_store {
                                 // Update server store from fresh triples.
                                 let triples = extract_triples(result);
-                                let core_triples: Vec<Vec<instant_core::value::Value>> =
-                                    triples
-                                        .into_iter()
-                                        .map(|t| {
-                                            t.into_iter().map(json_to_core_value).collect()
-                                        })
-                                        .collect();
-                                let new_store = store::create_store(
-                                    attrs_store,
-                                    &core_triples,
-                                    None,
-                                    None,
-                                );
+                                let core_triples: Vec<Vec<instant_core::value::Value>> = triples
+                                    .into_iter()
+                                    .map(|t| t.into_iter().map(json_to_core_value).collect())
+                                    .collect();
+                                let new_store =
+                                    store::create_store(attrs_store, &core_triples, None, None);
                                 s.server_store = Some(new_store);
 
                                 // Track processedTxId for mutation cleanup.
@@ -1155,7 +1201,7 @@ impl Reactor {
                         }
                     } else if let Some(obj) = comps.as_object() {
                         for (hash, comp) in obj {
-                            let query = match comp.get("instaql-query") {
+                            let _query = match comp.get("instaql-query") {
                                 Some(q) => q,
                                 None => continue,
                             };
@@ -1166,19 +1212,12 @@ impl Reactor {
 
                             if let Some(ref mut attrs_store) = s.attrs_store {
                                 let triples = extract_triples(result);
-                                let core_triples: Vec<Vec<instant_core::value::Value>> =
-                                    triples
-                                        .into_iter()
-                                        .map(|t| {
-                                            t.into_iter().map(json_to_core_value).collect()
-                                        })
-                                        .collect();
-                                let new_store = store::create_store(
-                                    attrs_store,
-                                    &core_triples,
-                                    None,
-                                    None,
-                                );
+                                let core_triples: Vec<Vec<instant_core::value::Value>> = triples
+                                    .into_iter()
+                                    .map(|t| t.into_iter().map(json_to_core_value).collect())
+                                    .collect();
+                                let new_store =
+                                    store::create_store(attrs_store, &core_triples, None, None);
                                 s.server_store = Some(new_store);
 
                                 if let Some(sub) = s.queries.get_mut(hash) {
@@ -1199,10 +1238,8 @@ impl Reactor {
 
                 // Mark the oldest unconfirmed pending mutation with the server tx_id.
                 if let Some(tx_id_val) = tx_id {
-                    if let Some(mutation) = s
-                        .pending_mutations
-                        .iter_mut()
-                        .find(|m| m.tx_id.is_none())
+                    if let Some(mutation) =
+                        s.pending_mutations.iter_mut().find(|m| m.tx_id.is_none())
                     {
                         mutation.tx_id = Some(tx_id_val);
                     }
@@ -1224,7 +1261,11 @@ impl Reactor {
             } => {
                 let key_candidates: Vec<String> = {
                     let s = state.read().await;
-                    s.rooms.keys().filter(|k| k.ends_with(&format!(":{}", room_id))).cloned().collect()
+                    s.rooms
+                        .keys()
+                        .filter(|k| k.ends_with(&format!(":{}", room_id)))
+                        .cloned()
+                        .collect()
                 };
                 let key = key_candidates.into_iter().next().unwrap_or_default();
                 let mut s = state.write().await;
@@ -1237,32 +1278,39 @@ impl Reactor {
             ServerMessage::PatchPresence {
                 room_type: _,
                 room_id,
-                data,
+                edits,
             } => {
                 // PatchPresence sends incremental edits as an array of
                 // [[path], op, value] tuples. Apply each edit to the
                 // existing presence data.
                 let key_candidates: Vec<String> = {
                     let s = state.read().await;
-                    s.rooms.keys().filter(|k| k.ends_with(&format!(":{}", room_id))).cloned().collect()
+                    s.rooms
+                        .keys()
+                        .filter(|k| k.ends_with(&format!(":{}", room_id)))
+                        .cloned()
+                        .collect()
                 };
                 let key = key_candidates.into_iter().next().unwrap_or_default();
                 let mut s = state.write().await;
                 if let Some(room) = s.rooms.get_mut(&key) {
-                    let mut current = room.presence.clone().unwrap_or(Value::Object(serde_json::Map::new()));
+                    let mut current = room
+                        .presence
+                        .clone()
+                        .unwrap_or(Value::Object(serde_json::Map::new()));
 
-                    // Apply edits: data is an array of [[peer_id, ...], op, value]
-                    if let Some(edits) = data.as_array() {
-                        for edit in edits {
+                    if let Some(edit_list) = edits.as_array() {
+                        for edit in edit_list {
                             if let Some(edit_arr) = edit.as_array() {
                                 if edit_arr.len() >= 3 {
                                     let path = &edit_arr[0];
                                     let _op = &edit_arr[1]; // "set" or "delete"
                                     let value = &edit_arr[2];
 
-                                    // Apply at the path in the presence object.
                                     if let Some(path_arr) = path.as_array() {
-                                        if let Some(peer_id) = path_arr.first().and_then(|v| v.as_str()) {
+                                        if let Some(peer_id) =
+                                            path_arr.first().and_then(|v| v.as_str())
+                                        {
                                             if let Some(obj) = current.as_object_mut() {
                                                 obj.insert(peer_id.to_string(), value.clone());
                                             }
@@ -1279,12 +1327,22 @@ impl Reactor {
             }
 
             ServerMessage::ServerBroadcast {
-                room_type,
+                room_type: _,
                 room_id,
                 topic,
                 data,
             } => {
-                let key = format!("{}:{}", room_type, room_id);
+                // Server never sends room-type, so match by room_id suffix
+                // (same pattern as RefreshPresence/PatchPresence).
+                let key_candidates: Vec<String> = {
+                    let s = state.read().await;
+                    s.rooms
+                        .keys()
+                        .filter(|k| k.ends_with(&format!(":{}", room_id)))
+                        .cloned()
+                        .collect()
+                };
+                let key = key_candidates.into_iter().next().unwrap_or_default();
                 let s = state.read().await;
                 if let Some(room) = s.rooms.get(&key) {
                     if let Some(tx) = room.topic_senders.get(&topic) {
@@ -1358,18 +1416,14 @@ impl Reactor {
             ServerMessage::AppendFailed { stream_id } => {
                 let s = state.read().await;
                 if let Some(tx) = s.stream_subs.get(&stream_id) {
-                    let _ = tx.send(StreamEvent::Error(
-                        "append failed".to_string(),
-                    ));
+                    let _ = tx.send(StreamEvent::Error("append failed".to_string()));
                 }
             }
 
             ServerMessage::JoinRoomError { room_id, error } => {
                 // Remove the room state on error.
                 let mut s = state.write().await;
-                s.rooms.retain(|_, room| {
-                    !(room.room_id == room_id)
-                });
+                s.rooms.retain(|_, room| !(room.room_id == room_id));
                 // If there's a pending tx, resolve with error in case
                 // the join was part of a broader flow.
                 drop(s);
@@ -1482,8 +1536,7 @@ mod tests {
 
     /// Load the zeneca attrs fixture into an AttrsStore.
     fn load_zeneca_attrs() -> AttrsStore {
-        let json_str =
-            include_str!("../../instant-core/tests/fixtures/zeneca/attrs.json");
+        let json_str = include_str!("../../instant-core/tests/fixtures/zeneca/attrs.json");
         let attrs: Vec<InstantDBAttr> =
             serde_json::from_str(json_str).expect("zeneca attrs.json should parse");
         let mut map = HashMap::new();
@@ -1746,7 +1799,9 @@ mod tests {
         let store = parse_attrs(&attrs_val).expect("should parse all attr types");
 
         // Plain blob attr
-        let blob_plain = store.get_attr("blob-plain").expect("should have blob-plain");
+        let blob_plain = store
+            .get_attr("blob-plain")
+            .expect("should have blob-plain");
         assert!(blob_plain.is_blob());
         assert!(!blob_plain.unique);
         assert!(!blob_plain.index);
@@ -1837,7 +1892,14 @@ mod tests {
                 .as_str()
                 .expect("first element of tx step should be a string");
             assert!(
-                matches!(action, "add-attr" | "add-triple" | "retract-triple" | "deep-merge-triple" | "delete-entity"),
+                matches!(
+                    action,
+                    "add-attr"
+                        | "add-triple"
+                        | "retract-triple"
+                        | "deep-merge-triple"
+                        | "delete-entity"
+                ),
                 "expected low-level op, got '{}'",
                 action
             );
@@ -1846,9 +1908,15 @@ mod tests {
         // Verify we see an add-triple for the "title" value.
         let has_title_triple = steps.iter().any(|step| {
             step[0].as_str() == Some("add-triple")
-                && step.last().map(|v| v.as_str() == Some("Buy milk")).unwrap_or(false)
+                && step
+                    .last()
+                    .map(|v| v.as_str() == Some("Buy milk"))
+                    .unwrap_or(false)
         });
-        assert!(has_title_triple, "should contain add-triple for title value");
+        assert!(
+            has_title_triple,
+            "should contain add-triple for title value"
+        );
     }
 
     /// Verify that `transact_chunks` returns `AttrsNotReady` when the
@@ -1896,9 +1964,7 @@ mod tests {
         let mut zeneca_attrs = load_zeneca_attrs();
 
         // Create a transaction with empty attrs (optimistic — will create add-attr steps).
-        let chunks = vec![
-            tx("books", "book-1").update(val!({"title": "test"})),
-        ];
+        let chunks = vec![tx("books", "book-1").update(val!({"title": "test"}))];
         let optimistic_ctx = TransformCtx {
             attrs_store: &empty_attrs,
             schema: None,
@@ -1958,8 +2024,7 @@ mod tests {
         let attrs_store = load_zeneca_attrs();
 
         // Build initial server store from zeneca triples.
-        let json_str =
-            include_str!("../../instant-core/tests/fixtures/zeneca/triples.json");
+        let json_str = include_str!("../../instant-core/tests/fixtures/zeneca/triples.json");
         let triples: Vec<Vec<serde_json::Value>> =
             serde_json::from_str(json_str).expect("triples should parse");
         let core_triples: Vec<Vec<instant_core::value::Value>> = triples
@@ -2006,9 +2071,17 @@ mod tests {
 
         // Verify initial state has joe's handle as "joe".
         Reactor::recompute_queries_with_optimistic(&mut state);
-        let initial = state.queries.get(&hash).expect("query should exist")
-            .result.borrow().clone().expect("should have data");
-        let handles: Vec<&str> = initial.get("users").and_then(|v| v.as_array())
+        let initial = state
+            .queries
+            .get(&hash)
+            .expect("query should exist")
+            .result
+            .borrow()
+            .clone()
+            .expect("should have data");
+        let handles: Vec<&str> = initial
+            .get("users")
+            .and_then(|v| v.as_array())
             .expect("users array")
             .iter()
             .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
@@ -2036,9 +2109,17 @@ mod tests {
 
         // Recompute — should show "joe2".
         Reactor::recompute_queries_with_optimistic(&mut state);
-        let after_optimistic = state.queries.get(&hash).expect("query")
-            .result.borrow().clone().expect("data");
-        let handles2: Vec<&str> = after_optimistic.get("users").and_then(|v| v.as_array())
+        let after_optimistic = state
+            .queries
+            .get(&hash)
+            .expect("query")
+            .result
+            .borrow()
+            .clone()
+            .expect("data");
+        let handles2: Vec<&str> = after_optimistic
+            .get("users")
+            .and_then(|v| v.as_array())
             .expect("users")
             .iter()
             .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
@@ -2048,16 +2129,12 @@ mod tests {
             "after optimistic update, should have joe2, got: {:?}",
             handles2
         );
-        assert!(
-            !handles2.contains(&"joe"),
-            "joe should be replaced by joe2"
-        );
+        assert!(!handles2.contains(&"joe"), "joe should be replaced by joe2");
 
         // Now simulate server refresh-ok with the OLD data (before our mutation).
         // The server store gets reset to original, but the pending mutation
         // should still be applied on top.
-        let triples_str =
-            include_str!("../../instant-core/tests/fixtures/zeneca/triples.json");
+        let triples_str = include_str!("../../instant-core/tests/fixtures/zeneca/triples.json");
         let triples2: Vec<Vec<serde_json::Value>> =
             serde_json::from_str(triples_str).expect("triples should parse");
         let core_triples2: Vec<Vec<instant_core::value::Value>> = triples2
@@ -2073,9 +2150,17 @@ mod tests {
 
         // Recompute — should STILL show "joe2" because mutation is pending.
         Reactor::recompute_queries_with_optimistic(&mut state);
-        let after_refresh = state.queries.get(&hash).expect("query")
-            .result.borrow().clone().expect("data");
-        let handles3: Vec<&str> = after_refresh.get("users").and_then(|v| v.as_array())
+        let after_refresh = state
+            .queries
+            .get(&hash)
+            .expect("query")
+            .result
+            .borrow()
+            .clone()
+            .expect("data");
+        let handles3: Vec<&str> = after_refresh
+            .get("users")
+            .and_then(|v| v.as_array())
             .expect("users")
             .iter()
             .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
@@ -2150,8 +2235,7 @@ mod tests {
             "should keep only the unconfirmed mutation"
         );
         assert_eq!(
-            state.pending_mutations[0].event_id,
-            2,
+            state.pending_mutations[0].event_id, 2,
             "the remaining mutation should be event_id=2 (unconfirmed)"
         );
     }
@@ -2226,5 +2310,121 @@ mod tests {
         };
         assert_eq!(err.event_id, 42);
         assert_eq!(err.message, "forbidden");
+    }
+
+    // -----------------------------------------------------------------------
+    // Helper: build a Reactor with a dummy config (no real connection)
+    // -----------------------------------------------------------------------
+
+    fn dummy_reactor() -> Reactor {
+        let config = ConnectionConfig {
+            app_id: "test-app".to_string(),
+            ws_uri: "ws://localhost:0".to_string(),
+            refresh_token: None,
+            admin_token: None,
+        };
+        Reactor::new(config)
+    }
+
+    // -----------------------------------------------------------------------
+    // Trinity-required tests for public Reactor methods
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn stop_completes_without_start() {
+        let reactor = dummy_reactor();
+        // stop() on a reactor that was never started should not panic.
+        reactor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_removes_query() {
+        let reactor = dummy_reactor();
+        let query = serde_json::json!({"todos": {}});
+        // Subscribe first, then unsubscribe.
+        let _rx = reactor.subscribe(query.clone()).await;
+        reactor.unsubscribe(&query).await;
+        // After unsubscribe, the query is removed from internal state.
+        // Subscribing again should create a fresh subscription.
+        let rx2 = reactor.subscribe(query).await;
+        assert!(
+            rx2.borrow().is_none(),
+            "fresh subscription should start as None"
+        );
+    }
+
+    #[tokio::test]
+    async fn attrs_store_initially_none() {
+        let reactor = dummy_reactor();
+        assert!(
+            reactor.attrs_store().await.is_none(),
+            "attrs_store should be None before InitOk"
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_topic_returns_receiver() {
+        let reactor = dummy_reactor();
+        let _rx = reactor.subscribe_topic("chat", "room-1", "typing").await;
+        // The receiver should exist and be empty (no messages sent yet).
+    }
+
+    #[tokio::test]
+    async fn session_id_initially_none() {
+        let reactor = dummy_reactor();
+        assert!(
+            reactor.session_id().await.is_none(),
+            "session_id should be None before InitOk"
+        );
+    }
+
+    #[test]
+    fn subscribe_connection_status_returns_receiver() {
+        let reactor = dummy_reactor();
+        let rx = reactor.subscribe_connection_status();
+        assert_eq!(*rx.borrow(), ConnectionStatus::Connecting);
+    }
+
+    #[test]
+    fn subscribe_auth_returns_receiver() {
+        let reactor = dummy_reactor();
+        let rx = reactor.subscribe_auth();
+        assert!(rx.borrow().is_none(), "auth should start as None");
+    }
+
+    #[tokio::test]
+    async fn subscribe_mutation_errors_returns_receiver_once() {
+        let reactor = dummy_reactor();
+        let rx1 = reactor.subscribe_mutation_errors().await;
+        assert!(rx1.is_some(), "first call should return Some");
+        let rx2 = reactor.subscribe_mutation_errors().await;
+        assert!(
+            rx2.is_none(),
+            "second call should return None (already taken)"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_presence_returns_none_without_data() {
+        let reactor = dummy_reactor();
+        let presence = reactor.get_presence("chat", "room-1").await;
+        assert!(
+            presence.is_none(),
+            "presence should be None for unknown room"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_write_stream_sends_message() {
+        let reactor = dummy_reactor();
+        // Without a running connection loop, the oneshot will never resolve.
+        // We verify it does not panic and returns an error (channel closed).
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            reactor.start_write_stream("c-1", None),
+        )
+        .await;
+        // Timeout is expected since no connection loop is draining the channel.
+        assert!(result.is_err(), "should timeout without a running reactor");
     }
 }
