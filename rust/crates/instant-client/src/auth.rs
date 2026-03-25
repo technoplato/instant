@@ -224,3 +224,66 @@ impl Auth {
         Ok(body)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_new_uses_default_api_uri() {
+        let auth = Auth::new("my-app");
+        assert_eq!(auth.app_id, "my-app");
+        assert_eq!(auth.api_uri, "https://api.instantdb.com");
+    }
+
+    #[test]
+    fn auth_with_api_uri_trims_trailing_slash() {
+        let auth = Auth::with_api_uri("my-app", "http://localhost:8080/");
+        assert_eq!(auth.api_uri, "http://localhost:8080");
+    }
+
+    #[test]
+    fn create_authorization_url_encodes_params() {
+        let auth = Auth::new("app with spaces");
+        let url = auth.create_authorization_url("google", "https://example.com/callback");
+        assert!(url.starts_with("https://api.instantdb.com/runtime/oauth/start?"));
+        assert!(url.contains("app_id=app%20with%20spaces"));
+        assert!(url.contains("client_name=google"));
+        assert!(url.contains("redirect_uri=https://example.com/callback"));
+
+        // Special chars in redirect URL
+        let url2 = auth.create_authorization_url("google", "https://example.com/cb&x=1");
+        assert!(url2.contains("redirect_uri=https://example.com/cb%26x%3D1"));
+    }
+
+    #[test]
+    fn issuer_uri_format() {
+        let auth = Auth::new("test-app");
+        let uri = auth.issuer_uri();
+        assert_eq!(uri, "https://api.instantdb.com/runtime/oauth/issuer?app_id=test-app");
+    }
+
+    #[test]
+    fn user_deserializes() {
+        let json = serde_json::json!({
+            "id": "user-123",
+            "email": "test@test.com",
+            "refresh_token": "tok-abc"
+        });
+        let user: User = serde_json::from_value(json).expect("should deserialize");
+        assert_eq!(user.id, "user-123");
+        assert_eq!(user.email, Some("test@test.com".to_string()));
+        assert_eq!(user.refresh_token, "tok-abc");
+    }
+
+    #[test]
+    fn auth_result_deserializes_with_created() {
+        let json = serde_json::json!({
+            "user": {"id": "u1", "refresh_token": "tok"},
+            "created": true
+        });
+        let result: AuthResult = serde_json::from_value(json).expect("should deserialize");
+        assert!(result.created);
+        assert_eq!(result.user.id, "u1");
+    }
+}

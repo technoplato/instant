@@ -2178,4 +2178,53 @@ mod tests {
         let id_other = reactor.get_local_id("other-name").await;
         assert_ne!(id1, id_other, "different name should return different id");
     }
+
+    /// Connection status starts as Connecting before start() is called.
+    #[test]
+    fn connection_status_initial() {
+        let config = ConnectionConfig {
+            app_id: "test-app".to_string(),
+            ws_uri: "ws://localhost:0".to_string(),
+            refresh_token: None,
+            admin_token: None,
+        };
+        let reactor = Reactor::new(config);
+        assert_eq!(reactor.connection_status(), ConnectionStatus::Connecting);
+    }
+
+    /// Auth subscription starts as None (loading).
+    #[test]
+    fn auth_subscription_initial_none() {
+        let config = ConnectionConfig {
+            app_id: "test-app".to_string(),
+            ws_uri: "ws://localhost:0".to_string(),
+            refresh_token: None,
+            admin_token: None,
+        };
+        let reactor = Reactor::new(config);
+        let rx = reactor.subscribe_auth();
+        assert!(rx.borrow().is_none(), "auth should start as None (loading)");
+    }
+
+    /// Stream event types cover data, done, and error.
+    #[test]
+    fn stream_event_variants() {
+        let data = StreamEvent::Data("hello".to_string());
+        let done = StreamEvent::Done;
+        let err = StreamEvent::Error("oops".to_string());
+        assert!(matches!(data, StreamEvent::Data(s) if s == "hello"));
+        assert!(matches!(done, StreamEvent::Done));
+        assert!(matches!(err, StreamEvent::Error(s) if s == "oops"));
+    }
+
+    /// MutationError carries event_id and message.
+    #[test]
+    fn mutation_error_fields() {
+        let err = MutationError {
+            event_id: 42,
+            message: "forbidden".to_string(),
+        };
+        assert_eq!(err.event_id, 42);
+        assert_eq!(err.message, "forbidden");
+    }
 }

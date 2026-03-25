@@ -527,4 +527,158 @@ mod tests {
             _ => panic!("expected ServerBroadcast"),
         }
     }
+
+    // Stream protocol tests
+
+    #[test]
+    fn serialize_start_stream() {
+        let msg = ClientMessage::StartStream {
+            client_id: "c-1".into(),
+            reconnect_token: None,
+            rule_params: Some(serde_json::json!({"userId": "u1"})),
+        };
+        let json = serde_json::to_value(&msg).expect("should serialize");
+        assert_eq!(json["op"], "start-stream");
+        assert_eq!(json["client-id"], "c-1");
+        assert!(json.get("reconnect-token").is_none());
+        assert_eq!(json["rule-params"]["userId"], "u1");
+    }
+
+    #[test]
+    fn serialize_append_stream() {
+        let msg = ClientMessage::AppendStream {
+            stream_id: "s-1".into(),
+            chunks: vec!["hello".into(), "world".into()],
+            offset: 0,
+            done: Some(true),
+        };
+        let json = serde_json::to_value(&msg).expect("should serialize");
+        assert_eq!(json["op"], "append-stream");
+        assert_eq!(json["stream-id"], "s-1");
+        assert_eq!(json["chunks"], serde_json::json!(["hello", "world"]));
+        assert_eq!(json["offset"], 0);
+        assert_eq!(json["done"], true);
+    }
+
+    #[test]
+    fn serialize_subscribe_stream() {
+        let msg = ClientMessage::SubscribeStream {
+            stream_id: Some("s-1".into()),
+            client_id: None,
+            offset: Some(42),
+        };
+        let json = serde_json::to_value(&msg).expect("should serialize");
+        assert_eq!(json["op"], "subscribe-stream");
+        assert_eq!(json["stream-id"], "s-1");
+        assert_eq!(json["offset"], 42);
+    }
+
+    #[test]
+    fn deserialize_start_stream_ok() {
+        let json = serde_json::json!({
+            "op": "start-stream-ok",
+            "client-event-id": "evt-1",
+            "stream-id": "s-1",
+            "offset": 0
+        });
+        let msg: ServerMessage = serde_json::from_value(json).expect("should parse");
+        assert!(matches!(msg, ServerMessage::StartStreamOk { stream_id, .. } if stream_id == "s-1"));
+    }
+
+    #[test]
+    fn deserialize_stream_append() {
+        let json = serde_json::json!({
+            "op": "stream-append",
+            "stream-id": "s-1",
+            "content": "hello world",
+            "offset": 11,
+            "done": true
+        });
+        let msg: ServerMessage = serde_json::from_value(json).expect("should parse");
+        match msg {
+            ServerMessage::StreamAppend { stream_id, content, done, offset, .. } => {
+                assert_eq!(stream_id, "s-1");
+                assert_eq!(content, Some("hello world".to_string()));
+                assert_eq!(done, Some(true));
+                assert_eq!(offset, 11);
+            }
+            _ => panic!("expected StreamAppend"),
+        }
+    }
+
+    #[test]
+    fn deserialize_stream_flushed() {
+        let json = serde_json::json!({
+            "op": "stream-flushed",
+            "stream-id": "s-1",
+            "offset": 100,
+            "done": true
+        });
+        let msg: ServerMessage = serde_json::from_value(json).expect("should parse");
+        assert!(matches!(msg, ServerMessage::StreamFlushed { done: true, .. }));
+    }
+
+    #[test]
+    fn deserialize_append_failed() {
+        let json = serde_json::json!({
+            "op": "append-failed",
+            "stream-id": "s-1"
+        });
+        let msg: ServerMessage = serde_json::from_value(json).expect("should parse");
+        assert!(matches!(msg, ServerMessage::AppendFailed { .. }));
+    }
+
+    // SyncTable protocol tests
+
+    #[test]
+    fn serialize_start_sync() {
+        let msg = ClientMessage::StartSync {
+            q: serde_json::json!({"users": {}}),
+        };
+        let json = serde_json::to_value(&msg).expect("should serialize");
+        assert_eq!(json["op"], "start-sync");
+        assert!(json["q"]["users"].is_object());
+    }
+
+    #[test]
+    fn serialize_resync_table() {
+        let msg = ClientMessage::ResyncTable {
+            subscription_id: "sub-1".into(),
+            tx_id: 42,
+            token: "tok".into(),
+        };
+        let json = serde_json::to_value(&msg).expect("should serialize");
+        assert_eq!(json["op"], "resync-table");
+        assert_eq!(json["subscription-id"], "sub-1");
+        assert_eq!(json["tx-id"], 42);
+    }
+
+    #[test]
+    fn deserialize_start_sync_ok() {
+        let json = serde_json::json!({
+            "op": "start-sync-ok",
+            "subscription-id": "sub-1",
+            "q": {"users": {}},
+            "token": "tok-abc"
+        });
+        let msg: ServerMessage = serde_json::from_value(json).expect("should parse");
+        assert!(matches!(msg, ServerMessage::StartSyncOk { subscription_id, .. } if subscription_id == "sub-1"));
+    }
+
+    #[test]
+    fn deserialize_sync_init_finish() {
+        let json = serde_json::json!({
+            "op": "sync-init-finish",
+            "subscription-id": "sub-1",
+            "tx-id": 99
+        });
+        let msg: ServerMessage = serde_json::from_value(json).expect("should parse");
+        match msg {
+            ServerMessage::SyncInitFinish { subscription_id, tx_id } => {
+                assert_eq!(subscription_id, "sub-1");
+                assert_eq!(tx_id, Some(99));
+            }
+            _ => panic!("expected SyncInitFinish"),
+        }
+    }
 }

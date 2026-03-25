@@ -1,88 +1,78 @@
 # Tasks
 
-## Current Phase: Phase 3 — Port Tests (near complete)
+## Current Phase: Phase 3 Step B — Capability-driven tests
 
 ## In Progress
-- [ ] Phase 3 cleanup: 2 remaining behavioral gaps are blocked on unimplemented features
+- [ ] Write tests for new modules that lack coverage
 
-## Downstream Consumer Blockers (downstream consumer crate — 75 ignored tests)
+## Phase 3 Step B — Tests Needed for New Capabilities
 
-### P0: Reactor Triple Processing — DONE (unblocks 17 tests)
-- [x] extract_triples → create_store → instaql::query pipeline
-- [x] InitOk attrs, RefreshOk computations, outgoing message channel
+### Client Auth (auth.rs — 0 tests)
+- [ ] create_authorization_url builds correct URL with encoded params
+- [ ] issuer_uri returns correct URL format
+- [ ] Auth::new and Auth::with_api_uri constructors
 
-### P1: Link API — PARTIALLY DONE (unblocks 15 tests)
-- [x] transact_chunks() transforms high-level ops (update/create/delete/link/unlink)
-- [ ] InstaQL nested queries that traverse links: {"authors": {"books": {}}}
+### Client Storage (storage.rs — 0 tests)
+- [ ] Storage::new and Storage::with_api_uri constructors
 
-### P2: Schema Management — NOT DONE (unblocks 19 tests)
-- [ ] add-attr operation through client
-- [ ] delete-attr operation through client
-- [ ] Schema validation (naming rules, reserved names, duplicates)
+### Client Streams (streams.rs — 0 tests)
+- [ ] WriteStream::write increments offset
+- [ ] WriteStream::stream_id returns correct ID
 
-### P3: Permissions — NOT DONE (unblocks 8 tests)
-- [ ] CEL permission rules through transact
+### Reactor — Optimistic Updates (4 tests ported ✓)
+- [x] rewrite_mutations_remaps_attr_ids
+- [x] optimistic_tx_not_overwritten_by_refresh
+- [x] cleanup_respects_unconfirmed_mutations
+- [x] get_local_id_returns_same_id
 
-### P3: Auth — NOT DONE (unblocks 4 tests)
-- [ ] Token auth flow (refresh token → session token → WS handshake)
+### Persistence (persistence.rs — 3 tests ✓)
+- [x] in_memory_store_basic_operations
+- [x] in_memory_store_keys_with_prefix
+- [x] file_store_roundtrip
 
-### P4: Live Server Features — NOT DONE (unblocks 6 tests)
-- [ ] Reconnect, tx-ids, cross-client sync
+### Protocol — New Message Variants (5 tests ✓)
+- [x] deserialize_join_room_ok
+- [x] deserialize_join_room_error
+- [x] deserialize_leave_room_ok
+- [x] deserialize_set_presence_ok
+- [x] deserialize_add_query_exists
 
-## Up Next (Phase 3 — Remaining Gaps)
+### Protocol — Stream + SyncTable Messages (0 tests)
+- [ ] serialize_start_stream
+- [ ] serialize_append_stream
+- [ ] deserialize_start_stream_ok
+- [ ] deserialize_stream_append
+- [ ] serialize_start_sync
+- [ ] deserialize_start_sync_ok
 
-### InstaQL (2 ignored, behavioral gaps)
-- [ ] pagination_offset_without_page_info_returns_empty — JS returns empty without pageInfo, Rust applies offset directly
-- [ ] pagination_offset_with_page_info — cursor + offset + serverCreatedAt ordering differs from JS
+### Connection (ping/pong fix — 0 unit tests, verified manually)
+- [ ] Consider integration test for ping/pong (requires mock WS server)
 
-### Reactor Behavioral (2 blocked on implementation)
-- [ ] optimistic update preservation test — blocked: optimistic updates not implemented
-- [ ] reconnect re-subscribe behavioral test — blocked: requires mock transport layer
+## Resolved Since Last Update
+- [x] Client auth: 10 methods implemented (auth.rs)
+- [x] Client storage: upload_file, delete (storage.rs)
+- [x] Client streams: write/read streams (streams.rs)
+- [x] Optimistic updates: full pipeline (reactor.rs)
+- [x] Mutation rewriting: attr ID mapping (reactor.rs)
+- [x] Pending mutation queue + reconnect reflush (reactor.rs)
+- [x] Connection status subscription (reactor.rs)
+- [x] Auth subscription (reactor.rs)
+- [x] Publish presence + publish topic (async_api.rs, sync_api.rs)
+- [x] PatchPresence incremental edits (reactor.rs)
+- [x] Mutation timeout (30s)
+- [x] Stream reconnection
+- [x] Admin debug (debug_query, debug_transact)
+- [x] Admin storage (upload_file, delete_file, delete_files)
+- [x] Admin rooms (get_presence)
+- [x] Admin SSE subscribe_query
+- [x] Admin as_user chainable + get_user_from_request
+- [x] Persistence trait + InMemory + FileStore
+- [x] SyncTable protocol messages (7 messages)
+- [x] WebSocket ping/pong keepalive fix
+- [x] getLocalId, getPresence, mutation error subscription
+- [x] Infinite queries (subscribe_infinite_query)
 
-### Admin Integration (18 gaps — blocked on network)
-- [ ] All 18 admin integration tests require live InstantDB API access
-
-## Up Next (Phase 4 — SRS)
-- [ ] Create artifacts/ directory structure
-- [ ] Generate SRS v0.1.0
-
-## Up Next (Phase 5 — File Headers)
-- [ ] Add ASCII art headers to all 66 .rs files
-
-## Up Next (Phase 6 — Trinity)
-- [ ] Create trinity binary crate in workspace
-- [ ] Implement trinity init
-- [ ] Implement trinity check (pre-commit)
-- [ ] Install git pre-commit hook
-
-## Done (this session — Iteration 2)
-- [x] Implemented transact_chunks() on Reactor, InstantAsync, InstantSync
-- [x] Added AttrsNotReady error variant
-- [x] Ported nested_limit_works instaql test
-- [x] Ported leading_queries_ignore_start_cursor instaql test
-- [x] Ported arbitrary_ordering_with_dates instaql test
-- [x] Ported v0_store_restores store test
-- [x] Added run_query_with_page_info helper
-- [x] Documented 2 pagination behavioral gaps (ignored tests)
-
-## Done (previous sessions)
-- [x] Fixed reactor: extract_triples → create_store → instaql::query pipeline
-- [x] Fixed protocol.rs: InitOk attrs, RefreshOk computations+attrs
-- [x] Added outgoing message channel to reactor
-- [x] Ported 11 instaql tests (comparators, $isNull, $not/$ne, ordering, pagination)
-- [x] Ported 4 store tests (cascade delete fwd/rev, recursive links, date conversion)
-- [x] Ported 13 instaml tests (advanced lookups, ref lookups, mode:update, validation)
-- [x] Ported 8 instaml Schema: tests (schema-aware transforms)
-- [x] Ported 7 instaql tests (fields, ref queries, etype, create+update, isNull relations)
-- [x] Ported 3 instaql cardinality inference tests
-- [x] Ported 3 reactor behavioral tests (e2e pipeline, deep nesting, attrs)
-- [x] Created 5 TUI examples + tui-common shared crate
-- [x] Module documentation (39 files)
-- [x] Admin API additions (verify_token, push_perms, by_refresh_token)
-- [x] Phase 0 audit
-
-## Discovered During Work
-- [ ] pagination_offset + pageInfo interaction: Rust engine filters by cursor range then applies offset, but JS has a "wait for pageInfo" guard that returns empty without cursors
-- [ ] serverCreatedAt ordering may need special handling (maps to internal created_at timestamp)
-- [ ] instant-core::value::Value vs serde_json::Value — conversion functions exist in reactor.rs but no shared utility crate
-- [ ] Admin SDK sends app-id as header only, not URL param (JS sends both)
+## Up Next (after Phase 3 Step B)
+- [ ] Phase 4: Generate SRS
+- [ ] Phase 5: File headers
+- [ ] Phase 6: Trinity
