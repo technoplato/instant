@@ -99,7 +99,7 @@ impl Auth {
         let body = serde_json::json!({
             "app-id": self.app_id,
         });
-        let resp = self.post("/runtime/auth/sign_in_as_guest", &body).await?;
+        let resp = self.post("/runtime/auth/sign_in_guest", &body).await?;
         let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
             .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
         Ok(user)
@@ -111,7 +111,7 @@ impl Auth {
             "app-id": self.app_id,
             "refresh-token": refresh_token,
         });
-        self.post("/runtime/auth/sign_out", &body).await?;
+        self.post("/runtime/signout", &body).await?;
         Ok(())
     }
 
