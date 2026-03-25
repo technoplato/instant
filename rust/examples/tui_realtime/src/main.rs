@@ -325,27 +325,40 @@ async fn insert_message(app: &mut App) -> Result<(), Box<dyn std::error::Error>>
     let id = uuid();
     let ts = format_now();
     let n = app.messages.len() + 1;
-    app.admin
-        .transact(&json!([
-            ["update", "messages", &id, {"text": format!("Message #{}", n), "ts": &ts}],
-        ]))
-        .await?;
+
+    // Use the WebSocket client (not admin HTTP) for optimistic updates.
+    // The reactor applies the mutation to the local store immediately,
+    // so the UI updates before the server confirms.
+    use instant_core::instatx::tx;
+    use instant_core::val;
+    let chunk = tx("messages", id.as_str()).update(val!({
+        "text": (instant_core::value::Value::from(format!("Message #{}", n))),
+        "ts": (instant_core::value::Value::from(ts))
+    }));
+    app.ws_client.transact_chunks(&[chunk]).await?;
     app.status_log
         .push(format!("Inserted message #{}", n));
     Ok(())
 }
 
 /// Adjust the counter value up or down.
+///
+/// Uses the WebSocket client's `transact_chunks()` which applies the
+/// mutation optimistically to the local store before server confirmation.
+/// This makes the counter update feel instant instead of waiting for a
+/// server round-trip.
 async fn adjust_counter(
     app: &mut App,
     delta: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let new_val = app.counter_value + delta;
-    app.admin
-        .transact(&json!([
-            ["update", "counters", COUNTER_ID, {"value": new_val, "label": "Main"}],
-        ]))
-        .await?;
+    use instant_core::instatx::tx;
+    use instant_core::val;
+    let chunk = tx("counters", COUNTER_ID).update(val!({
+        "value": (instant_core::value::Value::Int(new_val)),
+        "label": (instant_core::value::Value::from("Main"))
+    }));
+    app.ws_client.transact_chunks(&[chunk]).await?;
     Ok(())
 }
 
