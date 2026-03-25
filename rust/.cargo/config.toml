@@ -1,0 +1,12 @@
+# Use a machine-local target dir.
+# This prevents syncing ~GB of compiled artifacts between machines,
+# and avoids broken absolute paths when the username differs.
+#
+# Each machine resolves this to its own home directory cache.
+# Falls back to ./target if the env var isn't set.
+[build]
+target-dir = "target"
+
+# To keep build artifacts out of the repository directory entirely, run:
+#   export CARGO_TARGET_DIR="$HOME/Library/Caches/cargo-targets/rust-instantdb"
+# or add it to your shell profile. Cargo respects the env var over this file.
