@@ -1,3 +1,49 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  DATES                                           │
+//! │  Date string parsing and coercion to epoch ms    │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   input string                                   │
+//! │       │                                          │
+//! │       ▼                                          │
+//! │   ┌──────────────────────────┐                   │
+//! │   │   parser chain (13 fns)  │                   │
+//! │   │                          │                   │
+//! │   │  special ──► local_date  │                   │
+//! │   │  us_datetime ──► dow     │                   │
+//! │   │  gmt_offset ──► rfc1123  │                   │
+//! │   │  pg_tz ──► iso_compact   │                   │
+//! │   │  iso_incomplete ──► ...  │                   │
+//! │   │  postgres ──► iso8601    │                   │
+//! │   └────────────┬─────────────┘                   │
+//! │                │                                 │
+//! │                ▼                                 │
+//! │          Ok(i64) — milliseconds since epoch       │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: InstantDB stores dates as epoch-ms. The    │
+//! │  JS SDK accepts many string formats; this module │
+//! │  replicates every parser from dates.ts so Rust   │
+//! │  clients produce identical timestamps.           │
+//! │                                                  │
+//! │  ALTERNATIVES: chrono crate parsing — does not   │
+//! │  cover US-format, Postgres-tz, or the exact      │
+//! │  quirks the JS SDK accepts. Custom parsers are   │
+//! │  needed for 1:1 compatibility.                   │
+//! │                                                  │
+//! │  TESTED BY: inline #[cfg(test)] mod tests below  │
+//! │  + crates/instant-core/tests/utils_dates_test.rs │
+//! │  EDGE CASES: large years (72026), single-digit   │
+//! │  month/day, Postgres tz abbreviations, quoted    │
+//! │  strings, US AM/PM format, epoch special value   │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --          │
+//! │    crates/instant-core/src/utils/dates.rs        │
+//! └─────────────────────────────────────────────────┘
+//!
 //! Date parsing and coercion utilities.
 //!
 //! Rust port of `dates.ts` from the InstantDB JS client SDK.

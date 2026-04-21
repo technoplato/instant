@@ -1,3 +1,45 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  TYPED                                              │
+//! │  Trait-based typed queries and transactions          │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  #[derive(InstantEntity)]                           │
+//! │  struct Product { slug, title, price, draft }       │
+//! │        │                                            │
+//! │        ▼                                            │
+//! │  impl InstantEntity                                 │
+//! │  ├── COLLECTION_NAME = "products"                   │
+//! │  ├── entity_def()  → EntityDef (schema)             │
+//! │  ├── to_value()    → Value::Object                  │
+//! │  ├── from_value()  → Result<Self, String>           │
+//! │  └── query()       → EntityQueryBuilder<Self>       │
+//! │       ├── .where_eq("slug", "widget-a")             │
+//! │       ├── .order("price", "desc")                   │
+//! │       ├── .limit(10) / .offset(20)                  │
+//! │       └── .build() → Value (InstaQL JSON)           │
+//! │                                                     │
+//! │  ToInstantValue: field → Value conversion trait      │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Gives Rust users compile-time type safety     │
+//! │  over the dynamic JSON query/tx API. Derive macros  │
+//! │  (in instant-schema crate) generate the boilerplate.│
+//! │                                                     │
+//! │  ALTERNATIVES: Code-gen from schema file (rejected: │
+//! │  derive macros are more idiomatic Rust); keeping    │
+//! │  everything as raw Value (loses type checking).     │
+//! │                                                     │
+//! │  TESTED BY: typed::tests (inline)                   │
+//! │  EDGE CASES: where_in with empty vec, offset        │
+//! │  without limit, EntityCreateBuilder update path     │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │           src/typed.rs                              │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Typed query and transaction layer using Rust traits.
 //!
 //! Provides [`InstantEntity`], [`InstantLinks`], and [`InstantSchema`] traits
@@ -74,12 +116,158 @@ pub trait InstantSchema {
 // EntityQueryBuilder — typed query construction
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// OrderDir — typed ordering direction
+// ---------------------------------------------------------------------------
+
+/// Sort direction for query ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderDir {
+    Asc,
+    Desc,
+}
+
+impl OrderDir {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OrderDir::Asc => "asc",
+            OrderDir::Desc => "desc",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed field system — entity-scoped, type-aware field references
+// ---------------------------------------------------------------------------
+
+/// Trait for any field reference on entity `E`.
+///
+/// All typed fields implement this. The `EntityQueryBuilder<E>` methods
+/// accept `impl Field<E>`, so passing a field from a different entity
+/// is a compile error.
+pub trait Field<E: InstantEntity> {
+    fn name(&self) -> &'static str;
+}
+
+/// Marker trait for fields that support comparison operators (>, <, >=, <=).
+///
+/// Only `NumberField` implements this. Calling `where_gt` with a
+/// `StringField` or `BooleanField` is a compile error.
+pub trait Comparable<E: InstantEntity>: Field<E> {}
+
+/// A string-typed field on entity `E`.
+pub struct StringField<E: InstantEntity> {
+    field_name: &'static str,
+    _entity: std::marker::PhantomData<E>,
+}
+
+/// A number-typed field on entity `E`. Supports comparison operators.
+pub struct NumberField<E: InstantEntity> {
+    field_name: &'static str,
+    _entity: std::marker::PhantomData<E>,
+}
+
+/// A boolean-typed field on entity `E`.
+pub struct BooleanField<E: InstantEntity> {
+    field_name: &'static str,
+    _entity: std::marker::PhantomData<E>,
+}
+
+/// A JSON-typed field on entity `E`.
+pub struct JsonField<E: InstantEntity> {
+    field_name: &'static str,
+    _entity: std::marker::PhantomData<E>,
+}
+
+// Manual Copy/Clone — derive requires E: Copy which is too strict.
+impl<E: InstantEntity> Copy for StringField<E> {}
+impl<E: InstantEntity> Clone for StringField<E> { fn clone(&self) -> Self { *self } }
+impl<E: InstantEntity> Copy for NumberField<E> {}
+impl<E: InstantEntity> Clone for NumberField<E> { fn clone(&self) -> Self { *self } }
+impl<E: InstantEntity> Copy for BooleanField<E> {}
+impl<E: InstantEntity> Clone for BooleanField<E> { fn clone(&self) -> Self { *self } }
+impl<E: InstantEntity> Copy for JsonField<E> {}
+impl<E: InstantEntity> Clone for JsonField<E> { fn clone(&self) -> Self { *self } }
+
+impl<E: InstantEntity> StringField<E> {
+    pub const fn new(name: &'static str) -> Self {
+        Self { field_name: name, _entity: std::marker::PhantomData }
+    }
+    /// Equality clause — only accepts string-like values.
+    pub fn eq(self, value: impl Into<String>) -> (String, WhereClause) {
+        (self.field_name.to_string(), WhereClause::Eq(Value::String(value.into())))
+    }
+    /// In-set clause — only accepts string values.
+    pub fn is_in(self, values: Vec<String>) -> (String, WhereClause) {
+        let vals = values.into_iter().map(Value::String).collect();
+        (self.field_name.to_string(), WhereClause::In(vals))
+    }
+}
+
+impl<E: InstantEntity> NumberField<E> {
+    pub const fn new(name: &'static str) -> Self {
+        Self { field_name: name, _entity: std::marker::PhantomData }
+    }
+    fn to_value(v: f64) -> Value { Value::Float(OrderedFloat(v)) }
+    /// Equality clause — only accepts numeric values.
+    pub fn eq(self, value: impl Into<f64>) -> (String, WhereClause) {
+        (self.field_name.to_string(), WhereClause::Eq(Self::to_value(value.into())))
+    }
+    /// Greater-than clause.
+    pub fn gt(self, value: impl Into<f64>) -> (String, WhereClause) {
+        (self.field_name.to_string(), WhereClause::Gt(Self::to_value(value.into())))
+    }
+    /// Less-than clause.
+    pub fn lt(self, value: impl Into<f64>) -> (String, WhereClause) {
+        (self.field_name.to_string(), WhereClause::Lt(Self::to_value(value.into())))
+    }
+    /// Greater-than-or-equal clause.
+    pub fn gte(self, value: impl Into<f64>) -> (String, WhereClause) {
+        (self.field_name.to_string(), WhereClause::Gte(Self::to_value(value.into())))
+    }
+    /// Less-than-or-equal clause.
+    pub fn lte(self, value: impl Into<f64>) -> (String, WhereClause) {
+        (self.field_name.to_string(), WhereClause::Lte(Self::to_value(value.into())))
+    }
+}
+
+impl<E: InstantEntity> BooleanField<E> {
+    pub const fn new(name: &'static str) -> Self {
+        Self { field_name: name, _entity: std::marker::PhantomData }
+    }
+    /// Equality clause — only accepts boolean values.
+    pub fn eq(self, value: bool) -> (String, WhereClause) {
+        (self.field_name.to_string(), WhereClause::Eq(Value::Bool(value)))
+    }
+}
+
+impl<E: InstantEntity> JsonField<E> {
+    pub const fn new(name: &'static str) -> Self {
+        Self { field_name: name, _entity: std::marker::PhantomData }
+    }
+    /// Equality clause — accepts any JSON-convertible value.
+    pub fn eq(self, value: impl Into<Value>) -> (String, WhereClause) {
+        (self.field_name.to_string(), WhereClause::Eq(value.into()))
+    }
+}
+
+// All fields implement Field<E>
+impl<E: InstantEntity> Field<E> for StringField<E> { fn name(&self) -> &'static str { self.field_name } }
+impl<E: InstantEntity> Field<E> for NumberField<E> { fn name(&self) -> &'static str { self.field_name } }
+impl<E: InstantEntity> Field<E> for BooleanField<E> { fn name(&self) -> &'static str { self.field_name } }
+impl<E: InstantEntity> Field<E> for JsonField<E> { fn name(&self) -> &'static str { self.field_name } }
+
+// Only NumberField is Comparable
+impl<E: InstantEntity> Comparable<E> for NumberField<E> {}
+
 /// Builder for constructing typed queries against an entity collection.
 ///
 /// ```ignore
+/// let f = Product::fields();
 /// let q = Product::query()
-///     .where_eq("slug", "widget-a")
-///     .order("price", "asc")
+///     .where_eq(f.slug, "widget-a")
+///     .where_gt(f.price, 10.0)   // only NumberField supports gt/lt
+///     .order(f.price, OrderDir::Desc)
 ///     .limit(10)
 ///     .build();
 /// ```
@@ -115,46 +303,28 @@ impl<E: InstantEntity> EntityQueryBuilder<E> {
         }
     }
 
-    /// Add an equality filter: `where field = value`.
-    pub fn where_eq(mut self, field: &str, value: impl Into<Value>) -> Self {
-        self.wheres.push((field.to_string(), WhereClause::Eq(value.into())));
+    /// Add a where clause produced by a typed field method.
+    ///
+    /// ```ignore
+    /// Product::query()
+    ///     .filter(Product::FIELDS.slug.eq("widget-a"))  // string field, string value
+    ///     .filter(Product::FIELDS.price.gt(10.0))        // number field, number value
+    ///     .filter(Product::FIELDS.draft.eq(false))       // boolean field, bool value
+    /// ```
+    ///
+    /// The field's `.eq()`, `.gt()`, etc. methods enforce value-type safety:
+    /// - `slug.eq(42)` won't compile (StringField.eq expects string)
+    /// - `price.gt("abc")` won't compile (NumberField.gt expects f64)
+    /// - `draft.eq(42)` won't compile (BooleanField.eq expects bool)
+    pub fn filter(mut self, clause: (String, WhereClause)) -> Self {
+        self.wheres.push(clause);
         self
     }
 
-    /// Add a greater-than filter.
-    pub fn where_gt(mut self, field: &str, value: impl Into<Value>) -> Self {
-        self.wheres.push((field.to_string(), WhereClause::Gt(value.into())));
-        self
-    }
-
-    /// Add a less-than filter.
-    pub fn where_lt(mut self, field: &str, value: impl Into<Value>) -> Self {
-        self.wheres.push((field.to_string(), WhereClause::Lt(value.into())));
-        self
-    }
-
-    /// Add a greater-than-or-equal filter.
-    pub fn where_gte(mut self, field: &str, value: impl Into<Value>) -> Self {
-        self.wheres.push((field.to_string(), WhereClause::Gte(value.into())));
-        self
-    }
-
-    /// Add a less-than-or-equal filter.
-    pub fn where_lte(mut self, field: &str, value: impl Into<Value>) -> Self {
-        self.wheres.push((field.to_string(), WhereClause::Lte(value.into())));
-        self
-    }
-
-    /// Add an `in` filter: field must be one of the given values.
-    pub fn where_in(mut self, field: &str, values: Vec<Value>) -> Self {
-        self.wheres.push((field.to_string(), WhereClause::In(values)));
-        self
-    }
-
-    /// Set ordering: field name and direction ("asc" or "desc").
-    pub fn order(mut self, field: &str, dir: &str) -> Self {
-        self.order_key = Some(field.to_string());
-        self.order_dir = Some(dir.to_string());
+    /// Set ordering. Accepts any field belonging to this entity.
+    pub fn order(mut self, field: impl Field<E>, dir: OrderDir) -> Self {
+        self.order_key = Some(field.name().to_string());
+        self.order_dir = Some(dir.as_str().to_string());
         self
     }
 
@@ -358,15 +528,32 @@ impl ToInstantValue for serde_json::Value {
 mod tests {
     use super::*;
     use crate::schema::{attr_boolean, attr_number, attr_string};
-    use crate::val;
     use std::collections::HashMap;
 
-    // Manual implementation for testing (derive macro will generate this)
+    // Manual implementation for testing.
+    // The derive macro generates all of this automatically.
     struct Product {
         slug: String,
         title: String,
         price: f64,
         draft: bool,
+    }
+
+    // Fields struct + const — derive macro auto-generates this.
+    struct ProductFields {
+        pub slug: StringField<Product>,
+        pub title: StringField<Product>,
+        pub price: NumberField<Product>,
+        pub draft: BooleanField<Product>,
+    }
+
+    impl Product {
+        const FIELDS: ProductFields = ProductFields {
+            slug: StringField::new("slug"),
+            title: StringField::new("title"),
+            price: NumberField::new("price"),
+            draft: BooleanField::new("draft"),
+        };
     }
 
     impl InstantEntity for Product {
@@ -429,51 +616,110 @@ mod tests {
     #[test]
     fn query_builder_empty() {
         let q = Product::query().build();
-        // Should produce {"products": {}}
         let products = q.get("products").unwrap();
         assert!(products.is_object());
     }
 
+    // ── Typed value-safe API ───────────────────────────
+
     #[test]
-    fn query_builder_with_where() {
+    fn string_field_eq_accepts_string() {
         let q = Product::query()
-            .where_eq("slug", "widget-a")
+            .filter(Product::FIELDS.slug.eq("widget-a"))
             .build();
 
-        let products = q.get("products").unwrap();
-        let dollar = products.get("$").unwrap();
-        let wh = dollar.get("where").unwrap();
+        let wh = q.get("products").unwrap().get("$").unwrap().get("where").unwrap();
         assert_eq!(wh.get("slug").and_then(|v| v.as_str()), Some("widget-a"));
     }
 
     #[test]
-    fn query_builder_with_comparisons() {
+    fn boolean_field_eq_accepts_bool() {
         let q = Product::query()
-            .where_gt("price", 10.0_f64)
-            .where_lte("price", 100.0_f64)
+            .filter(Product::FIELDS.draft.eq(false))
             .build();
 
-        let dollar = q.get("products").unwrap().get("$").unwrap();
-        let wh = dollar.get("where").unwrap();
-
-        // price should have $gt
-        let price_gt = wh.get("price").unwrap();
-        // Note: last write wins for same field name in BTreeMap
-        // In practice you'd use a single compound where, but this tests the builder
-        assert!(price_gt.is_object());
+        let wh = q.get("products").unwrap().get("$").unwrap().get("where").unwrap();
+        assert_eq!(wh.get("draft").and_then(|v| v.as_bool()), Some(false));
     }
 
     #[test]
-    fn query_builder_with_limit_and_order() {
+    fn number_field_gt() {
         let q = Product::query()
-            .order("price", "desc")
+            .filter(Product::FIELDS.price.gt(10.0))
+            .build();
+
+        let wh = q.get("products").unwrap().get("$").unwrap().get("where").unwrap();
+        assert!(wh.get("price").unwrap().get("$gt").is_some());
+    }
+
+    #[test]
+    fn number_field_lte() {
+        let q = Product::query()
+            .filter(Product::FIELDS.price.lte(100.0))
+            .build();
+
+        let wh = q.get("products").unwrap().get("$").unwrap().get("where").unwrap();
+        assert!(wh.get("price").unwrap().get("$lte").is_some());
+    }
+
+    #[test]
+    fn number_field_eq_accepts_number() {
+        let q = Product::query()
+            .filter(Product::FIELDS.price.eq(42.0))
+            .build();
+
+        let wh = q.get("products").unwrap().get("$").unwrap().get("where").unwrap();
+        let price_val = wh.get("price").and_then(|v| v.as_f64()).unwrap();
+        assert!((price_val - 42.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn order_with_typed_dir() {
+        let q = Product::query()
+            .order(Product::FIELDS.price, OrderDir::Desc)
             .limit(5)
             .build();
 
         let dollar = q.get("products").unwrap().get("$").unwrap();
         assert_eq!(dollar.get("limit").and_then(|v| v.as_i64()), Some(5));
-        let order = dollar.get("order").unwrap();
-        assert_eq!(order.get("price").and_then(|v| v.as_str()), Some("desc"));
+        assert_eq!(dollar.get("order").unwrap().get("price").and_then(|v| v.as_str()), Some("desc"));
+    }
+
+    #[test]
+    fn string_field_is_in() {
+        let q = Product::query()
+            .filter(Product::FIELDS.slug.is_in(vec!["a".into(), "b".into()]))
+            .build();
+
+        let wh = q.get("products").unwrap().get("$").unwrap().get("where").unwrap();
+        let in_arr = wh.get("slug").unwrap().get("$in").unwrap().as_array().unwrap();
+        assert_eq!(in_arr.len(), 2);
+    }
+
+    #[test]
+    fn chained_filters() {
+        let q = Product::query()
+            .filter(Product::FIELDS.price.gt(5.0))
+            .filter(Product::FIELDS.price.lte(50.0))
+            .filter(Product::FIELDS.draft.eq(false))
+            .order(Product::FIELDS.price, OrderDir::Asc)
+            .limit(10)
+            .build();
+
+        let dollar = q.get("products").unwrap().get("$").unwrap();
+        assert!(dollar.get("where").is_some());
+        assert_eq!(dollar.get("limit").and_then(|v| v.as_i64()), Some(10));
+    }
+
+    #[test]
+    fn query_builder_with_offset() {
+        let q = Product::query()
+            .limit(10)
+            .offset(20)
+            .build();
+
+        let dollar = q.get("products").unwrap().get("$").unwrap();
+        assert_eq!(dollar.get("offset").and_then(|v| v.as_i64()), Some(20));
     }
 
     #[test]
@@ -501,29 +747,5 @@ mod tests {
         let chunk = EntityCreateBuilder::<Product>::new("product-1").update(&p);
         assert_eq!(chunk.etype, "products");
         assert_eq!(chunk.ops[0][0], Value::from("update"));
-    }
-
-    #[test]
-    fn where_in_clause() {
-        let q = Product::query()
-            .where_in("slug", vec![Value::from("a"), Value::from("b")])
-            .build();
-
-        let dollar = q.get("products").unwrap().get("$").unwrap();
-        let wh = dollar.get("where").unwrap();
-        let slug = wh.get("slug").unwrap();
-        let in_arr = slug.get("$in").unwrap().as_array().unwrap();
-        assert_eq!(in_arr.len(), 2);
-    }
-
-    #[test]
-    fn query_builder_with_offset() {
-        let q = Product::query()
-            .limit(10)
-            .offset(20)
-            .build();
-
-        let dollar = q.get("products").unwrap().get("$").unwrap();
-        assert_eq!(dollar.get("offset").and_then(|v| v.as_i64()), Some(20));
     }
 }

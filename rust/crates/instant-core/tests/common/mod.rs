@@ -1,3 +1,28 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  TEST COMMON MODULE                                 │
+//! │  Shared test fixtures and helpers for instant-core  │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  zeneca_attrs() ──► AttrsStore (sample book DB)     │
+//! │  zeneca_data()  ──► Store (populated triples)       │
+//! │  run_query()    ──► Execute InstaQL against store   │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: The "zeneca" dataset (books/authors/users)    │
+//! │  is used across all integration tests. Centralizing │
+//! │  fixture creation prevents duplication.             │
+//! │                                                     │
+//! │  TESTED BY: used by datalog_test, instaql_test,     │
+//! │  instaml_test, store_test                           │
+//! │  EDGE CASES: N/A (helper module)                    │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │    crates/instant-core/tests/common/mod.rs          │
+//! └─────────────────────────────────────────────────────┘
+
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::store::{create_store, Store};
 use instant_core::value::Value;

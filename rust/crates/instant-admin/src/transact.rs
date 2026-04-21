@@ -1,8 +1,38 @@
-//! Admin transaction methods -- execute mutations via the REST API.
-//!
-//! Extends [`AdminClient`](crate::AdminClient) with `transact` (raw JSON
-//! steps) and `transact_chunks` (from [`TransactionChunk`] builders).
-//! Hits the `/admin/transact` endpoint.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  TRANSACT                                               │
+//! │  InstaML transaction execution via the admin REST API   │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   admin.transact(steps_json)                            │
+//! │     └──▶ POST /admin/transact                           │
+//! │          Body: { "steps": [[action, etype, id, args]] } │
+//! │          Returns: { "tx-id": N }                        │
+//! │                                                         │
+//! │   admin.transact_chunks(&[TransactionChunk])            │
+//! │     └──▶ converts chunk ops → steps → transact()        │
+//! │                                                         │
+//! │   core_value_to_json(instant_core::Value) → serde Value │
+//! │     └──▶ bridges the two value systems                  │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Transactions are the write path. Admin transact   │
+//! │  bypasses permission rules, making it the standard      │
+//! │  path for server-side mutations and test setup.         │
+//! │                                                         │
+//! │  ALTERNATIVES: Could use the WebSocket reactor for      │
+//! │  writes, but REST is simpler for fire-and-forget.       │
+//! │                                                         │
+//! │  TESTED BY: core_value_to_json unit tests,              │
+//! │             integration tests via ephemeral apps         │
+//! │  EDGE CASES: Empty step arrays, deeply nested values,   │
+//! │              Float NaN/Infinity serialization            │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from @instantdb/admin JS SDK  │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow --                 │
+//! │           crates/instant-admin/src/transact.rs          │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::client::AdminClient;
 use crate::error::Result;

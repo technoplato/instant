@@ -1,7 +1,35 @@
-//! Chainable impersonation context for admin operations.
-//!
-//! `admin.as_user(...)` returns an `ImpersonatedClient` that scopes all
-//! queries and transactions to a specific user's permissions.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  IMPERSONATE                                            │
+//! │  Chainable user impersonation for admin operations      │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   admin.as_user(Impersonate::Email("alice@.."))         │
+//! │     └──▶ ImpersonatedClient { admin, impersonate }      │
+//! │          ├── .query(q)         as-email header           │
+//! │          ├── .debug_query(q)   as-email header           │
+//! │          └── .debug_transact() as-email header           │
+//! │                                                         │
+//! │   admin.get_user_from_request(headers)                  │
+//! │     └──▶ extracts __instant_auth cookie → verify_token  │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Permission rules depend on who's making the       │
+//! │  request. Impersonation lets admins test and debug      │
+//! │  queries from any user's perspective.                   │
+//! │                                                         │
+//! │  ALTERNATIVES: Could pass impersonation params to       │
+//! │  each method, but a scoped client is more ergonomic.    │
+//! │                                                         │
+//! │  TESTED BY: integration tests via ephemeral apps        │
+//! │  EDGE CASES: Missing cookies, expired tokens,           │
+//! │              impersonating deleted users                 │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from @instantdb/admin JS SDK  │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow --                 │
+//! │           crates/instant-admin/src/impersonate.rs       │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::client::AdminClient;
 use crate::error::Result;

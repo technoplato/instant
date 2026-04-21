@@ -1,3 +1,46 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  INSTAQL                                            │
+//! │  JSON query compiler → datalog → nested results     │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  User query (JSON):                                 │
+//! │  { "users": { "$": { "where": {"name":"Alice"} } } }│
+//! │       │                                             │
+//! │       ▼  plan()                                     │
+//! │  InstaQL plan nodes (where/join/aggregate)          │
+//! │       │                                             │
+//! │       ▼  datalog patterns                           │
+//! │  [?user-0, attr-id-name, "Alice"]                   │
+//! │       │                                             │
+//! │       ▼  datalog::query_where()                     │
+//! │  binding contexts [{?user-0: "uuid-1"}]             │
+//! │       │                                             │
+//! │       ▼  resolve + assemble                         │
+//! │  { "users": [{ "id":"uuid-1", "name":"Alice" }] }  │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: InstaQL is the high-level query language that │
+//! │  users write. It must be compiled to datalog for    │
+//! │  execution against the triple store. Separate from  │
+//! │  datalog.rs so each layer can be tested alone.      │
+//! │                                                     │
+//! │  ALTERNATIVES: Direct store scan without datalog    │
+//! │  (rejected: loses join/variable-binding power);     │
+//! │  GraphQL-like parser (rejected: InstaQL is JSON).   │
+//! │                                                     │
+//! │  TESTED BY: instaql::tests (inline),               │
+//! │  tests/instaql_test.rs (integration)                │
+//! │  EDGE CASES: nested link traversal, $where/$order/  │
+//! │  $limit/$offset, missing attrs → empty result,      │
+//! │  aggregate pagination, reverse link resolution      │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │           src/instaql.rs                            │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! InstaQL query engine -- translates JSON queries into datalog and resolves results.
 //!
 //! This is the Rust port of `instaql.ts` from the InstantDB JS client SDK.

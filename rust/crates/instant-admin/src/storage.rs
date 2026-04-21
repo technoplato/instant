@@ -1,4 +1,37 @@
-//! Admin storage methods for file upload, delete, and management.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  STORAGE                                                │
+//! │  File upload, delete, and management via admin API      │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   admin.upload_file(path, data, content_type)           │
+//! │     └──▶ POST /admin/storage/upload                     │
+//! │          If presigned URL returned → PUT data there     │
+//! │                                                         │
+//! │   admin.delete_file(path)                               │
+//! │     └──▶ POST /admin/storage/delete                     │
+//! │                                                         │
+//! │   admin.delete_files([paths])                           │
+//! │     └──▶ POST /admin/storage/delete-many                │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Server-side code needs to manage user uploads     │
+//! │  (profile images, attachments) without going through    │
+//! │  the client SDK's browser-oriented upload flow.         │
+//! │                                                         │
+//! │  ALTERNATIVES: Could use the client SDK upload, but     │
+//! │  admin endpoints skip permission checks for server      │
+//! │  use cases like bulk import and cleanup.                │
+//! │                                                         │
+//! │  TESTED BY: integration tests via ephemeral apps        │
+//! │  EDGE CASES: Presigned URL failures, zero-byte files,   │
+//! │              paths with special characters               │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from @instantdb/admin JS SDK  │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow --                 │
+//! │           crates/instant-admin/src/storage.rs           │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::client::AdminClient;
 use crate::error::Result;

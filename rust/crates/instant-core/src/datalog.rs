@@ -1,3 +1,45 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  DATALOG                                            │
+//! │  Variable-based pattern matching over triples       │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  query(store, DatalogQuery)                         │
+//! │    │                                                │
+//! │    ▼                                                │
+//! │  queryWhere(patterns, contexts=[{}])                │
+//! │    │  for each pattern:                             │
+//! │    │    ├─ or  → union of sub-pattern results       │
+//! │    │    ├─ and → intersection of sub-patterns       │
+//! │    │    └─ [e,a,v] → querySingle                    │
+//! │    │         │                                      │
+//! │    │         ▼                                      │
+//! │    │    relevant_triples → match_pattern            │
+//! │    │         bind ?vars, extend context             │
+//! │    ▼                                                │
+//! │  actualize(find, contexts) → projected rows         │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: InstaQL compiles user queries into datalog    │
+//! │  patterns. Keeping the pattern matcher separate     │
+//! │  lets us test query logic without the InstaQL       │
+//! │  compiler, and mirrors the JS SDK's module split.   │
+//! │                                                     │
+//! │  ALTERNATIVES: Embedding pattern matching directly  │
+//! │  in InstaQL (rejected: harder to test, less reuse). │
+//! │                                                     │
+//! │  TESTED BY: datalog::tests (inline),               │
+//! │  tests/datalog_test.rs (integration)                │
+//! │  EDGE CASES: args-map passthrough ($in, $not),     │
+//! │  variable re-binding with conflicting values,       │
+//! │  or/and compound patterns, empty where clause       │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │           src/datalog.rs                            │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Datalog pattern matching engine.
 //!
 //! Rust port of `datalog.ts` from the InstantDB JS client SDK.

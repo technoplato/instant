@@ -1,8 +1,39 @@
-//! Admin query methods -- run InstaQL queries via the REST API.
-//!
-//! Extends [`AdminClient`](crate::AdminClient) with `query` and `query_as`
-//! methods that hit `/admin/query`. Supports impersonation via
-//! [`Impersonate`] (as email, token, or guest).
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  QUERY                                                  │
+//! │  InstaQL query execution via the admin REST API         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   admin.query({ "products": {} })                       │
+//! │     └──▶ POST /admin/query                              │
+//! │          Body: { "query": ... }                          │
+//! │          Returns: { "products": [...] }                  │
+//! │                                                         │
+//! │   admin.query_as(query, Impersonate::Guest)             │
+//! │     └──▶ POST /admin/query  + as-guest: true header     │
+//! │                                                         │
+//! │   Impersonate enum:                                     │
+//! │   ├── Email(String)  → as-email header                  │
+//! │   ├── Token(String)  → as-token header                  │
+//! │   └── Guest          → as-guest header                  │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Queries are the primary read path. Admin query    │
+//! │  bypasses permission rules unless impersonation is      │
+//! │  used, making it the go-to for server-side reads.       │
+//! │                                                         │
+//! │  ALTERNATIVES: Could use the WebSocket reactor for      │
+//! │  reads, but REST is simpler for one-shot queries.       │
+//! │                                                         │
+//! │  TESTED BY: integration tests via ephemeral apps        │
+//! │  EDGE CASES: Empty result sets, deeply nested queries,  │
+//! │              impersonating non-existent users            │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from @instantdb/admin JS SDK  │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow --                 │
+//! │           crates/instant-admin/src/query.rs             │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::client::AdminClient;
 use crate::error::Result;

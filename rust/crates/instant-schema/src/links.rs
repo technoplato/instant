@@ -1,3 +1,38 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  LINKS                                           │
+//! │  #[derive(InstantLinks)] proc macro impl         │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   #[derive(InstantLinks)]                        │
+//! │   enum AppLinks {                                │
+//! │     #[instant(                                   │
+//! │       forward(on="todos", has="one", label="o"), │
+//! │       reverse(on="owners", has="many", label="t")│
+//! │     )]                                           │
+//! │     TodoOwner,                                   │
+//! │   }                                              │
+//! │        │                                         │
+//! │        ▼                                         │
+//! │   impl InstantLinks for AppLinks {               │
+//! │     link_defs() -> Vec<(String, LinkDef)>        │
+//! │   }                                              │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: Declarative link definitions so the schema │
+//! │       captures cardinality + direction at the    │
+//! │       type level.                                │
+//! │  ALTERNATIVES: Manual LinkDef construction       │
+//! │  TESTED BY: instant-schema integration tests     │
+//! │  EDGE CASES: on_delete cascade, missing forward/ │
+//! │              reverse attrs, non-unit variants     │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --           │
+//! │    crates/instant-schema/src/links.rs             │
+//! └─────────────────────────────────────────────────┘
+//!
 //! `#[derive(InstantLinks)]` implementation.
 //!
 //! Generates [`InstantLinks`](instant_core::typed::InstantLinks) from an

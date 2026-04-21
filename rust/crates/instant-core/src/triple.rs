@@ -1,3 +1,29 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  TRIPLE                                          │
+//! │  Tuple-based triple type and constructor          │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   Triple = (entity_id, attr_id, value, created)  │
+//! │                                                  │
+//! │   ┌──────┐  ┌──────┐  ┌──────┐  ┌──────┐       │
+//! │   │  E   │  │  A   │  │  V   │  │  T   │       │
+//! │   └──────┘  └──────┘  └──────┘  └──────┘       │
+//! │    entity    attr      value    timestamp        │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: Named tuple for the basic fact unit in     │
+//! │       the triple store (EAV + timestamp).        │
+//! │  ALTERNATIVES: Vec-based triples (used in store) │
+//! │  TESTED BY: triple::tests::make_triple_basic     │
+//! │  EDGE CASES: Value type mismatches at runtime    │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --           │
+//! │    crates/instant-core/src/triple.rs              │
+//! └─────────────────────────────────────────────────┘
+//!
 //! Tuple-based triple type and constructor.
 //!
 //! Defines [`Triple`] as a `(Value, Value, Value, Value)` tuple representing

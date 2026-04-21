@@ -1,8 +1,44 @@
-//! Proc-macro crate providing the `#[instant_test]` attribute macro.
-//!
-//! Wraps async test functions with pool initialization, schema deployment,
-//! database checkout, and cleanup. This eliminates boilerplate in
-//! integration tests that need an ephemeral InstantDB app.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  INSTANT-TEST-MACROS                                   │
+//! │  Proc-macro providing the #[instant_test] attribute    │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                        │
+//! │   User writes:               Macro expands to:         │
+//! │   ┌───────────────────┐      ┌──────────────────────┐ │
+//! │   │ #[instant_test(   │      │ #[tokio::test]       │ │
+//! │   │   schema = MyS)]  │      │ async fn test() {    │ │
+//! │   │ async fn test(    │─────▶│   POOL.init(4)       │ │
+//! │   │   db: EphemeralDb │      │   schema_deploy()    │ │
+//! │   │ ) { .. }          │      │   pool.checkout()    │ │
+//! │   └───────────────────┘      │   { .. test body }   │ │
+//! │                              │   pool.checkin(db)    │ │
+//! │                              └──────────────────────┘ │
+//! │                                                        │
+//! │   Three expansion paths:                               │
+//! │   1. db param + schema  -> full pool + deploy + body   │
+//! │   2. db param, no schema -> pool + checkout + body     │
+//! │   3. no db param        -> bare #[tokio::test] wrap    │
+//! │                                                        │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Proc macros must live in their own crate.        │
+//! │  Eliminates 10+ lines of boilerplate per integration   │
+//! │  test (pool init, schema deploy, checkout, checkin).   │
+//! │                                                        │
+//! │  ALTERNATIVES: A regular function helper (can't hide   │
+//! │  the pool static or change fn signature), or a         │
+//! │  test-framework trait (too much ceremony).             │
+//! │                                                        │
+//! │  TESTED BY: #[cfg(test)] mod tests (parse_schema_attr) │
+//! │             All integration tests exercise this macro  │
+//! │  EDGE CASES: Empty attrs, schema with crate:: path,   │
+//! │              no db param, existing #[attrs] preserved  │
+//! │                                                        │
+//! │  CHANGELOG:                                            │
+//! │  • v0.1.0 — Initial port from JS SDK test helpers     │
+//! │                                                        │
+//! │  HISTORY: git log --oneline --follow --                │
+//! │           crates/instant-test-macros/src/lib.rs        │
+//! └─────────────────────────────────────────────────────────┘
 
 use proc_macro::TokenStream;
 use quote::quote;

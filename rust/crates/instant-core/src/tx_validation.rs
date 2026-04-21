@@ -1,3 +1,44 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  TX_VALIDATION                                      │
+//! │  Validates transactions against the app schema      │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  validate_transactions(input, schema?)               │
+//! │    │                                                │
+//! │    ├─ structural checks (no schema needed):         │
+//! │    │   chunk is object? __ops is array?             │
+//! │    │   each op is array?                            │
+//! │    │                                                │
+//! │    └─ schema checks (when schema provided):         │
+//! │        ├─ entity name exists?                       │
+//! │        ├─ id is valid UUID or lookup?               │
+//! │        ├─ create/update/merge:                      │
+//! │        │    attr value types match schema defs      │
+//! │        └─ link/unlink:                              │
+//! │             link label exists? target id valid?     │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Catches schema violations client-side before  │
+//! │  mutations hit the wire. Separate from              │
+//! │  query_validation because tx ops have different     │
+//! │  structure (action arrays vs nested JSON queries).  │
+//! │                                                     │
+//! │  ALTERNATIVES: Server-only validation (rejected:    │
+//! │  wastes a round-trip for obvious errors);           │
+//! │  combining with query_validation (different shapes).│
+//! │                                                     │
+//! │  TESTED BY: tx_validation::tests (inline)           │
+//! │  EDGE CASES: unknown attrs silently allowed (JS     │
+//! │  compat), lookup refs as entity ids, null values    │
+//! │  for any attr type, multiple chunks with one bad    │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │           src/tx_validation.rs                      │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Transaction validation against a schema.
 //!
 //! Validates that transaction operations (create, update, link, delete, etc.)

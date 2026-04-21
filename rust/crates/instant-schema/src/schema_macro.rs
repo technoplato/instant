@@ -1,9 +1,46 @@
-//! Implementation of the `instant_schema!` procedural macro.
-//!
-//! Parses a declaration block listing entity types and an optional links
-//! enum, then generates an [`InstantSchema`](instant_core::typed::InstantSchema)
-//! implementation that combines them into a full schema definition
-//! suitable for deployment via the admin API.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  SCHEMA_MACRO                                          │
+//! │  Implementation of the instant_schema! proc macro      │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                        │
+//! │   instant_schema! {              pub struct AppSchema;  │
+//! │     schema AppSchema {           impl InstantSchema {   │
+//! │       entities: [Prod, Rev],  =>   fn schema_def() {   │
+//! │       links: AppLinks,               entities + links  │
+//! │     }                              -> InstantSchemaDef │
+//! │   }                              }                     │
+//! │                                                        │
+//! │   Parse phase:                                         │
+//! │   ┌────────────┐  syn   ┌──────────────┐              │
+//! │   │ TokenStream│───────▶│ SchemaInput  │              │
+//! │   └────────────┘        │  .name       │              │
+//! │                         │  .entities[] │              │
+//! │   Expand phase:         │  .links?     │              │
+//! │   ┌──────────────┐      └──────┬───────┘              │
+//! │   │ quote! { .. }│◄────────────┘                      │
+//! │   └──────┬───────┘                                    │
+//! │          ▼                                            │
+//! │   TokenStream (output)                                │
+//! │                                                        │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Combines per-entity and per-link derive output   │
+//! │  into a single schema type the admin client can push.  │
+//! │  Separate from entity/links derives for clarity.       │
+//! │                                                        │
+//! │  ALTERNATIVES: A single mega-derive that does          │
+//! │  entities + links + schema (too complex), or runtime   │
+//! │  registration (loses compile-time safety).             │
+//! │                                                        │
+//! │  TESTED BY: crates/instant-schema/tests/derive_test.rs │
+//! │  EDGE CASES: Missing links field (optional), trailing  │
+//! │              commas, empty entity list, unknown fields  │
+//! │                                                        │
+//! │  CHANGELOG:                                            │
+//! │  • v0.1.0 — Initial port from JS SDK schema helpers   │
+//! │                                                        │
+//! │  HISTORY: git log --oneline --follow --                │
+//! │           crates/instant-schema/src/schema_macro.rs    │
+//! └─────────────────────────────────────────────────────────┘
 
 use proc_macro::TokenStream;
 use quote::quote;

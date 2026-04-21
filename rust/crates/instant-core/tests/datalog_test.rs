@@ -1,3 +1,30 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  DATALOG INTEGRATION TESTS                          │
+//! │  Pattern matching engine tests ported from JS SDK   │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  Pattern ──► Match ──► Bindings ──► Join ──► Result │
+//! │                                                     │
+//! │  Tests: variable binding, wildcards, joins,         │
+//! │  nested patterns, multi-clause queries              │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Integration tests run the full datalog        │
+//! │  pipeline with realistic data, complementing the    │
+//! │  unit tests in datalog.rs.                          │
+//! │                                                     │
+//! │  TESTED BY: self (10 tests)                         │
+//! │  UPSTREAM: datalog.test.ts                          │
+//! │  EDGE CASES: empty patterns, unbound vars,          │
+//! │  overlapping bindings, circular joins               │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │    crates/instant-core/tests/datalog_test.rs        │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Integration tests for datalog.rs
 //! Ported from: reference/client/packages/core/__tests__/src/datalog.test.ts
 

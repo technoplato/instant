@@ -1,3 +1,48 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  EVAL                                            │
+//! │  CEL-like expression evaluator for rule strings  │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   "auth.id == data.creatorId"                    │
+//! │         │                                        │
+//! │         ▼                                        │
+//! │   ┌──────────┐    ┌──────────────────┐           │
+//! │   │ tokenize │───►│ Parser           │           │
+//! │   └──────────┘    │  parse_or        │           │
+//! │                   │   ├─ parse_and   │           │
+//! │   Tokens:         │   ├─ parse_cmp   │           │
+//! │   Ident Dot Ident │   ├─ parse_unary │           │
+//! │   Eq              │   └─ parse_primary│          │
+//! │   Ident Dot Ident │  resolve_root()  │           │
+//! │                   └────────┬─────────┘           │
+//! │                            │                     │
+//! │                            ▼                     │
+//! │                     Ok(bool) — truthy result      │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: Permission rules are stored as CEL-like    │
+//! │  expression strings. This evaluator is separate  │
+//! │  from mod.rs so the tokenizer/parser/value       │
+//! │  helpers can grow without bloating the rule type │
+//! │  definitions.                                    │
+//! │                                                  │
+//! │  ALTERNATIVES: cel-rust crate — heavier than     │
+//! │  needed; InstantDB uses a small subset of CEL    │
+//! │  (no functions, no macros, no type checks).      │
+//! │                                                  │
+//! │  TESTED BY: inline #[cfg(test)] mod tests below  │
+//! │  EDGE CASES: null comparisons, nested property   │
+//! │  access, bind variable recursion, in-operator    │
+//! │  on arrays, parenthesized sub-expressions,       │
+//! │  missing auth/data contexts                      │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --          │
+//! │    crates/instant-core/src/rules/eval.rs         │
+//! └─────────────────────────────────────────────────┘
+//!
 //! CEL-like expression evaluator for permission rule strings.
 //!
 //! Tokenizes and parses expressions such as `"auth.id == data.creatorId"`

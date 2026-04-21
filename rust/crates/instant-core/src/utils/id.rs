@@ -1,3 +1,36 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  ID                                              │
+//! │  UUID v4 generation and comparison               │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   uuid_v4() → "a1b2c3d4-e5f6-4a7b-8c9d-..."     │
+//! │                         ^                        │
+//! │               version ──┘  ← always 4            │
+//! │                                                  │
+//! │   Format: 8-4-4-4-12 hex chars                   │
+//! │   Variant: RFC 4122 (bits 10xx)                  │
+//! │   Entropy: getrandom (OS CSPRNG)                 │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: Entity IDs in InstantDB are UUID v4        │
+//! │  strings. The JS SDK uses crypto.randomUUID();   │
+//! │  this module provides the Rust equivalent with   │
+//! │  byte-level comparison for deterministic sort.   │
+//! │                                                  │
+//! │  ALTERNATIVES: uuid crate — adds a dependency    │
+//! │  for something that is ~10 lines of code.        │
+//! │                                                  │
+//! │  TESTED BY: inline #[cfg(test)] mod tests below  │
+//! │  EDGE CASES: version nibble = 4, variant nibble  │
+//! │  in {8,9,a,b}, all lowercase hex, uniqueness     │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --          │
+//! │    crates/instant-core/src/utils/id.rs           │
+//! └─────────────────────────────────────────────────┘
+//!
 //! UUID generation and comparison utilities.
 //!
 //! Provides [`uuid_v4`] for generating random UUID v4 strings and

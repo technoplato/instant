@@ -1,3 +1,28 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  INSTAML INTEGRATION TESTS                          │
+//! │  Mutation transform tests ported from JS SDK        │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  High-level Op ──► transform() ──► Low-level Steps  │
+//! │  (update/link)     (attrs+schema)  (add-triple/etc) │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Integration tests verify the full transform   │
+//! │  pipeline: schema-aware attr creation, lookup refs,  │
+//! │  link/unlink, checked-data-type enforcement.        │
+//! │                                                     │
+//! │  TESTED BY: self (31 tests)                         │
+//! │  UPSTREAM: instaml.test.ts                          │
+//! │  EDGE CASES: duplicate attrs, reverse refs,         │
+//! │  period-in-attr-name, invalid link attrs            │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │    crates/instant-core/tests/instaml_test.rs        │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Integration tests for instaml.rs
 //! Ported from: reference/client/packages/core/__tests__/src/instaml.test.ts
 

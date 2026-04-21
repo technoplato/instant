@@ -1,26 +1,61 @@
-//! WebSocket client for real-time InstantDB subscriptions.
-//!
-//! Provides both async ([`InstantAsync`]) and blocking ([`InstantSync`]) APIs
-//! for subscribing to InstaQL queries, executing transactions, and using
-//! rooms (presence + topics). The [`Reactor`] manages the WebSocket connection,
-//! applies server deltas to a local triple store, and re-evaluates queries.
-//!
-//! Corresponds to the `@instantdb/core` Reactor in the JS SDK.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  LIB                                                    │
+//! │  Crate root for instant-client: real-time InstantDB     │
+//! │  WebSocket client with async and blocking APIs          │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   ┌──────────┐    ┌──────────┐    ┌──────────────────┐  │
+//! │   │ async_api │    │ sync_api │    │     auth         │  │
+//! │   │ (public)  │    │ (public) │    │  (magic code,    │  │
+//! │   └─────┬─────┘    └─────┬────┘    │   OAuth, guest)  │  │
+//! │         │                │         └──────────────────┘  │
+//! │         └───────┬────────┘                               │
+//! │                 ▼                                        │
+//! │          ┌─────────────┐     ┌──────────┐               │
+//! │          │   reactor   │────▶│ protocol │               │
+//! │          │ (core loop) │     │ (msgs)   │               │
+//! │          └──────┬──────┘     └──────────┘               │
+//! │                 │                                        │
+//! │      ┌──────────┼──────────┐                             │
+//! │      ▼          ▼          ▼                             │
+//! │ ┌──────────┐ ┌────────┐ ┌───────────┐                   │
+//! │ │connection│ │streams │ │persistence│                    │
+//! │ │(WS transport)       │ │(local KV) │                   │
+//! │ └──────────┘ └────────┘ └───────────┘                   │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Single entry point that re-exports the public     │
+//! │  API surface. Consumers only need `use instant_client::` │
+//! │  to access InstantAsync, InstantSync, Reactor, etc.     │
+//! │                                                         │
+//! │  ALTERNATIVES: Could split into separate crates per     │
+//! │  API layer, but a single crate with modules keeps the   │
+//! │  dependency graph simple for an SDK this size.           │
+//! │                                                         │
+//! │  TESTED BY: Each submodule has inline #[cfg(test)] mod  │
+//! │  EDGE CASES: Feature-gated re-exports (rooms, streams)  │
+//! │  only available when the reactor supports them.          │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from JS SDK @instantdb/core    │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow -- lib.rs          │
+//! └─────────────────────────────────────────────────────────┘
 
+pub mod async_api;
 pub mod auth;
+pub mod connection;
 pub mod error;
 pub mod persistence;
 pub mod protocol;
-pub mod connection;
 pub mod reactor;
+pub mod rooms;
 pub mod storage;
 pub mod streams;
 pub mod sync_api;
-pub mod async_api;
-pub mod rooms;
 
-pub use auth::Auth;
 pub use async_api::InstantAsync;
+pub use auth::Auth;
 pub use connection::ConnectionConfig;
 pub use error::{ClientError, Result};
 pub use protocol::{ClientMessage, ServerMessage};

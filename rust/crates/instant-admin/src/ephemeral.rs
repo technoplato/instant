@@ -1,9 +1,37 @@
-//! Ephemeral app creation for testing and development.
-//!
-//! Creates short-lived InstantDB apps (14-day TTL) with no authentication
-//! required. Useful for integration tests and CI pipelines. Returns an
-//! [`EphemeralApp`] containing the app id and admin token, or a ready-to-use
-//! [`AdminClient`] via [`create_ephemeral_client`].
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  EPHEMERAL                                              │
+//! │  Throwaway test apps with 14-day TTL                    │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   create_ephemeral_app("my-test")                       │
+//! │     └──▶ POST /dash/apps/ephemeral  (no auth needed)    │
+//! │          Returns: EphemeralApp { id, admin_token }       │
+//! │                                                         │
+//! │   create_ephemeral_client("my-test")                    │
+//! │     └──▶ creates app + returns ready AdminClient         │
+//! │                                                         │
+//! │   ┌──────────────┐  14 days  ┌─────────┐               │
+//! │   │ EphemeralApp │──────────▶│ deleted │               │
+//! │   └──────────────┘   TTL     └─────────┘               │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Integration tests need isolated apps that don't   │
+//! │  require real credentials or manual cleanup. Ephemeral  │
+//! │  apps auto-expire so CI never leaks state.              │
+//! │                                                         │
+//! │  ALTERNATIVES: Could reuse a shared test app, but       │
+//! │  parallel test runs would interfere with each other.    │
+//! │                                                         │
+//! │  TESTED BY: Used by all integration tests as setup      │
+//! │  EDGE CASES: Network failures during creation, title    │
+//! │              collisions (server handles dedup)           │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from @instantdb/admin JS SDK  │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow --                 │
+//! │           crates/instant-admin/src/ephemeral.rs         │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::client::{AdminClient, DEFAULT_API_URI};
 use crate::error::Result;

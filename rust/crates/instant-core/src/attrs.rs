@@ -1,3 +1,43 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  ATTRS                                              │
+//! │  Runtime attribute catalog from the InstantDB server│
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  InstantDBAttr (wire format, kebab-case serde)      │
+//! │  ├── id, value_type (blob|ref), cardinality         │
+//! │  ├── forward_identity: (id, etype, label)           │
+//! │  ├── reverse_identity: Option<(id, etype, label)>   │
+//! │  └── flags: unique, index, required, primary        │
+//! │                                                     │
+//! │  AttrsStore (indexed catalog)                       │
+//! │  ├── attrs: HashMap<id, InstantDBAttr>              │
+//! │  └── lazy caches (invalidated on mutation):         │
+//! │       ├── blob_attrs:     etype → label → attr      │
+//! │       ├── primary_keys:   etype → attr              │
+//! │       ├── forward_idents: etype → label → attr      │
+//! │       └── rev_idents:     etype → label → attr      │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: The server sends an attribute catalog at      │
+//! │  connection time. Every query and mutation needs     │
+//! │  fast attr lookups by id, etype+label, or type.     │
+//! │  Lazy caches avoid rebuilding indexes on every call.│
+//! │                                                     │
+//! │  ALTERNATIVES: Eagerly rebuilding on every change   │
+//! │  (wasteful); exposing raw HashMap (no encapsulation)│
+//! │                                                     │
+//! │  TESTED BY: attrs::tests (inline)                   │
+//! │  EDGE CASES: serde kebab-case roundtrip, cache      │
+//! │  invalidation on add/delete/update, primary key     │
+//! │  fallback to "id" label                             │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │           src/attrs.rs                              │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Attribute catalog -- metadata about every attribute in an InstantDB app.
 //!
 //! Rust port of `attrs.ts` from the InstantDB JS client SDK.

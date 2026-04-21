@@ -1,3 +1,31 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  ROOMS                                           │
+//! │  Room abstraction for presence and topics        │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   Room<'a>                                       │
+//! │   ├── subscribe_presence() -> PresenceStream     │
+//! │   ├── subscribe_topic(t) -> TopicStream          │
+//! │   └── leave()                                    │
+//! │                                                  │
+//! │   RoomConfig { room_type, room_id }              │
+//! │   PeerPresence { peer_id, data }                 │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: Mirrors the JS SDK room() API so Rust      │
+//! │       clients get presence + topic messaging.     │
+//! │  ALTERNATIVES: Raw WS frames (too low-level)     │
+//! │  TESTED BY: tui_rooms example, rooms tests       │
+//! │  EDGE CASES: Leave before subscribe; room with   │
+//! │              no peers; reconnect after drop       │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --           │
+//! │    crates/instant-client/src/rooms.rs             │
+//! └─────────────────────────────────────────────────┘
+//!
 //! Room abstraction for presence and topic-based messaging.
 //!
 //! Mirrors the `room` API from the InstantDB JS SDK. A [`Room`] handle
@@ -27,9 +55,7 @@ impl<'a> Room<'a> {
 
     /// Subscribe to presence updates in this room.
     pub async fn subscribe_presence(&self) -> crate::async_api::PresenceStream {
-        self.client
-            .join_room(&self.room_type, &self.room_id)
-            .await
+        self.client.join_room(&self.room_type, &self.room_id).await
     }
 
     /// Subscribe to a topic in this room.
@@ -41,9 +67,7 @@ impl<'a> Room<'a> {
 
     /// Leave this room.
     pub async fn leave(&self) {
-        self.client
-            .leave_room(&self.room_type, &self.room_id)
-            .await;
+        self.client.leave_room(&self.room_type, &self.room_id).await;
     }
 }
 

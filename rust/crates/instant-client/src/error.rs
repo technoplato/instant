@@ -1,3 +1,34 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  CLIENT ERROR                                    │
+//! │  Error types for the WebSocket client            │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   ClientError                                    │
+//! │   ├── WebSocket(tungstenite::Error)               │
+//! │   ├── ConnectionClosed                           │
+//! │   ├── NotConnected                               │
+//! │   ├── AttrsNotReady                              │
+//! │   ├── AuthFailed(String)                         │
+//! │   ├── ServerError(String)                        │
+//! │   ├── Json(serde_json::Error)                    │
+//! │   ├── Timeout(String)                            │
+//! │   └── Other(String)                              │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: Central error enum so callers get one      │
+//! │       Result type for all client operations.      │
+//! │  ALTERNATIVES: anyhow (too opaque for lib code)  │
+//! │  TESTED BY: all integration tests implicitly     │
+//! │  EDGE CASES: AttrsNotReady before InitOk;        │
+//! │              ConnectionClosed mid-request         │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --           │
+//! │    crates/instant-client/src/error.rs             │
+//! └─────────────────────────────────────────────────┘
+//!
 //! Error types for the WebSocket client.
 //!
 //! [`ClientError`] covers WebSocket transport failures, connection lifecycle

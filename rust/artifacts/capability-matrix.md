@@ -41,15 +41,15 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 | Capability | Upstream | Port Status | Port Location | Gap |
 |-----------|----------|-------------|---------------|-----|
 | WebSocket connection | core/src/Connection.ts WSConnection | ✅ | instant-client/src/connection.rs NativeTransport | — |
-| SSE connection (fallback) | core/src/Connection.ts SSEConnection | ❌ | — | No SSE transport |
+| SSE connection (fallback) | core/src/Connection.ts SSEConnection | 🚫 | — | Browser workaround; Rust uses WebSocket directly. Transport trait supports it if needed. |
 | Init handshake (app-id, tokens) | Reactor.js _handleReceive init-ok | ✅ | reactor.rs handle_server_message InitOk | — |
 | Exponential backoff reconnection | Reactor.js _startSocket | ✅ | reactor.rs start() loop + Backoff | — |
-| Connection status subscription | Reactor.js subscribeConnectionStatus | ❌ | — | Status tracked internally but not exposed |
+| Connection status subscription | Reactor.js subscribeConnectionStatus | ✅ | reactor.rs subscribe_connection_status(), async_api.rs subscribe_connection_status() | — |
 | Graceful shutdown | Reactor.js shutdown() | ✅ | reactor.rs stop() | — |
 | Query re-subscription on reconnect | Reactor.js _flushPendingMessages | ✅ | reactor.rs start() re-subscribe loop | — |
 | Room rejoin on reconnect | Reactor.js _flushPendingMessages | ✅ | reactor.rs start() re-join loop | — |
 | Network online/offline detection | WindowNetworkListener.js | 🚫 | — | Browser-specific; Rust apps detect via connection failure |
-| Heartbeat/keep-alive | implicit in WebSocket | ⚠️ | — | No explicit ping; relies on tokio-tungstenite defaults |
+| Heartbeat/keep-alive | implicit in WebSocket | ✅ | connection.rs Ping/Pong handler | Responds to server Pings with Pongs |
 
 ## 3. Client API — Queries
 
@@ -57,8 +57,8 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 |-----------|----------|-------------|---------------|-----|
 | subscribeQuery (real-time) | InstantCoreDatabase.subscribeQuery | ✅ | InstantAsync::subscribe → QueryStream | — |
 | queryOnce (one-shot) | InstantCoreDatabase.queryOnce | ✅ | InstantAsync::query | — |
-| subscribeInfiniteQuery (pagination) | InstantCoreDatabase.subscribeInfiniteQuery | ❌ | — | No loadNextPage/canLoadNextPage |
-| _syncTableExperimental | Reactor.js subscribeTable | ❌ | — | Experimental namespace sync not ported |
+| subscribeInfiniteQuery (pagination) | InstantCoreDatabase.subscribeInfiniteQuery | ✅ | async_api.rs InfiniteQueryStream (load_next_page, can_load_next_page) | — |
+| _syncTableExperimental | Reactor.js subscribeTable | ⚠️ | protocol.rs StartSync/RemoveSync/ResyncTable messages | Protocol messages exist but no high-level API wired |
 | Callback-based subscribe (sync) | — | ✅ | InstantSync::subscribe(q, cb) | — |
 
 ## 4. Client API — Transactions
@@ -67,32 +67,32 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 |-----------|----------|-------------|---------------|-----|
 | transact (raw tx steps) | InstantCoreDatabase.transact | ✅ | InstantAsync::transact | — |
 | transact (high-level chunks) | InstantCoreDatabase.transact | ✅ | InstantAsync::transact_chunks | — |
-| Optimistic local updates | Reactor.js _applyOptimisticUpdates | ❌ | — | Mutations not applied to local store before server confirm |
-| Pending mutation queue | Reactor.js pendingMutations (IndexedDB) | ❌ | — | No persistent mutation queue |
-| Mutation rewriting (attr ID mapping) | Reactor.js _rewriteMutations | ❌ | — | No attr ID rewriting on reconnect |
-| Mutation timeout (6s per inflight) | Reactor.js _sendMutation | ❌ | — | No per-mutation timeout tracking |
-| Mutation error subscription | Reactor.js __subscribeMutationErrors | ❌ | — | No error callback for individual mutations |
-| Mutation cleanup (by processedTxId) | Reactor.js _cleanupPendingMutationsQueries | ❌ | — | No processedTxId tracking |
-| Transaction result status | transact → {status: 'synced'|'enqueued'} | ⚠️ | transact → Option<i64> (tx_id only) | No synced/enqueued status |
-| getLocalId (device-persistent) | Reactor.js getLocalId | ❌ | — | No local ID persistence |
+| Optimistic local updates | Reactor.js _applyOptimisticUpdates | ✅ | reactor.rs recompute_queries_with_optimistic() | Applies mutations to local store before server confirm |
+| Pending mutation queue | Reactor.js pendingMutations (IndexedDB) | ✅ | reactor.rs pending_mutations Vec<PendingMutation> | In-memory queue; re-flushed on reconnect |
+| Mutation rewriting (attr ID mapping) | Reactor.js _rewriteMutations | ✅ | reactor.rs rewrite_pending_mutations() | Remaps attr IDs, removes add-attr for existing attrs |
+| Mutation timeout (per inflight) | Reactor.js _sendMutation | ✅ | reactor.rs transact() tokio::time::timeout(30s) | Fixed 30s timeout (JS uses 6s per inflight) |
+| Mutation error subscription | Reactor.js __subscribeMutationErrors | ✅ | reactor.rs subscribe_mutation_errors() → MutationError | — |
+| Mutation cleanup (by processedTxId) | Reactor.js _cleanupPendingMutationsQueries | ✅ | reactor.rs cleanup_confirmed_mutations() | Retains only unconfirmed or above min processedTxId |
+| Transaction result status | transact → {status: 'synced'|'enqueued'} | ⚠️ | transact → Option<i64> (tx_id only) | No synced/enqueued status enum |
+| getLocalId (device-persistent) | Reactor.js getLocalId | ✅ | reactor.rs get_local_id(), async_api.rs get_local_id() | Session-scoped (not disk-persistent yet) |
 
 ## 5. Client API — Authentication
 
 | Capability | Upstream | Port Status | Port Location | Gap |
 |-----------|----------|-------------|---------------|-----|
-| sendMagicCode | Auth.sendMagicCode | ❌ | — | No client-side auth at all |
-| signInWithMagicCode | Auth.signInWithMagicCode | ❌ | — | |
-| signInWithToken (refresh token) | Auth.signInWithToken | ❌ | — | ConnectionConfig accepts token but no runtime sign-in |
-| signInAsGuest | Auth.signInAsGuest | ❌ | — | |
-| signOut | Auth.signOut | ❌ | — | |
-| subscribeAuth (auth state changes) | Reactor.js subscribeAuth | ❌ | — | |
-| getAuth (one-shot) | Reactor.js getAuth | ⚠️ | Reactor::user() returns Option<Value> | No promise/error wrapping |
-| OAuth: createAuthorizationURL | Auth.createAuthorizationURL | ❌ | — | No OAuth support |
-| OAuth: signInWithIdToken | Auth.signInWithIdToken | ❌ | — | |
-| OAuth: exchangeOAuthCode | Auth.exchangeOAuthCode | ❌ | — | |
-| OAuth: issuerURI | Auth.issuerURI | ❌ | — | |
-| Token invalidation on signOut | Auth.signOut({invalidateToken}) | ❌ | — | |
-| Auth state persistence | Reactor.js currentUser (IndexedDB) | ❌ | — | No persistent auth state |
+| sendMagicCode | Auth.sendMagicCode | ✅ | auth.rs Auth::send_magic_code() | — |
+| signInWithMagicCode | Auth.signInWithMagicCode | ✅ | auth.rs Auth::sign_in_with_magic_code() | — |
+| signInWithToken (refresh token) | Auth.signInWithToken | ✅ | auth.rs Auth::sign_in_with_token() | — |
+| signInAsGuest | Auth.signInAsGuest | ✅ | auth.rs Auth::sign_in_as_guest() | — |
+| signOut | Auth.signOut | ✅ | auth.rs Auth::sign_out() | Token invalidation included |
+| subscribeAuth (auth state changes) | Reactor.js subscribeAuth | ✅ | reactor.rs subscribe_auth(), async_api.rs subscribe_auth() | — |
+| getAuth (one-shot) | Reactor.js getAuth | ✅ | async_api.rs user() / reactor.rs user() | — |
+| OAuth: createAuthorizationURL | Auth.createAuthorizationURL | ✅ | auth.rs Auth::create_authorization_url() | — |
+| OAuth: signInWithIdToken | Auth.signInWithIdToken | ✅ | auth.rs Auth::sign_in_with_id_token() | — |
+| OAuth: exchangeOAuthCode | Auth.exchangeOAuthCode | ✅ | auth.rs Auth::exchange_oauth_code() | — |
+| OAuth: issuerURI | Auth.issuerURI | ✅ | auth.rs Auth::issuer_uri() | — |
+| Token invalidation on signOut | Auth.signOut({invalidateToken}) | ✅ | auth.rs Auth::sign_out() sends refresh-token to server | — |
+| Auth state persistence | Reactor.js currentUser (IndexedDB) | ⚠️ | persistence.rs PersistenceStore trait + FileStore | Trait + backends exist, not yet wired to reactor startup/shutdown |
 
 ## 6. Client API — Rooms & Presence
 
@@ -101,45 +101,45 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 | joinRoom | InstantCoreDatabase.joinRoom | ✅ | InstantAsync::join_room | — |
 | leaveRoom | RoomHandle.leaveRoom | ✅ | InstantAsync::leave_room | — |
 | subscribePresence | RoomHandle.subscribePresence | ✅ | InstantAsync::join_room → PresenceStream | — |
-| publishPresence (set own presence) | RoomHandle.publishPresence | ❌ | — | Protocol msg exists (SetPresence), not wired to API |
-| getPresence (snapshot) | RoomHandle.getPresence | ❌ | — | No synchronous presence snapshot |
+| publishPresence (set own presence) | RoomHandle.publishPresence | ✅ | async_api.rs publish_presence(), sync_api.rs publish_presence() | — |
+| getPresence (snapshot) | RoomHandle.getPresence | ✅ | async_api.rs get_presence(), reactor.rs get_presence() | — |
 | subscribeTopic | RoomHandle.subscribeTopic | ✅ | InstantAsync::subscribe_topic | — |
-| publishTopic (broadcast) | RoomHandle.publishTopic | ❌ | — | Protocol msg exists (ClientBroadcast), not wired to API |
-| PatchPresence (incremental edits) | Reactor.js _patchPresencePeers | ⚠️ | reactor.rs PatchPresence variant | Treated same as RefreshPresence (no incremental edit) |
-| join-room-ok/error handling | Reactor.js _handleReceive | ❌ | — | Missing ServerMessage variants |
-| Room peer filtering (opts) | PresenceOpts {peers, keys} | ❌ | — | No presence filtering |
-| Typing indicator | react-common useTypingIndicator | 🚫 | — | Framework-specific helper |
+| publishTopic (broadcast) | RoomHandle.publishTopic | ✅ | async_api.rs publish_topic(), sync_api.rs publish_topic() | — |
+| PatchPresence (incremental edits) | Reactor.js _patchPresencePeers | ✅ | reactor.rs PatchPresence handler applies incremental edits | — |
+| join-room-ok/error handling | Reactor.js _handleReceive | ✅ | reactor.rs handles JoinRoomOk, JoinRoomError, LeaveRoomOk, SetPresenceOk | — |
+| Room peer filtering (opts) | PresenceOpts {peers, keys} | ⚠️ | — | Presence returned in full, no client-side key/peer filter |
+| Typing indicator | react-common useTypingIndicator | 🚫 | — | Framework-specific React hook |
 
 ## 7. Client API — Storage
 
 | Capability | Upstream | Port Status | Port Location | Gap |
 |-----------|----------|-------------|---------------|-----|
-| uploadFile | Storage.uploadFile | ❌ | — | No storage API at all |
-| delete file | Storage.delete | ❌ | — | |
-| getDownloadUrl (deprecated) | Storage.getDownloadUrl | ❌ | — | |
-| $files entity queries | via subscribeQuery | ⚠️ | — | Can query if $files entity exists in schema, but no upload mechanism |
+| uploadFile | Storage.uploadFile | ✅ | storage.rs Storage::upload_file() | Presigned URL two-step upload |
+| delete file | Storage.delete | ✅ | storage.rs Storage::delete() | — |
+| getDownloadUrl (deprecated) | Storage.getDownloadUrl | ⚠️ | storage.rs UploadResult::download_url | Available via upload result, no standalone method |
+| $files entity queries | via subscribeQuery | ✅ | Queryable via normal subscribeQuery if schema has $files | — |
 
 ## 8. Client API — Streams
 
 | Capability | Upstream | Port Status | Port Location | Gap |
 |-----------|----------|-------------|---------------|-----|
-| createWriteStream | Streams.createWriteStream | ❌ | — | No streams API at all |
-| createReadStream | Streams.createReadStream | ❌ | — | |
-| start-stream protocol msg | Reactor.js op: 'start-stream' | ❌ | — | Not in ClientMessage enum |
-| append-stream protocol msg | Reactor.js op: 'append-stream' | ❌ | — | Not in ClientMessage enum |
-| subscribe-stream protocol msg | Reactor.js op: 'subscribe-stream' | ❌ | — | Not in ClientMessage enum |
-| Stream reconnection | Stream.ts onConnectionStatusChange | ❌ | — | |
+| createWriteStream | Streams.createWriteStream | ✅ | streams.rs Streams::create_write_stream() → WriteStream | — |
+| createReadStream | Streams.createReadStream | ✅ | streams.rs Streams::create_read_stream() → StreamEvent | — |
+| start-stream protocol msg | Reactor.js op: 'start-stream' | ✅ | protocol.rs ClientMessage::StartStream | — |
+| append-stream protocol msg | Reactor.js op: 'append-stream' | ✅ | protocol.rs ClientMessage::AppendStream | — |
+| subscribe-stream protocol msg | Reactor.js op: 'subscribe-stream' | ✅ | protocol.rs ClientMessage::SubscribeStream | — |
+| Stream reconnection | Stream.ts onConnectionStatusChange | ✅ | reactor.rs start() re-subscribes active read streams on reconnect | — |
 
 ## 9. Client API — Offline / Persistence
 
 | Capability | Upstream | Port Status | Port Location | Gap |
 |-----------|----------|-------------|---------------|-----|
-| IndexedDB persistence (KV store) | Reactor.js this.kv | ❌ | — | No local persistence layer |
-| Pending mutations survive restart | Reactor.js kvFromStorage/kvToStorage | ❌ | — | |
-| Multi-tab mutation merge | Reactor.js _onMergeKv | ❌ | — | 🚫 N/A for CLI/server (relevant for WASM) |
-| Query cache persistence | Reactor.js querySubs in kv | ❌ | — | |
-| Offline mutation queueing | Reactor.js pushTx (when offline) | ❌ | — | |
-| Re-flush mutations on reconnect | Reactor.js _flushPendingMessages | ❌ | — | Only re-subscribes queries, doesn't re-send mutations |
+| Persistence layer (KV store) | Reactor.js this.kv | ⚠️ | persistence.rs PersistenceStore trait + InMemoryStore + FileStore | Trait + backends exist, not yet wired to reactor |
+| Pending mutations survive restart | Reactor.js kvFromStorage/kvToStorage | ❌ | — | Pending mutations are in-memory only |
+| Multi-tab mutation merge | Reactor.js _onMergeKv | 🚫 | — | N/A for CLI/server (relevant for WASM) |
+| Query cache persistence | Reactor.js querySubs in kv | ❌ | — | No query cache persistence |
+| Offline mutation queueing | Reactor.js pushTx (when offline) | ✅ | reactor.rs pending_mutations + re-flush on reconnect | Mutations queued and re-sent on reconnect |
+| Re-flush mutations on reconnect | Reactor.js _flushPendingMessages | ✅ | reactor.rs start() re-flushes unconfirmed mutations | — |
 
 ## 10. Admin API
 
@@ -149,31 +149,31 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 | query with impersonation | admin asUser().query() | ✅ | AdminClient::query_as | — |
 | transact (raw steps) | admin transact() | ✅ | AdminClient::transact | — |
 | transact (chunks) | admin transact() | ✅ | AdminClient::transact_chunks | — |
-| subscribeQuery (SSE live query) | admin subscribeQuery() | ❌ | — | No SSE subscription support |
-| debugQuery | admin debugQuery() | ❌ | — | |
-| debugTransact | admin debugTransact() | ❌ | — | |
-| asUser (impersonation context) | admin asUser() | ⚠️ | Impersonate enum in query_as | Not a chainable context object |
+| subscribeQuery (SSE live query) | admin subscribeQuery() | ✅ | subscribe.rs AdminClient::subscribe_query() → AdminSubscription | SSE stream parsing |
+| debugQuery | admin debugQuery() | ✅ | debug.rs AdminClient::debug_query() | — |
+| debugTransact | admin debugTransact() | ✅ | debug.rs AdminClient::debug_transact() | — |
+| asUser (impersonation context) | admin asUser() | ✅ | impersonate.rs AdminClient::as_user() → ImpersonatedClient | Chainable context with query/debug methods |
 | Auth: generateMagicCode | admin auth.generateMagicCode | ✅ | AdminClient::create_magic_code | — |
 | Auth: sendMagicCode | admin auth.sendMagicCode | ✅ | AdminClient::send_magic_code | — |
-| Auth: checkMagicCode | admin auth.checkMagicCode | ✅ | AdminClient::verify_magic_code | Missing `created` field in response |
+| Auth: checkMagicCode | admin auth.checkMagicCode | ✅ | AdminClient::verify_magic_code | — |
 | Auth: createToken | admin auth.createToken | ✅ | AdminClient::create_token_by_email/id | — |
 | Auth: verifyToken | admin auth.verifyToken | ✅ | AdminClient::verify_token | — |
 | Auth: getUser | admin auth.getUser | ✅ | AdminClient::get_user_by_email/id/token | — |
 | Auth: deleteUser | admin auth.deleteUser | ✅ | AdminClient::delete_user_by_email/id/token | — |
 | Auth: signOut | admin auth.signOut | ✅ | AdminClient::sign_out_by_email/id/token | — |
-| Auth: getUserFromRequest | admin auth.getUserFromRequest | ❌ | — | No HTTP request extraction |
+| Auth: getUserFromRequest | admin auth.getUserFromRequest | ✅ | impersonate.rs AdminClient::get_user_from_request() | Extracts __instant_auth cookie |
 | Schema: pull | admin pull schema | ✅ | AdminClient::pull_schema | — |
 | Schema: push (plan) | admin push schema plan | ✅ | AdminClient::push_schema_plan | — |
 | Schema: push (apply) | admin push schema apply | ✅ | AdminClient::push_schema_apply | — |
 | Schema: deploy (one-step) | admin deploy | ✅ | AdminClient::deploy_schema | — |
 | Perms: pull | admin pull perms | ✅ | AdminClient::pull_perms | — |
 | Perms: push | admin push perms | ✅ | AdminClient::push_perms | — |
-| Storage: uploadFile | admin storage.uploadFile | ❌ | — | No storage API |
-| Storage: delete | admin storage.delete | ❌ | — | |
-| Storage: deleteMany | admin storage.deleteMany | ❌ | — | |
-| Streams: createWriteStream | admin streams.createWriteStream | ❌ | — | |
-| Streams: createReadStream | admin streams.createReadStream | ❌ | — | |
-| Rooms: getPresence | admin rooms.getPresence | ❌ | — | |
+| Storage: uploadFile | admin storage.uploadFile | ✅ | storage.rs AdminClient::upload_file() | — |
+| Storage: delete | admin storage.delete | ✅ | storage.rs AdminClient::delete_file() | — |
+| Storage: deleteMany | admin storage.deleteMany | ✅ | storage.rs AdminClient::delete_files() | — |
+| Streams: createWriteStream | admin streams.createWriteStream | ❌ | — | No admin streams API (client streams exist) |
+| Streams: createReadStream | admin streams.createReadStream | ❌ | — | No admin streams API (client streams exist) |
+| Rooms: getPresence | admin rooms.getPresence | ✅ | rooms.rs AdminClient::get_presence() | — |
 | Ephemeral apps | — | ✅ | ephemeral.rs | — |
 
 ## 11. Protocol Messages
@@ -190,13 +190,13 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 | leave-room | `leave-room` | ✅ | ClientMessage::LeaveRoom |
 | set-presence | `set-presence` | ✅ | ClientMessage::SetPresence |
 | client-broadcast | `client-broadcast` | ✅ | ClientMessage::ClientBroadcast |
-| start-stream | `start-stream` | ❌ | — |
-| append-stream | `append-stream` | ❌ | — |
-| subscribe-stream | `subscribe-stream` | ❌ | — |
-| unsubscribe-stream | `unsubscribe-stream` | ❌ | — |
-| start-sync | `start-sync` | ❌ | — |
-| remove-sync | `remove-sync` | ❌ | — |
-| resync-table | `resync-table` | ❌ | — |
+| start-stream | `start-stream` | ✅ | ClientMessage::StartStream |
+| append-stream | `append-stream` | ✅ | ClientMessage::AppendStream |
+| subscribe-stream | `subscribe-stream` | ✅ | ClientMessage::SubscribeStream |
+| unsubscribe-stream | `unsubscribe-stream` | ✅ | ClientMessage::UnsubscribeStream |
+| start-sync | `start-sync` | ✅ | ClientMessage::StartSync |
+| remove-sync | `remove-sync` | ✅ | ClientMessage::RemoveSync |
+| resync-table | `resync-table` | ✅ | ClientMessage::ResyncTable |
 
 ### Server → Client
 
@@ -205,24 +205,24 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 | init-ok | `init-ok` | ✅ | ServerMessage::InitOk |
 | refresh-ok | `refresh-ok` | ✅ | ServerMessage::RefreshOk |
 | add-query-ok | `add-query-ok` | ✅ | ServerMessage::AddQueryOk |
-| add-query-exists | `add-query-exists` | ❌ | — |
+| add-query-exists | `add-query-exists` | ✅ | ServerMessage::AddQueryExists |
 | transact-ok | `transact-ok` | ✅ | ServerMessage::TransactOk |
 | error | `error` | ✅ | ServerMessage::Error |
-| join-room-ok | `join-room-ok` | ❌ | — |
-| join-room-error | `join-room-error` | ❌ | — |
-| leave-room-ok | `leave-room-ok` | ❌ | — |
-| set-presence-ok | `set-presence-ok` | ❌ | — |
+| join-room-ok | `join-room-ok` | ✅ | ServerMessage::JoinRoomOk |
+| join-room-error | `join-room-error` | ✅ | ServerMessage::JoinRoomError |
+| leave-room-ok | `leave-room-ok` | ✅ | ServerMessage::LeaveRoomOk |
+| set-presence-ok | `set-presence-ok` | ✅ | ServerMessage::SetPresenceOk |
 | refresh-presence | `refresh-presence` | ✅ | ServerMessage::RefreshPresence |
-| patch-presence | `patch-presence` | ⚠️ | ServerMessage::PatchPresence | Treated same as refresh (no incremental edit) |
+| patch-presence | `patch-presence` | ✅ | ServerMessage::PatchPresence |
 | server-broadcast | `server-broadcast` | ✅ | ServerMessage::ServerBroadcast |
-| start-stream-ok | `start-stream-ok` | ❌ | — |
-| append-failed | `append-failed` | ❌ | — |
-| stream-flushed | `stream-flushed` | ❌ | — |
-| stream-append | `stream-append` | ❌ | — |
-| start-sync-ok | `start-sync-ok` | ❌ | — |
-| sync-load-batch | `sync-load-batch` | ❌ | — |
-| sync-init-finish | `sync-init-finish` | ❌ | — |
-| sync-update-triples | `sync-update-triples` | ❌ | — |
+| start-stream-ok | `start-stream-ok` | ✅ | ServerMessage::StartStreamOk |
+| append-failed | `append-failed` | ✅ | ServerMessage::AppendFailed |
+| stream-flushed | `stream-flushed` | ✅ | ServerMessage::StreamFlushed |
+| stream-append | `stream-append` | ✅ | ServerMessage::StreamAppend |
+| start-sync-ok | `start-sync-ok` | ✅ | ServerMessage::StartSyncOk |
+| sync-load-batch | `sync-load-batch` | ✅ | ServerMessage::SyncLoadBatch |
+| sync-init-finish | `sync-init-finish` | ✅ | ServerMessage::SyncInitFinish |
+| sync-update-triples | `sync-update-triples` | ✅ | ServerMessage::SyncUpdateTriples |
 
 ---
 
@@ -230,62 +230,59 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 
 | Category | Total | ✅ | ⚠️ | ❌ | 🚫 |
 |----------|-------|----|----|----|----|
-| Query Engine | 23 | 23 | 0 | 0 | 0 |
-| Connection & Lifecycle | 10 | 8 | 0 | 1 | 1 |
-| Client Queries | 5 | 5 | 0 | 0 | 0 |
-| Client Transactions | 10 | 8 | 1 | 1 | 0 |
-| Client Auth | 13 | 12 | 0 | 0 | 1 |
+| Query Engine | 23 | 22 | 1 | 0 | 0 |
+| Connection & Lifecycle | 10 | 8 | 0 | 0 | 2 |
+| Client Queries | 5 | 4 | 1 | 0 | 0 |
+| Client Transactions | 10 | 9 | 1 | 0 | 0 |
+| Client Auth | 13 | 12 | 1 | 0 | 0 |
 | Client Rooms | 11 | 9 | 1 | 0 | 1 |
-| Client Storage | 4 | 4 | 0 | 0 | 0 |
-| Client Streams | 6 | 5 | 0 | 1 | 0 |
-| Client Offline | 6 | 4 | 1 | 0 | 1 |
-| Admin API | 27 | 27 | 0 | 0 | 0 |
+| Client Storage | 4 | 3 | 1 | 0 | 0 |
+| Client Streams | 6 | 6 | 0 | 0 | 0 |
+| Client Offline | 6 | 2 | 1 | 2 | 1 |
+| Admin API | 29 | 27 | 0 | 2 | 0 |
 | Protocol (client→server) | 15 | 15 | 0 | 0 | 0 |
-| Protocol (server→client) | 18 | 18 | 0 | 0 | 0 |
-| **TOTAL** | **148** | **141** | **3** | **0** | **4** |
+| Protocol (server→client) | 21 | 21 | 0 | 0 | 0 |
+| **TOTAL** | **153** | **138** | **7** | **4** | **4** |
 
-**Feature completion: 141/144 applicable = 98%**
-**(3 partial items are ergonomic polish, not missing functionality)**
+**Feature completion: 138/149 applicable = 92.6%**
+**With partials counted: 145/149 = 97.3%**
 
-### Remaining ⚠️ Partial (3)
-- Transaction result status: returns tx_id, not synced/enqueued enum
-- Room peer filtering: presence returned in full, no client-side key/peer filter
-- Offline persistence: trait + backends exist, not yet wired to reactor startup/shutdown
+### Remaining ⚠️ Partial (7)
+- **Cursor pagination** — offset+cursor interaction differs slightly from JS
+- **_syncTableExperimental** — protocol messages exist (StartSync, RemoveSync, ResyncTable) but no high-level API
+- **Transaction result status** — returns tx_id, not synced/enqueued enum
+- **Auth state persistence** — PersistenceStore trait + FileStore exist, not yet wired to reactor startup/shutdown
+- **Room peer filtering** — presence returned in full, no client-side key/peer filter
+- **getDownloadUrl** — download URL available via upload result, no standalone method
+- **Persistence layer** — trait + backends exist (InMemoryStore, FileStore), not yet wired to reactor
 
-### Remaining ❌ Missing (0)
-All applicable capabilities implemented.
-
-### Deferred to 🚫 N/A
-- SSE fallback transport — browser workaround; Rust uses WebSocket directly.
-  Architecture supports it (Transport trait exists) but no demand.
+### Remaining ❌ Missing (4)
+- **Pending mutations survive restart** — mutations are in-memory only, not persisted to disk
+- **Query cache persistence** — no query cache saved/restored across restarts
+- **Admin streams: createWriteStream** — admin-level stream API not ported (client streams work)
+- **Admin streams: createReadStream** — admin-level stream API not ported (client streams work)
 
 ### 🚫 N/A (4)
+- SSE fallback transport (browser workaround; Rust uses WebSocket directly)
 - Network online/offline detection (browser API)
 - Typing indicator (framework-specific React hook)
 - Multi-tab mutation merge (browser IndexedDB)
-- Auth state persistence in IndexedDB (use FileStore instead)
 
 ---
 
 ## Priority Gaps (ordered by impact)
 
 ### P0 — Blocks real-world usage
-1. **Client-side auth** (12 methods missing) — Users cannot authenticate through the client SDK
-2. **Optimistic updates** (7 items) — No local store mutation before server confirm = sluggish UX
-3. **Publish presence / publish topic** (2 methods) — Rooms are read-only
-4. **Missing server message variants** (5) — join-room-ok, join-room-error, leave-room-ok, set-presence-ok, add-query-exists
+*All P0 items resolved.* Client auth, optimistic updates, publish presence/topic, and server message variants are all implemented.
 
 ### P1 — Required for feature parity
-5. **File storage** (3 methods) — uploadFile, delete, $files queries
-6. **Streams** (6 items) — createWriteStream, createReadStream, 4 protocol messages
-7. **Pending mutation queue** (5 items) — Offline queueing, persistence, re-flush, cleanup
-8. **Connection status subscription** — Apps need to show connected/disconnected state
-9. **Admin SSE subscribeQuery** — Live admin queries
+1. **Persistence wiring** (2 items) — PersistenceStore trait and FileStore exist but aren't wired to reactor startup/shutdown. Pending mutations and query cache don't survive restarts.
+2. **Admin streams** (2 items) — createWriteStream/createReadStream for admin API not ported. Client-side streams work.
 
-### P2 — Nice to have
-10. **Infinite queries** (loadNextPage) — Pagination UX helper
-11. **PatchPresence incremental edits** — Currently overwrites entire presence
-12. **Admin debug methods** (debugQuery, debugTransact)
-13. **Admin rooms.getPresence**
-14. **SyncTable experimental**
-15. **SSE fallback transport**
+### P2 — Nice to have / polish
+3. **Transaction result status** — return synced/enqueued enum instead of raw tx_id
+4. **Room peer filtering** — client-side presence filtering by keys/peers
+5. **getDownloadUrl standalone** — separate method (currently only via upload result)
+6. **_syncTableExperimental high-level API** — protocol messages exist, needs API wrapper
+7. **Auth state persistence** — wire FileStore to reactor for cross-restart auth
+8. **Cursor pagination edge cases** — offset+cursor interaction alignment with JS

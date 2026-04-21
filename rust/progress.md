@@ -84,3 +84,68 @@
 ### Metrics
 - Tests: 487 → 493 (+6 new, +2 ignored)
 - Phase 3 progress: store 100%, instaml 100%, instaql 90%, reactor 83%
+
+## Tuesday, March 25th 2026 — Iteration 5
+
+### Phase 4: SRS Artifacts Generated
+- Generated `artifacts/v0.1.0/SRS.md` (559 lines) — 100+ functional requirements covering all 6 crates
+- Generated `artifacts/v0.1.0/architecture.md` (942 lines) — crate dependency graph, module structure, concurrency model, data flow diagrams
+- Generated `artifacts/v0.1.0/type-mapping.md` (689 lines) — comprehensive JS→Rust type mapping
+- Generated `artifacts/v0.1.0/verification.md` (553 lines) — requirement-to-test mapping, coverage gap analysis
+- Updated `artifacts/capability-matrix.md` — fixed stale detailed rows, all P0 items resolved
+
+### Phase 6: Trinity Binary Crate Built
+- Created `crates/trinity/` with 6 source modules: main.rs, analyze.rs, check.rs, init.rs, report.rs, state.rs, header.rs
+- Trinity compiles and runs: `trinity init --yes`, `trinity check --all`, `trinity status`
+- Workspace scan: 70 source files, 409 public items, 353 documented (86%), 494 tests
+- Pre-commit hook installed at `.git/hooks/pre-commit`
+- 4 integration tests passing: init, status, check violations, idempotency
+- Added to workspace Cargo.toml as member crate
+
+### Metrics
+- Tests: 526 → 530 (+4 trinity integration tests)
+- SRS artifacts: 0 → 4 documents (2,743 lines total)
+- Trinity: not present → built, initialized, tested
+- Oxidize version: 0.1.0-oxidize.6 → 0.1.0-oxidize.7
+
+## Tuesday, March 25th 2026 — Iteration 5 (continued)
+
+### Phase 5: File Headers Complete
+- Added ASCII art headers to all 71 source files and 9 test files
+- 6 parallel agents: instant-core main (12 files), utils+rules (9), instant-client (10), remaining crates (12), instant-admin submodules (12), misc (8), plus manual test files (8)
+- Each header includes: module name, ASCII diagram, WHY, ALTERNATIVES, TESTED BY, EDGE CASES, CHANGELOG, HISTORY command
+- Trinity re-initialized: 71/71 headers, 71/71 module docs confirmed
+
+### Metrics
+- File headers: 0/71 → 71/71 source + 9/9 test files (100%)
+- Module docs: 68/71 → 71/71 (100%)
+- All 530 tests still passing, 0 failures
+- Phases complete: 0-6 (Audit, Recon, Init, Tests, SRS, Headers, Trinity)
+- Remaining: Phase 7 (curriculum), Phase 8 (Neo4j)
+- Oxidize version: 0.1.0-oxidize.7 → 0.1.0-oxidize.9
+
+## Tuesday, March 25th 2026 — Iteration 6
+
+### Phase 7: Teaching Curriculum Complete
+- Created `docs/curriculum/` with 9 files (index + 8 lessons), 5,233 lines total
+- 4 parallel agents generated 2 lessons each
+- Lessons cover: triple store, datalog, InstaQL, InstaML, reactor, auth, rooms, typed schemas
+- Each lesson has: concept explanation, JS/Rust side-by-side, runnable examples, exercises
+- Key Rust concepts taught: ownership, borrowing, enums, pattern matching, async/await, tokio, Arc/RwLock, channels, streams, proc macros, serde, Result/Option
+
+### Metrics
+- Curriculum: 0 → 9 files, 5,233 lines
+- Phases complete: 0-7 (all except Phase 8 Neo4j)
+- All 530 tests still passing
+- Oxidize version: 0.1.0-oxidize.9 → 0.1.0-oxidize.10
+
+### Phase 8: Neo4j Knowledge Ingestion Complete
+- Created `docs/neo4j-ingest.cypher` (473 lines) — complete Cypher script with nodes and relationships
+- Created `docs/neo4j-schema.md` (318 lines) — graph schema documentation with example queries
+- Node types: Concept, Module, Type, Person, Library, TestRun, Lesson
+- 7 relationship types modeled
+
+### ALL PHASES COMPLETE
+- Phases 0-8 all done
+- 530 tests passing, 0 failures
+- Oxidize version: 0.1.0-oxidize.10 → 0.1.0-oxidize.11

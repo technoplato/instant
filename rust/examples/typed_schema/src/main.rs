@@ -143,8 +143,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Filtered: non-draft, price > $10
     let q: serde_json::Value = Product::query()
-        .where_eq("draft", false)
-        .order("price", "desc")
+        .filter(Product::FIELDS.draft.eq(false))
+        .order(Product::FIELDS.price, instant_core::typed::OrderDir::Desc)
         .build()
         .into();
     let data = client.query(&q).await?;

@@ -13,12 +13,15 @@ members = [
     "examples/realtime_subscriptions",
     "examples/rooms_presence",
     "examples/auth_flow",
+    "examples/roundtrip_benchmark",
     "examples/tui_common",
     "examples/tui_crud",
     "examples/tui_auth",
     "examples/tui_typed_schema",
     "examples/tui_realtime",
     "examples/tui_rooms",
+    "crates/instant-functions",
+    "crates/trinity",
 ]
 
 [workspace.package]

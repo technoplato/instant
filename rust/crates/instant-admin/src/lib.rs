@@ -1,10 +1,50 @@
-//! HTTP admin client for InstantDB server operations.
-//!
-//! Wraps the InstantDB REST admin API (`/admin/*` and `/dash/*` endpoints)
-//! with typed Rust methods for querying, transacting, auth (magic codes and
-//! tokens), schema deployment, and ephemeral app management.
-//!
-//! Corresponds to the `@instantdb/admin` npm package in the JS SDK.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  INSTANT-ADMIN                                         │
+//! │  HTTP admin client for InstantDB server operations     │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                        │
+//! │   Rust Client            InstantDB Server              │
+//! │   ┌──────────┐   REST   ┌──────────────┐              │
+//! │   │ AdminCli │──────────│ /admin/*     │              │
+//! │   │          │  HTTP    │ /dash/*      │              │
+//! │   │ .query() │◄────────│              │              │
+//! │   │ .transact│  JSON   │ /runtime/*   │              │
+//! │   │ .auth()  │──────────│              │              │
+//! │   └──────────┘          └──────────────┘              │
+//! │                                                        │
+//! │   Modules:                                             │
+//! │   ├── auth          Magic codes, tokens, guests        │
+//! │   ├── query         InstaQL query execution            │
+//! │   ├── transact      InstaML transaction submission     │
+//! │   ├── schema_deploy Schema push to server              │
+//! │   ├── storage       File upload/download               │
+//! │   ├── rooms         Presence + cursors                 │
+//! │   ├── subscribe     Realtime subscriptions             │
+//! │   ├── impersonate   User impersonation                 │
+//! │   ├── ephemeral     Throwaway test apps                │
+//! │   └── debug         Debug/diagnostic endpoints         │
+//! │                                                        │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Separates HTTP transport from core data logic.   │
+//! │  Core crate handles InstaQL/InstaML/datalog; this      │
+//! │  crate owns the REST API surface and auth flows.       │
+//! │                                                        │
+//! │  ALTERNATIVES: Could embed HTTP calls inside           │
+//! │  instant-core, but that couples transport to logic     │
+//! │  and makes offline/mock testing harder.                │
+//! │                                                        │
+//! │  TESTED BY: crates/instant-admin/src/transact.rs       │
+//! │             crates/instant-admin/src/schema_deploy.rs  │
+//! │             (integration tests via instant-test pool)  │
+//! │  EDGE CASES: Auth token refresh, ephemeral app         │
+//! │              cleanup, rate limiting, timeout handling   │
+//! │                                                        │
+//! │  CHANGELOG:                                            │
+//! │  • v0.1.0 — Initial port from @instantdb/admin JS SDK │
+//! │                                                        │
+//! │  HISTORY: git log --oneline --follow --                │
+//! │           crates/instant-admin/src/lib.rs              │
+//! └─────────────────────────────────────────────────────────┘
 
 pub mod error;
 pub mod client;

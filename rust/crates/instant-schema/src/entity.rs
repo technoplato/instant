@@ -1,3 +1,33 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  ENTITY                                          │
+//! │  #[derive(InstantEntity)] proc macro impl        │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   #[derive(InstantEntity)]                       │
+//! │   struct Todo { title: String, done: bool }      │
+//! │            │                                     │
+//! │            ▼                                     │
+//! │   impl InstantEntity for Todo {                  │
+//! │     entity_def() -> EntityDef   // schema        │
+//! │     to_value()   -> Value       // serialize     │
+//! │     from_value() -> Result<Self>// deserialize   │
+//! │   }                                              │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: Schema-driven codegen so Rust structs map  │
+//! │       1:1 to InstantDB entities with type safety.│
+//! │  ALTERNATIVES: Manual trait impls (error-prone)   │
+//! │  TESTED BY: instant-schema integration tests     │
+//! │  EDGE CASES: Option<T> fields, #[instant(unique)]│
+//! │              custom collection names, find_by_X   │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --           │
+//! │    crates/instant-schema/src/entity.rs            │
+//! └─────────────────────────────────────────────────┘
+//!
 //! `#[derive(InstantEntity)]` implementation.
 //!
 //! Generates [`InstantEntity`](instant_core::typed::InstantEntity) from a
@@ -100,7 +130,44 @@ pub fn derive(input: TokenStream) -> TokenStream {
         })
         .collect();
 
-    // Generate find_by_X methods for unique fields
+    // Generate the Fields struct and typed field accessors
+    let fields_struct_name = syn::Ident::new(
+        &format!("{}Fields", name),
+        name.span(),
+    );
+
+    let fields_struct_fields: Vec<_> = fields
+        .iter()
+        .map(|f| {
+            let field_ident = f.ident.as_ref().unwrap();
+            let (ty, _) = unwrap_option_type(&f.ty);
+            let field_type = match type_to_field_struct(&ty) {
+                "StringField" => quote! { instant_core::typed::StringField<#name> },
+                "NumberField" => quote! { instant_core::typed::NumberField<#name> },
+                "BooleanField" => quote! { instant_core::typed::BooleanField<#name> },
+                _ => quote! { instant_core::typed::JsonField<#name> },
+            };
+            quote! { pub #field_ident: #field_type }
+        })
+        .collect();
+
+    let fields_struct_inits: Vec<_> = fields
+        .iter()
+        .map(|f| {
+            let field_ident = f.ident.as_ref().unwrap();
+            let field_name = field_ident.to_string();
+            let (ty, _) = unwrap_option_type(&f.ty);
+            let constructor = match type_to_field_struct(&ty) {
+                "StringField" => quote! { instant_core::typed::StringField::new(#field_name) },
+                "NumberField" => quote! { instant_core::typed::NumberField::new(#field_name) },
+                "BooleanField" => quote! { instant_core::typed::BooleanField::new(#field_name) },
+                _ => quote! { instant_core::typed::JsonField::new(#field_name) },
+            };
+            quote! { #field_ident: #constructor }
+        })
+        .collect();
+
+    // Generate find_by_X methods for unique fields (using typed fields)
     let unique_finders: Vec<_> = fields
         .iter()
         .filter_map(|f| {
@@ -110,19 +177,32 @@ pub fn derive(input: TokenStream) -> TokenStream {
             }
             let field_ident = f.ident.as_ref().unwrap();
             let field_name = field_ident.to_string();
+            let (ty, _) = unwrap_option_type(&f.ty);
             let finder_name = syn::Ident::new(
                 &format!("find_by_{}", field_name),
                 field_ident.span(),
             );
+            // Value type matches the field type
+            let value_type = match type_to_field_struct(&ty) {
+                "StringField" => quote! { impl Into<String> },
+                "NumberField" => quote! { impl Into<f64> },
+                "BooleanField" => quote! { bool },
+                _ => quote! { impl Into<instant_core::value::Value> },
+            };
             Some(quote! {
-                pub fn #finder_name(value: impl Into<instant_core::value::Value>) -> instant_core::typed::EntityQueryBuilder<Self> {
-                    Self::query().where_eq(#field_name, value)
+                pub fn #finder_name(value: #value_type) -> instant_core::typed::EntityQueryBuilder<Self> {
+                    Self::query().filter(Self::FIELDS.#field_ident.eq(value))
                 }
             })
         })
         .collect();
 
     let expanded = quote! {
+        /// Typed field references for [`#name`].
+        pub struct #fields_struct_name {
+            #(#fields_struct_fields,)*
+        }
+
         impl instant_core::typed::InstantEntity for #name {
             const COLLECTION_NAME: &'static str = #collection_name;
 
@@ -150,6 +230,11 @@ pub fn derive(input: TokenStream) -> TokenStream {
         }
 
         impl #name {
+            /// Typed field references for query building.
+            pub const FIELDS: #fields_struct_name = #fields_struct_name {
+                #(#fields_struct_inits,)*
+            };
+
             #(#unique_finders)*
         }
     };
@@ -235,6 +320,15 @@ fn type_to_attr_fn(ty_name: &str) -> syn::Ident {
         _ => "attr_any",
     };
     syn::Ident::new(fn_name, proc_macro2::Span::call_site())
+}
+
+fn type_to_field_struct(ty_name: &str) -> &'static str {
+    match ty_name {
+        "String" | "str" => "StringField",
+        "f64" | "f32" | "i64" | "i32" | "u64" | "u32" | "usize" | "isize" => "NumberField",
+        "bool" => "BooleanField",
+        _ => "JsonField",
+    }
 }
 
 fn type_to_extractor(ty_name: &str) -> proc_macro2::TokenStream {

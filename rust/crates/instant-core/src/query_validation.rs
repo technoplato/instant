@@ -1,3 +1,45 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  QUERY_VALIDATION                                   │
+//! │  Validates InstaQL queries against the app schema   │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  InstantSchemaDef                                   │
+//! │       │                                             │
+//! │       ▼  enrich_schema()                            │
+//! │  EnrichedSchema                                     │
+//! │  ├── entities: HashMap<name, EnrichedEntity>        │
+//! │  │     ├── attrs: HashMap<name, AttrDef>            │
+//! │  │     └── links: HashMap<label, EnrichedLink>      │
+//! │  │          └── entity_name (target)                │
+//! │  │                                                  │
+//! │  validate_query(query, enriched)                    │
+//! │    ├─ entity name exists?                           │
+//! │    ├─ $ clause: where keys are attrs or links?      │
+//! │    ├─ nested sub-queries: link label exists?        │
+//! │    └─ recurse into sub-query targets                │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Catches typos and schema mismatches at query  │
+//! │  time instead of returning empty results silently.  │
+//! │  Separate from tx_validation because query shape    │
+//! │  (nested JSON) differs from tx shape (op arrays).   │
+//! │                                                     │
+//! │  ALTERNATIVES: Server-only validation (rejected:    │
+//! │  wastes a round-trip); combining with tx_validation │
+//! │  (different input shapes, hard to share logic).     │
+//! │                                                     │
+//! │  TESTED BY: query_validation::tests (inline)        │
+//! │  EDGE CASES: nested link traversal validation,      │
+//! │  unknown entity with helpful "available" message,   │
+//! │  $ clause with mix of valid attrs and bad links     │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │           src/query_validation.rs                   │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! InstaQL query validation against a schema.
 //!
 //! Before executing a query, this module checks that referenced entity types,

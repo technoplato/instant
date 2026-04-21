@@ -1,3 +1,45 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  STORE                                              │
+//! │  In-memory triple store with EAV/AEV/VAE indexes    │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  Triple: [entity_id, attr_id, value, created_at]    │
+//! │                                                     │
+//! │  Store                                              │
+//! │  ├── EAV: entity → attr  → value → triple           │
+//! │  ├── AEV: attr   → entity → value → triple          │
+//! │  └── VAE: value  → attr  → entity → triple (refs)   │
+//! │                                                     │
+//! │  get_triples(store, [e?, a?, v?])                   │
+//! │    picks the best index based on which slots        │
+//! │    are bound vs wildcard, then scans/filters.       │
+//! │                                                     │
+//! │  add_triple / retract_triple / transact             │
+//! │    mutate all three indexes in lockstep.            │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: The three redundant indexes let any query     │
+//! │  pattern (by entity, by attr, or by value) resolve  │
+//! │  in O(1) HashMap lookups instead of full scans.     │
+//! │  This is the same design as Datomic / the JS SDK.   │
+//! │                                                     │
+//! │  ALTERNATIVES: SQLite FTS (too heavy for in-memory  │
+//! │  client cache); single HashMap with composite keys  │
+//! │  (loses per-axis scan ability).                     │
+//! │                                                     │
+//! │  TESTED BY: store::tests (inline),                  │
+//! │  tests/store_test.rs (integration)                  │
+//! │  EDGE CASES: cardinality-one replacement, retract   │
+//! │  of non-existent triple, $in/$not/$comparator       │
+//! │  filter args in get_triples, empty store queries    │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │           src/store.rs                              │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! In-memory triple store with EAV, AEV, and VAE indexes.
 //!
 //! This is the Rust port of `store.ts` from the InstantDB JS client SDK.

@@ -1,3 +1,40 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  VALUE                                              │
+//! │  Core JSON-like enum with total ordering & hashing  │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  Value                                              │
+//! │  ├── Null                                           │
+//! │  ├── Bool(bool)                                     │
+//! │  ├── Int(i64)          ─┐                           │
+//! │  ├── Float(OrderedFloat) ├─ numeric cross-compare   │
+//! │  ├── String(String)      │  Int(3) == Float(3.0)    │
+//! │  ├── Array(Vec<Value>) ─┘                           │
+//! │  └── Object(BTreeMap<String, Value>)                │
+//! │                                                     │
+//! │  OrderedFloat: NaN==NaN, +0==-0, total Ord          │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: serde_json::Value cannot be hashed or totally │
+//! │  ordered, but triple-store indexes (HashMap keys)   │
+//! │  require both Hash + Eq + Ord. This type fills that │
+//! │  gap while staying JSON-compatible via serde.        │
+//! │                                                     │
+//! │  ALTERNATIVES: ordered-float crate (adds dep for    │
+//! │  one wrapper); keeping serde_json::Value and using  │
+//! │  BTreeMap everywhere (loses HashMap performance).   │
+//! │                                                     │
+//! │  TESTED BY: value::tests (inline), plus transitive  │
+//! │  coverage from every module that uses val!()        │
+//! │  EDGE CASES: NaN equality, +0/-0 hashing, Int/Float│
+//! │  cross-type Eq+Hash coherence                       │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow -- src/value.rs│
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Core value type used throughout the InstantDB Rust SDK.
 //!
 //! [`Value`] is a JSON-like enum (Null, Bool, Int, Float, String, Array,

@@ -1,13 +1,56 @@
-//! Admin live query subscription via Server-Sent Events (SSE).
-//!
-//! `admin.subscribe_query()` opens an SSE connection to the server and
-//! yields query results as they change. The connection stays open until
-//! the returned handle is dropped or `.close()` is called.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  SUBSCRIBE                                              │
+//! │  Live query subscriptions via Server-Sent Events (SSE)  │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   admin.subscribe_query(query)                          │
+//! │     └──▶ POST /admin/subscribe-query                   │
+//! │          Accept: text/event-stream                       │
+//! │                                                         │
+//! │   ┌──────────┐  SSE stream   ┌────────┐                │
+//! │   │ Admin    │◄─────────────│ Server │                │
+//! │   │ Client   │  data: {...}  │        │                │
+//! │   └────┬─────┘  data: {...}  └────────┘                │
+//! │        │                                                │
+//! │        ▼                                                │
+//! │   AdminSubscription                                     │
+//! │   ├── .next()  → Option<Result<Value>>                  │
+//! │   └── .close() → drops connection                       │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Admin code sometimes needs realtime updates       │
+//! │  (dashboards, monitoring) without the full WebSocket    │
+//! │  reactor. SSE is simpler and HTTP-native.               │
+//! │                                                         │
+//! │  ALTERNATIVES: Could use the WebSocket reactor, but     │
+//! │  SSE is lighter for admin-only server-side consumers.   │
+//! │                                                         │
+//! │  TESTED BY: integration tests via ephemeral apps        │
+//! │  EDGE CASES: Connection drops mid-stream, malformed     │
+//! │              SSE events, close during pending recv       │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from @instantdb/admin JS SDK  │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow --                 │
+//! │           crates/instant-admin/src/subscribe.rs         │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::client::AdminClient;
 use crate::error::{AdminError, Result};
 use serde_json::Value;
 use tokio::sync::mpsc;
+
+fn subscribe_query_url(api_uri: &str) -> String {
+    format!("{api_uri}/admin/subscribe-query")
+}
+
+fn subscribe_query_body(query: &Value) -> Value {
+    serde_json::json!({
+        "query": query,
+        "inference?": false,
+    })
+}
 
 /// A live query subscription handle. Yields results via a channel.
 pub struct AdminSubscription {
@@ -33,8 +76,8 @@ impl AdminClient {
     /// Subscribe to a live query via SSE. Returns an [`AdminSubscription`]
     /// that yields results as they change on the server.
     pub async fn subscribe_query(&self, query: &Value) -> Result<AdminSubscription> {
-        let url = format!("{}/admin/subscribe_query", self.api_uri);
-        let body = serde_json::json!({ "query": query });
+        let url = subscribe_query_url(&self.api_uri);
+        let body = subscribe_query_body(query);
 
         let (result_tx, result_rx) = mpsc::unbounded_channel();
         let (close_tx, mut close_rx) = mpsc::channel::<()>(1);
@@ -118,5 +161,27 @@ impl AdminClient {
             rx: result_rx,
             _close_tx: close_tx,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn subscribe_query_uses_hyphenated_admin_route() {
+        assert_eq!(
+            subscribe_query_url("https://api.instantdb.com"),
+            "https://api.instantdb.com/admin/subscribe-query"
+        );
+    }
+
+    #[test]
+    fn subscribe_query_body_matches_admin_defaults() {
+        let body = subscribe_query_body(&json!({"todos": {}}));
+
+        assert_eq!(body["query"], json!({"todos": {}}));
+        assert_eq!(body["inference?"], Value::Bool(false));
     }
 }

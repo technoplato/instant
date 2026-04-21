@@ -1,9 +1,52 @@
-//! Local persistence layer for offline-first behavior.
-//!
-//! Provides a trait [`PersistenceStore`] for saving/loading reactor state
-//! (pending mutations, auth state, query cache) across restarts.
-//! The default [`InMemoryStore`] keeps everything in memory (no persistence).
-//! Implementors can provide filesystem, SQLite, or other backends.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  PERSISTENCE                                            │
+//! │  Local key-value storage trait for offline-first state   │
+//! │  (pending mutations, auth, query cache)                  │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   PersistenceStore trait                                 │
+//! │   ┌──────────────────────────────────────┐              │
+//! │   │  get(key) -> Option<Value>           │              │
+//! │   │  set(key, Value)                     │              │
+//! │   │  remove(key)                         │              │
+//! │   │  keys_with_prefix(prefix) -> Vec     │              │
+//! │   └──────────────┬───────────────────────┘              │
+//! │                  │                                       │
+//! │         ┌────────┴────────┐                              │
+//! │         ▼                 ▼                               │
+//! │   ┌──────────────┐ ┌──────────────┐                     │
+//! │   │ InMemoryStore│ │  FileStore   │                     │
+//! │   │ HashMap<K,V> │ │  dir/*.json  │                     │
+//! │   │ (volatile)   │ │ (persistent) │                     │
+//! │   └──────────────┘ └──────────────┘                     │
+//! │                                                         │
+//! │   Well-known keys:                                      │
+//! │   • "pending_mutations"  — unconfirmed mutation array    │
+//! │   • "auth_user"          — authenticated user object     │
+//! │   • "query_cache:{hash}" — cached query results          │
+//! │   • "local_id:{name}"    — device-local stable IDs       │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Offline-first needs persist-and-replay of pending │
+//! │  mutations. A trait lets users choose their backend      │
+//! │  (memory for tests, file for CLI, SQLite for mobile).   │
+//! │                                                         │
+//! │  ALTERNATIVES: Could hardcode SQLite, but the trait     │
+//! │  approach keeps the crate dependency-light and lets     │
+//! │  WASM targets use IndexedDB or localStorage.            │
+//! │                                                         │
+//! │  TESTED BY: persistence::tests (inline) — InMemoryStore │
+//! │  CRUD, prefix queries, FileStore round-trip             │
+//! │  EDGE CASES:                                            │
+//! │  • FileStore sanitizes keys (non-alnum -> underscore)   │
+//! │  • Mutex lock poisoning uses expect() with message      │
+//! │  • FileStore::new creates directory if missing          │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from JS SDK                    │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow -- persistence.rs  │
+//! └─────────────────────────────────────────────────────────┘
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -102,7 +145,13 @@ impl FileStore {
         // Sanitize key for filesystem: replace non-alphanumeric with _
         let safe_key: String = key
             .chars()
-            .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         self.dir.join(format!("{}.json", safe_key))
     }
@@ -117,8 +166,8 @@ impl PersistenceStore for FileStore {
 
     fn set(&self, key: &str, value: Value) {
         let path = self.path_for_key(key);
-        let data = serde_json::to_string_pretty(&value)
-            .expect("failed to serialize persistence value");
+        let data =
+            serde_json::to_string_pretty(&value).expect("failed to serialize persistence value");
         let _ = std::fs::write(&path, data);
     }
 
@@ -130,7 +179,13 @@ impl PersistenceStore for FileStore {
     fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
         let safe_prefix: String = prefix
             .chars()
-            .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         std::fs::read_dir(&self.dir)
             .into_iter()

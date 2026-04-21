@@ -1,3 +1,30 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  INSTAQL INTEGRATION TESTS                          │
+//! │  Query compiler tests ported from JS SDK            │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  JSON Query ──► Datalog Clauses ──► Store ──► JSON  │
+//! │                                                     │
+//! │  Tests: where clauses, nested joins, ordering,      │
+//! │  pagination, field projection, cardinality          │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Largest test suite (57 tests). Covers the     │
+//! │  full query pipeline from JSON input to JSON        │
+//! │  output using the zeneca sample dataset.            │
+//! │                                                     │
+//! │  TESTED BY: self (57 tests, 3 ignored)              │
+//! │  UPSTREAM: instaql.test.ts                          │
+//! │  EDGE CASES: null ordering, regex chars, nested     │
+//! │  AND/OR, pagination cursors, $isNull, $not          │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │    crates/instant-core/tests/instaql_test.rs        │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Integration tests for instaql.rs
 //! Ported from: reference/client/packages/core/__tests__/src/instaql.test.ts
 

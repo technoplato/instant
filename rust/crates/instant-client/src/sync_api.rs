@@ -1,9 +1,59 @@
-//! Blocking (synchronous) API for InstantDB.
-//!
-//! [`InstantSync`] wraps a [`Reactor`](crate::reactor::Reactor) running on
-//! a background tokio task and exposes blocking methods for queries,
-//! transactions, and subscriptions. Suitable for non-async code, CLI tools,
-//! and TUI applications.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  SYNC API                                               │
+//! │  Blocking client interface (InstantSync) for non-async  │
+//! │  code, CLI tools, and TUI applications                  │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   Non-async code (CLI, TUI, scripts)                    │
+//! │       │                                                 │
+//! │       ▼                                                 │
+//! │   ┌──────────────┐                                      │
+//! │   │ InstantSync   │                                     │
+//! │   │  .query()     │── blocks ──▶ QueryResult            │
+//! │   │  .transact()  │── blocks ──▶ Result<Option<i64>>    │
+//! │   │  .transact_chunks() ── blocks ──▶ Result            │
+//! │   │  .subscribe() │── spawns ──▶ Subscription (RAII)    │
+//! │   │  .publish_*() │── blocks ──▶ rooms                  │
+//! │   └──────┬────────┘                                     │
+//! │          │ runtime.block_on(...)                         │
+//! │          ▼                                               │
+//! │   ┌──────────────────┐                                  │
+//! │   │ tokio::runtime   │                                  │
+//! │   │   ::Handle       │◀── must exist (caller provides)  │
+//! │   │                  │                                   │
+//! │   │  ┌─────────────┐ │                                  │
+//! │   │  │   Reactor   │ │  (started on background task)    │
+//! │   │  └─────────────┘ │                                  │
+//! │   └──────────────────┘                                  │
+//! │                                                         │
+//! │   Subscription (Drop unsubscribes automatically)        │
+//! │   ┌──────────────────────────────────────┐              │
+//! │   │  Holds: query, Arc<Reactor>, Handle  │              │
+//! │   │  Drop -> spawns unsubscribe future   │              │
+//! │   └──────────────────────────────────────┘              │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Not all Rust code is async. CLI tools, TUI apps,  │
+//! │  and FFI boundaries need blocking APIs. This wraps the  │
+//! │  same Reactor with block_on() calls.                    │
+//! │                                                         │
+//! │  ALTERNATIVES: Could require users to manage their own  │
+//! │  runtime + block_on, but this is error-prone and the    │
+//! │  wrapper prevents common mistakes (double-runtime).     │
+//! │                                                         │
+//! │  TESTED BY: No inline tests — tested via tui_realtime   │
+//! │  and tui_rooms examples which use InstantSync           │
+//! │  EDGE CASES:                                            │
+//! │  • Requires an existing tokio runtime (returns error    │
+//! │    if none found via Handle::try_current)               │
+//! │  • Subscription Drop spawns async cleanup to avoid      │
+//! │    blocking the destructor                              │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from JS SDK                    │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow -- sync_api.rs     │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::connection::ConnectionConfig;
 use crate::error::{ClientError, Result};
@@ -51,8 +101,11 @@ impl InstantSync {
     ///
     /// This spawns a background tokio runtime if one is not already running.
     pub fn new(config: ConnectionConfig) -> Result<Self> {
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|_| ClientError::Other("No tokio runtime available. Use InstantAsync or create a tokio runtime.".into()))?;
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            ClientError::Other(
+                "No tokio runtime available. Use InstantAsync or create a tokio runtime.".into(),
+            )
+        })?;
 
         let reactor = Arc::new(Reactor::new(config));
         let reactor_clone = reactor.clone();
@@ -98,28 +151,20 @@ impl InstantSync {
 
     /// Transform high-level transaction chunks and send to the server (blocking).
     pub fn transact_chunks(&self, chunks: &[TransactionChunk]) -> Result<Option<i64>> {
-        self.runtime
-            .block_on(self.reactor.transact_chunks(chunks))
+        self.runtime.block_on(self.reactor.transact_chunks(chunks))
     }
 
     /// Subscribe to a query. The callback is called each time results change.
     ///
     /// Returns a `Subscription` handle. Dropping it unsubscribes.
-    pub fn subscribe(
-        &self,
-        q: &Value,
-        cb: impl Fn(QueryResult) + Send + 'static,
-    ) -> Subscription {
+    pub fn subscribe(&self, q: &Value, cb: impl Fn(QueryResult) + Send + 'static) -> Subscription {
         let reactor = self.reactor.clone();
         let q_clone = q.clone();
         self.runtime.spawn(async move {
             let mut rx = reactor.subscribe(q_clone).await;
             while rx.changed().await.is_ok() {
                 let data = rx.borrow().clone();
-                cb(QueryResult {
-                    data,
-                    error: None,
-                });
+                cb(QueryResult { data, error: None });
             }
         });
 
@@ -144,8 +189,10 @@ impl InstantSync {
         topic: &str,
         data: &Value,
     ) -> Result<()> {
-        self.runtime
-            .block_on(self.reactor.broadcast(room_type, room_id, topic, data.clone()))
+        self.runtime.block_on(
+            self.reactor
+                .broadcast(room_type, room_id, topic, data.clone()),
+        )
     }
 
     /// Stop the client and close the connection.

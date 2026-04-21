@@ -1,3 +1,34 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  POOL                                            │
+//! │  Ephemeral database pool for integration tests   │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   DbPool                                         │
+//! │   ├── init(size) ── create/load pool             │
+//! │   ├── checkout(schema) ── EphemeralDb            │
+//! │   ├── checkin(db) ── return to pool              │
+//! │   └── save() ── persist to JSON                  │
+//! │                                                  │
+//! │   .instant-test-pool.json                        │
+//! │   ┌──────┬──────┬──────┐                        │
+//! │   │ db-0 │ db-1 │ db-2 │  (14-day TTL)          │
+//! │   └──────┴──────┴──────┘                        │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: Avoid creating a fresh InstantDB app per   │
+//! │       test -- reuse ephemeral apps across runs.   │
+//! │  ALTERNATIVES: One app per test (too slow)       │
+//! │  TESTED BY: pool::tests::pool_state_serialization│
+//! │  EDGE CASES: Pool file missing; all dbs in use;  │
+//! │              ephemeral app creation failure       │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --           │
+//! │    crates/instant-test/src/pool.rs                │
+//! └─────────────────────────────────────────────────┘
+//!
 //! Ephemeral database pool for integration tests.
 //!
 //! Manages a pool of ephemeral InstantDB apps (14-day TTL) persisted to

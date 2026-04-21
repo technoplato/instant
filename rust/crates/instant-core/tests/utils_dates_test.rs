@@ -1,3 +1,28 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  DATE UTILITY INTEGRATION TESTS                     │
+//! │  Date coercion and parsing tests from JS SDK        │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  Input (any format) ──► coerce_to_date_ms() ──► ms  │
+//! │  "2024-01-01" ──────────────────────────► 17042...  │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Date parsing is complex with many edge cases  │
+//! │  (timezones, ISO variants, unix timestamps).        │
+//! │  Exhaustive integration tests ensure parity.        │
+//! │                                                     │
+//! │  TESTED BY: self (24 tests)                         │
+//! │  UPSTREAM: dates.test.ts                            │
+//! │  EDGE CASES: postgres TZ names, fractional secs,    │
+//! │  unix timestamps, RFC 2822, null input              │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │    crates/instant-core/tests/utils_dates_test.rs    │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Integration tests for utils/dates.rs
 //! Ported from: reference/client/packages/core/__tests__/src/utils/dates.test.ts
 

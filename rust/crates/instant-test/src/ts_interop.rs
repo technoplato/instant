@@ -1,3 +1,34 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  TS INTEROP                                      │
+//! │  TypeScript cross-language test harness           │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   Rust test                                      │
+//! │     │  JSON-lines stdin/stdout                   │
+//! │     ▼                                            │
+//! │   TsClient ──spawn──▶ Node.js                   │
+//! │     │                    │                       │
+//! │     │  request(action)   │  @instantdb/core      │
+//! │     │◀──TsResponse──────│                       │
+//! │     │                    │                       │
+//! │     │  close()           │                       │
+//! │     └────────kill────────┘                       │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: Round-trip testing to verify Rust/JS       │
+//! │       parity on queries, txns, and data shapes.  │
+//! │  ALTERNATIVES: Snapshot files (no live parity)   │
+//! │  TESTED BY: cross-language integration tests     │
+//! │  EDGE CASES: Node.js not installed; harness      │
+//! │              crash mid-request; malformed JSON    │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --           │
+//! │    crates/instant-test/src/ts_interop.rs          │
+//! └─────────────────────────────────────────────────┘
+//!
 //! TypeScript cross-language test harness.
 //!
 //! Spawns a Node.js subprocess running a TS harness wrapping `@instantdb/core`

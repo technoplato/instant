@@ -1,9 +1,37 @@
-//! Authentication helpers -- magic codes and token management.
-//!
-//! Extends [`AdminClient`](crate::AdminClient) with methods for the
-//! InstantDB auth flow: generating/verifying magic codes and creating
-//! refresh tokens by email or user id. Corresponds to the admin auth
-//! endpoints in the JS SDK.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  AUTH                                                   │
+//! │  Magic codes, tokens, and user management               │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   Client                      Server                    │
+//! │   ┌──────────────┐    POST   ┌──────────────────┐      │
+//! │   │ create_magic │──────────▶│ /admin/magic_code│      │
+//! │   │ verify_magic │──────────▶│ /admin/verify_.. │      │
+//! │   │ create_token │──────────▶│ /admin/refresh.. │      │
+//! │   │ get_user     │──────────▶│ /admin/users     │      │
+//! │   │ delete_user  │──DELETE──▶│ /admin/users     │      │
+//! │   │ sign_out     │──────────▶│ /admin/sign_out  │      │
+//! │   │ verify_token │──────────▶│ /runtime/auth/.. │      │
+//! │   └──────────────┘           └──────────────────┘      │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Centralizes all auth operations behind typed      │
+//! │  methods instead of raw HTTP calls scattered across     │
+//! │  consumer code.                                         │
+//! │                                                         │
+//! │  ALTERNATIVES: Could use the runtime WebSocket auth     │
+//! │  flow, but admin REST is simpler for server-to-server.  │
+//! │                                                         │
+//! │  TESTED BY: integration tests via ephemeral apps        │
+//! │  EDGE CASES: URL-encoding emails with +/@, missing      │
+//! │              refresh tokens, expired magic codes         │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from @instantdb/admin JS SDK  │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow --                 │
+//! │           crates/instant-admin/src/auth.rs              │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::client::AdminClient;
 use crate::error::Result;

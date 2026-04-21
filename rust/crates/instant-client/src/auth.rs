@@ -1,8 +1,61 @@
-//! Client-side authentication for InstantDB.
-//!
-//! Provides magic code, token-based, and guest authentication flows.
-//! This is the Rust equivalent of `db.auth` in the JS SDK — it lets
-//! end-users authenticate without needing the admin SDK.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  AUTH                                                    │
+//! │  Client-side authentication: magic codes, tokens, OAuth, │
+//! │  guest sign-in. Rust equivalent of `db.auth` in JS SDK  │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   Auth Flows (all HTTP POST to api.instantdb.com):      │
+//! │                                                         │
+//! │   Magic Code:                                           │
+//! │   send_magic_code(email)                                │
+//! │       │                                                 │
+//! │       ▼  user receives email                            │
+//! │   sign_in_with_magic_code(email, code)                  │
+//! │       │                                                 │
+//! │       ▼                                                 │
+//! │   AuthResult { user: User, created: bool }              │
+//! │                                                         │
+//! │   Token:                                                │
+//! │   sign_in_with_token(refresh_token) ──▶ User            │
+//! │                                                         │
+//! │   Guest:                                                │
+//! │   sign_in_as_guest() ──▶ User (anonymous)               │
+//! │                                                         │
+//! │   OAuth:                                                │
+//! │   create_authorization_url(client, redirect)            │
+//! │       │                                                 │
+//! │       ▼  browser redirect                               │
+//! │   exchange_oauth_code(code) ──▶ AuthResult              │
+//! │                                                         │
+//! │   ID Token:                                             │
+//! │   sign_in_with_id_token(client, token) ──▶ AuthResult   │
+//! │                                                         │
+//! │   Sign Out:                                             │
+//! │   sign_out(refresh_token) ──▶ invalidate                │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Separate from the WebSocket reactor because auth  │
+//! │  uses HTTP REST calls, not the WS connection. Keeps     │
+//! │  concerns clean: auth = HTTP, reactor = WebSocket.      │
+//! │                                                         │
+//! │  ALTERNATIVES: Could embed auth into the reactor and    │
+//! │  send auth over the WS, but InstantDB's server expects  │
+//! │  HTTP for auth flows (matching the JS SDK).             │
+//! │                                                         │
+//! │  TESTED BY: auth::tests (inline) — URL encoding, User   │
+//! │  deserialization, config defaults                        │
+//! │  EDGE CASES:                                            │
+//! │  • URL params percent-encoded manually (no dep)         │
+//! │  • API URI trailing slash trimmed                        │
+//! │  • Response parsing falls back to root object if no     │
+//! │    "user" key present                                   │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from JS SDK                    │
+//! │  • v0.1.1 — Fixed sign_in_as_guest, sign_out endpoints  │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow -- auth.rs         │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::error::{ClientError, Result};
 use serde::{Deserialize, Serialize};
@@ -65,11 +118,7 @@ impl Auth {
     }
 
     /// Verify a magic code and sign in. Returns the authenticated user.
-    pub async fn sign_in_with_magic_code(
-        &self,
-        email: &str,
-        code: &str,
-    ) -> Result<AuthResult> {
+    pub async fn sign_in_with_magic_code(&self, email: &str, code: &str) -> Result<AuthResult> {
         let body = serde_json::json!({
             "app-id": self.app_id,
             "email": email,
@@ -78,7 +127,10 @@ impl Auth {
         let resp = self.post("/runtime/auth/verify_magic_code", &body).await?;
         let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
             .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
-        let created = resp.get("created").and_then(|v| v.as_bool()).unwrap_or(false);
+        let created = resp
+            .get("created")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         Ok(AuthResult { user, created })
     }
 
@@ -88,7 +140,9 @@ impl Auth {
             "app-id": self.app_id,
             "refresh-token": refresh_token,
         });
-        let resp = self.post("/runtime/auth/verify_refresh_token", &body).await?;
+        let resp = self
+            .post("/runtime/auth/verify_refresh_token", &body)
+            .await?;
         let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
             .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
         Ok(user)
@@ -116,11 +170,7 @@ impl Auth {
     }
 
     /// Create an OAuth authorization URL for the given client.
-    pub fn create_authorization_url(
-        &self,
-        client_name: &str,
-        redirect_url: &str,
-    ) -> String {
+    pub fn create_authorization_url(&self, client_name: &str, redirect_url: &str) -> String {
         // Simple percent-encoding for URL query params.
         fn encode(s: &str) -> String {
             s.replace('%', "%25")
@@ -152,12 +202,18 @@ impl Auth {
         if let Some(verifier) = code_verifier {
             body.as_object_mut()
                 .expect("body should be an object")
-                .insert("code-verifier".to_string(), Value::String(verifier.to_string()));
+                .insert(
+                    "code-verifier".to_string(),
+                    Value::String(verifier.to_string()),
+                );
         }
         let resp = self.post("/runtime/oauth/token", &body).await?;
         let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
             .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
-        let created = resp.get("created").and_then(|v| v.as_bool()).unwrap_or(false);
+        let created = resp
+            .get("created")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         Ok(AuthResult { user, created })
     }
 
@@ -181,13 +237,19 @@ impl Auth {
         let resp = self.post("/runtime/oauth/id_token", &body).await?;
         let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
             .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
-        let created = resp.get("created").and_then(|v| v.as_bool()).unwrap_or(false);
+        let created = resp
+            .get("created")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         Ok(AuthResult { user, created })
     }
 
     /// Get the OpenID Connect issuer URI for this app.
     pub fn issuer_uri(&self) -> String {
-        format!("{}/runtime/oauth/issuer?app_id={}", self.api_uri, self.app_id)
+        format!(
+            "{}/runtime/oauth/issuer?app_id={}",
+            self.api_uri, self.app_id
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -260,7 +322,10 @@ mod tests {
     fn issuer_uri_format() {
         let auth = Auth::new("test-app");
         let uri = auth.issuer_uri();
-        assert_eq!(uri, "https://api.instantdb.com/runtime/oauth/issuer?app_id=test-app");
+        assert_eq!(
+            uri,
+            "https://api.instantdb.com/runtime/oauth/issuer?app_id=test-app"
+        );
     }
 
     #[test]

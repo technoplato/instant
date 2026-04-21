@@ -1,3 +1,30 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  SCHEMA DERIVE TESTS                                │
+//! │  Tests for #[derive(InstantEntity)] and friends     │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  #[derive(InstantEntity)]                           │
+//! │       ↓                                             │
+//! │  impl InstantEntity for MyType { ... }              │
+//! │       ↓                                             │
+//! │  Type-safe queries and transactions                 │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Derive macros are tested as integration tests │
+//! │  because they generate code that must compile and   │
+//! │  produce correct trait implementations.             │
+//! │                                                     │
+//! │  TESTED BY: self (12 tests)                         │
+//! │  EDGE CASES: empty entities, custom field types,    │
+//! │  links between entities, schema validation          │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │    crates/instant-schema/tests/derive_test.rs       │
+//! └─────────────────────────────────────────────────────┘
+
 use instant_core::typed::{InstantEntity, InstantLinks, InstantSchema};
 use instant_core::value::Value;
 use instant_schema::{InstantEntity, InstantLinks, instant_schema};
@@ -146,7 +173,7 @@ fn from_value_missing_optional() {
 #[test]
 fn query_builder_from_entity() {
     let q = Product::query()
-        .where_eq("slug", "widget-a")
+        .filter(Product::FIELDS.slug.eq("widget-a"))
         .limit(1)
         .build();
 
@@ -164,6 +191,42 @@ fn find_by_unique_field() {
     let dollar = products.get("$").unwrap();
     let wh = dollar.get("where").unwrap();
     assert_eq!(wh.get("slug").and_then(|v| v.as_str()), Some("widget-a"));
+}
+
+#[test]
+fn typed_fields_from_derive_macro() {
+    use instant_core::typed::OrderDir;
+
+    let q = Product::query()
+        .filter(Product::FIELDS.price.gt(5.0))
+        .order(Product::FIELDS.price, OrderDir::Asc)
+        .limit(10)
+        .build();
+
+    let dollar = q.get("products").unwrap().get("$").unwrap();
+    let wh = dollar.get("where").unwrap();
+    assert!(wh.get("price").unwrap().get("$gt").is_some());
+    assert_eq!(dollar.get("order").unwrap().get("price").and_then(|v| v.as_str()), Some("asc"));
+}
+
+#[test]
+fn typed_fields_string_eq() {
+    let q = Product::query()
+        .filter(Product::FIELDS.slug.eq("widget-b"))
+        .build();
+
+    let wh = q.get("products").unwrap().get("$").unwrap().get("where").unwrap();
+    assert_eq!(wh.get("slug").and_then(|v| v.as_str()), Some("widget-b"));
+}
+
+#[test]
+fn typed_fields_boolean_eq() {
+    let q = Product::query()
+        .filter(Product::FIELDS.draft.eq(true))
+        .build();
+
+    let wh = q.get("products").unwrap().get("$").unwrap().get("where").unwrap();
+    assert_eq!(wh.get("draft").and_then(|v| v.as_bool()), Some(true));
 }
 
 #[test]

@@ -1,3 +1,49 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  INSTAML                                            │
+//! │  Mutation transform: high-level ops → triple steps  │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  TransactionChunk (from instatx)                    │
+//! │  ├── ["create", "users", id, {name:"Alice"}]        │
+//! │  ├── ["link",   "users", id, {posts:"post-1"}]     │
+//! │  └── ["delete", "users", id, {}]                    │
+//! │       │                                             │
+//! │       ▼  transform(ctx, chunks)                     │
+//! │  Low-level tx steps:                                │
+//! │  ├── ["add-triple",     eid, attr-id, value]        │
+//! │  ├── ["retract-triple", eid, attr-id, value]        │
+//! │  ├── ["add-attr",       attr-def]                   │
+//! │  └── ["delete-entity",  eid]                        │
+//! │                                                     │
+//! │  Also handles:                                      │
+//! │  • lookup ref resolution (lookup__ → eid)           │
+//! │  • schema-aware attr creation (auto-add-attr)       │
+//! │  • deep merge for "merge" action                    │
+//! │  • link/unlink → ref triple add/retract             │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Separates the user-friendly tx builder API    │
+//! │  (instatx) from the store-level operations. The     │
+//! │  server and optimistic client updates both consume  │
+//! │  the low-level steps this module produces.          │
+//! │                                                     │
+//! │  ALTERNATIVES: Applying high-level ops directly to  │
+//! │  the store (rejected: server expects low-level      │
+//! │  steps); combining with instatx (too large).        │
+//! │                                                     │
+//! │  TESTED BY: instaml::tests (inline),               │
+//! │  tests/instaml_test.rs (integration)                │
+//! │  EDGE CASES: lookup ref explosion, auto-attr        │
+//! │  creation for unknown attrs, deep merge vs shallow  │
+//! │  update, link to self, delete with cascade          │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │           src/instaml.rs                            │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Mutation transform: converts high-level transaction operations into
 //! low-level transaction steps (add-triple, retract-triple, etc.).
 //!

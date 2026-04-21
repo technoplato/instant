@@ -1,3 +1,42 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  SCHEMA                                             │
+//! │  Entity, attribute, and link definitions for apps   │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  InstantSchemaDef                                   │
+//! │  ├── entities: HashMap<String, EntityDef>           │
+//! │  │     └── attrs: HashMap<String, AttrDef>          │
+//! │  │          ├── value_type: string|number|bool|...  │
+//! │  │          ├── unique / indexed / required         │
+//! │  │          └── .optional().unique().indexed()      │
+//! │  └── links: HashMap<String, LinkDef>                │
+//! │        ├── forward:  LinkSide { on, has, label }    │
+//! │        └── reverse:  LinkSide { on, has, label }    │
+//! │                                                     │
+//! │  LinkIndex (derived):                               │
+//! │    etype → label → LinkInfo { is_forward, link }    │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Mirrors JS `i.schema()` / `i.entity()` /     │
+//! │  `i.graph()` so Rust apps declare schemas the same  │
+//! │  way. Separate from attrs.rs (which is the runtime  │
+//! │  catalog from the server, not the user declaration).│
+//! │                                                     │
+//! │  ALTERNATIVES: Using attrs.rs for both (rejected:   │
+//! │  user-facing schema API should be high-level, not   │
+//! │  wire-format structs).                              │
+//! │                                                     │
+//! │  TESTED BY: schema::tests (inline)                  │
+//! │  EDGE CASES: bidirectional link index (forward +    │
+//! │  reverse entries), singular vs plural cardinality   │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │           src/schema.rs                             │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Schema definition types for InstantDB apps.
 //!
 //! Mirrors the `i.schema()` / `i.entity()` / `i.graph()` API from

@@ -1,3 +1,44 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  OBJECT                                          │
+//! │  Nested object manipulation helpers              │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   obj = { a: { b: [1,2,3] } }                    │
+//! │                                                  │
+//! │   assoc_in(obj, ["a","b",1], 99)                 │
+//! │     => { a: { b: [1, 99, 3] } }                 │
+//! │                                                  │
+//! │   insert_in(obj, ["a","b",1], 99)                │
+//! │     => { a: { b: [1, 99, 2, 3] } }              │
+//! │                                                  │
+//! │   dissoc_in(obj, ["a","b",1])                    │
+//! │     => { a: { b: [1, 3] } }                     │
+//! │                                                  │
+//! │   deep_merge({x:1}, {y:2}) => {x:1, y:2}        │
+//! │   deep_merge({x:1}, {x:null}) => {}              │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: The store and transaction layers need to   │
+//! │  set, splice, remove, and merge values at deep   │
+//! │  paths inside Value trees. These mirror the JS   │
+//! │  SDK helpers (instaml/mutate.ts) exactly.        │
+//! │                                                  │
+//! │  ALTERNATIVES: serde_json pointer — too limited  │
+//! │  (no splice/insert, no auto-create intermediates)│
+//! │                                                  │
+//! │  TESTED BY: inline #[cfg(test)] mod tests below  │
+//! │  + crates/instant-core/tests/utils_object_test.rs│
+//! │  EDGE CASES: auto-create intermediate arrays vs  │
+//! │  objects, null-removes-key in deep merge, splice │
+//! │  at out-of-bounds index, empty-parent cleanup    │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --          │
+//! │    crates/instant-core/src/utils/object.rs       │
+//! └─────────────────────────────────────────────────┘
+//!
 //! Nested object manipulation helpers.
 //!
 //! Provides [`assoc_in_mutative`] for setting values at deep paths and

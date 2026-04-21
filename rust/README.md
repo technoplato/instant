@@ -15,6 +15,20 @@ This project provides a complete Rust implementation of the InstantDB client and
 | [`instant-test`](crates/instant-test) | Ephemeral database pool for integration tests |
 | [`instant-test-macros`](crates/instant-test-macros) | `#[instant_test]` attribute macro for test setup |
 
+## InstantDB Credentials
+
+All TUI examples share one persistent InstantDB app. Credentials are stored in `rust-instantdb-tui-app.json` at the project root and loaded automatically by `tui_common`.
+
+| Field | Value |
+|-------|-------|
+| App Title | Rust InstantDB TUI Examples |
+| App ID | `<YOUR_APP_ID>` |
+| Admin Token | `<YOUR_ADMIN_TOKEN>` |
+
+Created via `npx instant-cli init-without-files --title "Rust InstantDB TUI Examples"` (persistent, not ephemeral).
+
+Override with env vars: `INSTANT_APP_ID` / `INSTANT_ADMIN_TOKEN`. Pass `--ephemeral` for an isolated throwaway app.
+
 ## Quick Start
 
 ### 1. Add dependencies

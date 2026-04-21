@@ -1,12 +1,46 @@
-//! Schema and permissions deployment via the admin API.
-//!
-//! Extends [`AdminClient`](crate::AdminClient) with methods to pull the
-//! current schema, plan/apply schema migrations, and manage permission
-//! rules. Equivalent to the `npx instant-cli push-schema` workflow.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  SCHEMA_DEPLOY                                          │
+//! │  Schema migrations and permission rule management       │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   pull_schema()          GET  /dash/apps/:id/schema/pull│
+//! │   push_schema_plan()     POST /dash/apps/:id/.../plan   │
+//! │   push_schema_apply()    POST /dash/apps/:id/.../apply  │
+//! │   apply_schema_steps()   POST /dash/apps/:id/.../apply  │
+//! │   pull_perms()           GET  /dash/apps/:id/perms/pull │
+//! │   push_perms()           POST /dash/apps/:id/rules      │
+//! │   deploy_schema()        = push_schema_apply()          │
+//! │                                                         │
+//! │   schema_def_to_push_value(InstantSchemaDef) → JSON     │
+//! │     └──▶ converts instant-core types to push API format │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Schema-as-code needs a programmatic push path.    │
+//! │  Equivalent to `npx instant-cli push-schema` but        │
+//! │  callable from Rust without shelling out to Node.       │
+//! │                                                         │
+//! │  ALTERNATIVES: Could call the CLI via subprocess,       │
+//! │  but native Rust is faster and more testable.           │
+//! │                                                         │
+//! │  TESTED BY: schema_def_to_push_value_basic unit test,   │
+//! │             integration tests via ephemeral apps         │
+//! │  EDGE CASES: Empty schemas, link cycles, attribute      │
+//! │              type changes that require migration steps   │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from @instantdb/admin JS SDK  │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow --                 │
+//! │           crates/instant-admin/src/schema_deploy.rs     │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::client::AdminClient;
 use crate::error::Result;
 use serde_json::{json, Value};
+
+fn push_perms_path(app_id: &str) -> String {
+    format!("/dash/apps/{app_id}/rules")
+}
 
 impl AdminClient {
     /// Pull the current schema from an InstantDB app.
@@ -75,11 +109,7 @@ impl AdminClient {
     /// ```
     pub async fn push_perms(&self, perms: &Value) -> Result<Value> {
         let body = serde_json::json!({ "code": perms });
-        self.post(
-            &format!("/dash/apps/{}/perms", self.app_id),
-            &body,
-        )
-        .await
+        self.post(&push_perms_path(&self.app_id), &body).await
     }
 
     /// High-level schema deployment: pull current → plan diff → apply steps.
@@ -200,5 +230,13 @@ mod tests {
         assert_eq!(link["forward"]["has"], "many");
         assert_eq!(link["reverse"]["on"], "reviews");
         assert_eq!(link["reverse"]["has"], "one");
+    }
+
+    #[test]
+    fn push_perms_uses_dash_rules_endpoint() {
+        assert_eq!(
+            push_perms_path("app-123"),
+            "/dash/apps/app-123/rules"
+        );
     }
 }

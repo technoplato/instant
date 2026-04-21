@@ -1,3 +1,44 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  INSTATX                                            │
+//! │  Transaction builder API for constructing mutations │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  JS Proxy style:          Rust builder style:       │
+//! │  ─────────────────        ─────────────────────     │
+//! │  tx.users[id]             tx("users", id)           │
+//! │    .update({...})           .update(val!({...}))    │
+//! │                                                     │
+//! │  TransactionChunk { etype, id, ops: Vec<Op> }       │
+//! │    .create()  → ["create", etype, id, args]         │
+//! │    .update()  → ["update", etype, id, args]         │
+//! │    .link()    → ["link",   etype, id, args]         │
+//! │    .unlink()  → ["unlink", etype, id, args]         │
+//! │    .delete()  → ["delete", etype, id, {}]           │
+//! │    .merge()   → ["merge",  etype, id, args]         │
+//! │                                                     │
+//! │  lookup("email", val) → "lookup__email__<json>"     │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Rust has no Proxy objects, so we replace the  │
+//! │  JS `tx.etype[id].action()` DSL with an explicit    │
+//! │  builder. Separate from instaml (which transforms   │
+//! │  these ops into low-level triple steps).            │
+//! │                                                     │
+//! │  ALTERNATIVES: Proc-macro DSL (too magical);        │
+//! │  plain function calls per op (loses chaining).      │
+//! │                                                     │
+//! │  TESTED BY: instatx::tests (inline)                 │
+//! │  EDGE CASES: lookup roundtrip with special chars,   │
+//! │  chaining multiple ops on one chunk, to_value ↔     │
+//! │  get_ops_from_value roundtrip                       │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │           src/instatx.rs                            │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Transaction builder API for constructing mutations.
 //!
 //! Rust port of `instatx.ts` from the InstantDB JS client SDK.

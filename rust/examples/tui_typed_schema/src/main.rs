@@ -406,7 +406,7 @@ async fn refresh_data(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // │ const. The raw JSON approach is still useful for ad-hoc queries │
     // │ or when mixing multiple collections.                           │
     // └────────────────────────────────────────────────────────────────┘
-    let q: serde_json::Value = Product::query().order("price", "desc").build().into();
+    let q: serde_json::Value = Product::query().order(Product::FIELDS.price, instant_core::typed::OrderDir::Desc).build().into();
     let data = app.client.query(&q).await?;
     app.products = data["products"]
         .as_array()

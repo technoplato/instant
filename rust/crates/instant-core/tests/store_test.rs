@@ -1,3 +1,29 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  STORE INTEGRATION TESTS                            │
+//! │  Triple store operations ported from JS SDK         │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  Triples ──► EAV/AEV/VAE indexes ──► Query          │
+//! │     ↕                                               │
+//! │  Transact (add/retract/merge/cascade)               │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Integration tests exercise the full store     │
+//! │  lifecycle — create, query, transact, serialize —   │
+//! │  complementing unit tests in store.rs.              │
+//! │                                                     │
+//! │  TESTED BY: self (17 tests)                         │
+//! │  UPSTREAM: store.test.ts                            │
+//! │  EDGE CASES: cascade deletes, deep merge,           │
+//! │  reverse links, date conversion, v0 restore         │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │    crates/instant-core/tests/store_test.rs          │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Integration tests for store.rs
 //! Ported from: reference/client/packages/core/__tests__/src/store.test.ts
 

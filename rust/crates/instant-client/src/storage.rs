@@ -1,7 +1,51 @@
-//! Client-side file storage for InstantDB.
-//!
-//! Upload files to InstantDB's storage service and manage them via the
-//! `$files` entity. This is the Rust equivalent of `db.storage` in the JS SDK.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  STORAGE                                                │
+//! │  Client-side file upload/delete via InstantDB storage.   │
+//! │  Rust equivalent of `db.storage` in the JS SDK          │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   Upload Flow (two-step presigned URL):                 │
+//! │                                                         │
+//! │   upload_file(path, data, opts)                         │
+//! │       │                                                 │
+//! │       ▼  Step 1: POST /runtime/storage/upload           │
+//! │   ┌────────────────────────────┐                        │
+//! │   │ API returns presigned-url  │                        │
+//! │   │ + file metadata            │                        │
+//! │   └────────────┬───────────────┘                        │
+//! │                │                                        │
+//! │                ▼  Step 2: PUT presigned-url              │
+//! │   ┌────────────────────────────┐                        │
+//! │   │ Upload bytes directly to   │                        │
+//! │   │ storage backend (S3/GCS)   │                        │
+//! │   └────────────┬───────────────┘                        │
+//! │                │                                        │
+//! │                ▼                                        │
+//! │   UploadResult { file_id, download_url, path }          │
+//! │                                                         │
+//! │   Delete Flow:                                          │
+//! │   delete(path) ──▶ POST /runtime/storage/delete         │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: File storage is an HTTP concern (large binary     │
+//! │  uploads), not a WebSocket one. Separate module keeps   │
+//! │  the reactor focused on real-time data.                 │
+//! │                                                         │
+//! │  ALTERNATIVES: Could use multipart over WS, but HTTP    │
+//! │  presigned URLs are standard and match the JS SDK.      │
+//! │                                                         │
+//! │  TESTED BY: No inline tests — requires live server.     │
+//! │  Tested manually via examples.                          │
+//! │  EDGE CASES:                                            │
+//! │  • Presigned URL may be absent (direct upload mode)     │
+//! │  • Content-type defaults to application/octet-stream    │
+//! │  • file_id field aliased (kebab-case and camelCase)     │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from JS SDK                    │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow -- storage.rs      │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::error::{ClientError, Result};
 use serde::{Deserialize, Serialize};
@@ -92,21 +136,34 @@ impl Storage {
         }
 
         let url = format!("{}/runtime/storage/upload", self.api_uri);
-        let resp = self.http.post(&url).json(&body).send().await
+        let resp = self
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
             .map_err(|e| ClientError::Other(format!("storage upload request failed: {}", e)))?;
 
         let status = resp.status();
-        let resp_body: Value = resp.json().await
-            .map_err(|e| ClientError::Other(format!("storage upload response parse failed: {}", e)))?;
+        let resp_body: Value = resp.json().await.map_err(|e| {
+            ClientError::Other(format!("storage upload response parse failed: {}", e))
+        })?;
 
         if !status.is_success() {
-            let msg = resp_body.get("message").and_then(|m| m.as_str()).unwrap_or("upload failed");
-            return Err(ClientError::Other(format!("storage upload: {} (status {})", msg, status)));
+            let msg = resp_body
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("upload failed");
+            return Err(ClientError::Other(format!(
+                "storage upload: {} (status {})",
+                msg, status
+            )));
         }
 
         // Step 2: Upload to the presigned URL if one is returned.
         if let Some(presigned_url) = resp_body.get("presigned-url").and_then(|u| u.as_str()) {
-            let upload_resp = self.http
+            let upload_resp = self
+                .http
                 .put(presigned_url)
                 .header("Content-Type", &content_type)
                 .body(data)
@@ -122,10 +179,18 @@ impl Storage {
             }
         }
 
-        let result: UploadResult = serde_json::from_value(resp_body.clone())
-            .unwrap_or(UploadResult {
-                file_id: resp_body.get("file-id").or_else(|| resp_body.get("fileId")).and_then(|v| v.as_str()).map(|s| s.to_string()),
-                download_url: resp_body.get("download-url").or_else(|| resp_body.get("downloadUrl")).and_then(|v| v.as_str()).map(|s| s.to_string()),
+        let result: UploadResult =
+            serde_json::from_value(resp_body.clone()).unwrap_or(UploadResult {
+                file_id: resp_body
+                    .get("file-id")
+                    .or_else(|| resp_body.get("fileId"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                download_url: resp_body
+                    .get("download-url")
+                    .or_else(|| resp_body.get("downloadUrl"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
                 path: Some(path.to_string()),
             });
 
@@ -145,12 +210,20 @@ impl Storage {
         }
 
         let url = format!("{}/runtime/storage/delete", self.api_uri);
-        let resp = self.http.post(&url).json(&body).send().await
+        let resp = self
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
             .map_err(|e| ClientError::Other(format!("storage delete request failed: {}", e)))?;
 
         if !resp.status().is_success() {
             let resp_body: Value = resp.json().await.unwrap_or(Value::Null);
-            let msg = resp_body.get("message").and_then(|m| m.as_str()).unwrap_or("delete failed");
+            let msg = resp_body
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("delete failed");
             return Err(ClientError::Other(format!("storage delete: {}", msg)));
         }
 

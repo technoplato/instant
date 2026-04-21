@@ -1,8 +1,37 @@
-//! Core [`AdminClient`] struct and HTTP transport.
-//!
-//! Holds the app id, admin token, and base URL for the InstantDB admin API.
-//! Provides authenticated `post` and `get` helpers that other modules
-//! (query, transact, auth, schema_deploy) extend via `impl AdminClient`.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  CLIENT                                                 │
+//! │  Core AdminClient struct and HTTP transport layer       │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   AdminClient { app_id, admin_token, api_uri, http }    │
+//! │   ┌─────────────────────────────────────────────┐       │
+//! │   │  post(path, body)  ── Bearer + app-id ──▶ API│      │
+//! │   │  get(path)         ── Bearer + app-id ──▶ API│      │
+//! │   │  delete(path)      ── Bearer + app-id ──▶ API│      │
+//! │   │  post_unauthed()   ── no auth ──────────▶ API│      │
+//! │   └─────────────────────────────────────────────┘       │
+//! │                                                         │
+//! │   All other modules extend AdminClient via              │
+//! │   `impl AdminClient { ... }` in their own files.        │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Single HTTP transport layer so auth headers,      │
+//! │  error handling, and base URL are consistent across     │
+//! │  all admin endpoints.                                   │
+//! │                                                         │
+//! │  ALTERNATIVES: Each module could own its own reqwest    │
+//! │  client, but that duplicates auth/error logic.          │
+//! │                                                         │
+//! │  TESTED BY: Indirectly via all integration tests        │
+//! │  EDGE CASES: Trailing slashes in api_uri, non-JSON      │
+//! │              error responses, empty response bodies      │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from @instantdb/admin JS SDK  │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow --                 │
+//! │           crates/instant-admin/src/client.rs            │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::error::{AdminError, Result};
 use reqwest::Client;

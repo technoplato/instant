@@ -1,3 +1,32 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  ASSERTIONS                                      │
+//! │  Assertion helpers for integration tests         │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   assert_query_contains(client, q, key, n)       │
+//! │   assert_query_at_least(client, q, key, min)     │
+//! │   assert_query_empty(client, q, key)             │
+//! │   wait_for(client, q, pred, timeout) -> Result   │
+//! │                                                  │
+//! │   ┌─────────┐  query  ┌──────────┐  check       │
+//! │   │  Test   │──────▶│ AdminAPI │──────▶ assert   │
+//! │   └─────────┘        └──────────┘                │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: Reduce boilerplate in integration tests    │
+//! │       that query the admin API and check results. │
+//! │  ALTERNATIVES: Raw assert! + manual query calls  │
+//! │  TESTED BY: used across all integration tests    │
+//! │  EDGE CASES: timeout in wait_for; empty result   │
+//! │              arrays; query returning non-array    │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --           │
+//! │    crates/instant-test/src/assertions.rs          │
+//! └─────────────────────────────────────────────────┘
+//!
 //! Assertion helpers for InstantDB integration tests.
 //!
 //! Provides convenience functions like [`assert_query_contains`] and

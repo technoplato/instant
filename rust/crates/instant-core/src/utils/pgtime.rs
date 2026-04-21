@@ -1,3 +1,43 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  PGTIME                                          │
+//! │  Postgres timezone abbreviation lookup table     │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   "2025-06-05T17:00:00EST"                       │
+//! │                         ^^^                      │
+//! │           match_pg_timezone ──┐                   │
+//! │                              ▼                   │
+//! │              ABBREVS: [ ("EST", -18000),          │
+//! │                         ("CET",   3600),          │
+//! │                         ("UTC",      0),          │
+//! │                         ... ~200 entries ]        │
+//! │                              │                   │
+//! │                              ▼                   │
+//! │              offset_seconds: -18000               │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: Postgres-style timestamps can end with a   │
+//! │  timezone abbreviation instead of a numeric      │
+//! │  offset. The dates module delegates tz lookup     │
+//! │  here to keep the ~200-entry table separate      │
+//! │  from parsing logic.                             │
+//! │                                                  │
+//! │  ALTERNATIVES: chrono-tz crate — too heavyweight  │
+//! │  for a static abbreviation table already defined  │
+//! │  in the JS SDK's pgtime.ts.                      │
+//! │                                                  │
+//! │  TESTED BY: inline #[cfg(test)] mod tests below  │
+//! │  EDGE CASES: longest-match-first (CETDST before  │
+//! │  CET), unknown abbreviations return None,        │
+//! │  case-sensitive matching (all uppercase)          │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --          │
+//! │    crates/instant-core/src/utils/pgtime.rs       │
+//! └─────────────────────────────────────────────────┘
+//!
 //! Postgres timezone abbreviation table.
 //!
 //! Ported from InstantDB's `pgtime.ts`. Maps timezone abbreviation strings

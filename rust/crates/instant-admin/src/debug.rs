@@ -1,7 +1,35 @@
-//! Debug methods for the admin API.
-//!
-//! `debug_query` and `debug_transact` run queries/transactions with
-//! permission check results, useful for testing rules without committing.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  DEBUG                                                  │
+//! │  Permission-check dry runs for queries and transactions │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   debug_query(query, impersonate)                       │
+//! │     └──▶ POST /admin/query_perms_check                  │
+//! │          Returns: result + per-record check results     │
+//! │                                                         │
+//! │   debug_transact(tx_steps, impersonate)                 │
+//! │     └──▶ POST /admin/transact_perms_check               │
+//! │          Returns: { tx-id, all-checks-ok? }             │
+//! │          Does NOT commit the transaction                 │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Lets developers test permission rules without     │
+//! │  side effects. Essential for iterating on CEL rules     │
+//! │  before deploying them to production.                   │
+//! │                                                         │
+//! │  ALTERNATIVES: Could run real queries and roll back,    │
+//! │  but dry-run is safer and shows per-record details.     │
+//! │                                                         │
+//! │  TESTED BY: integration tests via ephemeral apps        │
+//! │  EDGE CASES: Impersonating non-existent users,          │
+//! │              queries referencing undefined entities      │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from @instantdb/admin JS SDK  │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow --                 │
+//! │           crates/instant-admin/src/debug.rs             │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::client::AdminClient;
 use crate::error::Result;

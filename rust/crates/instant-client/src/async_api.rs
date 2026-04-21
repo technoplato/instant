@@ -1,9 +1,57 @@
-//! Async (tokio) API for InstantDB -- the primary client interface.
-//!
-//! [`InstantAsync`] wraps a [`Reactor`](crate::reactor::Reactor) and
-//! exposes async methods for one-shot queries, streaming subscriptions
-//! ([`QueryStream`]), transactions, and rooms (presence/topics).
-//! This is the Rust equivalent of the JS `db` object from `@instantdb/core`.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  ASYNC API                                              │
+//! │  Primary async client interface (InstantAsync)          │
+//! │  Rust equivalent of the JS `db` object                  │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                         │
+//! │   User code                                             │
+//! │       │                                                 │
+//! │       ▼                                                 │
+//! │   ┌─────────────┐                                       │
+//! │   │ InstantAsync │                                      │
+//! │   │  .query()    │── one-shot ──▶ Value                 │
+//! │   │  .subscribe()│── streaming ──▶ QueryStream          │
+//! │   │  .transact() │── mutation ──▶ tx_id                 │
+//! │   │  .transact_chunks()── high-level ops ──▶ tx_id      │
+//! │   │  .join_room()│── presence ──▶ PresenceStream        │
+//! │   │  .publish_*()│── rooms ──▶ broadcast                │
+//! │   │  .auth       │── Auth handle                        │
+//! │   │  .streams    │── Streams handle                     │
+//! │   └──────┬───────┘                                      │
+//! │          │ delegates to                                  │
+//! │          ▼                                               │
+//! │   ┌─────────────┐                                       │
+//! │   │   Reactor    │ (Arc-wrapped, shared ownership)      │
+//! │   └─────────────┘                                       │
+//! │                                                         │
+//! │   Stream types (impl futures::Stream):                   │
+//! │   • QueryStream    — watch::Receiver<Option<Value>>     │
+//! │   • PresenceStream — watch::Receiver<Option<Value>>     │
+//! │   • TopicStream    — mpsc::UnboundedReceiver<Value>     │
+//! │   • InfiniteQueryStream — paginated with load_next()    │
+//! │                                                         │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Thin ergonomic layer over the Reactor. Users get  │
+//! │  idiomatic async Rust (Stream, Future) without touching │
+//! │  channels or reactor internals directly.                │
+//! │                                                         │
+//! │  ALTERNATIVES: Could expose Reactor directly, but the   │
+//! │  wrapper provides a stable API even if Reactor internals│
+//! │  change, and bundles Auth + Streams for convenience.    │
+//! │                                                         │
+//! │  TESTED BY: No inline tests — tested via integration    │
+//! │  tests and tui_realtime/tui_rooms examples              │
+//! │  EDGE CASES:                                            │
+//! │  • QueryStream uses pinned futures to avoid busy-loop   │
+//! │  • subscribe_auth returns None while loading            │
+//! │  • InfiniteQueryStream always reports can_load_next_page│
+//! │    (server page_info not yet wired)                     │
+//! │                                                         │
+//! │  CHANGELOG:                                             │
+//! │  • v0.1.0 — Initial port from JS SDK                    │
+//! │                                                         │
+//! │  HISTORY: git log --oneline --follow -- async_api.rs    │
+//! └─────────────────────────────────────────────────────────┘
 
 use crate::auth::Auth;
 use crate::connection::ConnectionConfig;
@@ -147,11 +195,7 @@ impl InstantAsync {
 
     /// Subscribe to an infinite (paginated) query. Returns an [`InfiniteQueryStream`]
     /// that yields pages of results and supports loading more.
-    pub async fn subscribe_infinite_query(
-        &self,
-        q: &Value,
-        limit: i64,
-    ) -> InfiniteQueryStream {
+    pub async fn subscribe_infinite_query(&self, q: &Value, limit: i64) -> InfiniteQueryStream {
         let rx = self.reactor.subscribe(q.clone()).await;
         InfiniteQueryStream {
             rx,
@@ -189,7 +233,14 @@ pub struct QueryStream {
     rx: tokio::sync::watch::Receiver<Option<Value>>,
     /// Boxed future for the next `changed()` notification. We store it so the
     /// waker stays registered across poll calls.
-    pending: Option<Pin<Box<dyn Future<Output = std::result::Result<(), tokio::sync::watch::error::RecvError>> + Send>>>,
+    pending: Option<
+        Pin<
+            Box<
+                dyn Future<Output = std::result::Result<(), tokio::sync::watch::error::RecvError>>
+                    + Send,
+            >,
+        >,
+    >,
 }
 
 impl QueryStream {
@@ -240,7 +291,14 @@ impl Stream for QueryStream {
 /// A stream of presence updates for a room.
 pub struct PresenceStream {
     rx: tokio::sync::watch::Receiver<Option<Value>>,
-    pending: Option<Pin<Box<dyn Future<Output = std::result::Result<(), tokio::sync::watch::error::RecvError>> + Send>>>,
+    pending: Option<
+        Pin<
+            Box<
+                dyn Future<Output = std::result::Result<(), tokio::sync::watch::error::RecvError>>
+                    + Send,
+            >,
+        >,
+    >,
 }
 
 impl PresenceStream {

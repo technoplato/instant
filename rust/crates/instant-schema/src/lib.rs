@@ -1,10 +1,45 @@
-//! Proc-macro crate for deriving InstantDB schema types.
-//!
-//! Provides `#[derive(InstantEntity)]` and `#[derive(InstantLinks)]` for
-//! generating [`InstantEntity`](instant_core::typed::InstantEntity) and
-//! [`InstantLinks`](instant_core::typed::InstantLinks) trait implementations
-//! from Rust structs/enums. Also provides the `instant_schema!` macro
-//! for combining entities and links into a full schema definition.
+//! ┌─────────────────────────────────────────────────────────┐
+//! │  INSTANT-SCHEMA                                        │
+//! │  Proc-macro crate for deriving InstantDB schema types  │
+//! ├─────────────────────────────────────────────────────────┤
+//! │                                                        │
+//! │   User writes:          Macro expands to:              │
+//! │   ┌──────────────┐      ┌─────────────────────┐       │
+//! │   │ #[derive(    │      │ impl InstantEntity   │       │
+//! │   │  InstantEnt)]│─────▶│   fn entity_def()    │       │
+//! │   │ struct Prod { │      │   fn to_value()      │       │
+//! │   │   slug: Str, │      │   fn from_value()    │       │
+//! │   │   price: f64 │      │   fn query()         │       │
+//! │   │ }            │      │   fn create()        │       │
+//! │   └──────────────┘      └─────────────────────┘       │
+//! │                                                        │
+//! │   #[derive(InstantLinks)]   instant_schema! { .. }     │
+//! │   enum AppLinks { .. }      -> impl InstantSchema      │
+//! │          │                            │                 │
+//! │          └──── link_defs() ───────────┘                │
+//! │                                                        │
+//! ├─────────────────────────────────────────────────────────┤
+//! │  WHY: Proc macros must live in their own crate         │
+//! │  (Rust compiler requirement). Keeps schema definition  │
+//! │  declarative — users write structs, not boilerplate.   │
+//! │                                                        │
+//! │  ALTERNATIVES: Manual trait impls (verbose, error-     │
+//! │  prone), build.rs code-gen (less ergonomic), or        │
+//! │  serde-style runtime reflection (no compile-time       │
+//! │  guarantees).                                          │
+//! │                                                        │
+//! │  TESTED BY: crates/instant-schema/tests/derive_test.rs │
+//! │             inline #[cfg(test)] in schema_macro.rs     │
+//! │  EDGE CASES: Option<T> optional inference, custom      │
+//! │              collection names, combined attributes,    │
+//! │              empty entity/link sets, serde_json::Value │
+//! │                                                        │
+//! │  CHANGELOG:                                            │
+//! │  • v0.1.0 — Initial port from JS SDK schema helpers   │
+//! │                                                        │
+//! │  HISTORY: git log --oneline --follow --                │
+//! │           crates/instant-schema/src/lib.rs             │
+//! └─────────────────────────────────────────────────────────┘
 
 use proc_macro::TokenStream;
 

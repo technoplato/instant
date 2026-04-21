@@ -1,3 +1,29 @@
+//! ┌─────────────────────────────────────────────────────┐
+//! │  OBJECT UTILITY INTEGRATION TESTS                   │
+//! │  Nested object manipulation tests from JS SDK       │
+//! ├─────────────────────────────────────────────────────┤
+//! │                                                     │
+//! │  assoc_in   — set value at nested path              │
+//! │  dissoc_in  — remove value at nested path           │
+//! │  insert_in  — insert into array at nested path      │
+//! │                                                     │
+//! ├─────────────────────────────────────────────────────┤
+//! │  WHY: Object utils are used throughout the store    │
+//! │  and query engine. Tests verify immutability        │
+//! │  semantics and nested path handling.                │
+//! │                                                     │
+//! │  TESTED BY: self (12 tests)                         │
+//! │  UPSTREAM: object.test.js                           │
+//! │  EDGE CASES: deeply nested paths, missing keys,     │
+//! │  array indices, root-level operations               │
+//! │                                                     │
+//! │  CHANGELOG:                                         │
+//! │  • v0.1.0 — Initial port from JS SDK               │
+//! │                                                     │
+//! │  HISTORY: git log --oneline --follow --             │
+//! │    crates/instant-core/tests/utils_object_test.rs   │
+//! └─────────────────────────────────────────────────────┘
+//!
 //! Integration tests for utils/object.rs
 //! Ported from: reference/client/packages/core/__tests__/src/utils/object.test.js
 

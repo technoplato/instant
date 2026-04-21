@@ -1,3 +1,50 @@
+//! ┌─────────────────────────────────────────────────┐
+//! │  RULES                                           │
+//! │  Permission rules engine for InstantDB apps      │
+//! ├─────────────────────────────────────────────────┤
+//! │                                                  │
+//! │   InstantRules                                   │
+//! │   ├── "products" ─► EntityRule                    │
+//! │   │    ├── allow                                 │
+//! │   │    │   ├── view:   "true"                    │
+//! │   │    │   ├── create: "auth.id != null"         │
+//! │   │    │   ├── update: "isOwner"                 │
+//! │   │    │   └── delete: "false"                   │
+//! │   │    └── bind                                  │
+//! │   │        └── isOwner: "auth.id == data.uid"    │
+//! │   └── "users" ─► EntityRule { ... }              │
+//! │                                                  │
+//! │   check_permission(rules, entity, op, auth, data)│
+//! │          │                                       │
+//! │          ▼                                       │
+//! │   eval::evaluate(expr, auth, data, binds)        │
+//! │          │                                       │
+//! │          ▼                                       │
+//! │   Allowed | Denied(reason)                       │
+//! │                                                  │
+//! ├─────────────────────────────────────────────────┤
+//! │  WHY: InstantDB apps define per-entity CRUD      │
+//! │  permissions as CEL-like expression strings.     │
+//! │  This module owns the rule types, builder API,   │
+//! │  and the check_permission entry point, while     │
+//! │  delegating expression evaluation to eval.rs.    │
+//! │                                                  │
+//! │  ALTERNATIVES: Generic RBAC library — rejected   │
+//! │  because InstantDB's rule format is bespoke and  │
+//! │  tightly coupled to auth/data/bind semantics.    │
+//! │                                                  │
+//! │  TESTED BY: inline #[cfg(test)] mod tests below  │
+//! │  EDGE CASES: missing entity, missing operation,  │
+//! │  no auth context, bind variable resolution,      │
+//! │  owner-check with mismatched user IDs            │
+//! │                                                  │
+//! │  CHANGELOG:                                      │
+//! │  • v0.1.0 — Initial port from JS SDK             │
+//! │                                                  │
+//! │  HISTORY: git log --oneline --follow --          │
+//! │    crates/instant-core/src/rules/mod.rs          │
+//! └─────────────────────────────────────────────────┘
+//!
 //! Permission rules engine for InstantDB apps.
 //!
 //! Mirrors the `rules` / `perms` system from the JS SDK where each entity
