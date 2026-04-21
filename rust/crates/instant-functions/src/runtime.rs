@@ -37,6 +37,7 @@ use instant_core::value::Value as CoreValue;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
+use futures_util::StreamExt;
 
 /// Configuration for the function runtime.
 pub struct RuntimeConfig {
@@ -116,6 +117,95 @@ pub async fn dispatch_snapshot(
                     handler(id, new_val, prev_val, db).await;
                 });
             }
+        }
+    }
+}
+
+/// The live event loop. Connects to InstantDB, opens subscriptions for
+/// all registered entities, and dispatches CRUD events to handlers.
+///
+/// This is the entry point for running instant-functions against a real
+/// InstantDB instance. It blocks until the connection is closed or an
+/// unrecoverable error occurs.
+///
+/// ```ignore
+/// use instant_client::{ConnectionConfig, InstantAsync};
+///
+/// let config = ConnectionConfig::admin(&app_id, &admin_token);
+/// let client = InstantAsync::new(config).await?;
+/// let registry = build_my_handlers();
+///
+/// // Runs forever, dispatching triggers as data changes:
+/// run(client, registry, RuntimeConfig::default()).await;
+/// ```
+pub async fn run(
+    client: instant_client::InstantAsync,
+    registry: HandlerRegistry,
+    config: RuntimeConfig,
+) {
+    let client = Arc::new(client);
+    let semaphore = Arc::new(Semaphore::new(config.max_concurrency));
+    let db_handle: Arc<dyn std::any::Any + Send + Sync> = client.clone();
+
+    // Group entries by collection to share one subscription + differ per collection.
+    let mut collection_queries: HashMap<&str, serde_json::Value> = HashMap::new();
+    for entry in &registry.entries {
+        collection_queries
+            .entry(entry.collection)
+            .or_insert_with(|| entry.query.clone());
+    }
+
+    if collection_queries.is_empty() {
+        tracing::warn!("instant-functions: no handlers registered, nothing to subscribe to");
+        return;
+    }
+
+    // Arc the registry so subscription tasks can share it.
+    let registry = Arc::new(registry);
+
+    let mut collection_queries: HashMap<String, serde_json::Value> = HashMap::new();
+    for entry in &registry.entries {
+        collection_queries
+            .entry(entry.collection.to_string())
+            .or_insert_with(|| entry.query.clone());
+    }
+
+    // One subscription loop per collection, all running concurrently.
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (collection, query) in collection_queries {
+        let client = client.clone();
+        let semaphore = semaphore.clone();
+        let db_handle = db_handle.clone();
+        let registry = registry.clone();
+
+        join_set.spawn(async move {
+            let mut stream = client.subscribe(&query).await;
+            let mut differ = SnapshotDiffer::<CoreValue>::new();
+
+            tracing::info!("instant-functions: subscribed to '{collection}'");
+
+            while let Some(data) = stream.next().await {
+                dispatch_snapshot(
+                    &collection,
+                    &data,
+                    &mut differ,
+                    &registry,
+                    &semaphore,
+                    &db_handle,
+                )
+                .await;
+            }
+
+            tracing::warn!("instant-functions: subscription stream ended for '{collection}'");
+        });
+    }
+
+    // Wait for all subscription loops. In normal operation they run forever.
+    // If any ends (connection drop), we log and exit.
+    while let Some(result) = join_set.join_next().await {
+        if let Err(e) = result {
+            tracing::error!("instant-functions: subscription task panicked: {e}");
         }
     }
 }
