@@ -29,34 +29,33 @@
 //! │  • v0.1.0 — Initial implementation                      │
 //! └─────────────────────────────────────────────────────────┘
 
-use instant_core::typed::InstantEntity;
 use std::collections::HashMap;
 
 /// A CRUD event detected by the snapshot differ.
 #[derive(Debug, Clone)]
-pub enum TriggerEvent<E: InstantEntity> {
+pub enum TriggerEvent<V: Clone> {
     /// A row appeared that wasn't in the previous snapshot.
-    Created { id: String, data: E },
+    Created { id: String, data: V },
     /// A row exists in both snapshots but its value changed.
     Updated {
         id: String,
-        data: E,
-        previous: E,
+        data: V,
+        previous: V,
     },
     /// A row disappeared from the current snapshot.
-    Deleted { id: String, data: E },
+    Deleted { id: String, data: V },
 }
 
-/// Compares consecutive query snapshots to emit typed CRUD events.
+/// Compares consecutive query snapshots to emit CRUD events.
 ///
-/// Holds the previous snapshot in memory (keyed by row id).
-/// Each call to `diff()` updates the internal state and returns
-/// the events detected between the old and new snapshots.
-pub struct SnapshotDiffer<E: InstantEntity + Clone> {
-    previous: HashMap<String, E>,
+/// Generic over any value type that supports Clone + PartialEq.
+/// Used with `instant_core::value::Value` in the runtime,
+/// or with typed `InstantEntity` structs in user code.
+pub struct SnapshotDiffer<V: Clone + PartialEq> {
+    previous: HashMap<String, V>,
 }
 
-impl<E: InstantEntity + Clone> SnapshotDiffer<E> {
+impl<V: Clone + PartialEq> SnapshotDiffer<V> {
     /// Create a new differ with an empty previous snapshot.
     pub fn new() -> Self {
         Self {
@@ -71,9 +70,9 @@ impl<E: InstantEntity + Clone> SnapshotDiffer<E> {
     ///
     /// `current_rows` is a list of `(id, entity)` pairs extracted
     /// from the subscription's query result.
-    pub fn diff(&mut self, current_rows: Vec<(String, E)>) -> Vec<TriggerEvent<E>> {
+    pub fn diff(&mut self, current_rows: Vec<(String, V)>) -> Vec<TriggerEvent<V>> {
         let mut events = Vec::new();
-        let current: HashMap<String, E> = current_rows.into_iter().collect();
+        let current: HashMap<String, V> = current_rows.into_iter().collect();
 
         // Created: in current but not in previous
         for (id, entity) in &current {
@@ -96,13 +95,13 @@ impl<E: InstantEntity + Clone> SnapshotDiffer<E> {
         }
 
         // Updated: in both, but values differ
-        for (id, new_entity) in &current {
-            if let Some(old_entity) = self.previous.get(id) {
-                if old_entity.to_value() != new_entity.to_value() {
+        for (id, new_val) in &current {
+            if let Some(old_val) = self.previous.get(id) {
+                if old_val != new_val {
                     events.push(TriggerEvent::Updated {
                         id: id.clone(),
-                        data: new_entity.clone(),
-                        previous: old_entity.clone(),
+                        data: new_val.clone(),
+                        previous: old_val.clone(),
                     });
                 }
             }
@@ -123,7 +122,7 @@ impl<E: InstantEntity + Clone> SnapshotDiffer<E> {
     }
 }
 
-impl<E: InstantEntity + Clone> Default for SnapshotDiffer<E> {
+impl<V: Clone + PartialEq> Default for SnapshotDiffer<V> {
     fn default() -> Self {
         Self::new()
     }

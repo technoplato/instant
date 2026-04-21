@@ -35,9 +35,11 @@
 pub mod context;
 pub mod differ;
 pub mod registry;
+pub mod runtime;
 
 pub mod prelude {
     pub use crate::context::*;
     pub use crate::differ::*;
     pub use crate::registry::*;
+    pub use crate::runtime::*;
 }
