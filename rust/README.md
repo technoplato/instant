@@ -17,17 +17,23 @@ This project provides a complete Rust implementation of the InstantDB client and
 
 ## InstantDB Credentials
 
-All TUI examples share one persistent InstantDB app. Credentials are stored in `rust-instantdb-tui-app.json` at the project root and loaded automatically by `tui_common`.
+Do not put Instant App IDs or Admin Tokens in this file or any other tracked source.
 
-| Field | Value |
-|-------|-------|
-| App Title | Rust InstantDB TUI Examples |
-| App ID | `<YOUR_APP_ID>` |
-| Admin Token | `<YOUR_ADMIN_TOKEN>` |
+TUI examples load credentials in this order (see `examples/tui_common`):
 
-Created via `npx instant-cli init-without-files --title "Rust InstantDB TUI Examples"` (persistent, not ephemeral).
+1. Environment variables `INSTANT_APP_ID` and `INSTANT_ADMIN_TOKEN`
+2. A local `.env` file with those same variables (gitignored)
+3. `rust-instantdb-tui-app.json` at the project root (gitignored; loaded by `tui_common`)
 
-Override with env vars: `INSTANT_APP_ID` / `INSTANT_ADMIN_TOKEN`. Pass `--ephemeral` for an isolated throwaway app.
+Pass `--ephemeral` for an isolated throwaway app.
+
+Create a persistent app without writing tracked files:
+
+```bash
+npx instant-cli init-without-files --title "Rust InstantDB TUI Examples"
+```
+
+Store the printed values in `rust-instantdb-tui-app.json` or export `INSTANT_APP_ID` / `INSTANT_ADMIN_TOKEN`. Never commit those files or paste the values into markdown.
 
 ## Quick Start
 

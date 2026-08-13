@@ -131,8 +131,7 @@ Tests that connect to the real InstantDB test app and verify:
 4. `transact_chunks` before `start()` returns an error (no attrs yet)
 
 **Test app credentials** (already created):
-- App ID: `<YOUR_APP_ID>`
-- Admin token: `<YOUR_ADMIN_TOKEN>`
+- App ID / Admin token: load from `INSTANT_APP_ID` and `INSTANT_ADMIN_TOKEN` (or gitignored `rust-instantdb-tui-app.json`). Never paste live values here.
 
 ### Task 6: Wait for attrs before allowing transact_chunks
 
@@ -166,9 +165,8 @@ Recommended: keep `transact()` raw, add clear docs pointing users to `transact_c
 # Existing tests still pass
 cargo test -p instant-client
 
-# New integration test passes
-INSTANT_APP_ID="<YOUR_APP_ID>" \
-INSTANT_ADMIN_TOKEN="<YOUR_ADMIN_TOKEN>" \
+# New integration test passes. Provide INSTANT_APP_ID and INSTANT_ADMIN_TOKEN
+# from the environment or gitignored rust-instantdb-tui-app.json — never paste live values.
 cargo test -p instant-client --test transact_integration_tests
 
 # Downstream consumer crate integration tests can switch from admin REST API to LiveDatabase.transact()
