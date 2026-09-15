@@ -96,6 +96,9 @@ pub enum ClientMessage {
         room_type: String,
         #[serde(rename = "room-id")]
         room_id: String,
+        /// Initial presence, matching JS `joinRoom(type, id, initialPresence)`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
     },
 
     #[serde(rename = "leave-room")]
@@ -198,6 +201,9 @@ pub enum ServerMessage {
         client_id: Option<String>,
         #[serde(default)]
         user: Option<Value>,
+        /// Instant sends `{ auth: { user, admin?, app } }` on init-ok, not a top-level `user`.
+        #[serde(default)]
+        auth: Option<Value>,
         /// Attribute catalog sent by the server on connection init.
         #[serde(default)]
         attrs: Option<Value>,
@@ -427,10 +433,24 @@ mod tests {
         let msg = ClientMessage::JoinRoom {
             room_type: "chat".into(),
             room_id: "room-1".into(),
+            data: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["op"], "join-room");
         assert_eq!(json["room-type"], "chat");
+        assert!(json.get("data").is_none());
+    }
+
+    #[test]
+    fn serialize_join_room_with_initial_presence() {
+        let msg = ClientMessage::JoinRoom {
+            room_type: "chat".into(),
+            room_id: "room-1".into(),
+            data: Some(serde_json::json!({"cursor": {"x": 1}})),
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["op"], "join-room");
+        assert_eq!(json["data"]["cursor"]["x"], 1);
     }
 
     #[test]
@@ -473,6 +493,26 @@ mod tests {
             } => {
                 assert_eq!(session_id, "sess-123");
                 assert_eq!(client_id.as_deref(), Some("client-456"));
+            }
+            _ => panic!("expected InitOk"),
+        }
+    }
+
+    #[test]
+    fn deserialize_init_ok_auth_user() {
+        let json = serde_json::json!({
+            "op": "init-ok",
+            "session-id": "sess-123",
+            "auth": {
+                "user": {"id": "user-1", "email": "ada@example.com"},
+                "admin?": false
+            }
+        });
+        let msg: ServerMessage = serde_json::from_value(json).unwrap();
+        match msg {
+            ServerMessage::InitOk { user, auth, .. } => {
+                assert!(user.is_none());
+                assert_eq!(auth.unwrap()["user"]["id"], "user-1");
             }
             _ => panic!("expected InitOk"),
         }

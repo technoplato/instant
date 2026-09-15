@@ -119,11 +119,22 @@ impl Auth {
 
     /// Verify a magic code and sign in. Returns the authenticated user.
     pub async fn sign_in_with_magic_code(&self, email: &str, code: &str) -> Result<AuthResult> {
-        let body = serde_json::json!({
+        self.sign_in_with_magic_code_extra(email, code, None).await
+    }
+
+    /// JS `signInWithMagicCode` with `extraFields` written to `$users` on create.
+    pub async fn sign_in_with_magic_code_extra(
+        &self,
+        email: &str,
+        code: &str,
+        extra_fields: Option<&Value>,
+    ) -> Result<AuthResult> {
+        let mut body = serde_json::json!({
             "app-id": self.app_id,
             "email": email,
             "code": code,
         });
+        insert_extra_fields(&mut body, extra_fields, "extra-fields");
         let resp = self.post("/runtime/auth/verify_magic_code", &body).await?;
         let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
             .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
@@ -148,6 +159,11 @@ impl Auth {
         Ok(user)
     }
 
+    /// JS `signInWithCustomToken` — alias for [`sign_in_with_token`].
+    pub async fn sign_in_with_custom_token(&self, refresh_token: &str) -> Result<User> {
+        self.sign_in_with_token(refresh_token).await
+    }
+
     /// Sign in as a guest (anonymous user).
     pub async fn sign_in_as_guest(&self) -> Result<User> {
         let body = serde_json::json!({
@@ -161,32 +177,33 @@ impl Auth {
 
     /// Sign out the current user by invalidating the refresh token.
     pub async fn sign_out(&self, refresh_token: &str) -> Result<()> {
-        let body = serde_json::json!({
-            "app-id": self.app_id,
-            "refresh-token": refresh_token,
-        });
+        let body = signout_body(&self.app_id, refresh_token);
         self.post("/runtime/signout", &body).await?;
         Ok(())
     }
 
     /// Create an OAuth authorization URL for the given client.
     pub fn create_authorization_url(&self, client_name: &str, redirect_url: &str) -> String {
-        // Simple percent-encoding for URL query params.
-        fn encode(s: &str) -> String {
-            s.replace('%', "%25")
-                .replace(' ', "%20")
-                .replace('&', "%26")
-                .replace('=', "%3D")
-                .replace('+', "%2B")
-                .replace('#', "%23")
-        }
         format!(
             "{}/runtime/oauth/start?app_id={}&client_name={}&redirect_uri={}",
             self.api_uri,
-            encode(&self.app_id),
-            encode(client_name),
-            encode(redirect_url),
+            encode_query(&self.app_id),
+            encode_query(client_name),
+            encode_query(redirect_url),
         )
+    }
+
+    /// JS `createAuthorizationURL({ extraFields })` — stashes extra fields on the redirect.
+    pub fn create_authorization_url_with_extra_fields(
+        &self,
+        client_name: &str,
+        redirect_url: &str,
+        extra_fields: &Value,
+    ) -> String {
+        let extra = extra_fields.to_string();
+        let sep = if redirect_url.contains('?') { '&' } else { '?' };
+        let redirect = format!("{redirect_url}{sep}_instant_extra_fields={extra}");
+        self.create_authorization_url(client_name, &redirect)
     }
 
     /// Exchange an OAuth code for a token and sign in.
@@ -195,18 +212,36 @@ impl Auth {
         code: &str,
         code_verifier: Option<&str>,
     ) -> Result<AuthResult> {
-        let mut body = serde_json::json!({
-            "app-id": self.app_id,
-            "code": code,
-        });
-        if let Some(verifier) = code_verifier {
-            body.as_object_mut()
-                .expect("body should be an object")
-                .insert(
-                    "code-verifier".to_string(),
-                    Value::String(verifier.to_string()),
-                );
-        }
+        self.exchange_oauth_code_extra(code, code_verifier, None)
+            .await
+    }
+
+    /// JS `exchangeCodeForToken` with `extraFields`.
+    pub async fn exchange_oauth_code_extra(
+        &self,
+        code: &str,
+        code_verifier: Option<&str>,
+        extra_fields: Option<&Value>,
+    ) -> Result<AuthResult> {
+        self.exchange_oauth_code_with_refresh(code, code_verifier, None, extra_fields)
+            .await
+    }
+
+    /// JS `exchangeCodeForToken` including an existing refresh token (guest upgrade).
+    pub async fn exchange_oauth_code_with_refresh(
+        &self,
+        code: &str,
+        code_verifier: Option<&str>,
+        refresh_token: Option<&str>,
+        extra_fields: Option<&Value>,
+    ) -> Result<AuthResult> {
+        let body = oauth_token_body(
+            &self.app_id,
+            code,
+            code_verifier,
+            refresh_token,
+            extra_fields,
+        );
         let resp = self.post("/runtime/oauth/token", &body).await?;
         let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
             .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
@@ -224,16 +259,39 @@ impl Auth {
         id_token: &str,
         nonce: Option<&str>,
     ) -> Result<AuthResult> {
-        let mut body = serde_json::json!({
-            "app-id": self.app_id,
-            "client-name": client_name,
-            "id-token": id_token,
-        });
-        if let Some(n) = nonce {
-            body.as_object_mut()
-                .expect("body should be an object")
-                .insert("nonce".to_string(), Value::String(n.to_string()));
-        }
+        self.sign_in_with_id_token_extra(client_name, id_token, nonce, None)
+            .await
+    }
+
+    /// JS `signInWithIdToken` with `extraFields`.
+    pub async fn sign_in_with_id_token_extra(
+        &self,
+        client_name: &str,
+        id_token: &str,
+        nonce: Option<&str>,
+        extra_fields: Option<&Value>,
+    ) -> Result<AuthResult> {
+        self.sign_in_with_id_token_with_refresh(client_name, id_token, nonce, None, extra_fields)
+            .await
+    }
+
+    /// JS `signInWithIdToken` including an existing refresh token (guest upgrade).
+    pub async fn sign_in_with_id_token_with_refresh(
+        &self,
+        client_name: &str,
+        id_token: &str,
+        nonce: Option<&str>,
+        refresh_token: Option<&str>,
+        extra_fields: Option<&Value>,
+    ) -> Result<AuthResult> {
+        let body = id_token_body(
+            &self.app_id,
+            client_name,
+            id_token,
+            nonce,
+            refresh_token,
+            extra_fields,
+        );
         let resp = self.post("/runtime/oauth/id_token", &body).await?;
         let user: User = serde_json::from_value(resp.get("user").cloned().unwrap_or(resp.clone()))
             .map_err(|e| ClientError::Other(format!("failed to parse auth response: {}", e)))?;
@@ -287,6 +345,80 @@ impl Auth {
     }
 }
 
+/// Instant `/runtime/oauth/id_token` — same keys as JS `signInWithIdToken`.
+fn id_token_body(
+    app_id: &str,
+    client_name: &str,
+    id_token: &str,
+    nonce: Option<&str>,
+    refresh_token: Option<&str>,
+    extra_fields: Option<&Value>,
+) -> Value {
+    let mut body = serde_json::json!({
+        "app_id": app_id,
+        "client_name": client_name,
+        "id_token": id_token,
+    });
+    insert_optional_str(&mut body, "nonce", nonce);
+    insert_optional_str(&mut body, "refresh_token", refresh_token);
+    insert_extra_fields(&mut body, extra_fields, "extra_fields");
+    body
+}
+
+/// Instant `/runtime/oauth/token` — same keys as JS `exchangeCodeForToken`.
+fn oauth_token_body(
+    app_id: &str,
+    code: &str,
+    code_verifier: Option<&str>,
+    refresh_token: Option<&str>,
+    extra_fields: Option<&Value>,
+) -> Value {
+    let mut body = serde_json::json!({
+        "app_id": app_id,
+        "code": code,
+    });
+    insert_optional_str(&mut body, "code_verifier", code_verifier);
+    insert_optional_str(&mut body, "refresh_token", refresh_token);
+    insert_extra_fields(&mut body, extra_fields, "extra_fields");
+    body
+}
+
+/// Instant `/runtime/signout` — same keys as JS `signOut`.
+fn signout_body(app_id: &str, refresh_token: &str) -> Value {
+    serde_json::json!({
+        "app_id": app_id,
+        "refresh_token": refresh_token,
+    })
+}
+
+fn encode_query(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('&', "%26")
+        .replace('=', "%3D")
+        .replace('+', "%2B")
+        .replace('#', "%23")
+        .replace('{', "%7B")
+        .replace('}', "%7D")
+        .replace('"', "%22")
+}
+
+fn insert_optional_str(body: &mut Value, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        body.as_object_mut()
+            .expect("body should be an object")
+            .insert(key.to_string(), Value::String(value.to_string()));
+    }
+}
+
+fn insert_extra_fields(body: &mut Value, extra_fields: Option<&Value>, key: &str) {
+    if let Some(extra) = extra_fields {
+        body.as_object_mut()
+            .expect("body should be an object")
+            .insert(key.to_string(), extra.clone());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +448,25 @@ mod tests {
         // Special chars in redirect URL
         let url2 = auth.create_authorization_url("google", "https://example.com/cb&x=1");
         assert!(url2.contains("redirect_uri=https://example.com/cb%26x%3D1"));
+    }
+
+    #[test]
+    fn create_authorization_url_with_extra_fields_appends_to_redirect() {
+        let auth = Auth::new("app");
+        let extra = serde_json::json!({"handle": "ada"});
+        let url = auth.create_authorization_url_with_extra_fields(
+            "google",
+            "https://example.com/cb",
+            &extra,
+        );
+        assert!(
+            url.contains("_instant_extra_fields"),
+            "expected extra fields in url: {url}"
+        );
+        assert!(
+            url.contains("%22handle%22"),
+            "expected encoded handle in url: {url}"
+        );
     }
 
     #[test]
@@ -350,5 +501,66 @@ mod tests {
         let result: AuthResult = serde_json::from_value(json).expect("should deserialize");
         assert!(result.created);
         assert_eq!(result.user.id, "u1");
+    }
+
+    #[test]
+    fn id_token_body_matches_instant_oauth_route() {
+        let extra = serde_json::json!({"handle": "ada"});
+        let body = id_token_body(
+            "app-1",
+            "google",
+            "jwt-token",
+            Some("nonce-1"),
+            Some("refresh-1"),
+            Some(&extra),
+        );
+        assert_eq!(body["app_id"], "app-1");
+        assert_eq!(body["client_name"], "google");
+        assert_eq!(body["id_token"], "jwt-token");
+        assert_eq!(body["nonce"], "nonce-1");
+        assert_eq!(body["refresh_token"], "refresh-1");
+        assert_eq!(body["extra_fields"]["handle"], "ada");
+        assert!(body.get("app-id").is_none());
+        assert!(body.get("id-token").is_none());
+        assert!(body.get("client-name").is_none());
+    }
+
+    #[test]
+    fn id_token_body_omits_optional_fields() {
+        let body = id_token_body("app-1", "apple", "jwt-token", None, None, None);
+        assert_eq!(
+            body.as_object().expect("object").keys().len(),
+            3,
+            "expected only required Instant keys, got {body}"
+        );
+        assert!(body.get("nonce").is_none());
+        assert!(body.get("refresh_token").is_none());
+        assert!(body.get("extra_fields").is_none());
+    }
+
+    #[test]
+    fn oauth_token_body_matches_instant_oauth_route() {
+        let body = oauth_token_body(
+            "app-1",
+            "code-1",
+            Some("verifier"),
+            Some("refresh-1"),
+            None,
+        );
+        assert_eq!(body["app_id"], "app-1");
+        assert_eq!(body["code"], "code-1");
+        assert_eq!(body["code_verifier"], "verifier");
+        assert_eq!(body["refresh_token"], "refresh-1");
+        assert!(body.get("app-id").is_none());
+        assert!(body.get("code-verifier").is_none());
+    }
+
+    #[test]
+    fn signout_body_matches_instant_signout_route() {
+        let body = signout_body("app-1", "refresh-1");
+        assert_eq!(body["app_id"], "app-1");
+        assert_eq!(body["refresh_token"], "refresh-1");
+        assert!(body.get("app-id").is_none());
+        assert!(body.get("refresh-token").is_none());
     }
 }

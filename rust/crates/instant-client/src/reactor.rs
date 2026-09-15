@@ -162,6 +162,7 @@ struct RoomState {
     presence: Option<Value>,
     presence_sender: watch::Sender<Option<Value>>,
     topic_senders: HashMap<String, mpsc::UnboundedSender<Value>>,
+    initial_presence: Option<Value>,
 }
 
 impl ReactorState {
@@ -245,10 +246,42 @@ fn parse_attrs(attrs_value: &Value) -> Option<AttrsStore> {
             attrs_map.insert(attr.id.clone(), attr);
         }
     }
+    if attrs_map.is_empty() && arr.is_empty() {
+        return Some(AttrsStore::new(HashMap::new(), None));
+    }
     if attrs_map.is_empty() {
         return None;
     }
     Some(AttrsStore::new(attrs_map, None))
+}
+
+/// Fold auto-schema `add-attr` steps into the local catalog.
+///
+/// Clear `isUnsynced` so the next transform does not re-emit `add-attr`
+/// for an identity that this client already sent (`id already exists on …`).
+fn absorb_add_attr_steps(
+    store: &mut AttrsStore,
+    steps: &[Vec<instant_core::value::Value>],
+) {
+    for step in steps {
+        if step.first().and_then(|v| v.as_str()) != Some("add-attr") {
+            continue;
+        }
+        let Some(def) = step.get(1) else { continue };
+        let json = core_value_to_json(def);
+        let Ok(mut attr) = serde_json::from_value::<InstantDBAttr>(json) else {
+            continue;
+        };
+        let ident_exists = store.attrs.values().any(|existing| {
+            existing.forward_identity.1 == attr.forward_identity.1
+                && existing.forward_identity.2 == attr.forward_identity.2
+        });
+        if ident_exists || store.attrs.contains_key(&attr.id) {
+            continue;
+        }
+        attr.is_unsynced = None;
+        store.add_attr(attr);
+    }
 }
 
 /// Process a raw server result into user-facing JSON.
@@ -318,6 +351,14 @@ fn json_to_core_value(v: serde_json::Value) -> instant_core::value::Value {
             instant_core::value::Value::Object(map)
         }
     }
+}
+
+fn user_from_init_ok(user: Option<Value>, auth: Option<Value>) -> Option<Value> {
+    if user.as_ref().is_some_and(|u| !u.is_null()) {
+        return user;
+    }
+    auth.and_then(|a| a.get("user").cloned())
+        .filter(|u| !u.is_null())
 }
 
 /// Convert instant_core::value::Value → serde_json::Value.
@@ -402,6 +443,9 @@ pub struct Reactor {
     /// Mutation error broadcast.
     mutation_error_tx: mpsc::UnboundedSender<MutationError>,
     mutation_error_rx: Mutex<Option<mpsc::UnboundedReceiver<MutationError>>>,
+    /// Force the connection loop to drop the socket and reconnect (JS `changeCurrentUser`).
+    reconnect_tx: mpsc::UnboundedSender<()>,
+    reconnect_rx: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
 }
 
 impl Reactor {
@@ -411,6 +455,7 @@ impl Reactor {
         let (status_tx, status_rx) = watch::channel(ConnectionStatus::Connecting);
         let (auth_tx, auth_rx) = watch::channel(None);
         let (mutation_error_tx, mutation_error_rx) = mpsc::unbounded_channel();
+        let (reconnect_tx, reconnect_rx) = mpsc::unbounded_channel();
         Self {
             state: Arc::new(RwLock::new(ReactorState {
                 config,
@@ -437,6 +482,8 @@ impl Reactor {
             auth_rx,
             mutation_error_tx,
             mutation_error_rx: Mutex::new(Some(mutation_error_rx)),
+            reconnect_tx,
+            reconnect_rx: Mutex::new(Some(reconnect_rx)),
         }
     }
 
@@ -448,6 +495,12 @@ impl Reactor {
         // Take the outgoing rx — it can only be consumed once.
         let mut outgoing_rx = self
             .outgoing_rx
+            .lock()
+            .await
+            .take()
+            .expect("start() called more than once");
+        let mut reconnect_rx = self
+            .reconnect_rx
             .lock()
             .await
             .take()
@@ -491,6 +544,7 @@ impl Reactor {
                                 let msg = ClientMessage::JoinRoom {
                                     room_type: room.room_type.clone(),
                                     room_id: room.room_id.clone(),
+                                    data: room.initial_presence.clone(),
                                 };
                                 let _ = transport.send(msg).await;
                             }
@@ -522,6 +576,10 @@ impl Reactor {
                                 }
                                 Some(out_msg) = outgoing_rx.recv() => {
                                     let _ = transport.send(out_msg).await;
+                                }
+                                Some(()) = reconnect_rx.recv() => {
+                                    let _ = transport.close().await;
+                                    break;
                                 }
                                 _ = shutdown_rx.recv() => {
                                     let _ = status_tx.send(ConnectionStatus::Closed);
@@ -605,6 +663,23 @@ impl Reactor {
         self.state.read().await.attrs_store.clone()
     }
 
+    /// Wait until the server has sent InitOk (attrs catalog) or `timeout`.
+    ///
+    /// `transact_chunks` needs this catalog. Call after `start()` instead of
+    /// sleeping a guessed number of milliseconds.
+    pub async fn wait_for_attrs(&self, timeout: std::time::Duration) -> Result<AttrsStore> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(attrs) = self.attrs_store().await {
+                return Ok(attrs);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ClientError::AttrsNotReady);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
     /// Send pre-transformed tx steps (low-level `add-triple`, `retract-triple`,
     /// etc.) directly to the server. Applies optimistically to the local store
     /// before server confirmation, then updates all query subscribers.
@@ -681,6 +756,16 @@ impl Reactor {
 
         let steps = instaml::transform(&ctx, chunks);
 
+        // Auto-schema mints identity attrs (`todos.id`) on first write.
+        // Keep those UUIDs in the local catalog so the next transact does
+        // not mint a second `id` attr (server: "`id` already exists on …").
+        {
+            let mut s = self.state.write().await;
+            if let Some(ref mut store) = s.attrs_store {
+                absorb_add_attr_steps(store, &steps);
+            }
+        }
+
         // Convert Vec<Vec<instant_core::value::Value>> → serde_json::Value
         let json_steps: Vec<Value> = steps
             .into_iter()
@@ -690,16 +775,46 @@ impl Reactor {
         self.transact(Value::Array(json_steps)).await
     }
 
+    /// JS `changeCurrentUser`: swap refresh token and reconnect the same reactor.
+    pub async fn change_current_user(&self, refresh_token: Option<String>) {
+        {
+            let mut s = self.state.write().await;
+            s.config.refresh_token = refresh_token;
+            if s.config.refresh_token.is_some() {
+                s.config.admin_token = None;
+            }
+            s.user = None;
+            s.session_id = None;
+            s.attrs_store = None;
+        }
+        let _ = self.auth_tx.send(None);
+        let _ = self.reconnect_tx.send(());
+    }
+
     /// Join a room and subscribe to presence updates.
     pub async fn join_room(
         &self,
         room_type: &str,
         room_id: &str,
     ) -> watch::Receiver<Option<Value>> {
+        self.join_room_with_presence(room_type, room_id, None)
+            .await
+    }
+
+    /// Join a room with JS-compatible initial presence (`joinRoom(type, id, data)`).
+    pub async fn join_room_with_presence(
+        &self,
+        room_type: &str,
+        room_id: &str,
+        initial_presence: Option<Value>,
+    ) -> watch::Receiver<Option<Value>> {
         let key = format!("{}:{}", room_type, room_id);
         let mut s = self.state.write().await;
 
-        if let Some(room) = s.rooms.get(&key) {
+        if let Some(room) = s.rooms.get_mut(&key) {
+            if initial_presence.is_some() && room.initial_presence.is_none() {
+                room.initial_presence = initial_presence.clone();
+            }
             return room.presence_sender.subscribe();
         }
 
@@ -712,6 +827,7 @@ impl Reactor {
                 presence: None,
                 presence_sender: tx,
                 topic_senders: HashMap::new(),
+                initial_presence: initial_presence.clone(),
             },
         );
 
@@ -720,6 +836,7 @@ impl Reactor {
         let _ = self.outgoing_tx.send(ClientMessage::JoinRoom {
             room_type: room_type.to_string(),
             room_id: room_id.to_string(),
+            data: initial_presence,
         });
 
         rx
@@ -748,6 +865,7 @@ impl Reactor {
     ) -> mpsc::UnboundedReceiver<Value> {
         let key = format!("{}:{}", room_type, room_id);
         let mut s = self.state.write().await;
+        let existed = s.rooms.contains_key(&key);
 
         let room = s.rooms.entry(key).or_insert_with(|| RoomState {
             room_type: room_type.to_string(),
@@ -755,10 +873,21 @@ impl Reactor {
             presence: None,
             presence_sender: watch::channel(None).0,
             topic_senders: HashMap::new(),
+            initial_presence: None,
         });
 
         let (tx, rx) = mpsc::unbounded_channel();
         room.topic_senders.insert(topic.to_string(), tx);
+        drop(s);
+
+        if !existed {
+            let _ = self.outgoing_tx.send(ClientMessage::JoinRoom {
+                room_type: room_type.to_string(),
+                room_id: room_id.to_string(),
+                data: None,
+            });
+        }
+
         rx
     }
 
@@ -1071,19 +1200,22 @@ impl Reactor {
                 session_id,
                 client_id,
                 user,
+                auth,
                 attrs,
             } => {
+                let user = user_from_init_ok(user, auth);
                 let mut s = state.write().await;
                 s.session_id = Some(session_id);
                 s.client_id = client_id;
                 s.user = user;
 
                 // Store the attribute catalog so we can process query results.
-                if let Some(attrs_val) = attrs {
-                    if let Some(parsed) = parse_attrs(&attrs_val) {
-                        s.attrs_store = Some(parsed);
-                    }
-                }
+                s.attrs_store = Some(
+                    attrs
+                        .as_ref()
+                        .and_then(parse_attrs)
+                        .unwrap_or_else(|| AttrsStore::new(HashMap::new(), None)),
+                );
 
                 // Rewrite pending mutations: remove add-attr steps for attrs
                 // that now exist on the server, and remap attr IDs.
@@ -1947,6 +2079,72 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn wait_for_attrs_times_out_without_init() {
+        let config = ConnectionConfig {
+            app_id: "test-app".to_string(),
+            ws_uri: "ws://localhost:0".to_string(),
+            refresh_token: None,
+            admin_token: None,
+        };
+        let reactor = Reactor::new(config);
+        let result = reactor
+            .wait_for_attrs(std::time::Duration::from_millis(50))
+            .await;
+        assert!(
+            matches!(result, Err(ClientError::AttrsNotReady)),
+            "expected AttrsNotReady, got: {:?}",
+            result.err().map(|e| e.to_string())
+        );
+    }
+
+    #[test]
+    fn absorb_add_attr_reuses_identity_attr_across_transforms() {
+        use instant_core::instaml::{self, TransformCtx};
+        use instant_core::instatx::tx;
+        use instant_core::val;
+
+        let mut store = AttrsStore::new(HashMap::new(), None);
+        let first = instaml::transform(
+            &TransformCtx {
+                attrs_store: &store,
+                schema: None,
+                stores: None,
+            },
+            &[tx("todos", "t1").update(val!({"text": "one"}))],
+        );
+        let add_attrs: Vec<_> = first
+            .iter()
+            .filter(|s| s.first().and_then(|v| v.as_str()) == Some("add-attr"))
+            .collect();
+        assert!(
+            !add_attrs.is_empty(),
+            "first write on an unknown etype should mint attrs"
+        );
+        absorb_add_attr_steps(&mut store, &first);
+        assert!(
+            !store.attrs.is_empty(),
+            "absorb should parse add-attr steps"
+        );
+
+        let second = instaml::transform(
+            &TransformCtx {
+                attrs_store: &store,
+                schema: None,
+                stores: None,
+            },
+            &[tx("todos", "t2").update(val!({"text": "two"}))],
+        );
+        let second_add_attrs: Vec<_> = second
+            .iter()
+            .filter(|s| s.first().and_then(|v| v.as_str()) == Some("add-attr"))
+            .collect();
+        assert!(
+            second_add_attrs.is_empty(),
+            "second write must reuse absorbed identity attrs, got: {second_add_attrs:?}"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Ported from upstream Reactor.test.js
     // -----------------------------------------------------------------------
@@ -2426,5 +2624,33 @@ mod tests {
         .await;
         // Timeout is expected since no connection loop is draining the channel.
         assert!(result.is_err(), "should timeout without a running reactor");
+    }
+
+    #[tokio::test]
+    async fn change_current_user_without_start_does_not_panic() {
+        let reactor = dummy_reactor();
+        reactor
+            .change_current_user(Some("refresh-tok".into()))
+            .await;
+        assert!(reactor.session_id().await.is_none());
+        assert!(reactor.attrs_store().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn join_room_with_presence_is_idempotent() {
+        let reactor = dummy_reactor();
+        let _rx = reactor
+            .join_room_with_presence("chat", "r1", Some(serde_json::json!({"n": 1})))
+            .await;
+        let _rx2 = reactor.join_room("chat", "r1").await;
+        assert!(reactor.get_presence("chat", "r1").await.is_none());
+    }
+
+    #[test]
+    fn user_from_init_ok_prefers_auth_user() {
+        let auth = serde_json::json!({"user": {"id": "u1"}, "admin?": false});
+        let user = super::user_from_init_ok(None, Some(auth));
+        assert_eq!(user.unwrap()["id"], "u1");
+        assert!(super::user_from_init_ok(None, Some(serde_json::json!({"user": null}))).is_none());
     }
 }

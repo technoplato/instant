@@ -58,10 +58,41 @@ impl<'a> Room<'a> {
         self.client.join_room(&self.room_type, &self.room_id).await
     }
 
+    /// Join with initial presence (JS `subscribePresence({ initialPresence })`).
+    pub async fn subscribe_presence_with(
+        &self,
+        initial_presence: Value,
+    ) -> crate::async_api::PresenceStream {
+        self.client
+            .join_room_with_presence(&self.room_type, &self.room_id, Some(initial_presence))
+            .await
+    }
+
+    /// Publish this client's presence (JS `publishPresence`).
+    pub async fn publish_presence(&self, data: &Value) {
+        self.client
+            .publish_presence(&self.room_type, &self.room_id, data)
+            .await;
+    }
+
+    /// Snapshot of current presence (JS `getPresence`).
+    pub async fn get_presence(&self) -> Option<Value> {
+        self.client
+            .get_presence(&self.room_type, &self.room_id)
+            .await
+    }
+
     /// Subscribe to a topic in this room.
     pub async fn subscribe_topic(&self, topic: &str) -> crate::async_api::TopicStream {
         self.client
             .subscribe_topic(&self.room_type, &self.room_id, topic)
+            .await
+    }
+
+    /// Broadcast a topic message (JS `publishTopic`).
+    pub async fn publish_topic(&self, topic: &str, data: &Value) -> crate::error::Result<()> {
+        self.client
+            .publish_topic(&self.room_type, &self.room_id, topic, data)
             .await
     }
 

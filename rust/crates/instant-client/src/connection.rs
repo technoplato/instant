@@ -207,6 +207,19 @@ impl ConnectionConfig {
         }
     }
 
+    /// Create config for an anonymous client connection: app id only, no
+    /// token fields in the init message. This matches the JS SDK's default
+    /// when no user is logged in; reads and writes go through the app's
+    /// permission rules.
+    pub fn anonymous(app_id: &str) -> Self {
+        Self {
+            app_id: app_id.to_string(),
+            ws_uri: DEFAULT_WS_URI.to_string(),
+            refresh_token: None,
+            admin_token: None,
+        }
+    }
+
     /// Override the WebSocket URI.
     pub fn with_ws_uri(mut self, uri: &str) -> Self {
         self.ws_uri = uri.to_string();

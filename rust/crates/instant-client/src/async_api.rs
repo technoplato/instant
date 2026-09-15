@@ -81,6 +81,13 @@ impl InstantAsync {
         let auth = Auth::new(&config.app_id);
         let reactor = Arc::new(Reactor::new(config));
         reactor.start().await?;
+        if let Err(e) = reactor
+            .wait_for_attrs(std::time::Duration::from_secs(30))
+            .await
+        {
+            reactor.stop().await;
+            return Err(e);
+        }
         let streams = Streams::new(reactor.clone());
         Ok(Self {
             reactor,
@@ -122,8 +129,26 @@ impl InstantAsync {
 
     /// Join a room and get a stream of presence updates.
     pub async fn join_room(&self, room_type: &str, room_id: &str) -> PresenceStream {
-        let rx = self.reactor.join_room(room_type, room_id).await;
+        self.join_room_with_presence(room_type, room_id, None).await
+    }
+
+    /// Join a room with initial presence (JS `db.room().subscribePresence({ initialPresence })`).
+    pub async fn join_room_with_presence(
+        &self,
+        room_type: &str,
+        room_id: &str,
+        initial_presence: Option<Value>,
+    ) -> PresenceStream {
+        let rx = self
+            .reactor
+            .join_room_with_presence(room_type, room_id, initial_presence)
+            .await;
         PresenceStream::new(rx)
+    }
+
+    /// JS `db.room(type, id)` handle.
+    pub fn room(&self, room_type: &str, room_id: &str) -> crate::rooms::Room<'_> {
+        crate::rooms::Room::new(self, room_type, room_id)
     }
 
     /// Leave a room.
@@ -204,6 +229,27 @@ impl InstantAsync {
         }
     }
 
+    /// Execute a one-shot query (JS `queryOnce`). Fails if the connection drops.
+    pub async fn query_once(&self, q: &Value) -> Result<Value> {
+        self.query(q).await
+    }
+
+    /// Wait until InitOk attrs are ready (needed before `transact_chunks`).
+    pub async fn wait_until_ready(&self) -> Result<()> {
+        self.reactor
+            .wait_for_attrs(std::time::Duration::from_secs(30))
+            .await?;
+        Ok(())
+    }
+
+    /// JS `changeCurrentUser`: reconnect this client as the given refresh token.
+    pub async fn change_current_user(&self, refresh_token: Option<&str>) -> Result<()> {
+        self.reactor
+            .change_current_user(refresh_token.map(|s| s.to_string()))
+            .await;
+        self.wait_until_ready().await
+    }
+
     /// Get the session ID.
     pub async fn session_id(&self) -> Option<String> {
         self.reactor.session_id().await
@@ -214,9 +260,19 @@ impl InstantAsync {
         self.reactor.user().await
     }
 
-    /// Stop the client.
+    /// JS `getAuth()`.
+    pub async fn get_auth(&self) -> Option<Value> {
+        self.user().await.filter(|u| !u.is_null())
+    }
+
+    /// Stop the client (JS `shutdown`).
     pub async fn close(&self) {
         self.reactor.stop().await;
+    }
+
+    /// JS `shutdown()`.
+    pub async fn shutdown(&self) {
+        self.close().await;
     }
 }
 
