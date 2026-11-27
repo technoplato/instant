@@ -112,6 +112,32 @@ impl<V: Clone + PartialEq> SnapshotDiffer<V> {
         self.previous.get(id)
     }
 
+    /// Compare a single row's latest snapshot value against its committed
+    /// value without mutating committed state.
+    pub fn diff_row(&self, id: &str, latest: Option<&V>) -> Option<TriggerEvent<V>> {
+        match (self.previous.get(id), latest) {
+            (None, Some(new_val)) => Some(TriggerEvent::Created {
+                id: id.to_string(),
+                data: new_val.clone(),
+            }),
+            (Some(old_val), Some(new_val)) if old_val != new_val => Some(TriggerEvent::Updated {
+                id: id.to_string(),
+                data: new_val.clone(),
+                previous: old_val.clone(),
+            }),
+            (Some(old_val), None) => Some(TriggerEvent::Deleted {
+                id: id.to_string(),
+                data: old_val.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Iterate over all currently committed row ids in sorted order.
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.previous.keys()
+    }
+
     /// How many rows are in the committed snapshot.
     pub fn len(&self) -> usize {
         self.previous.len()

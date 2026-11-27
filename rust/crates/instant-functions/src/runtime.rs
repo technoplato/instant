@@ -39,10 +39,10 @@ use crate::registry::{EventKind, HandlerEntry, HandlerOutcome, HandlerRegistry};
 use futures_util::StreamExt;
 use instant_client::InstantAsync;
 use instant_core::value::Value as CoreValue;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 /// Default initial delay before retrying a failed or panicked handler.
 pub const DEFAULT_RETRY_BASE: Duration = Duration::from_millis(100);
@@ -127,7 +127,9 @@ impl RuntimeConfig {
     }
 
     /// Set the initial and maximum backoff delays for handler retries.
+    /// Clamps `base` to at least 1 ms so retries never busy-spin.
     pub fn with_retry_backoff(mut self, base: Duration, max: Duration) -> Self {
+        let base = base.max(Duration::from_millis(1));
         self.retry_base = base;
         self.retry_max = max.max(base);
         self
@@ -267,10 +269,18 @@ pub fn extract_rows(data: &serde_json::Value, collection: &str) -> Vec<(String, 
     let mut out = Vec::with_capacity(rows.len());
     for (idx, row) in rows.iter().enumerate() {
         let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
+            let keys: Vec<&str> = row
+                .as_object()
+                .map(|m| {
+                    let mut ks: Vec<&str> = m.keys().map(String::as_str).collect();
+                    ks.sort_unstable();
+                    ks
+                })
+                .unwrap_or_default();
             tracing::warn!(
                 collection = %collection,
                 row_index = idx,
-                row = %row,
+                keys = ?keys,
                 "instant-functions: dropping row without a string `id`"
             );
             continue;
@@ -287,27 +297,106 @@ pub fn extract_rows(data: &serde_json::Value, collection: &str) -> Vec<(String, 
     out
 }
 
-struct InFlightRow {
+struct ActiveRow {
     seq: u64,
-    scheduled: Option<CoreValue>,
+    version: u64,
+    version_tx: watch::Sender<u64>,
     done: watch::Receiver<bool>,
 }
 
 struct DispatcherState {
     committed: SnapshotDiffer<CoreValue>,
-    in_flight: HashMap<String, InFlightRow>,
+    /// Latest snapshot value seen for each row id (absent = not present in the
+    /// latest snapshot).
+    latest: BTreeMap<String, CoreValue>,
+    /// Rows with a single active per-row worker currently executing or backing off.
+    active: HashMap<String, ActiveRow>,
     next_seq: u64,
+}
+
+/// Drop guard ensuring `active` cleanup and `done_tx` signaling even if a user
+/// `on_error` callback panics or the worker task is cancelled.
+struct ActiveRowGuard {
+    state: Arc<Mutex<DispatcherState>>,
+    id: String,
+    seq: u64,
+    armed: bool,
+    done_tx: Option<watch::Sender<bool>>,
+}
+
+impl ActiveRowGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveRowGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active.get(&self.id).is_some_and(|r| r.seq == self.seq) {
+                st.active.remove(&self.id);
+            }
+        }
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+/// Acquire a global concurrency permit while remaining responsive to dispatcher
+/// shutdown (checking `*shutdown_rx.borrow()` both before and after acquiring).
+async fn acquire_permit(
+    semaphore: &Arc<Semaphore>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<OwnedSemaphorePermit> {
+    if *shutdown_rx.borrow() {
+        return None;
+    }
+    loop {
+        tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return None;
+                }
+            }
+            res = semaphore.clone().acquire_owned() => {
+                let permit = res.ok()?;
+                if *shutdown_rx.borrow() {
+                    drop(permit);
+                    return None;
+                }
+                return Some(permit);
+            }
+        }
+    }
+}
+
+fn trigger_event_kind(event: &TriggerEvent<CoreValue>) -> EventKind {
+    match event {
+        TriggerEvent::Created { .. } => EventKind::Create,
+        TriggerEvent::Updated { .. } => EventKind::Update,
+        TriggerEvent::Deleted { .. } => EventKind::Delete,
+    }
 }
 
 /// Stateful dispatcher for one `(collection, query)` subscription.
 ///
-/// Owns the subscription's [`SnapshotDiffer`] and per-row in-flight chain:
-/// - Acquires a concurrency permit **before** spawning each handler task (S1).
-/// - Chains events for the same row ID so they run strictly in order (S2).
-/// - Catches handler errors and panics, reports every failure, and retries with
-///   exponential backoff (M6).
-/// - Commits a row into the differ **only** after all matching handlers for
-///   that event succeed (M6).
+/// Owns the subscription's [`SnapshotDiffer`] and single-worker-per-row mailbox:
+/// - Acquires a concurrency permit **before** spawning each active row worker (S1),
+///   and NEVER holds a permit while waiting on another task or sleeping in backoff.
+/// - Runs at most one worker per row ID so transitions for one row execute
+///   strictly in order (S2) without AB-BA deadlocks (MF8).
+/// - Always diffs `latest` strictly against `committed` (never against an
+///   uncommitted optimistic overlay), so failed rows are never silently
+///   committed and newer snapshots cleanly supersede stale retrying payloads (MF9).
+/// - Isolates multi-handler siblings so every matching handler runs even if a
+///   sibling fails, panics, or hits `DecodeFailed`, committing only when ALL
+///   matching handlers have succeeded (MF9).
+/// - Catches handler errors and panics (suppressing `install_presence_panic_hook`
+///   fatal exit inside supervised handler polls), reports every failure, and
+///   retries with exponential backoff (M6, SF4).
 pub struct CollectionDispatcher {
     collection: String,
     handlers: Arc<Vec<HandlerEntry>>,
@@ -359,7 +448,8 @@ impl CollectionDispatcher {
             handlers: Arc::new(entries),
             state: Arc::new(Mutex::new(DispatcherState {
                 committed: SnapshotDiffer::new(),
-                in_flight: HashMap::new(),
+                latest: BTreeMap::new(),
+                active: HashMap::new(),
                 next_seq: 1,
             })),
             semaphore,
@@ -371,18 +461,22 @@ impl CollectionDispatcher {
 
     /// How many rows are currently committed as seen in this subscription's differ.
     pub fn committed_len(&self) -> usize {
-        self.state.lock().unwrap().committed.len()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .committed
+            .len()
     }
 
-    /// Wait until all currently in-flight handler tasks have finished.
+    /// Wait until all currently active per-row worker tasks have finished.
     pub async fn drain(&self) {
         loop {
             let waiters: Vec<watch::Receiver<bool>> = {
-                let st = self.state.lock().unwrap();
-                if st.in_flight.is_empty() {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.active.is_empty() {
                     return;
                 }
-                st.in_flight.values().map(|r| r.done.clone()).collect()
+                st.active.values().map(|r| r.done.clone()).collect()
             };
             for mut rx in waiters {
                 while !*rx.borrow() {
@@ -394,190 +488,294 @@ impl CollectionDispatcher {
         }
     }
 
-    /// Diff one snapshot against committed + in-flight state and dispatch every
-    /// resulting event with backpressure, per-row ordering, and retries.
+    fn has_matching_handler(&self, kind: EventKind) -> bool {
+        self.handlers.iter().any(|e| e.kind == kind)
+    }
+
+    /// Record a new snapshot in per-row mailboxes, wake any already-active row
+    /// workers whose snapshot changed, commit no-handler transitions on idle
+    /// rows, and spawn bounded single-row workers for idle rows with matching
+    /// handlers.
     pub async fn dispatch(&self, data: &serde_json::Value) {
-        let rows = extract_rows(data, &self.collection);
+        let current: BTreeMap<String, CoreValue> =
+            extract_rows(data, &self.collection).into_iter().collect();
 
-        let events = {
-            let st = self.state.lock().unwrap();
-            let overlay: HashMap<String, Option<CoreValue>> = st
-                .in_flight
-                .iter()
-                .map(|(id, r)| (id.clone(), r.scheduled.clone()))
-                .collect();
-            st.committed.diff_against_overlay(rows, &overlay)
-        };
-
-        for event in events {
-            let (kind, id, new_val, prev_val, target_state) = match event {
-                TriggerEvent::Created { id, data } => {
-                    let target = Some(data.clone());
-                    (EventKind::Create, id, data, None, target)
-                }
-                TriggerEvent::Updated { id, data, previous } => {
-                    let target = Some(data.clone());
-                    (EventKind::Update, id, data, Some(previous), target)
-                }
-                TriggerEvent::Deleted { id, data } => (EventKind::Delete, id, data, None, None),
-            };
-
-            let matching: Vec<HandlerEntry> = self
-                .handlers
-                .iter()
-                .filter(|e| e.kind == kind)
-                .cloned()
-                .collect();
-
-            if matching.is_empty() {
-                // No handler listens for this event kind: commit immediately if
-                // nothing is in flight for this row, or right after the row's
-                // in-flight chain finishes so ordering stays exact.
-                let prev_done = {
-                    let mut st = self.state.lock().unwrap();
-                    if let Some(prev) = st.in_flight.get(&id) {
-                        let prev_rx = prev.done.clone();
-                        let seq = st.next_seq;
-                        st.next_seq += 1;
-                        let (done_tx, done_rx) = watch::channel(false);
-                        st.in_flight.insert(
-                            id.clone(),
-                            InFlightRow {
-                                seq,
-                                scheduled: target_state.clone(),
-                                done: done_rx,
-                            },
-                        );
-                        Some((prev_rx, seq, done_tx))
-                    } else {
-                        st.committed.commit(id.clone(), target_state.clone());
-                        None
-                    }
-                };
-                if let Some((mut prev_rx, seq, done_tx)) = prev_done {
-                    let state = self.state.clone();
-                    tokio::spawn(async move {
-                        while !*prev_rx.borrow() {
-                            if prev_rx.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                        {
-                            let mut st = state.lock().unwrap();
-                            st.committed.commit(id.clone(), target_state);
-                            if st.in_flight.get(&id).is_some_and(|r| r.seq == seq) {
-                                st.in_flight.remove(&id);
-                            }
-                        }
-                        let _ = done_tx.send(true);
-                    });
-                }
-                continue;
+        let to_start: Vec<String> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all_ids: BTreeSet<String> = BTreeSet::new();
+            for id in current.keys() {
+                all_ids.insert(id.clone());
+            }
+            for id in st.latest.keys() {
+                all_ids.insert(id.clone());
+            }
+            for id in st.committed.keys() {
+                all_ids.insert(id.clone());
             }
 
-            // Backpressure (S1): acquire a concurrency permit BEFORE spawning.
-            let permit = match self.semaphore.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => return,
+            let mut to_start = Vec::new();
+            for id in all_ids {
+                let new_val = current.get(&id);
+                let changed = st.latest.get(&id) != new_val;
+                if changed {
+                    match new_val {
+                        Some(v) => {
+                            st.latest.insert(id.clone(), v.clone());
+                        }
+                        None => {
+                            st.latest.remove(&id);
+                        }
+                    }
+                    if let Some(active) = st.active.get_mut(&id) {
+                        active.version = active.version.saturating_add(1);
+                        let _ = active.version_tx.send(active.version);
+                    }
+                }
+
+                // Rows with an active worker re-diff `latest` vs `committed`
+                // inside that single worker — no second task and no permit
+                // contention.
+                if st.active.contains_key(&id) {
+                    continue;
+                }
+
+                if let Some(event) = st.committed.diff_row(&id, st.latest.get(&id)) {
+                    let kind = trigger_event_kind(&event);
+                    if self.has_matching_handler(kind) {
+                        to_start.push(id);
+                    } else {
+                        // Safe to commit: row is idle, and `event` was diffed
+                        // strictly against `st.committed`.
+                        let target = st.latest.get(&id).cloned();
+                        st.committed.commit(id, target);
+                    }
+                }
+            }
+            to_start
+        };
+
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        for id in to_start {
+            // Backpressure (S1): acquire a concurrency permit BEFORE spawning
+            // the per-row worker task. Never races with an already-active worker
+            // for `id` because active rows are NOT in `to_start`.
+            let Some(initial_permit) = acquire_permit(&self.semaphore, &mut shutdown_rx).await else {
+                return;
             };
 
-            let (prev_done, seq, done_tx) = {
-                let mut st = self.state.lock().unwrap();
-                let prev_rx = st.in_flight.get(&id).map(|r| r.done.clone());
+            let (seq, initial_target, version_rx, done_tx) = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.active.contains_key(&id) {
+                    drop(initial_permit);
+                    continue;
+                }
+                let latest = st.latest.get(&id).cloned();
+                let Some(event) = st.committed.diff_row(&id, latest.as_ref()) else {
+                    drop(initial_permit);
+                    continue;
+                };
+                if !self.has_matching_handler(trigger_event_kind(&event)) {
+                    st.committed.commit(id, latest);
+                    drop(initial_permit);
+                    continue;
+                }
+
                 let seq = st.next_seq;
-                st.next_seq += 1;
+                st.next_seq = st.next_seq.saturating_add(1);
+                let (version_tx, version_rx) = watch::channel(0u64);
                 let (done_tx, done_rx) = watch::channel(false);
-                st.in_flight.insert(
+                st.active.insert(
                     id.clone(),
-                    InFlightRow {
+                    ActiveRow {
                         seq,
-                        scheduled: target_state.clone(),
+                        version: 0,
+                        version_tx,
                         done: done_rx,
                     },
                 );
-                (prev_rx, seq, done_tx)
+                (seq, latest, version_rx, done_tx)
             };
 
-            let collection = self.collection.clone();
-            let state = self.state.clone();
-            let semaphore = self.semaphore.clone();
-            let config = self.config.clone();
-            let db = self.db.clone();
-            let mut shutdown_rx = self.shutdown_tx.subscribe();
+            self.spawn_row_worker(id, seq, initial_target, initial_permit, version_rx, done_tx);
+        }
+    }
 
-            tokio::spawn(async move {
-                // Per-row FIFO ordering (S2): wait for any earlier transition
-                // on this row to finish before running this event.
-                if let Some(mut rx) = prev_done {
-                    while !*rx.borrow() {
-                        tokio::select! {
-                            res = rx.changed() => {
-                                if res.is_err() {
-                                    break;
-                                }
-                            }
-                            _ = shutdown_rx.changed() => {
-                                if *shutdown_rx.borrow() {
-                                    drop(permit);
-                                    let mut st = state.lock().unwrap();
-                                    if st.in_flight.get(&id).is_some_and(|r| r.seq == seq) {
-                                        st.in_flight.remove(&id);
-                                    }
-                                    let _ = done_tx.send(true);
-                                    return;
-                                }
-                            }
-                        }
-                    }
+    fn spawn_row_worker(
+        &self,
+        id: String,
+        seq: u64,
+        initial_target: Option<CoreValue>,
+        initial_permit: OwnedSemaphorePermit,
+        mut version_rx: watch::Receiver<u64>,
+        done_tx: watch::Sender<bool>,
+    ) {
+        let collection = self.collection.clone();
+        let handlers = self.handlers.clone();
+        let state = self.state.clone();
+        let semaphore = self.semaphore.clone();
+        let config = self.config.clone();
+        let db = self.db.clone();
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+
+        tokio::spawn(async move {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum SiblingState {
+                Pending,
+                Done,
+                TerminalFailed,
+            }
+
+            let mut guard = ActiveRowGuard {
+                state: state.clone(),
+                id: id.clone(),
+                seq,
+                armed: true,
+                done_tx: Some(done_tx),
+            };
+            let mut held_permit = Some(initial_permit);
+            // Carry the exact target snapshot that spawned this worker for its
+            // first iteration so a rapid follow-up `dispatch(v2)` before this
+            // worker's first poll still delivers `v1` then `v1 -> v2` in order.
+            let mut pending_initial = Some(initial_target);
+            // Tracks a target snapshot on which all non-Done siblings hit a
+            // terminal failure (DecodeFailed or max_attempts exhausted) so this
+            // worker exits cleanly instead of spinning on the same snapshot,
+            // while still re-running immediately if a newer snapshot arrived.
+            let mut failed_on_target: Option<Option<CoreValue>> = None;
+            let retry_base = config.retry_base.max(Duration::from_millis(1));
+            let retry_max = config.retry_max.max(retry_base);
+
+            'row: loop {
+                if *shutdown_rx.borrow() {
+                    break 'row;
                 }
 
-                let mut held_permit = Some(permit);
-                let mut all_succeeded = true;
+                let (kind, new_val, prev_val, target_state, matching) = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let target = match pending_initial.take() {
+                        Some(first) => first,
+                        None => {
+                            let latest = st.latest.get(&id).cloned();
+                            if failed_on_target.as_ref() == Some(&latest) {
+                                if st.active.get(&id).is_some_and(|r| r.seq == seq) {
+                                    st.active.remove(&id);
+                                }
+                                guard.disarm();
+                                break 'row;
+                            }
+                            failed_on_target = None;
+                            latest
+                        }
+                    };
 
-                'handlers: for entry in matching {
-                    let mut attempt: u32 = 0;
-                    let mut delay = config.retry_base;
+                    let Some(event) = st.committed.diff_row(&id, target.as_ref()) else {
+                        // If we checked `pending_initial` and it matched committed,
+                        // loop once more to check `st.latest` before exiting.
+                        let latest = st.latest.get(&id).cloned();
+                        if latest != target {
+                            continue 'row;
+                        }
+                        if st.active.get(&id).is_some_and(|r| r.seq == seq) {
+                            st.active.remove(&id);
+                        }
+                        guard.disarm();
+                        break 'row;
+                    };
 
-                    loop {
+                    let (kind, new_val, prev_val, target_state) = match event {
+                        TriggerEvent::Created { data, .. } => {
+                            let target = Some(data.clone());
+                            (EventKind::Create, data, None, target)
+                        }
+                        TriggerEvent::Updated { data, previous, .. } => {
+                            let target = Some(data.clone());
+                            (EventKind::Update, data, Some(previous), target)
+                        }
+                        TriggerEvent::Deleted { data, .. } => {
+                            (EventKind::Delete, data, None, None)
+                        }
+                    };
+
+                    let matching: Vec<HandlerEntry> = handlers
+                        .iter()
+                        .filter(|e| e.kind == kind)
+                        .cloned()
+                        .collect();
+
+                    if matching.is_empty() {
+                        // Safe: `event` was diffed strictly against `st.committed`.
+                        st.committed.commit(id.clone(), target_state);
+                        continue 'row;
+                    }
+
+                    let _ = version_rx.borrow_and_update();
+                    (kind, new_val, prev_val, target_state, matching)
+                };
+
+                let mut sibling_states = vec![SiblingState::Pending; matching.len()];
+                let mut attempt: u32 = 0;
+                let mut delay = retry_base;
+                let mut superseded = false;
+
+                'retry: loop {
+                    if *shutdown_rx.borrow() {
+                        break 'row;
+                    }
+                    attempt = attempt.saturating_add(1);
+
+                    for (idx, entry) in matching.iter().enumerate() {
+                        if sibling_states[idx] != SiblingState::Pending {
+                            continue;
+                        }
                         if *shutdown_rx.borrow() {
-                            all_succeeded = false;
-                            break 'handlers;
+                            break 'row;
                         }
                         if held_permit.is_none() {
-                            match semaphore.clone().acquire_owned().await {
-                                Ok(p) => held_permit = Some(p),
-                                Err(_) => {
-                                    all_succeeded = false;
-                                    break 'handlers;
-                                }
+                            match acquire_permit(&semaphore, &mut shutdown_rx).await {
+                                Some(p) => held_permit = Some(p),
+                                None => break 'row,
                             }
                         }
 
-                        attempt = attempt.saturating_add(1);
                         let handler = entry.handler.clone();
-                        let fut = handler(
-                            id.clone(),
-                            new_val.clone(),
-                            prev_val.clone(),
-                            db.clone(),
-                        );
+                        let id_c = id.clone();
+                        let new_c = new_val.clone();
+                        let prev_c = prev_val.clone();
+                        let db_c = db.clone();
 
                         // Spawn inner task to isolate and catch panics without
-                        // losing our permit or outer bookkeeping.
-                        let outcome = tokio::spawn(fut).await;
+                        // losing our permit or outer bookkeeping, and suppress
+                        // `install_presence_panic_hook` fatal exit on each poll
+                        // so supervised handler panics unwind and retry cleanly.
+                        let outcome = tokio::spawn(
+                            instant_client::presence::suppress_presence_panic_exit(async move {
+                                let fut = handler(id_c, new_c, prev_c, db_c);
+                                fut.await
+                            }),
+                        )
+                        .await;
+
                         match outcome {
-                            Ok(HandlerOutcome::Ok) => break,
+                            Ok(HandlerOutcome::Ok) => {
+                                sibling_states[idx] = SiblingState::Done;
+                            }
                             Ok(HandlerOutcome::DecodeFailed(message)) => {
+                                sibling_states[idx] = SiblingState::TerminalFailed;
+                                // Release permit before calling user `on_error`
+                                // in case `on_error` blocks or panics.
+                                let _ = held_permit.take();
                                 config.report(RuntimeError::DecodeFailed {
                                     collection: collection.clone(),
                                     kind,
                                     row_id: id.clone(),
                                     message,
                                 });
-                                all_succeeded = false;
-                                break 'handlers;
                             }
                             Ok(HandlerOutcome::Failed(message)) => {
+                                if config.max_attempts.is_some_and(|max| attempt >= max) {
+                                    sibling_states[idx] = SiblingState::TerminalFailed;
+                                }
+                                let _ = held_permit.take();
                                 config.report(RuntimeError::HandlerFailed {
                                     collection: collection.clone(),
                                     kind,
@@ -587,7 +785,11 @@ impl CollectionDispatcher {
                                 });
                             }
                             Err(join_err) => {
+                                if config.max_attempts.is_some_and(|max| attempt >= max) {
+                                    sibling_states[idx] = SiblingState::TerminalFailed;
+                                }
                                 let message = format_join_error(join_err);
+                                let _ = held_permit.take();
                                 config.report(RuntimeError::HandlerPanicked {
                                     collection: collection.clone(),
                                     kind,
@@ -597,44 +799,77 @@ impl CollectionDispatcher {
                                 });
                             }
                         }
+                    }
 
-                        if let Some(max) = config.max_attempts {
-                            if attempt >= max {
-                                all_succeeded = false;
-                                break 'handlers;
-                            }
-                        }
+                    // Commit ONLY once ALL matching handlers succeeded.
+                    if sibling_states.iter().all(|&s| s == SiblingState::Done) {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.committed.commit(id.clone(), target_state);
+                        break 'retry;
+                    }
 
-                        // Release the concurrency permit while backing off so
-                        // other rows aren't starved behind a retrying row.
-                        held_permit = None;
+                    // If a newer snapshot arrived while this attempt ran, do not
+                    // keep retrying the stale payload — re-diff `latest` against
+                    // `committed` immediately.
+                    let latest_changed = {
+                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.latest.get(&id).cloned() != target_state
+                    };
+                    if latest_changed {
+                        superseded = true;
+                        break 'retry;
+                    }
+
+                    // If no sibling is retryable anymore, leave uncommitted and
+                    // mark this exact target as terminally failed so the worker
+                    // exits cleanly (until a later snapshot arrives).
+                    if !sibling_states.iter().any(|&s| s == SiblingState::Pending) {
+                        failed_on_target = Some(target_state);
+                        break 'retry;
+                    }
+
+                    // Release concurrency permit during backoff so other rows
+                    // are never starved and AB-BA deadlock is impossible.
+                    held_permit = None;
+                    let backoff_deadline = tokio::time::Instant::now() + delay;
+                    loop {
                         tokio::select! {
-                            _ = tokio::time::sleep(delay) => {}
-                            _ = shutdown_rx.changed() => {
-                                if *shutdown_rx.borrow() {
-                                    all_succeeded = false;
-                                    break 'handlers;
+                            biased;
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() {
+                                    break 'row;
                                 }
                             }
+                            res = version_rx.changed() => {
+                                if res.is_ok() {
+                                    let _ = version_rx.borrow_and_update();
+                                    let changed = {
+                                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.latest.get(&id).cloned() != target_state
+                                    };
+                                    if changed {
+                                        superseded = true;
+                                        break 'retry;
+                                    }
+                                }
+                            }
+                            _ = tokio::time::sleep_until(backoff_deadline) => {
+                                break;
+                            }
                         }
-                        delay = delay.saturating_mul(2).min(config.retry_max);
                     }
+                    delay = delay.saturating_mul(2).min(retry_max);
                 }
 
-                drop(held_permit);
-
-                {
-                    let mut st = state.lock().unwrap();
-                    if all_succeeded {
-                        st.committed.commit(id.clone(), target_state);
-                    }
-                    if st.in_flight.get(&id).is_some_and(|r| r.seq == seq) {
-                        st.in_flight.remove(&id);
-                    }
+                if !superseded {
+                    // Release permit between transitions for fair scheduling.
+                    held_permit = None;
                 }
-                let _ = done_tx.send(true);
-            });
-        }
+            }
+
+            drop(held_permit);
+            drop(guard);
+        });
     }
 }
 
