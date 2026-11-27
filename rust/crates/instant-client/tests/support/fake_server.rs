@@ -91,6 +91,9 @@ pub(crate) struct Opts {
     pub(crate) error_for_ns: Option<String>,
     /// Hold transact replies until the test sends ReplyTransact.
     pub(crate) hold_transacts: bool,
+    /// Refuse every init with this message, as the real server refuses a bad
+    /// or revoked admin token (an `error` frame; the socket stays open).
+    pub(crate) refuse_init: Option<String>,
 }
 
 pub(crate) struct MockState {
@@ -222,11 +225,18 @@ impl Mock {
                             let op = v.get("op").and_then(|o| o.as_str()).unwrap_or("").to_string();
                             let mut replies: Vec<Value> = vec![];
                             match op.as_str() {
-                                "init" => replies.push(json!({
-                                    "op": "init-ok", "session-id": sess_id, "client-id": "c",
-                                    "attrs": attrs_json(),
-                                    "auth": {"user": null, "admin?": true, "app": {"id": "app"}},
-                                })),
+                                "init" => match &opts.refuse_init {
+                                    Some(message) => replies.push(json!({
+                                        "op": "error", "status": 400, "type": "record-not-found",
+                                        "original-event": {"op": "init", "app-id": v["app-id"]},
+                                        "message": message,
+                                    })),
+                                    None => replies.push(json!({
+                                        "op": "init-ok", "session-id": sess_id, "client-id": "c",
+                                        "attrs": attrs_json(),
+                                        "auth": {"user": null, "admin?": true, "app": {"id": "app"}},
+                                    })),
+                                },
                                 "add-query" => {
                                     let q = v["q"].clone();
                                     let ns = q.as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default();
