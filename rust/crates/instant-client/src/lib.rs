@@ -56,9 +56,9 @@ pub mod sync_api;
 
 pub use async_api::InstantAsync;
 pub use auth::Auth;
-pub use connection::ConnectionConfig;
+pub use connection::{ClientOptions, ConnectionConfig};
 pub use error::{ClientError, Result};
 pub use protocol::{ClientMessage, ServerMessage};
-pub use reactor::Reactor;
+pub use reactor::{ConnectionStatus, Liveness, QueryLiveness, Reactor};
 pub use rooms::Room;
 pub use sync_api::InstantSync;

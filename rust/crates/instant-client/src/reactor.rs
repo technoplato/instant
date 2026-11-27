@@ -77,7 +77,9 @@
 //! │  HISTORY: git log --oneline --follow -- reactor.rs          │
 //! └─────────────────────────────────────────────────────────────┘
 
-use crate::connection::{Backoff, ConnectionConfig, NativeTransport, Transport};
+use crate::connection::{
+    Backoff, ClientOptions, ConnectionConfig, Incoming, NativeTransport, Transport,
+};
 use crate::error::{ClientError, Result};
 use crate::protocol::{ClientMessage, ServerMessage};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
@@ -89,6 +91,7 @@ use instant_core::value::OrderedFloat;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
 
 // ---------------------------------------------------------------------------
@@ -103,6 +106,29 @@ struct QuerySub {
     result: watch::Sender<Option<Value>>,
     /// The last processedTxId from the server for this query.
     processed_tx_id: Option<i64>,
+    /// When the server last answered or refreshed this query.
+    last_refresh_at: Option<Instant>,
+    /// How many results the server has sent for this query.
+    refreshes: u64,
+}
+
+impl QuerySub {
+    fn new(query: Value, result: watch::Sender<Option<Value>>) -> Self {
+        Self {
+            query,
+            result,
+            processed_tx_id: None,
+            last_refresh_at: None,
+            refreshes: 0,
+        }
+    }
+
+    /// Record that the server just sent a result for this query.
+    fn mark_refreshed(&mut self, processed_tx_id: Option<i64>) {
+        self.processed_tx_id = processed_tx_id;
+        self.last_refresh_at = Some(Instant::now());
+        self.refreshes += 1;
+    }
 }
 
 /// State of a pending transaction awaiting server confirmation.
@@ -154,6 +180,9 @@ pub struct ReactorState {
     stream_subs: HashMap<String, mpsc::UnboundedSender<StreamEvent>>,
     /// Device-local IDs (persisted in-memory for the session).
     local_ids: HashMap<String, String>,
+    /// The server's words when it refused this client's init (a bad or revoked
+    /// token). Cleared by the next init-ok.
+    init_refused: Option<String>,
 }
 
 struct RoomState {
@@ -166,6 +195,26 @@ struct RoomState {
 }
 
 impl ReactorState {
+    fn new(config: ConnectionConfig) -> Self {
+        Self {
+            config,
+            session_id: None,
+            client_id: None,
+            user: None,
+            attrs_store: None,
+            queries: HashMap::new(),
+            pending_txs: Vec::new(),
+            rooms: HashMap::new(),
+            server_store: None,
+            pending_mutations: Vec::new(),
+            next_event_id: 1,
+            pending_streams: HashMap::new(),
+            stream_subs: HashMap::new(),
+            local_ids: HashMap::new(),
+            init_refused: None,
+        }
+    }
+
     fn query_hash(q: &Value) -> String {
         let s = serde_json::to_string(q).unwrap_or_default();
         format!("{:x}", fnv_hash(s.as_bytes()))
@@ -418,6 +467,68 @@ pub enum ConnectionStatus {
     Errored(String),
 }
 
+/// What the socket has done lately, for a caller that must know whether its
+/// subscriptions are alive. See [`Reactor::liveness`].
+#[derive(Debug, Clone)]
+pub struct Liveness {
+    /// The connection status right now.
+    pub status: ConnectionStatus,
+    /// How long ago the last frame of any kind arrived (a message, a Ping or a
+    /// Pong). `None` until the first frame of the first connection.
+    pub last_frame_age: Option<Duration>,
+    /// How many sockets this client has opened so far. 1 means it never had
+    /// to reconnect.
+    pub connections: u64,
+    /// Why the last connection ended or could not be made, if one did.
+    pub last_error: Option<String>,
+    /// One entry per subscribed query.
+    pub queries: Vec<QueryLiveness>,
+}
+
+/// One subscribed query's liveness. A socket can answer pings while a query
+/// has stopped refreshing, so each query is reported on its own.
+#[derive(Debug, Clone)]
+pub struct QueryLiveness {
+    /// The query as it was subscribed.
+    pub query: Value,
+    /// How long ago the server last sent a result for it. `None` before the
+    /// first one.
+    pub last_refresh_age: Option<Duration>,
+    /// How many results the server has sent for it, over every connection.
+    pub refreshes: u64,
+}
+
+/// Facts about the socket that the connection task writes and
+/// [`Reactor::liveness`] reads without taking the state lock.
+#[derive(Debug, Default)]
+struct LinkStats {
+    last_frame_at: Option<Instant>,
+    connections: u64,
+    last_error: Option<String>,
+}
+
+/// How one connection ended, and so what the connection task does next.
+enum SessionEnd {
+    /// `stop()` was called: publish `Closed` and end the task.
+    Shutdown,
+    /// `change_current_user` asked for a new session: reconnect at once.
+    Forced,
+    /// The socket ended without an error (a close frame, or it dropped).
+    Closed { reason: String, stable: bool },
+    /// The socket failed, went silent, or the server refused the init.
+    Failed { reason: String, stable: bool },
+}
+
+/// What handling one server message means for the connection.
+enum Handled {
+    /// Nothing special: keep reading.
+    Continue,
+    /// The server accepted the init: the session is authenticated.
+    InitOk,
+    /// The server refused the init, in these words.
+    InitRefused(String),
+}
+
 /// Mutation error reported to subscribers.
 #[derive(Debug, Clone)]
 pub struct MutationError {
@@ -446,33 +557,38 @@ pub struct Reactor {
     /// Force the connection loop to drop the socket and reconnect (JS `changeCurrentUser`).
     reconnect_tx: mpsc::UnboundedSender<()>,
     reconnect_rx: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
+    /// Liveness and reconnect timing.
+    options: ClientOptions,
+    /// What the socket has done lately (last frame, sockets opened, last error).
+    link: Arc<std::sync::Mutex<LinkStats>>,
+}
+
+/// What one connection needs from the reactor, borrowed for its lifetime.
+struct SessionCtx<'a> {
+    state: &'a Arc<RwLock<ReactorState>>,
+    status_tx: &'a watch::Sender<ConnectionStatus>,
+    auth_tx: &'a watch::Sender<Option<Value>>,
+    mutation_error_tx: &'a mpsc::UnboundedSender<MutationError>,
+    options: &'a ClientOptions,
+    link: &'a Arc<std::sync::Mutex<LinkStats>>,
 }
 
 impl Reactor {
-    /// Create a new Reactor with the given connection config.
+    /// Create a new Reactor with the given connection config and the default
+    /// timing ([`ClientOptions::default`]).
     pub fn new(config: ConnectionConfig) -> Self {
+        Self::with_options(config, ClientOptions::default())
+    }
+
+    /// Create a new Reactor with a caller's own liveness and reconnect timing.
+    pub fn with_options(config: ConnectionConfig, options: ClientOptions) -> Self {
         let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
         let (status_tx, status_rx) = watch::channel(ConnectionStatus::Connecting);
         let (auth_tx, auth_rx) = watch::channel(None);
         let (mutation_error_tx, mutation_error_rx) = mpsc::unbounded_channel();
         let (reconnect_tx, reconnect_rx) = mpsc::unbounded_channel();
         Self {
-            state: Arc::new(RwLock::new(ReactorState {
-                config,
-                session_id: None,
-                client_id: None,
-                user: None,
-                attrs_store: None,
-                queries: HashMap::new(),
-                pending_txs: Vec::new(),
-                rooms: HashMap::new(),
-                server_store: None,
-                pending_mutations: Vec::new(),
-                next_event_id: 1,
-                pending_streams: HashMap::new(),
-                stream_subs: HashMap::new(),
-                local_ids: HashMap::new(),
-            })),
+            state: Arc::new(RwLock::new(ReactorState::new(config))),
             shutdown_tx: Mutex::new(None),
             outgoing_tx,
             outgoing_rx: Mutex::new(Some(outgoing_rx)),
@@ -484,6 +600,8 @@ impl Reactor {
             mutation_error_rx: Mutex::new(Some(mutation_error_rx)),
             reconnect_tx,
             reconnect_rx: Mutex::new(Some(reconnect_rx)),
+            options,
+            link: Arc::new(std::sync::Mutex::new(LinkStats::default())),
         }
     }
 
@@ -510,90 +628,114 @@ impl Reactor {
         let status_tx = self.status_tx.clone();
         let auth_tx = self.auth_tx.clone();
         let mutation_error_tx = self.mutation_error_tx.clone();
+        let options = self.options.clone();
+        let link = self.link.clone();
         tokio::spawn(async move {
-            let mut backoff = Backoff::new();
+            let mut backoff = Backoff::with(options.backoff_base, options.backoff_max);
+            // Once a connection has failed, the status reads `Errored` until a
+            // later one is authenticated: no `Connecting` or `Opened` between.
+            let mut errored = false;
             loop {
-                let _ = status_tx.send(ConnectionStatus::Connecting);
+                if !errored {
+                    let _ = status_tx.send(ConnectionStatus::Connecting);
+                }
                 let config = {
                     let s = state.read().await;
                     s.config.clone()
                 };
 
-                match NativeTransport::connect(&config.ws_uri).await {
-                    Ok((transport, mut rx)) => {
+                let connect = tokio::time::timeout(
+                    options.connect_timeout,
+                    NativeTransport::connect(&config.ws_uri),
+                );
+                let end = tokio::select! {
+                    connected = connect => match connected {
+                        Ok(Ok((transport, rx))) => {
+                            if let Ok(mut l) = link.lock() {
+                                l.connections += 1;
+                            }
+                            Self::run_session(
+                                SessionCtx {
+                                    state: &state,
+                                    status_tx: &status_tx,
+                                    auth_tx: &auth_tx,
+                                    mutation_error_tx: &mutation_error_tx,
+                                    options: &options,
+                                    link: &link,
+                                },
+                                &config,
+                                transport,
+                                rx,
+                                &mut outgoing_rx,
+                                &mut reconnect_rx,
+                                &mut shutdown_rx,
+                                &mut errored,
+                            )
+                            .await
+                        }
+                        Ok(Err(e)) => SessionEnd::Failed {
+                            reason: format!("connect failed: {e}"),
+                            stable: false,
+                        },
+                        Err(_) => SessionEnd::Failed {
+                            reason: format!(
+                                "connect timed out after {:?}",
+                                options.connect_timeout
+                            ),
+                            stable: false,
+                        },
+                    },
+                    _ = shutdown_rx.recv() => SessionEnd::Shutdown,
+                };
+
+                // What the end means for the status and for the next attempt.
+                let delay = match end {
+                    SessionEnd::Shutdown => {
+                        let _ = status_tx.send(ConnectionStatus::Closed);
+                        return;
+                    }
+                    SessionEnd::Forced => {
                         backoff.reset();
-                        let _ = status_tx.send(ConnectionStatus::Opened);
-
-                        // Send init message
-                        if let Err(_e) = transport.send(config.init_message()).await {
-                            continue;
+                        errored = false;
+                        Duration::ZERO
+                    }
+                    SessionEnd::Closed { reason, stable } => {
+                        if let Ok(mut l) = link.lock() {
+                            l.last_error = Some(reason);
                         }
-
-                        // Re-subscribe existing queries, re-join rooms,
-                        // and re-flush unconfirmed mutations.
-                        {
-                            let s = state.read().await;
-                            for sub in s.queries.values() {
-                                let msg = ClientMessage::AddQuery {
-                                    q: sub.query.clone(),
-                                    return_type: None,
-                                };
-                                let _ = transport.send(msg).await;
-                            }
-                            for room in s.rooms.values() {
-                                let msg = ClientMessage::JoinRoom {
-                                    room_type: room.room_type.clone(),
-                                    room_id: room.room_id.clone(),
-                                    data: room.initial_presence.clone(),
-                                };
-                                let _ = transport.send(msg).await;
-                            }
-                            // Re-flush pending mutations that weren't confirmed.
-                            for mutation in &s.pending_mutations {
-                                if mutation.tx_id.is_none() {
-                                    let msg = ClientMessage::Transact {
-                                        tx_steps: mutation.tx_steps_json.clone(),
-                                    };
-                                    let _ = transport.send(msg).await;
-                                }
-                            }
-                            // Re-subscribe active read streams.
-                            for (key, _) in &s.stream_subs {
-                                let msg = ClientMessage::SubscribeStream {
-                                    stream_id: Some(key.clone()),
-                                    client_id: None,
-                                    offset: None,
-                                };
-                                let _ = transport.send(msg).await;
-                            }
+                        if !errored {
+                            let _ = status_tx.send(ConnectionStatus::Closed);
                         }
-
-                        // Message processing loop
-                        loop {
-                            tokio::select! {
-                                Some(server_msg) = rx.recv() => {
-                                    Self::handle_server_message(&state, &transport, &status_tx, &auth_tx, &mutation_error_tx, server_msg).await;
-                                }
-                                Some(out_msg) = outgoing_rx.recv() => {
-                                    let _ = transport.send(out_msg).await;
-                                }
-                                Some(()) = reconnect_rx.recv() => {
-                                    let _ = transport.close().await;
-                                    break;
-                                }
-                                _ = shutdown_rx.recv() => {
-                                    let _ = status_tx.send(ConnectionStatus::Closed);
-                                    let _ = transport.close().await;
-                                    return;
-                                }
-                            }
+                        if stable {
+                            backoff.reset();
+                            Duration::ZERO
+                        } else {
+                            backoff.next_delay()
                         }
                     }
-                    Err(_e) => {
-                        let delay = backoff.next_delay();
-                        tokio::select! {
-                            _ = tokio::time::sleep(delay) => {}
-                            _ = shutdown_rx.recv() => { return; }
+                    SessionEnd::Failed { reason, stable } => {
+                        if let Ok(mut l) = link.lock() {
+                            l.last_error = Some(reason.clone());
+                        }
+                        errored = true;
+                        let _ = status_tx.send(ConnectionStatus::Errored(reason));
+                        if stable {
+                            backoff.reset();
+                            Duration::ZERO
+                        } else {
+                            backoff.next_delay()
+                        }
+                    }
+                };
+
+                if !delay.is_zero() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        // A forced reconnect cuts the wait short.
+                        Some(()) = reconnect_rx.recv() => {}
+                        _ = shutdown_rx.recv() => {
+                            let _ = status_tx.send(ConnectionStatus::Closed);
+                            return;
                         }
                     }
                 }
@@ -601,6 +743,192 @@ impl Reactor {
         });
 
         Ok(())
+    }
+
+    /// One connection, from the open socket to its end.
+    ///
+    /// Sends the init, asks again for everything the client holds (queries,
+    /// rooms, unconfirmed writes, read streams), then reads and writes until
+    /// the socket ends, goes silent, is refused, or the client asks to stop or
+    /// reconnect. Says how it ended.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_session(
+        cx: SessionCtx<'_>,
+        config: &ConnectionConfig,
+        transport: NativeTransport,
+        mut rx: mpsc::UnboundedReceiver<Incoming>,
+        outgoing_rx: &mut mpsc::UnboundedReceiver<ClientMessage>,
+        reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
+        shutdown_rx: &mut mpsc::Receiver<()>,
+        errored: &mut bool,
+    ) -> SessionEnd {
+        if !*errored {
+            let _ = cx.status_tx.send(ConnectionStatus::Opened);
+        }
+
+        // Send init message. A failure is a failed connection, with backoff.
+        if let Err(e) = transport.send(config.init_message()).await {
+            return SessionEnd::Failed {
+                reason: format!("could not send init: {e}"),
+                stable: false,
+            };
+        }
+
+        // Re-subscribe existing queries, re-join rooms,
+        // and re-flush unconfirmed mutations.
+        {
+            let s = cx.state.read().await;
+            for sub in s.queries.values() {
+                let msg = ClientMessage::AddQuery {
+                    q: sub.query.clone(),
+                    return_type: None,
+                };
+                let _ = transport.send(msg).await;
+            }
+            for room in s.rooms.values() {
+                let msg = ClientMessage::JoinRoom {
+                    room_type: room.room_type.clone(),
+                    room_id: room.room_id.clone(),
+                    data: room.initial_presence.clone(),
+                };
+                let _ = transport.send(msg).await;
+            }
+            // Re-flush pending mutations that weren't confirmed.
+            for mutation in &s.pending_mutations {
+                if mutation.tx_id.is_none() {
+                    let msg = ClientMessage::Transact {
+                        tx_steps: mutation.tx_steps_json.clone(),
+                    };
+                    let _ = transport.send(msg).await;
+                }
+            }
+            // Re-subscribe active read streams.
+            for (key, _) in &s.stream_subs {
+                let msg = ClientMessage::SubscribeStream {
+                    stream_id: Some(key.clone()),
+                    client_id: None,
+                    offset: None,
+                };
+                let _ = transport.send(msg).await;
+            }
+        }
+
+        // Liveness: the socket just opened, which counts as a frame.
+        let mut last_frame = Instant::now();
+        if let Ok(mut l) = cx.link.lock() {
+            l.last_frame_at = Some(last_frame);
+        }
+        let mut authenticated_at: Option<Instant> = None;
+        let stable = |since: Option<Instant>| {
+            since.is_some_and(|t| t.elapsed() >= cx.options.backoff_reset_after)
+        };
+        let mut ping = tokio::time::interval_at(
+            tokio::time::Instant::now() + cx.options.ping_interval,
+            cx.options.ping_interval,
+        );
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        // Message processing loop
+        loop {
+            let silence_deadline =
+                tokio::time::Instant::from_std(last_frame + cx.options.silence_timeout);
+            tokio::select! {
+                incoming = rx.recv() => {
+                    let incoming = match incoming {
+                        Some(i) => i,
+                        // The read task ended without saying why.
+                        None => {
+                            return SessionEnd::Closed {
+                                reason: "the socket ended".to_string(),
+                                stable: stable(authenticated_at),
+                            };
+                        }
+                    };
+                    last_frame = Instant::now();
+                    if let Ok(mut l) = cx.link.lock() {
+                        l.last_frame_at = Some(last_frame);
+                    }
+                    match incoming {
+                        Incoming::Alive => {}
+                        Incoming::Closed(reason) => {
+                            let _ = transport.close().await;
+                            let stable = stable(authenticated_at);
+                            return match reason {
+                                crate::connection::CloseReason::Error(_) => SessionEnd::Failed {
+                                    reason: reason.to_string(),
+                                    stable,
+                                },
+                                _ => SessionEnd::Closed {
+                                    reason: reason.to_string(),
+                                    stable,
+                                },
+                            };
+                        }
+                        Incoming::Message(server_msg) => {
+                            let handled = Self::handle_server_message(
+                                cx.state,
+                                &transport,
+                                cx.status_tx,
+                                cx.auth_tx,
+                                cx.mutation_error_tx,
+                                authenticated_at.is_some(),
+                                server_msg,
+                            )
+                            .await;
+                            match handled {
+                                Handled::Continue => {}
+                                Handled::InitOk => {
+                                    authenticated_at = Some(Instant::now());
+                                    *errored = false;
+                                    if let Ok(mut l) = cx.link.lock() {
+                                        l.last_error = None;
+                                    }
+                                }
+                                Handled::InitRefused(message) => {
+                                    let _ = transport.close().await;
+                                    return SessionEnd::Failed {
+                                        reason: format!("init refused: {message}"),
+                                        stable: false,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(out_msg) = outgoing_rx.recv() => {
+                    if let Err(e) = transport.send(out_msg).await {
+                        let _ = transport.close().await;
+                        return SessionEnd::Failed {
+                            reason: format!("could not send: {e}"),
+                            stable: stable(authenticated_at),
+                        };
+                    }
+                }
+                Some(()) = reconnect_rx.recv() => {
+                    let _ = transport.close().await;
+                    return SessionEnd::Forced;
+                }
+                _ = shutdown_rx.recv() => {
+                    let _ = transport.close().await;
+                    return SessionEnd::Shutdown;
+                }
+                _ = ping.tick() => {
+                    // A peer that is alive answers with a Pong, which is a
+                    // frame. A failed send shows up as silence or as an error.
+                    let _ = transport.ping().await;
+                }
+                _ = tokio::time::sleep_until(silence_deadline) => {
+                    let _ = transport.close().await;
+                    return SessionEnd::Failed {
+                        reason: format!(
+                            "no frame from the server for {:?}",
+                            cx.options.silence_timeout
+                        ),
+                        stable: stable(authenticated_at),
+                    };
+                }
+            }
+        }
     }
 
     /// Stop the reactor and close the connection.
@@ -626,11 +954,7 @@ impl Reactor {
         let (tx, rx) = watch::channel(None);
         s.queries.insert(
             hash,
-            QuerySub {
-                query: query.clone(),
-                result: tx,
-                processed_tx_id: None,
-            },
+            QuerySub::new(query.clone(), tx),
         );
 
         // Drop the lock before sending to avoid deadlock.
@@ -672,6 +996,10 @@ impl Reactor {
         loop {
             if let Some(attrs) = self.attrs_store().await {
                 return Ok(attrs);
+            }
+            // A refused init is an answer: say so now, in the server's words.
+            if let Some(reason) = self.state.read().await.init_refused.clone() {
+                return Err(ClientError::AuthFailed(reason));
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(ClientError::AttrsNotReady);
@@ -786,6 +1114,7 @@ impl Reactor {
             s.user = None;
             s.session_id = None;
             s.attrs_store = None;
+            s.init_refused = None;
         }
         let _ = self.auth_tx.send(None);
         let _ = self.reconnect_tx.send(());
@@ -936,6 +1265,40 @@ impl Reactor {
     /// Get the current connection status.
     pub fn connection_status(&self) -> ConnectionStatus {
         self.status_rx.borrow().clone()
+    }
+
+    /// What the socket and each query have done lately.
+    ///
+    /// A daemon reads this to say whether it is really online: the status, the
+    /// age of the last frame, how many sockets it has opened, why the last one
+    /// ended, and when each query last got a result from the server.
+    pub async fn liveness(&self) -> Liveness {
+        let (last_frame_age, connections, last_error) = match self.link.lock() {
+            Ok(l) => (
+                l.last_frame_at.map(|t| t.elapsed()),
+                l.connections,
+                l.last_error.clone(),
+            ),
+            Err(_) => (None, 0, Some("liveness lock poisoned".to_string())),
+        };
+        let s = self.state.read().await;
+        let mut queries: Vec<QueryLiveness> = s
+            .queries
+            .values()
+            .map(|sub| QueryLiveness {
+                query: sub.query.clone(),
+                last_refresh_age: sub.last_refresh_at.map(|t| t.elapsed()),
+                refreshes: sub.refreshes,
+            })
+            .collect();
+        queries.sort_by_key(|q| q.query.to_string());
+        Liveness {
+            status: self.connection_status(),
+            last_frame_age,
+            connections,
+            last_error,
+            queries,
+        }
     }
 
     /// Subscribe to auth state changes.
@@ -1193,8 +1556,9 @@ impl Reactor {
         status_tx: &watch::Sender<ConnectionStatus>,
         auth_tx: &watch::Sender<Option<Value>>,
         mutation_error_tx: &mpsc::UnboundedSender<MutationError>,
+        authenticated: bool,
         msg: ServerMessage,
-    ) {
+    ) -> Handled {
         match msg {
             ServerMessage::InitOk {
                 session_id,
@@ -1224,10 +1588,13 @@ impl Reactor {
                     Self::rewrite_pending_mutations(&mut s.pending_mutations, &mut attrs_clone);
                 }
 
+                s.init_refused = None;
+
                 // Broadcast auth state to subscribers.
                 let _ = auth_tx.send(s.user.clone());
 
                 let _ = status_tx.send(ConnectionStatus::Authenticated);
+                return Handled::InitOk;
             }
 
             ServerMessage::AddQueryOk {
@@ -1263,7 +1630,7 @@ impl Reactor {
 
                     // Track processedTxId for mutation cleanup.
                     if let Some(sub) = s.queries.get_mut(&hash) {
-                        sub.processed_tx_id = processed_tx_id;
+                        sub.mark_refreshed(processed_tx_id);
                     }
 
                     // Clean up confirmed mutations.
@@ -1273,7 +1640,8 @@ impl Reactor {
                     Self::recompute_queries_with_optimistic(&mut s);
                 } else {
                     // No attrs yet — pass raw result as fallback.
-                    if let Some(sub) = s.queries.get(&hash) {
+                    if let Some(sub) = s.queries.get_mut(&hash) {
+                        sub.mark_refreshed(processed_tx_id);
                         let _ = sub.result.send(Some(result));
                     }
                 }
@@ -1327,7 +1695,7 @@ impl Reactor {
 
                                 // Track processedTxId for mutation cleanup.
                                 if let Some(sub) = s.queries.get_mut(&hash) {
-                                    sub.processed_tx_id = processed_tx_id;
+                                    sub.mark_refreshed(processed_tx_id);
                                 }
                             }
                         }
@@ -1353,7 +1721,7 @@ impl Reactor {
                                 s.server_store = Some(new_store);
 
                                 if let Some(sub) = s.queries.get_mut(hash) {
-                                    sub.processed_tx_id = processed_tx_id;
+                                    sub.mark_refreshed(processed_tx_id);
                                 }
                             }
                         }
@@ -1565,6 +1933,13 @@ impl Reactor {
             ServerMessage::Error { message, .. } => {
                 let mut s = state.write().await;
 
+                // Before the init is accepted, an error is the server's answer
+                // to the init: it is not a failed write.
+                if !authenticated {
+                    s.init_refused = Some(message.clone());
+                    return Handled::InitRefused(message);
+                }
+
                 // Remove the failed mutation from the pending queue.
                 if let Some(failed) = s.pending_mutations.iter().position(|m| m.tx_id.is_none()) {
                     let removed = s.pending_mutations.remove(failed);
@@ -1584,6 +1959,7 @@ impl Reactor {
                 }
             }
         }
+        Handled::Continue
     }
 }
 
@@ -2236,34 +2612,20 @@ mod tests {
         let q = serde_json::json!({"users": {}});
         let hash = ReactorState::query_hash(&q);
 
-        let mut state = ReactorState {
-            config: ConnectionConfig {
-                app_id: "test".to_string(),
-                ws_uri: "ws://localhost:0".to_string(),
-                refresh_token: None,
-                admin_token: None,
-            },
-            session_id: None,
-            client_id: None,
-            user: None,
-            attrs_store: Some(attrs_store.clone()),
-            queries: HashMap::new(),
-            pending_txs: Vec::new(),
-            rooms: HashMap::new(),
-            server_store: Some(server_store),
-            pending_mutations: Vec::new(),
-            next_event_id: 1,
-            pending_streams: HashMap::new(),
-            stream_subs: HashMap::new(),
-            local_ids: HashMap::new(),
-        };
+        let mut state = ReactorState::new(ConnectionConfig {
+            app_id: "test".to_string(),
+            ws_uri: "ws://localhost:0".to_string(),
+            refresh_token: None,
+            admin_token: None,
+        });
+        state.attrs_store = Some(attrs_store.clone());
+        state.server_store = Some(server_store);
 
         state.queries.insert(
             hash.clone(),
             QuerySub {
-                query: q.clone(),
-                result: result_tx,
                 processed_tx_id: Some(0),
+                ..QuerySub::new(q.clone(), result_tx)
             },
         );
 
@@ -2374,36 +2736,22 @@ mod tests {
     /// Confirmed mutations are cleaned up, but unconfirmed ones must stay.
     #[test]
     fn cleanup_respects_unconfirmed_mutations() {
-        let mut state = ReactorState {
-            config: ConnectionConfig {
-                app_id: "test".to_string(),
-                ws_uri: "ws://localhost:0".to_string(),
-                refresh_token: None,
-                admin_token: None,
-            },
-            session_id: None,
-            client_id: None,
-            user: None,
-            attrs_store: None,
-            queries: HashMap::new(),
-            pending_txs: Vec::new(),
-            rooms: HashMap::new(),
-            server_store: None,
-            pending_mutations: Vec::new(),
-            next_event_id: 1,
-            pending_streams: HashMap::new(),
-            stream_subs: HashMap::new(),
-            local_ids: HashMap::new(),
-        };
+        let mut state = ReactorState::new(ConnectionConfig {
+            app_id: "test".to_string(),
+            ws_uri: "ws://localhost:0".to_string(),
+            refresh_token: None,
+            admin_token: None,
+        });
+        state.attrs_store = None;
+        state.server_store = None;
 
         // Add a query with processedTxId = 100.
         let (tx, _rx) = tokio::sync::watch::channel(None);
         state.queries.insert(
             "q1".to_string(),
             QuerySub {
-                query: serde_json::json!({"users": {}}),
-                result: tx,
                 processed_tx_id: Some(100),
+                ..QuerySub::new(serde_json::json!({"users": {}}), tx)
             },
         );
 

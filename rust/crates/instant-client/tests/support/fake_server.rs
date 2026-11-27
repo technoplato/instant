@@ -69,6 +69,8 @@ pub(crate) struct ConnRecord {
     pub(crate) frames: Vec<(Instant, Value)>,
     pub(crate) ended: Option<(Instant, EndKind)>,
     pub(crate) pongs: usize,
+    /// Pings the client sent on this connection.
+    pub(crate) pings: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -111,7 +113,20 @@ pub(crate) struct Mock {
 
 impl Mock {
     pub(crate) async fn start(opts: Opts) -> Mock {
+        Self::start_at("127.0.0.1:0".parse().unwrap(), opts).await
+    }
+
+    /// A loopback address nothing listens on: a client that connects to it is
+    /// refused, until a test starts a server there with `start_at`.
+    pub(crate) async fn free_addr() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    /// Start on a given loopback address (port 0 lets the OS pick).
+    pub(crate) async fn start_at(at: SocketAddr, opts: Opts) -> Mock {
+        assert!(at.ip().is_loopback(), "the fake server listens on loopback only");
+        let listener = TcpListener::bind(at).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(MockState {
             db: Db::new(),
@@ -200,6 +215,7 @@ impl Mock {
                 frames: vec![],
                 ended: None,
                 pongs: 0,
+                pings: 0,
             });
             s.conns.len() - 1
         };
@@ -288,6 +304,8 @@ impl Mock {
                             }
                         }
                         Some(Ok(Message::Pong(_))) => { self.state.lock().unwrap().conns[idx].pongs += 1; }
+                        // tungstenite answers a Ping with a Pong by itself, on the next write or read.
+                        Some(Ok(Message::Ping(_))) => { self.state.lock().unwrap().conns[idx].pings += 1; let _ = write.flush().await; }
                         Some(Ok(Message::Close(_))) => { end(self, EndKind::CloseFrame); return; }
                         Some(Ok(_)) => {}
                         Some(Err(e)) => { end(self, EndKind::Error(e.to_string())); return; }

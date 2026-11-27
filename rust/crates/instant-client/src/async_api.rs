@@ -54,7 +54,7 @@
 //! └─────────────────────────────────────────────────────────┘
 
 use crate::auth::Auth;
-use crate::connection::ConnectionConfig;
+use crate::connection::{ClientOptions, ConnectionConfig};
 use crate::error::Result;
 use crate::reactor::Reactor;
 use crate::streams::Streams;
@@ -76,11 +76,17 @@ pub struct InstantAsync {
 }
 
 impl InstantAsync {
-    /// Create and start a new async client.
+    /// Create and start a new async client with the default timing.
     pub async fn new(config: ConnectionConfig) -> Result<Self> {
+        Self::with_options(config, ClientOptions::default()).await
+    }
+
+    /// Create and start a new async client with a caller's own liveness and
+    /// reconnect timing (see [`ClientOptions`]).
+    pub async fn with_options(config: ConnectionConfig, options: ClientOptions) -> Result<Self> {
         // Auth calls go to the server the socket names, never to a default.
         let auth = Auth::with_api_uri(&config.app_id, &config.api_uri());
-        let reactor = Arc::new(Reactor::new(config));
+        let reactor = Arc::new(Reactor::with_options(config, options));
         reactor.start().await?;
         if let Err(e) = reactor
             .wait_for_attrs(std::time::Duration::from_secs(30))
@@ -217,6 +223,13 @@ impl InstantAsync {
     /// Get the current connection status.
     pub fn connection_status(&self) -> crate::reactor::ConnectionStatus {
         self.reactor.connection_status()
+    }
+
+    /// What the socket and each query have done lately: the status, the age of
+    /// the last frame, sockets opened so far, the last error, and when each
+    /// query last got a result. See [`crate::reactor::Liveness`].
+    pub async fn liveness(&self) -> crate::reactor::Liveness {
+        self.reactor.liveness().await
     }
 
     /// Subscribe to an infinite (paginated) query. Returns an [`InfiniteQueryStream`]

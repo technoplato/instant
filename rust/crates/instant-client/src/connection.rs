@@ -44,11 +44,18 @@
 //! │  TESTED BY: connection::tests (inline)                  │
 //! │  EDGE CASES:                                            │
 //! │  • Ping/Pong handled in read task to keep alive         │
+//! │  • The read task says why it ended (Incoming::Closed),   │
+//! │    so the reactor can reconnect; every frame, a Ping or  │
+//! │    Pong included, counts as a sign of life               │
+//! │  • The client pings too: a peer that hangs without       │
+//! │    closing is found by silence, not by a TCP error       │
 //! │  • Backoff caps at 30s to prevent runaway delays        │
 //! │  • close() drains the write half to avoid panics        │
 //! │                                                         │
 //! │  CHANGELOG:                                             │
 //! │  • v0.1.0 — Initial port from JS SDK                    │
+//! │  • v0.1.3 — Incoming events, client pings,               │
+//! │    ClientOptions (liveness and backoff as constants)     │
 //! │                                                         │
 //! │  HISTORY: git log --oneline --follow -- connection.rs   │
 //! └─────────────────────────────────────────────────────────┘
@@ -63,11 +70,122 @@ use tokio_tungstenite::tungstenite::Message;
 /// Default InstantDB WebSocket endpoint.
 pub const DEFAULT_WS_URI: &str = "wss://api.instantdb.com/runtime/session";
 
+/// How often the client pings the server. The server pings every 5 s too.
+pub const DEFAULT_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A connection with no frame of any kind for this long is dead: it is closed,
+/// the status reads `Errored`, and the client reconnects. Three missed pings.
+pub const DEFAULT_SILENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long one attempt to open the socket may take before it counts as failed.
+pub const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The first wait between two failed attempts to connect; it doubles each time.
+pub const DEFAULT_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The longest wait between two attempts to connect.
+pub const DEFAULT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A connection that stayed authenticated this long was healthy: when it ends,
+/// the client reconnects at once and the backoff starts over. A shorter one
+/// keeps the backoff growing, so a server that drops every new session is not
+/// hammered.
+pub const DEFAULT_BACKOFF_RESET_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The client's timing: liveness and reconnect. Every value has a named
+/// default above; a caller sets its own with [`ClientOptions`] and
+/// `InstantAsync::with_options` or `Reactor::with_options`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientOptions {
+    /// How often to ping the server ([`DEFAULT_PING_INTERVAL`]).
+    pub ping_interval: std::time::Duration,
+    /// Silence longer than this means the connection is dead
+    /// ([`DEFAULT_SILENCE_TIMEOUT`]).
+    pub silence_timeout: std::time::Duration,
+    /// How long one connect attempt may take ([`DEFAULT_CONNECT_TIMEOUT`]).
+    pub connect_timeout: std::time::Duration,
+    /// First wait between failed attempts ([`DEFAULT_BACKOFF_BASE`]).
+    pub backoff_base: std::time::Duration,
+    /// Longest wait between attempts ([`DEFAULT_BACKOFF_MAX`]).
+    pub backoff_max: std::time::Duration,
+    /// How long a connection must last to reset the backoff
+    /// ([`DEFAULT_BACKOFF_RESET_AFTER`]).
+    pub backoff_reset_after: std::time::Duration,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            ping_interval: DEFAULT_PING_INTERVAL,
+            silence_timeout: DEFAULT_SILENCE_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            backoff_base: DEFAULT_BACKOFF_BASE,
+            backoff_max: DEFAULT_BACKOFF_MAX,
+            backoff_reset_after: DEFAULT_BACKOFF_RESET_AFTER,
+        }
+    }
+}
+
+impl ClientOptions {
+    /// Set the ping interval and the silence timeout together.
+    pub fn with_liveness(
+        mut self,
+        ping_interval: std::time::Duration,
+        silence_timeout: std::time::Duration,
+    ) -> Self {
+        self.ping_interval = ping_interval;
+        self.silence_timeout = silence_timeout;
+        self
+    }
+
+    /// Set the first and the longest wait between attempts to connect.
+    pub fn with_backoff(mut self, base: std::time::Duration, max: std::time::Duration) -> Self {
+        self.backoff_base = base;
+        self.backoff_max = max;
+        self
+    }
+}
+
+/// What the socket's read task hands to the reactor.
+#[derive(Debug, Clone)]
+pub enum Incoming {
+    /// A text frame that parsed as a server message.
+    Message(ServerMessage),
+    /// Any other frame (a Ping, a Pong, a frame that did not parse): the peer
+    /// is alive.
+    Alive,
+    /// The socket ended, and why. Nothing follows it.
+    Closed(CloseReason),
+}
+
+/// Why a socket ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseReason {
+    /// The peer sent a close frame.
+    CloseFrame,
+    /// The stream ended without a close frame (the TCP connection dropped).
+    Eof,
+    /// The socket failed with this error.
+    Error(String),
+}
+
+impl std::fmt::Display for CloseReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloseReason::CloseFrame => write!(f, "the server closed the socket"),
+            CloseReason::Eof => write!(f, "the socket dropped"),
+            CloseReason::Error(e) => write!(f, "socket error: {e}"),
+        }
+    }
+}
+
 /// Platform-agnostic transport trait for sending/receiving WebSocket messages.
 pub trait Transport: Send + Sync {
     fn send(&self, msg: ClientMessage) -> impl std::future::Future<Output = Result<()>> + Send;
     fn is_open(&self) -> bool;
     fn close(&self) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Send a WebSocket Ping, so a peer that is alive answers with a frame.
+    fn ping(&self) -> impl std::future::Future<Output = Result<()>> + Send;
 }
 
 // ---------------------------------------------------------------------------
@@ -86,8 +204,10 @@ pub struct NativeTransport {
 impl NativeTransport {
     /// Connect to the given WebSocket URI.
     ///
-    /// Returns the transport and a receiver channel for incoming server messages.
-    pub async fn connect(uri: &str) -> Result<(Self, mpsc::UnboundedReceiver<ServerMessage>)> {
+    /// Returns the transport and a receiver of [`Incoming`] events: each parsed
+    /// server message, a sign of life for every other frame, and one final
+    /// `Closed` with the reason when the socket ends.
+    pub async fn connect(uri: &str) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
         let (ws_stream, _response) = tokio_tungstenite::connect_async(uri).await?;
         let (write, read) = ws_stream.split();
 
@@ -103,13 +223,16 @@ impl NativeTransport {
         // Spawn a task to read incoming messages and respond to Pings.
         tokio::spawn(async move {
             let mut read = read;
-            while let Some(msg_result) = read.next().await {
+            let reason = loop {
+                let Some(msg_result) = read.next().await else {
+                    break CloseReason::Eof;
+                };
                 match msg_result {
                     Ok(Message::Text(text)) => {
                         match serde_json::from_str::<ServerMessage>(&text) {
                             Ok(server_msg) => {
-                                if tx.send(server_msg).is_err() {
-                                    break;
+                                if tx.send(Incoming::Message(server_msg)).is_err() {
+                                    return;
                                 }
                             }
                             Err(e) => {
@@ -120,27 +243,36 @@ impl NativeTransport {
                                     eprintln!("[ws] parse error: {e}");
                                     eprintln!("[ws] raw: {}", &text[..text.len().min(300)]);
                                 }
+                                if tx.send(Incoming::Alive).is_err() {
+                                    return;
+                                }
                             }
                         }
                     }
                     Ok(Message::Ping(payload)) => {
                         // Respond to server Ping with Pong to keep connection alive.
-                        let mut guard = write_for_pong.lock().await;
-                        if let Some(ref mut w) = *guard {
-                            let _ = w.send(Message::Pong(payload)).await;
+                        {
+                            let mut guard = write_for_pong.lock().await;
+                            if let Some(ref mut w) = *guard {
+                                let _ = w.send(Message::Pong(payload)).await;
+                            }
+                        }
+                        if tx.send(Incoming::Alive).is_err() {
+                            return;
                         }
                     }
-                    Ok(Message::Close(_)) => {
-                        open_clone.store(false, std::sync::atomic::Ordering::SeqCst);
-                        break;
+                    Ok(Message::Close(_)) => break CloseReason::CloseFrame,
+                    Err(e) => break CloseReason::Error(e.to_string()),
+                    Ok(_) => {
+                        // A Pong or a binary frame: the peer is alive.
+                        if tx.send(Incoming::Alive).is_err() {
+                            return;
+                        }
                     }
-                    Err(_) => {
-                        open_clone.store(false, std::sync::atomic::Ordering::SeqCst);
-                        break;
-                    }
-                    _ => {}
                 }
-            }
+            };
+            open_clone.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = tx.send(Incoming::Closed(reason));
         });
 
         Ok((NativeTransport { write, open }, rx))
@@ -170,6 +302,16 @@ impl Transport for NativeTransport {
             let _ = write.close().await;
         }
         Ok(())
+    }
+
+    async fn ping(&self) -> Result<()> {
+        let mut guard = self.write.lock().await;
+        if let Some(ref mut write) = *guard {
+            write.send(Message::Ping(Vec::new().into())).await?;
+            Ok(())
+        } else {
+            Err(ClientError::NotConnected)
+        }
     }
 }
 
@@ -274,6 +416,15 @@ impl Backoff {
         }
     }
 
+    /// Create a backoff with its own first wait and cap.
+    pub fn with(base: std::time::Duration, max: std::time::Duration) -> Self {
+        Self {
+            base_ms: base.as_millis().max(1) as u64,
+            max_ms: max.as_millis().max(1) as u64,
+            attempt: 0,
+        }
+    }
+
     /// Reset the attempt counter so the next delay starts from the base.
     pub fn reset(&mut self) {
         self.attempt = 0;
@@ -281,7 +432,10 @@ impl Backoff {
 
     /// Return the next exponential backoff delay and advance the attempt counter.
     pub fn next_delay(&mut self) -> std::time::Duration {
-        let delay_ms = (self.base_ms * 2u64.saturating_pow(self.attempt)).min(self.max_ms);
+        let delay_ms = self
+            .base_ms
+            .saturating_mul(2u64.saturating_pow(self.attempt))
+            .min(self.max_ms);
         self.attempt = self.attempt.saturating_add(1);
         std::time::Duration::from_millis(delay_ms)
     }
@@ -315,6 +469,51 @@ mod tests {
         }
         let d = b.next_delay();
         assert!(d <= std::time::Duration::from_millis(30_000));
+    }
+
+    #[test]
+    fn backoff_with_its_own_base_and_cap() {
+        let mut b = Backoff::with(
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(50),
+        );
+        assert_eq!(b.next_delay(), std::time::Duration::from_millis(20));
+        assert_eq!(b.next_delay(), std::time::Duration::from_millis(40));
+        assert_eq!(b.next_delay(), std::time::Duration::from_millis(50));
+        // Far past the point where the doubling overflows a u64.
+        for _ in 0..200 {
+            b.next_delay();
+        }
+        assert_eq!(b.next_delay(), std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn client_options_default_to_the_named_constants() {
+        let o = ClientOptions::default();
+        assert_eq!(o.ping_interval, std::time::Duration::from_secs(5));
+        assert_eq!(o.silence_timeout, std::time::Duration::from_secs(15));
+        assert_eq!(o.ping_interval, DEFAULT_PING_INTERVAL);
+        assert_eq!(o.silence_timeout, DEFAULT_SILENCE_TIMEOUT);
+        assert_eq!(o.backoff_base, DEFAULT_BACKOFF_BASE);
+        assert_eq!(o.backoff_max, DEFAULT_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn with_liveness_and_with_backoff_set_a_callers_own_timing() {
+        let ms = std::time::Duration::from_millis;
+        let o = ClientOptions::default()
+            .with_liveness(ms(100), ms(300))
+            .with_backoff(ms(10), ms(40));
+        assert_eq!((o.ping_interval, o.silence_timeout), (ms(100), ms(300)));
+        assert_eq!((o.backoff_base, o.backoff_max), (ms(10), ms(40)));
+        assert_eq!(o.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn close_reason_says_what_happened() {
+        assert_eq!(CloseReason::Eof.to_string(), "the socket dropped");
+        assert_eq!(CloseReason::CloseFrame.to_string(), "the server closed the socket");
+        assert!(CloseReason::Error("reset".into()).to_string().contains("reset"));
     }
 
     #[test]

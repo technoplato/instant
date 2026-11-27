@@ -18,7 +18,7 @@ mod support;
 
 use futures_util::StreamExt;
 use instant_client::reactor::ConnectionStatus;
-use instant_client::{ConnectionConfig, InstantAsync};
+use instant_client::{ClientOptions, ConnectionConfig, InstantAsync, Reactor};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use support::*;
@@ -188,4 +188,210 @@ async fn a_refused_init_is_reported_at_once() {
         err.contains("app-admin-token"),
         "the error does not carry the server's reason: {err}"
     );
+}
+
+// ------------------------------------------------ a caller's own timing
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// Fast timing for tests: ping every 100 ms, dead after 400 ms of silence,
+/// retry after 50 ms doubling to 200 ms.
+fn fast() -> ClientOptions {
+    ClientOptions::default()
+        .with_liveness(ms(100), ms(400))
+        .with_backoff(ms(50), ms(200))
+}
+
+async fn connect_fast(mock: &Mock) -> InstantAsync {
+    let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
+    InstantAsync::with_options(cfg, fast()).await.expect("connect to the fake server")
+}
+
+/// Everything a status receiver shows from now until `until` holds or `ms`
+/// pass, in order (a watch keeps only the latest, so fast changes can merge).
+async fn statuses_until(
+    rx: &mut tokio::sync::watch::Receiver<ConnectionStatus>,
+    ms: u64,
+    until: impl Fn(&ConnectionStatus) -> bool,
+) -> Vec<ConnectionStatus> {
+    let mut seen = vec![rx.borrow_and_update().clone()];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    while !until(seen.last().unwrap()) {
+        match tokio::time::timeout_at(deadline, rx.changed()).await {
+            Ok(Ok(())) => seen.push(rx.borrow_and_update().clone()),
+            _ => break,
+        }
+    }
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_peer_is_noticed_by_silence_and_the_status_says_so() {
+    let mock = Mock::start(Opts::default()).await;
+    mock.put("todos", "t1", json!({"title": "a"}));
+    let client = connect_fast(&mock).await;
+    let mut s = client.subscribe(&json!({"todos": {}})).await;
+    next_within(&mut s, 5000).await.expect("first result");
+    let mut status = client.subscribe_connection_status();
+    let t0 = Instant::now();
+    mock.send(Ctl::HangAll);
+    let seen = statuses_until(&mut status, 3000, |s| matches!(s, ConnectionStatus::Errored(_))).await;
+    let noticed_after = t0.elapsed();
+    let errored = seen.last().cloned();
+    let back = statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Authenticated).await;
+    println!(
+        "MEASURED hung peer (silence timeout 400 ms): noticed_after={noticed_after:?} status={errored:?} then={back:?} connections={}",
+        mock.conn_count()
+    );
+    match errored {
+        Some(ConnectionStatus::Errored(reason)) => {
+            assert!(reason.contains("no frame"), "the reason should name the silence: {reason}")
+        }
+        other => panic!("a hung peer was not reported as Errored within 3 s: {other:?}"),
+    }
+    assert!(noticed_after >= ms(350), "declared dead before the silence timeout: {noticed_after:?}");
+    assert_eq!(back.last(), Some(&ConnectionStatus::Authenticated), "it reconnects after a hang");
+    // Errored until it succeeds: nothing but Errored and Authenticated in between.
+    assert!(
+        back.iter().all(|s| matches!(s, ConnectionStatus::Errored(_) | ConnectionStatus::Authenticated)),
+        "the status left Errored before the reconnect succeeded: {back:?}"
+    );
+    assert_eq!(mock.conn_count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_client_pings_and_a_quiet_but_live_server_stays_connected() {
+    let mock = Mock::start(Opts::default()).await;
+    let client = connect_fast(&mock).await;
+    // The fake server sends nothing by itself. Only its Pongs keep the
+    // connection alive past the 400 ms silence timeout.
+    tokio::time::sleep(ms(1200)).await;
+    let pings = mock.conns()[0].pings;
+    let live = client.liveness().await;
+    println!(
+        "MEASURED quiet server for 1.2 s (ping 100 ms, silence 400 ms): client_pings_seen={pings} status={:?} connections={} last_frame_age={:?}",
+        live.status, live.connections, live.last_frame_age
+    );
+    assert!(pings >= 8, "the client should ping every 100 ms; the server saw {pings} in 1.2 s");
+    assert_eq!(live.status, ConnectionStatus::Authenticated);
+    assert_eq!(live.connections, 1, "a live server must not be reconnected");
+    assert!(live.last_frame_age.is_some_and(|a| a < ms(400)), "{:?}", live.last_frame_age);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_is_down_reads_errored_and_is_retried_until_it_is_up() {
+    let addr = Mock::free_addr().await;
+    let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&format!("ws://{addr}/runtime/session"));
+    let reactor = Reactor::with_options(cfg, fast());
+    let mut status = reactor.subscribe_connection_status();
+    reactor.start().await.expect("start");
+    let down = statuses_until(&mut status, 3000, |s| matches!(s, ConnectionStatus::Errored(_))).await;
+    assert!(
+        matches!(down.last(), Some(ConnectionStatus::Errored(r)) if r.contains("connect failed")),
+        "a refused connection should read Errored(connect failed ..): {down:?}"
+    );
+    tokio::time::sleep(ms(600)).await; // several failed attempts, 50 to 200 ms apart
+    let while_down = reactor.liveness().await;
+    assert!(matches!(while_down.status, ConnectionStatus::Errored(_)), "{:?}", while_down.status);
+    assert_eq!(while_down.connections, 0);
+    assert!(while_down.last_error.as_deref().is_some_and(|e| e.contains("connect failed")));
+
+    let mock = Mock::start_at(addr, Opts::default()).await;
+    let up = statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Authenticated).await;
+    println!("MEASURED server down then up: while_down={down:?} then={up:?}");
+    assert_eq!(up.last(), Some(&ConnectionStatus::Authenticated), "it connects once the server is up");
+    assert!(
+        up.iter().all(|s| matches!(s, ConnectionStatus::Errored(_) | ConnectionStatus::Authenticated)),
+        "Errored until it succeeds: {up:?}"
+    );
+    assert_eq!(mock.conn_count(), 1);
+    let after = reactor.liveness().await;
+    assert_eq!(after.last_error, None, "the error is cleared once authenticated");
+    reactor.stop().await;
+    let closed = statuses_until(&mut status, 2000, |s| *s == ConnectionStatus::Closed).await;
+    assert_eq!(closed.last(), Some(&ConnectionStatus::Closed), "stop() ends as Closed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_init_reads_errored_and_is_retried_with_backoff() {
+    let mock = Mock::start(Opts {
+        refuse_init: Some("Record not found: app-admin-token".into()),
+        ..Opts::default()
+    })
+    .await;
+    let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
+    let reactor = Reactor::with_options(cfg, fast());
+    let mut status = reactor.subscribe_connection_status();
+    reactor.start().await.expect("start");
+    let seen = statuses_until(&mut status, 3000, |s| matches!(s, ConnectionStatus::Errored(_))).await;
+    assert!(
+        matches!(seen.last(), Some(ConnectionStatus::Errored(r)) if r.contains("init refused") && r.contains("app-admin-token")),
+        "{seen:?}"
+    );
+    tokio::time::sleep(ms(1000)).await;
+    let attempts = mock.conn_count();
+    println!("MEASURED refused init: attempts_in_about_1s={attempts} (backoff 50, 100, 200, 200 ms ...)");
+    // With a backoff of 50 ms doubling to 200 ms, about 6 attempts fit in a second.
+    // Without one, there would be hundreds.
+    assert!((2..=12).contains(&attempts), "attempts in 1 s: {attempts}");
+    assert!(matches!(reactor.connection_status(), ConnectionStatus::Errored(_)));
+    reactor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn liveness_reports_each_querys_last_refresh() {
+    let mock = Mock::start(Opts::default()).await;
+    mock.put("todos", "t1", json!({"title": "a"}));
+    let client = connect_fast(&mock).await;
+    let before = client.liveness().await;
+    assert!(before.queries.is_empty());
+    let mut todos = client.subscribe(&json!({"todos": {}})).await;
+    let _notes = client.subscribe(&json!({"notes": {}})).await;
+    next_within(&mut todos, 5000).await.expect("first result");
+    tokio::time::sleep(ms(300)).await;
+    mock.send(Ctl::Refresh { only: vec!["todos".into()] });
+    tokio::time::sleep(ms(200)).await;
+    let live = client.liveness().await;
+    println!("MEASURED liveness queries={:?}", live.queries);
+    assert_eq!(live.queries.len(), 2);
+    let of = |ns: &str| live.queries.iter().find(|q| q.query.get(ns).is_some()).expect("query");
+    assert_eq!(of("todos").refreshes, 2, "its first result and one refresh");
+    assert_eq!(of("notes").refreshes, 1, "its first result only");
+    let (t, n) = (of("todos").last_refresh_age.unwrap(), of("notes").last_refresh_age.unwrap());
+    assert!(t < n, "todos was refreshed more recently than notes: {t:?} vs {n:?}");
+    assert!(n >= ms(400), "notes last heard from the server about 500 ms ago: {n:?}");
+}
+
+/// A close frame is a clean end: `Closed`, then the client is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_frame_reads_closed_then_authenticated_again() {
+    let mock = Mock::start(Opts::default()).await;
+    let client = connect_fast(&mock).await;
+    let mut status = client.subscribe_connection_status();
+    mock.send(Ctl::CloseAll);
+    let seen = statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Closed).await;
+    assert_eq!(seen.last(), Some(&ConnectionStatus::Closed), "a close frame reads Closed: {seen:?}");
+    let back = statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Authenticated).await;
+    assert_eq!(back.last(), Some(&ConnectionStatus::Authenticated), "{back:?}");
+    assert_eq!(client.liveness().await.connections, 2);
+}
+
+/// A TCP connection that drops without a close frame is an error, and the
+/// status carries the socket's own words until the client is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_reads_errored_then_authenticated_again() {
+    let mock = Mock::start(Opts::default()).await;
+    let client = connect_fast(&mock).await;
+    let mut status = client.subscribe_connection_status();
+    mock.send(Ctl::DropAll);
+    let seen = statuses_until(&mut status, 3000, |s| matches!(s, ConnectionStatus::Errored(_))).await;
+    assert!(
+        matches!(seen.last(), Some(ConnectionStatus::Errored(r)) if r.contains("socket error")),
+        "a dropped socket reads Errored(socket error ..): {seen:?}"
+    );
+    let back = statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Authenticated).await;
+    assert_eq!(back.last(), Some(&ConnectionStatus::Authenticated), "{back:?}");
+    assert_eq!(client.liveness().await.connections, 2);
 }
