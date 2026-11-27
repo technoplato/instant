@@ -71,6 +71,8 @@ pub(crate) struct ConnRecord {
     pub(crate) pongs: usize,
     /// Pings the client sent on this connection.
     pub(crate) pings: usize,
+    /// When the server actually sent `leave-room-ok` on this connection.
+    pub(crate) leave_ok_sent_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +99,11 @@ pub(crate) struct Opts {
     /// Refuse every init with this message, as the real server refuses a bad
     /// or revoked admin token (an `error` frame; the socket stays open).
     pub(crate) refuse_init: Option<String>,
+    /// Delay before sending `leave-room-ok` (non-blocking so a premature close
+    /// by the client is caught immediately).
+    pub(crate) leave_delay: Duration,
+    /// Never reply to `leave-room` (tests bounded leave timeout).
+    pub(crate) drop_leave_ok: bool,
 }
 
 pub(crate) struct MockState {
@@ -217,11 +224,13 @@ impl Mock {
                 ended: None,
                 pongs: 0,
                 pings: 0,
+                leave_ok_sent_at: None,
             });
             s.conns.len() - 1
         };
         let (mut write, mut read) = ws.split();
         let mut ctl_rx = self.ctl.subscribe();
+        let (delayed_tx, mut delayed_rx) = tokio::sync::mpsc::unbounded_channel::<(bool, Value)>();
         let mut subs: Vec<Value> = vec![];
         let mut held_transacts: Vec<Value> = vec![];
         let mut rooms: BTreeMap<String, Value> = BTreeMap::new();
@@ -300,14 +309,33 @@ impl Mock {
                                 "leave-room" => {
                                     let room = v["room-id"].as_str().unwrap_or("").to_string();
                                     rooms.remove(&room);
-                                    replies.push(json!({"op": "leave-room-ok", "room-id": room}));
+                                    if !opts.drop_leave_ok {
+                                        let reply = with_event_id(
+                                            json!({"op": "leave-room-ok", "room-id": room}),
+                                            &v,
+                                        );
+                                        if opts.leave_delay.is_zero() {
+                                            replies.push(reply);
+                                        } else {
+                                            let tx = delayed_tx.clone();
+                                            let d = opts.leave_delay;
+                                            tokio::spawn(async move {
+                                                tokio::time::sleep(d).await;
+                                                let _ = tx.send((true, reply));
+                                            });
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }
                             // The real server echoes the request's client-event-id on every reply.
                             let replies: Vec<Value> = replies.into_iter().map(|r| with_event_id(r, &v)).collect();
                             for r in replies {
+                                let is_leave_ok = r.get("op").and_then(|o| o.as_str()) == Some("leave-room-ok");
                                 if write.send(Message::Text(r.to_string().into())).await.is_err() { end(self, EndKind::Error("send".into())); return; }
+                                if is_leave_ok {
+                                    self.state.lock().unwrap().conns[idx].leave_ok_sent_at = Some(Instant::now());
+                                }
                             }
                         }
                         Some(Ok(Message::Pong(_))) => { self.state.lock().unwrap().conns[idx].pongs += 1; }
@@ -317,6 +345,15 @@ impl Mock {
                         Some(Ok(_)) => {}
                         Some(Err(e)) => { end(self, EndKind::Error(e.to_string())); return; }
                         None => { end(self, EndKind::Eof); return; }
+                    }
+                }
+                Some((is_leave_ok, delayed)) = delayed_rx.recv() => {
+                    if write.send(Message::Text(delayed.to_string().into())).await.is_err() {
+                        end(self, EndKind::Error("send".into()));
+                        return;
+                    }
+                    if is_leave_ok {
+                        self.state.lock().unwrap().conns[idx].leave_ok_sent_at = Some(Instant::now());
                     }
                 }
                 c = ctl_rx.recv() => {
