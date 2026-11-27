@@ -211,6 +211,21 @@ impl InstantAsync {
             .await;
     }
 
+    /// Publish this client's presence data in a room and wait (up to `timeout`)
+    /// for the server's `set-presence-ok` acknowledgement. Returns `true` if
+    /// acknowledged before the timeout.
+    pub async fn publish_presence_confirmed(
+        &self,
+        room_type: &str,
+        room_id: &str,
+        data: &Value,
+        timeout: std::time::Duration,
+    ) -> bool {
+        self.reactor
+            .set_presence_confirmed(room_type, room_id, data.clone(), timeout)
+            .await
+    }
+
     /// Broadcast a message to all peers on a topic within a room.
     pub async fn publish_topic(
         &self,
@@ -437,32 +452,33 @@ impl Stream for PresenceStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        if this.rx.has_changed().unwrap_or(false) {
-            this.pending = None;
-            match this.rx.borrow_and_update().clone() {
-                Some(data) => return Poll::Ready(Some(data)),
-                None => {}
-            }
-        }
-
-        let fut = this.pending.get_or_insert_with(|| {
-            let mut rx = this.rx.clone();
-            Box::pin(async move { rx.changed().await })
-        });
-
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(())) => {
+        loop {
+            if this.rx.has_changed().unwrap_or(false) {
                 this.pending = None;
-                match this.rx.borrow_and_update().clone() {
-                    Some(data) => Poll::Ready(Some(data)),
-                    None => Poll::Pending,
+                if let Some(data) = this.rx.borrow_and_update().clone() {
+                    return Poll::Ready(Some(data));
                 }
             }
-            Poll::Ready(Err(_)) => {
-                this.pending = None;
-                Poll::Ready(None)
+
+            let fut = this.pending.get_or_insert_with(|| {
+                let mut rx = this.rx.clone();
+                Box::pin(async move { rx.changed().await })
+            });
+
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => {
+                    this.pending = None;
+                    if let Some(data) = this.rx.borrow_and_update().clone() {
+                        return Poll::Ready(Some(data));
+                    }
+                    // Woke up with None; loop to re-register waker.
+                }
+                Poll::Ready(Err(_)) => {
+                    this.pending = None;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => return Poll::Pending,
             }
-            Poll::Pending => Poll::Pending,
         }
     }
 }

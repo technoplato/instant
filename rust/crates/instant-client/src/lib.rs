@@ -47,6 +47,7 @@ pub mod auth;
 pub mod connection;
 pub mod error;
 pub mod persistence;
+pub mod presence;
 pub mod protocol;
 pub mod reactor;
 pub mod rooms;
@@ -58,6 +59,10 @@ pub use async_api::InstantAsync;
 pub use auth::Auth;
 pub use connection::{ClientOptions, ConnectionConfig};
 pub use error::{ClientError, Result};
+pub use presence::{
+    install_presence_panic_hook, shutdown_with_presence, wait_for_shutdown_signal,
+    PresenceHeartbeat, DEFAULT_PRESENCE_FLUSH_TIMEOUT, PANIC_EXIT_CODE,
+};
 pub use protocol::{ClientMessage, ServerMessage};
 pub use reactor::{ConnectionStatus, Counters, Liveness, QueryLiveness, QueryState, Reactor};
 pub use rooms::Room;

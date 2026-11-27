@@ -43,13 +43,23 @@ pub const DEFAULT_API_URI: &str = "https://api.instantdb.com";
 /// HTTP client for the InstantDB admin API.
 ///
 /// Provides authenticated access to query, transact, auth, and schema
-/// management endpoints.
-#[derive(Debug, Clone)]
+/// management endpoints. `Debug` redacts `admin_token`.
+#[derive(Clone)]
 pub struct AdminClient {
     pub app_id: String,
     pub admin_token: String,
     pub api_uri: String,
     http: Client,
+}
+
+impl std::fmt::Debug for AdminClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminClient")
+            .field("app_id", &self.app_id)
+            .field("admin_token", &"[REDACTED]")
+            .field("api_uri", &self.api_uri)
+            .finish()
+    }
 }
 
 impl AdminClient {

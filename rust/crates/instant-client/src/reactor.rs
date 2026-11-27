@@ -266,6 +266,10 @@ pub struct ReactorState {
     /// `client-event-id` they were sent with. Cleared on each new connection.
     requests: HashMap<String, Request>,
     rooms: HashMap<String, RoomState>,
+    /// Callers waiting for `leave-room-ok` before closing or continuing.
+    pending_leaves: Vec<PendingRoomAck>,
+    /// Callers waiting for `set-presence-ok` (e.g. graceful shutdown or panic flush).
+    pending_presence_acks: Vec<PendingRoomAck>,
     /// Pending mutations applied optimistically but not yet confirmed.
     pending_mutations: Vec<PendingMutation>,
     /// Counter for assigning unique event IDs and ordering.
@@ -316,13 +320,23 @@ fn resent_from_state(msg: &ClientMessage) -> bool {
     )
 }
 
+struct PendingRoomAck {
+    event_id: String,
+    room_id: String,
+    tx: tokio::sync::oneshot::Sender<()>,
+}
+
 struct RoomState {
     room_type: String,
     room_id: String,
     presence: Option<Value>,
     presence_sender: watch::Sender<Option<Value>>,
     topic_senders: HashMap<String, mpsc::UnboundedSender<Value>>,
-    initial_presence: Option<Value>,
+    /// The latest presence published by this client in this room (initialized
+    /// from `initial_presence` on join and updated by every `set_presence`).
+    /// Re-sent on `join-room` after reconnect so a reconnected daemon advertises
+    /// its latest state rather than its initial state.
+    latest_presence: Option<Value>,
 }
 
 impl ReactorState {
@@ -337,6 +351,8 @@ impl ReactorState {
             pending_txs: HashMap::new(),
             requests: HashMap::new(),
             rooms: HashMap::new(),
+            pending_leaves: Vec::new(),
+            pending_presence_acks: Vec::new(),
             pending_mutations: Vec::new(),
             next_event_id: 1,
             pending_streams: HashMap::new(),
@@ -930,15 +946,29 @@ impl Reactor {
 
             // What was queued before this connection: the state-backed kinds
             // are sent again from the state below, so their queued copies go.
+            // Likewise a queued SetPresence for a room we hold is superseded by
+            // the JoinRoom below, which already carries `room.latest_presence`.
             let mut queued: Vec<Outgoing> = Vec::new();
             while let Ok(out) = outgoing_rx.try_recv() {
-                if !resent_from_state(&out.msg) {
-                    queued.push(out);
+                if resent_from_state(&out.msg) {
+                    continue;
                 }
+                if let ClientMessage::SetPresence {
+                    room_type, room_id, ..
+                } = &out.msg
+                {
+                    if s.rooms.contains_key(&format!("{room_type}:{room_id}")) {
+                        continue;
+                    }
+                }
+                queued.push(out);
             }
 
-            // Requests of the last connection will never be answered here.
+            // Requests and room acks of the last connection will never be
+            // answered on this new socket.
             s.requests.clear();
+            s.pending_leaves.clear();
+            s.pending_presence_acks.clear();
 
             let init_id = new_event_id();
             s.requests.insert(init_id.clone(), Request::Init);
@@ -960,7 +990,7 @@ impl Reactor {
                 let msg = ClientMessage::JoinRoom {
                     room_type: room.room_type.clone(),
                     room_id: room.room_id.clone(),
-                    data: room.initial_presence.clone(),
+                    data: room.latest_presence.clone(),
                 };
                 let _ = transport.send(msg).await;
             }
@@ -1161,10 +1191,72 @@ impl Reactor {
     }
 
     /// Stop the reactor and close the connection.
+    ///
+    /// Leaves every active room first and waits up to
+    /// [`ClientOptions::leave_timeout`] for the server's `leave-room-ok` before
+    /// closing the socket, preventing instant-close ghost members.
     pub async fn stop(&self) {
-        let mut guard = self.shutdown_tx.lock().await;
-        if let Some(tx) = guard.take() {
-            let _ = tx.send(()).await;
+        let is_live = matches!(
+            self.connection_status(),
+            ConnectionStatus::Authenticated | ConnectionStatus::Opened
+        );
+
+        let mut leave_waiters: Vec<(String, tokio::sync::oneshot::Receiver<()>)> = Vec::new();
+        {
+            let mut s = self.state.write().await;
+            let rooms: Vec<RoomState> = s.rooms.drain().map(|(_, r)| r).collect();
+            for room in rooms {
+                let id = new_event_id();
+                if is_live {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    s.pending_leaves.push(PendingRoomAck {
+                        event_id: id.clone(),
+                        room_id: room.room_id.clone(),
+                        tx,
+                    });
+                    leave_waiters.push((id.clone(), rx));
+                }
+                let _ = self.outgoing_tx.send(Outgoing {
+                    id,
+                    msg: ClientMessage::LeaveRoom {
+                        room_type: room.room_type,
+                        room_id: room.room_id,
+                    },
+                });
+            }
+        }
+
+        if is_live && !leave_waiters.is_empty() {
+            let deadline = tokio::time::Instant::now() + self.options.leave_timeout;
+            for (event_id, rx) in leave_waiters {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() || tokio::time::timeout(remaining, rx).await.is_err() {
+                    let mut s = self.state.write().await;
+                    s.pending_leaves.retain(|p| p.event_id != event_id);
+                }
+            }
+        }
+
+        let mut status_rx = self.status_rx.clone();
+        let sent_shutdown = {
+            let mut guard = self.shutdown_tx.lock().await;
+            if let Some(tx) = guard.take() {
+                tx.send(()).await.is_ok()
+            } else {
+                false
+            }
+        };
+        if sent_shutdown {
+            // Wait briefly for the connection loop to send its Close frame and
+            // settle to Closed so callers don't race the socket teardown.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                while *status_rx.borrow() != ConnectionStatus::Closed {
+                    if status_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
         }
     }
 
@@ -1418,10 +1510,14 @@ impl Reactor {
         let mut s = self.state.write().await;
 
         if let Some(room) = s.rooms.get_mut(&key) {
-            if initial_presence.is_some() && room.initial_presence.is_none() {
-                room.initial_presence = initial_presence.clone();
+            if initial_presence.is_some() && room.latest_presence.is_none() {
+                room.latest_presence = initial_presence.clone();
             }
-            return room.presence_sender.subscribe();
+            let mut rx = room.presence_sender.subscribe();
+            if rx.borrow().is_some() {
+                rx.mark_changed();
+            }
+            return rx;
         }
 
         let (tx, rx) = watch::channel(None);
@@ -1433,7 +1529,7 @@ impl Reactor {
                 presence: None,
                 presence_sender: tx,
                 topic_senders: HashMap::new(),
-                initial_presence: initial_presence.clone(),
+                latest_presence: initial_presence.clone(),
             },
         );
 
@@ -1446,16 +1542,49 @@ impl Reactor {
         rx
     }
 
-    /// Leave a room.
+    /// Leave a room and wait (up to [`ClientOptions::leave_timeout`]) for the
+    /// server's `leave-room-ok` when the socket is open so an immediate
+    /// subsequent `close()` does not cancel the leave on the server.
     pub async fn leave_room(&self, room_type: &str, room_id: &str) {
         let key = format!("{}:{}", room_type, room_id);
-        let mut s = self.state.write().await;
-        s.rooms.remove(&key);
+        let is_live = matches!(
+            self.connection_status(),
+            ConnectionStatus::Authenticated | ConnectionStatus::Opened
+        );
+        let id = new_event_id();
+        let waiter = {
+            let mut s = self.state.write().await;
+            s.rooms.remove(&key);
+            let rx = if is_live {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                s.pending_leaves.push(PendingRoomAck {
+                    event_id: id.clone(),
+                    room_id: room_id.to_string(),
+                    tx,
+                });
+                Some(rx)
+            } else {
+                None
+            };
+            let _ = self.outgoing_tx.send(Outgoing {
+                id: id.clone(),
+                msg: ClientMessage::LeaveRoom {
+                    room_type: room_type.to_string(),
+                    room_id: room_id.to_string(),
+                },
+            });
+            rx
+        };
 
-        self.enqueue(ClientMessage::LeaveRoom {
-            room_type: room_type.to_string(),
-            room_id: room_id.to_string(),
-        });
+        if let Some(rx) = waiter {
+            if tokio::time::timeout(self.options.leave_timeout, rx)
+                .await
+                .is_err()
+            {
+                let mut s = self.state.write().await;
+                s.pending_leaves.retain(|p| p.event_id != id);
+            }
+        }
     }
 
     /// Subscribe to a topic within a room.
@@ -1475,7 +1604,7 @@ impl Reactor {
             presence: None,
             presence_sender: watch::channel(None).0,
             topic_senders: HashMap::new(),
-            initial_presence: None,
+            latest_presence: None,
         });
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1493,12 +1622,75 @@ impl Reactor {
     }
 
     /// Set this client's presence data in a room.
+    ///
+    /// Records `data` as the room's latest presence so a later reconnect
+    /// rejoins with it instead of the room's initial presence.
     pub async fn set_presence(&self, room_type: &str, room_id: &str, data: Value) {
+        let key = format!("{}:{}", room_type, room_id);
+        let mut s = self.state.write().await;
+        if let Some(room) = s.rooms.get_mut(&key) {
+            room.latest_presence = Some(data.clone());
+        }
         self.enqueue(ClientMessage::SetPresence {
             room_type: room_type.to_string(),
             room_id: room_id.to_string(),
             data,
         });
+    }
+
+    /// Set this client's presence data in a room and wait (up to `timeout`)
+    /// for `set-presence-ok`. Returns `true` when acknowledged.
+    pub async fn set_presence_confirmed(
+        &self,
+        room_type: &str,
+        room_id: &str,
+        data: Value,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let key = format!("{}:{}", room_type, room_id);
+        let is_live = matches!(
+            self.connection_status(),
+            ConnectionStatus::Authenticated | ConnectionStatus::Opened
+        );
+        let id = new_event_id();
+        let waiter = {
+            let mut s = self.state.write().await;
+            if let Some(room) = s.rooms.get_mut(&key) {
+                room.latest_presence = Some(data.clone());
+            }
+            let rx = if is_live {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                s.pending_presence_acks.push(PendingRoomAck {
+                    event_id: id.clone(),
+                    room_id: room_id.to_string(),
+                    tx,
+                });
+                Some(rx)
+            } else {
+                None
+            };
+            let _ = self.outgoing_tx.send(Outgoing {
+                id: id.clone(),
+                msg: ClientMessage::SetPresence {
+                    room_type: room_type.to_string(),
+                    room_id: room_id.to_string(),
+                    data,
+                },
+            });
+            rx
+        };
+
+        let Some(rx) = waiter else {
+            return false;
+        };
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(())) => true,
+            _ => {
+                let mut s = self.state.write().await;
+                s.pending_presence_acks.retain(|p| p.event_id != id);
+                false
+            }
+        }
     }
 
     /// Broadcast a message to all peers on a topic within a room.
@@ -2087,100 +2279,75 @@ impl Reactor {
             }
 
             ServerMessage::RefreshPresence {
-                room_type: _,
+                room_type,
                 room_id,
                 data,
             } => {
-                let key_candidates: Vec<String> = {
-                    let s = state.read().await;
-                    s.rooms
-                        .keys()
-                        .filter(|k| k.ends_with(&format!(":{}", room_id)))
-                        .cloned()
-                        .collect()
-                };
-                let key = key_candidates.into_iter().next().unwrap_or_default();
                 let mut s = state.write().await;
-                if let Some(room) = s.rooms.get_mut(&key) {
-                    room.presence = Some(data.clone());
-                    let _ = room.presence_sender.send(Some(data));
+                let keys = matching_room_keys(&s.rooms, room_type.as_deref(), &room_id);
+                for key in keys {
+                    if let Some(room) = s.rooms.get_mut(&key) {
+                        room.presence = Some(data.clone());
+                        let _ = room.presence_sender.send(Some(data.clone()));
+                    }
                 }
             }
 
             ServerMessage::PatchPresence {
-                room_type: _,
+                room_type,
                 room_id,
                 edits,
             } => {
-                // PatchPresence sends incremental edits as an array of
-                // [[path], op, value] tuples. Apply each edit to the
-                // existing presence data.
-                let key_candidates: Vec<String> = {
-                    let s = state.read().await;
-                    s.rooms
-                        .keys()
-                        .filter(|k| k.ends_with(&format!(":{}", room_id)))
-                        .cloned()
-                        .collect()
-                };
-                let key = key_candidates.into_iter().next().unwrap_or_default();
                 let mut s = state.write().await;
-                if let Some(room) = s.rooms.get_mut(&key) {
-                    let mut current = room
-                        .presence
-                        .clone()
-                        .unwrap_or(Value::Object(serde_json::Map::new()));
-
-                    if let Some(edit_list) = edits.as_array() {
-                        for edit in edit_list {
-                            if let Some(edit_arr) = edit.as_array() {
-                                if edit_arr.len() >= 3 {
-                                    let path = &edit_arr[0];
-                                    let _op = &edit_arr[1]; // "set" or "delete"
-                                    let value = &edit_arr[2];
-
-                                    if let Some(path_arr) = path.as_array() {
-                                        if let Some(peer_id) =
-                                            path_arr.first().and_then(|v| v.as_str())
-                                        {
-                                            if let Some(obj) = current.as_object_mut() {
-                                                obj.insert(peer_id.to_string(), value.clone());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                let keys = matching_room_keys(&s.rooms, room_type.as_deref(), &room_id);
+                let mut malformed_total = 0usize;
+                for key in keys {
+                    if let Some(room) = s.rooms.get_mut(&key) {
+                        let mut current = room
+                            .presence
+                            .clone()
+                            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                        malformed_total += apply_presence_edits(&mut current, &edits);
+                        room.presence = Some(current.clone());
+                        let _ = room.presence_sender.send(Some(current));
                     }
-
-                    room.presence = Some(current.clone());
-                    let _ = room.presence_sender.send(Some(current));
+                }
+                if malformed_total > 0 {
+                    if let Ok(mut l) = link.lock() {
+                        l.counters.unparsed_frames += malformed_total as u64;
+                    }
                 }
             }
 
             ServerMessage::ServerBroadcast {
-                room_type: _,
+                room_type,
                 room_id,
                 topic,
                 data,
             } => {
-                // Server never sends room-type, so match by room_id suffix
-                // (same pattern as RefreshPresence/PatchPresence).
-                let key_candidates: Vec<String> = {
-                    let s = state.read().await;
-                    s.rooms
-                        .keys()
-                        .filter(|k| k.ends_with(&format!(":{}", room_id)))
-                        .cloned()
-                        .collect()
-                };
-                let key = key_candidates.into_iter().next().unwrap_or_default();
                 let s = state.read().await;
-                if let Some(room) = s.rooms.get(&key) {
-                    if let Some(tx) = room.topic_senders.get(&topic) {
-                        let _ = tx.send(data);
+                let keys = matching_room_keys(&s.rooms, room_type.as_deref(), &room_id);
+                for key in keys {
+                    if let Some(room) = s.rooms.get(&key) {
+                        if let Some(tx) = room.topic_senders.get(&topic) {
+                            let _ = tx.send(data.clone());
+                        }
                     }
                 }
+            }
+
+            ServerMessage::LeaveRoomOk { room_id } => {
+                let mut s = state.write().await;
+                resolve_room_ack(&mut s.pending_leaves, client_event_id.as_deref(), &room_id);
+            }
+
+            ServerMessage::SetPresenceOk { room_id } => {
+                let mut s = state.write().await;
+                resolve_room_ack(
+                    &mut s.pending_presence_acks,
+                    client_event_id.as_deref(),
+                    &room_id,
+                );
             }
 
             // Acknowledgement messages — no action needed.
@@ -2189,8 +2356,6 @@ impl Reactor {
             | ServerMessage::ClientBroadcastOk { .. }
             | ServerMessage::AppStatusChanged { .. }
             | ServerMessage::JoinRoomOk { .. }
-            | ServerMessage::LeaveRoomOk { .. }
-            | ServerMessage::SetPresenceOk { .. }
             | ServerMessage::StartSyncOk { .. }
             | ServerMessage::SyncLoadBatch { .. }
             | ServerMessage::SyncInitFinish { .. }
@@ -2363,6 +2528,244 @@ impl Reactor {
             l.counters.unrouted_replies += 1;
         }
         tracing::warn!("instant-client: a reply with no owner: {what}");
+    }
+}
+
+/// Find the room map keys that match an incoming room frame.
+///
+/// When `room_type` is present, matches only the exact `(room_type, room_id)`
+/// room. When `room_type` is absent (as on real Instant servers), matches rooms
+/// whose `room_id` field equals `room_id` exactly — never by `:room_id` suffix,
+/// so `"foo:bar"` never collides with `"bar"`.
+fn matching_room_keys(
+    rooms: &HashMap<String, RoomState>,
+    room_type: Option<&str>,
+    room_id: &str,
+) -> Vec<String> {
+    if let Some(rt) = room_type {
+        let exact = format!("{rt}:{room_id}");
+        return if rooms.contains_key(&exact) {
+            vec![exact]
+        } else {
+            vec![]
+        };
+    }
+    let mut keys: Vec<String> = rooms
+        .iter()
+        .filter(|(_, room)| room.room_id == room_id)
+        .map(|(k, _)| k.clone())
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Resolve one pending `leave-room-ok` or `set-presence-ok` waiter, preferring
+/// an exact `client-event-id` match and falling back to the oldest matching
+/// `room_id`.
+fn resolve_room_ack(
+    pending: &mut Vec<PendingRoomAck>,
+    client_event_id: Option<&str>,
+    room_id: &str,
+) {
+    let pos = client_event_id
+        .and_then(|id| pending.iter().position(|p| p.event_id == id))
+        .or_else(|| pending.iter().position(|p| p.room_id == room_id));
+    if let Some(idx) = pos {
+        let ack = pending.remove(idx);
+        let _ = ack.tx.send(());
+    }
+}
+
+/// Apply Clojure editscript `patch-presence` edits (`+`, `r`, `-`) in-place.
+///
+/// Returns the number of malformed edits encountered (each is logged via
+/// `tracing::warn!`).
+fn apply_presence_edits(root: &mut Value, edits: &Value) -> usize {
+    let Some(edit_list) = edits.as_array() else {
+        tracing::warn!(edits = %edits, "instant-client: patch-presence edits is not an array");
+        return 1;
+    };
+    let mut malformed = 0usize;
+    for edit in edit_list {
+        let Some(parts) = edit.as_array() else {
+            tracing::warn!(edit = %edit, "instant-client: malformed patch-presence edit (expected array)");
+            malformed += 1;
+            continue;
+        };
+        let (Some(path), Some(op)) = (
+            parts.first().and_then(|v| v.as_array()),
+            parts.get(1).and_then(|v| v.as_str()),
+        ) else {
+            tracing::warn!(edit = %edit, "instant-client: malformed patch-presence edit (missing path or op)");
+            malformed += 1;
+            continue;
+        };
+        match op {
+            "+" => match parts.get(2) {
+                Some(val) => editscript_insert(root, path, val.clone()),
+                None => {
+                    tracing::warn!(edit = %edit, "instant-client: patch-presence `+` edit missing value");
+                    malformed += 1;
+                }
+            },
+            "r" => match parts.get(2) {
+                Some(val) => editscript_replace(root, path, val.clone()),
+                None => {
+                    tracing::warn!(edit = %edit, "instant-client: patch-presence `r` edit missing value");
+                    malformed += 1;
+                }
+            },
+            "-" => editscript_delete(root, path),
+            other => {
+                tracing::warn!(op = %other, edit = %edit, "instant-client: unknown patch-presence edit op");
+                malformed += 1;
+            }
+        }
+    }
+    malformed
+}
+
+fn ensure_container_for_next(slot: &mut Value, next_segment: &Value) {
+    if next_segment.as_u64().is_some() {
+        if !slot.is_array() {
+            *slot = Value::Array(Vec::new());
+        }
+    } else if !slot.is_object() {
+        *slot = Value::Object(serde_json::Map::new());
+    }
+}
+
+fn walk_to_parent_mut<'a>(root: &'a mut Value, path: &[Value]) -> Option<&'a mut Value> {
+    let mut cur = root;
+    for i in 0..path.len().saturating_sub(1) {
+        let seg = &path[i];
+        let next = &path[i + 1];
+        if let Some(key) = seg.as_str() {
+            if !cur.is_object() {
+                *cur = Value::Object(serde_json::Map::new());
+            }
+            let obj = cur.as_object_mut()?;
+            let entry = obj
+                .entry(key.to_string())
+                .or_insert_with(|| {
+                    if next.as_u64().is_some() {
+                        Value::Array(Vec::new())
+                    } else {
+                        Value::Object(serde_json::Map::new())
+                    }
+                });
+            ensure_container_for_next(entry, next);
+            cur = entry;
+        } else if let Some(idx) = seg.as_u64().map(|n| n as usize) {
+            if !cur.is_array() {
+                *cur = Value::Array(Vec::new());
+            }
+            let arr = cur.as_array_mut()?;
+            while arr.len() <= idx {
+                arr.push(Value::Null);
+            }
+            ensure_container_for_next(&mut arr[idx], next);
+            cur = &mut arr[idx];
+        } else {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+fn editscript_insert(root: &mut Value, path: &[Value], value: Value) {
+    if path.is_empty() {
+        *root = value;
+        return;
+    }
+    let Some(parent) = walk_to_parent_mut(root, path) else {
+        return;
+    };
+    let last = &path[path.len() - 1];
+    if let Some(idx) = last.as_u64().map(|n| n as usize) {
+        if let Some(arr) = parent.as_array_mut() {
+            let pos = idx.min(arr.len());
+            arr.insert(pos, value);
+            return;
+        }
+        if let Some(obj) = parent.as_object_mut() {
+            obj.insert(idx.to_string(), value);
+        }
+    } else if let Some(key) = last.as_str() {
+        if !parent.is_object() {
+            *parent = Value::Object(serde_json::Map::new());
+        }
+        if let Some(obj) = parent.as_object_mut() {
+            obj.insert(key.to_string(), value);
+        }
+    }
+}
+
+fn editscript_replace(root: &mut Value, path: &[Value], value: Value) {
+    if path.is_empty() {
+        *root = value;
+        return;
+    }
+    let Some(parent) = walk_to_parent_mut(root, path) else {
+        return;
+    };
+    let last = &path[path.len() - 1];
+    if let Some(idx) = last.as_u64().map(|n| n as usize) {
+        if let Some(arr) = parent.as_array_mut() {
+            if idx < arr.len() {
+                arr[idx] = value;
+            } else if idx == arr.len() {
+                arr.push(value);
+            }
+            return;
+        }
+        if let Some(obj) = parent.as_object_mut() {
+            obj.insert(idx.to_string(), value);
+        }
+    } else if let Some(key) = last.as_str() {
+        if !parent.is_object() {
+            *parent = Value::Object(serde_json::Map::new());
+        }
+        if let Some(obj) = parent.as_object_mut() {
+            obj.insert(key.to_string(), value);
+        }
+    }
+}
+
+fn editscript_delete(root: &mut Value, path: &[Value]) {
+    if path.is_empty() {
+        *root = Value::Object(serde_json::Map::new());
+        return;
+    }
+    let mut cur = root;
+    for seg in &path[..path.len() - 1] {
+        if let Some(key) = seg.as_str() {
+            match cur.as_object_mut().and_then(|o| o.get_mut(key)) {
+                Some(next) => cur = next,
+                None => return,
+            }
+        } else if let Some(idx) = seg.as_u64().map(|n| n as usize) {
+            match cur.as_array_mut().and_then(|a| a.get_mut(idx)) {
+                Some(next) => cur = next,
+                None => return,
+            }
+        } else {
+            return;
+        }
+    }
+    let last = &path[path.len() - 1];
+    if let Some(key) = last.as_str() {
+        if let Some(obj) = cur.as_object_mut() {
+            obj.remove(key);
+        }
+    } else if let Some(idx) = last.as_u64().map(|n| n as usize) {
+        if let Some(arr) = cur.as_array_mut() {
+            if idx < arr.len() {
+                arr.remove(idx);
+            }
+        } else if let Some(obj) = cur.as_object_mut() {
+            obj.remove(&idx.to_string());
+        }
     }
 }
 
@@ -3433,5 +3836,31 @@ mod tests {
         let user = super::user_from_init_ok(None, Some(auth));
         assert_eq!(user.unwrap()["id"], "u1");
         assert!(super::user_from_init_ok(None, Some(serde_json::json!({"user": null}))).is_none());
+    }
+
+    #[test]
+    fn apply_presence_edits_handles_add_replace_delete_arrays_and_malformed() {
+        let mut doc = serde_json::json!({
+            "p1": {"data": {"status": "ok", "items": ["a", "c"], "extra": 1}},
+            "p2": {"data": {"status": "leaving"}}
+        });
+        let malformed = super::apply_presence_edits(
+            &mut doc,
+            &serde_json::json!([
+                [["p1", "data", "items", 1], "+", "b"],
+                [["p1", "data", "status"], "r", "busy"],
+                [["p1", "data", "extra"], "-"],
+                [["p1", "data", "items", 2], "-"],
+                [["p2"], "-"],
+                [["p3"], "+", {"data": {"status": "new"}}],
+                [["p1"], "unknown-op", 1]
+            ]),
+        );
+        assert_eq!(malformed, 1);
+        assert_eq!(doc["p1"]["data"]["status"], "busy");
+        assert_eq!(doc["p1"]["data"]["items"], serde_json::json!(["a", "b"]));
+        assert!(doc["p1"]["data"].get("extra").is_none());
+        assert!(doc.get("p2").is_none());
+        assert_eq!(doc["p3"]["data"]["status"], "new");
     }
 }

@@ -121,16 +121,27 @@ async fn presence_server_drop_rejoins_room_with_latest_presence() {
         "rejoin after server drop must carry the latest published presence"
     );
 
-    // Presence stream must still receive updates after the drop + rejoin.
+    // Wait for the rejoin's own refresh-presence, then verify subsequent live
+    // updates from the server also arrive on the existing PresenceStream.
+    let _ = next_presence(&mut stream, 1000).await;
     mock.send(Ctl::SendRaw(json!({
         "op": "refresh-presence",
         "room-id": "mac",
         "data": {"peer-2": {"peer-id": "peer-2", "data": {"status": "watching"}}}
     })));
-    let after = next_presence(&mut stream, 2000).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut saw_peer_2 = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(v) = next_presence(&mut stream, 500).await {
+            if v.get("peer-2").is_some() {
+                saw_peer_2 = true;
+                break;
+            }
+        }
+    }
     assert!(
-        after.as_ref().and_then(|v| v.get("peer-2")).is_some(),
-        "presence stream must continue delivering updates after drop + rejoin (got {after:?})"
+        saw_peer_2,
+        "presence stream must continue delivering updates after drop + rejoin"
     );
 }
 
@@ -306,5 +317,261 @@ fn s8_connection_config_debug_redacts_tokens() {
     assert!(
         !user_dbg.contains("super-secret-refresh-token"),
         "ConnectionConfig Debug must redact refresh_token (got {user_dbg})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leave_timeout_bounds_close_when_server_never_sends_leave_room_ok() {
+    let mock = Mock::start(Opts {
+        drop_leave_ok: true,
+        ..Opts::default()
+    })
+    .await;
+    let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
+    let opts = ClientOptions::default().with_leave_timeout(Duration::from_millis(120));
+    let client = InstantAsync::with_options(cfg, opts).await.expect("connect");
+    let _p = client
+        .join_room_with_presence("daemon", "mac", Some(json!({"status": "available"})))
+        .await;
+    let m2 = mock.clone();
+    assert!(wait_until(2000, move || !m2.frames_with_op("join-room").is_empty()).await.is_some());
+
+    let t0 = std::time::Instant::now();
+    client.close().await;
+    let elapsed = t0.elapsed();
+    println!("MEASURED drop_leave_ok close_elapsed={elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(2),
+        "close() must wait up to leave_timeout (120ms) then close cleanly without hanging (took {elapsed:?})"
+    );
+    assert_eq!(mock.frames_with_op("leave-room").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_loop_heartbeat_advances_only_when_work_loop_beats() {
+    use instant_client::PresenceHeartbeat;
+    use std::sync::Arc;
+
+    let mock = Mock::start(Opts::default()).await;
+    let client = Arc::new(connect(&mock).await);
+    let _p = client.join_room("daemon", "mac").await;
+
+    let mut base = serde_json::Map::new();
+    base.insert("role".into(), json!("daemon"));
+    let mut hb = PresenceHeartbeat::new(client.clone(), "daemon", "mac", base);
+
+    assert_eq!(hb.beat().await, 1);
+    assert_eq!(hb.beat().await, 2);
+    let m2 = mock.clone();
+    assert!(
+        wait_until(2000, move || m2.frames_with_op("set-presence").len() >= 2)
+            .await
+            .is_some()
+    );
+
+    // Pause the work loop while the socket keeps answering server pings.
+    mock.send(Ctl::Ping);
+    mock.send(Ctl::Ping);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let frames = mock.frames_with_op("set-presence");
+    let beats: Vec<u64> = frames
+        .iter()
+        .filter_map(|(_, f)| f["data"]["beat"].as_u64())
+        .collect();
+    let has_ts = frames
+        .iter()
+        .all(|(_, f)| f["data"]["beatAtMs"].as_u64().unwrap_or(0) > 0);
+    println!("MEASURED heartbeat beats={beats:?} pongs={}", mock.conns()[0].pongs);
+    assert_eq!(beats, vec![1, 2], "paused work loop must not advance heartbeat even while pings answer");
+    assert!(has_ts, "heartbeat frames must include beatAtMs");
+    assert!(mock.conns()[0].pongs >= 2, "socket task still answers server pings");
+    client.close().await;
+}
+
+/// Hidden child entry point invoked by the `t18_*` subprocess tests via
+/// `current_exe() --exact __presence_child_entry --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "subprocess helper invoked by t18_* tests"]
+async fn __presence_child_entry() {
+    use instant_client::{
+        install_presence_panic_hook, shutdown_with_presence, wait_for_shutdown_signal,
+    };
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let Ok(url) = std::env::var("INSTANT_T18_WS_URL") else {
+        return;
+    };
+    let mode = std::env::var("INSTANT_T18_MODE").unwrap_or_else(|_| "sigterm".into());
+    let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&url);
+    let client = Arc::new(InstantAsync::new(cfg).await.expect("child connect"));
+    let _p = client
+        .join_room_with_presence("daemon", "mac", Some(json!({"status": "available"})))
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut base = serde_json::Map::new();
+    base.insert("role".into(), json!("daemon"));
+    install_presence_panic_hook(
+        client.clone(),
+        "daemon",
+        "mac",
+        base,
+        tokio::runtime::Handle::current(),
+        Duration::from_millis(300),
+    );
+
+    println!("READY {}", std::process::id());
+    let _ = std::io::stdout().flush();
+
+    match mode.as_str() {
+        "panic" => {
+            let h = tokio::spawn(async {
+                panic!("the work loop died");
+            });
+            let _ = h.await;
+            println!("PANICKED-BUT-ALIVE");
+            let _ = std::io::stdout().flush();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        _ => {
+            let sig = wait_for_shutdown_signal().await;
+            shutdown_with_presence(
+                &client,
+                "daemon",
+                "mac",
+                Some(&json!({"status": "stopping", "reason": sig})),
+            )
+            .await;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t18_sigterm_publishes_stopping_leaves_room_waits_for_ok_and_exits_cleanly() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mock = Mock::start(Opts {
+        leave_delay: Duration::from_millis(60),
+        ..Opts::default()
+    })
+    .await;
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = tokio::process::Command::new(exe)
+        .args(["--exact", "__presence_child_entry", "--ignored", "--nocapture"])
+        .env("INSTANT_T18_WS_URL", mock.url())
+        .env("INSTANT_T18_MODE", "sigterm")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn child");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut ready = false;
+    while let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await {
+        if line.starts_with("READY ") {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "child never printed READY");
+
+    let pid = child.id().expect("child pid");
+    let t0 = std::time::Instant::now();
+    let status = std::process::Command::new("/bin/kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(status.success());
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("child exited on SIGTERM")
+        .expect("wait child");
+    let elapsed = t0.elapsed();
+
+    let m2 = mock.clone();
+    assert!(wait_until(2000, move || m2.conns()[0].ended.is_some()).await.is_some());
+
+    let sets = mock.frames_with_op("set-presence");
+    let leaves = mock.frames_with_op("leave-room");
+    let conn = &mock.conns()[0];
+    println!(
+        "MEASURED t18_sigterm exit={exit} elapsed={elapsed:?} sets={} leaves={} leave_ok_before_close={}",
+        sets.len(),
+        leaves.len(),
+        conn.leave_ok_sent_at.is_some_and(|ok| conn.ended.as_ref().is_some_and(|e| e.0 >= ok))
+    );
+    assert!(exit.success(), "SIGTERM graceful shutdown must exit 0");
+    assert!(
+        sets.iter().any(|(_, f)| f["data"]["status"] == "stopping" && f["data"]["reason"] == "SIGTERM"),
+        "must publish stopping presence on SIGTERM (got {sets:?})"
+    );
+    assert_eq!(leaves.len(), 1, "must send leave-room on SIGTERM");
+    let ok_at = conn.leave_ok_sent_at.expect("must wait for leave-room-ok");
+    assert!(conn.ended.as_ref().unwrap().0 >= ok_at, "must not close before leave-room-ok");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t18_panic_in_work_task_reports_failed_presence_and_exits_nonzero_immediately() {
+    use instant_client::PANIC_EXIT_CODE;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mock = Mock::start(Opts::default()).await;
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = tokio::process::Command::new(exe)
+        .args(["--exact", "__presence_child_entry", "--ignored", "--nocapture"])
+        .env("INSTANT_T18_WS_URL", mock.url())
+        .env("INSTANT_T18_MODE", "panic")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn child");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut saw_zombie = false;
+    while let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await {
+        if line.starts_with("PANICKED-BUT-ALIVE") {
+            saw_zombie = true;
+            break;
+        }
+    }
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("panicked child must exit immediately, not live on as zombie")
+        .expect("wait child");
+
+    let m2 = mock.clone();
+    assert!(
+        wait_until(2000, move || m2.conns()[0].ended.is_some()).await.is_some(),
+        "server must observe socket close immediately after panic exit"
+    );
+
+    let sets = mock.frames_with_op("set-presence");
+    println!(
+        "MEASURED t18_panic exit={exit:?} saw_zombie={saw_zombie} set_presence_frames={sets:?}"
+    );
+    assert!(!saw_zombie, "process must NOT survive a task panic as a zombie");
+    assert_eq!(
+        exit.code(),
+        Some(PANIC_EXIT_CODE),
+        "panic hook must exit with PANIC_EXIT_CODE (101)"
+    );
+    assert!(
+        sets.iter().any(|(_, f)| {
+            f["data"]["status"] == "failed"
+                && f["data"]["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("the work loop died")
+        }),
+        "panic hook must report failed status and panic reason before exiting (got {sets:?})"
     );
 }

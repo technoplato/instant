@@ -92,6 +92,11 @@ pub const DEFAULT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_s
 /// hammered.
 pub const DEFAULT_BACKOFF_RESET_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long `leave_room` and `close` wait for the server's `leave-room-ok`
+/// before closing the socket. Waiting avoids the instant-close ghost race
+/// while keeping shutdown strictly bounded if the server is gone.
+pub const DEFAULT_LEAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The client's timing: liveness and reconnect. Every value has a named
 /// default above; a caller sets its own with [`ClientOptions`] and
 /// `InstantAsync::with_options` or `Reactor::with_options`.
@@ -111,6 +116,9 @@ pub struct ClientOptions {
     /// How long a connection must last to reset the backoff
     /// ([`DEFAULT_BACKOFF_RESET_AFTER`]).
     pub backoff_reset_after: std::time::Duration,
+    /// Maximum time `leave_room` and `close` wait for `leave-room-ok` before
+    /// proceeding ([`DEFAULT_LEAVE_TIMEOUT`]).
+    pub leave_timeout: std::time::Duration,
 }
 
 impl Default for ClientOptions {
@@ -122,6 +130,7 @@ impl Default for ClientOptions {
             backoff_base: DEFAULT_BACKOFF_BASE,
             backoff_max: DEFAULT_BACKOFF_MAX,
             backoff_reset_after: DEFAULT_BACKOFF_RESET_AFTER,
+            leave_timeout: DEFAULT_LEAVE_TIMEOUT,
         }
     }
 }
@@ -142,6 +151,12 @@ impl ClientOptions {
     pub fn with_backoff(mut self, base: std::time::Duration, max: std::time::Duration) -> Self {
         self.backoff_base = base;
         self.backoff_max = max;
+        self
+    }
+
+    /// Set the bounded wait for `leave-room-ok` on leave and shutdown.
+    pub fn with_leave_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.leave_timeout = timeout;
         self
     }
 }
@@ -449,12 +464,32 @@ impl Transport for NativeTransport {
 // ---------------------------------------------------------------------------
 
 /// Configuration for establishing a connection to InstantDB.
-#[derive(Debug, Clone)]
+///
+/// `Debug` redacts `refresh_token` and `admin_token` so `{:?}` logs never
+/// leak credentials.
+#[derive(Clone)]
 pub struct ConnectionConfig {
     pub app_id: String,
     pub ws_uri: String,
     pub refresh_token: Option<String>,
     pub admin_token: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionConfig")
+            .field("app_id", &self.app_id)
+            .field("ws_uri", &self.ws_uri)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "admin_token",
+                &self.admin_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl ConnectionConfig {
