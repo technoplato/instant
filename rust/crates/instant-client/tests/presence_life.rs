@@ -575,3 +575,62 @@ async fn t18_panic_in_work_task_reports_failed_presence_and_exits_nonzero_immedi
         "panic hook must report failed status and panic reason before exiting (got {sets:?})"
     );
 }
+
+/// Real Instant (`session.clj:1541`) runs `:init` and `:join-room`/`:add-query`
+/// on separate receive-q worker groups, so sending `join-room` or `add-query`
+/// before `init-ok` fails with `get-auth!` error. On reconnect, the client must
+/// wait for `init-ok` before re-sending rooms, queries, and pending writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_waits_for_init_ok_before_rejoining_rooms_and_queries() {
+    let mock = Mock::start(Opts {
+        init_delay: Duration::from_millis(40),
+        ..Opts::default()
+    })
+    .await;
+    mock.put("todos", "t1", json!({"title": "a"}));
+    let client = connect(&mock).await;
+    let mut sub = client.subscribe(&json!({"todos": {}})).await;
+    let first = tokio::time::timeout(Duration::from_secs(2), sub.next())
+        .await
+        .expect("initial query")
+        .expect("stream")
+        .expect("ok");
+    assert_eq!(row_ids(&first, "todos"), vec!["t1"]);
+
+    let mut pres = client
+        .join_room_with_presence("daemon", "mac", Some(json!({"status": "available", "beat": 5})))
+        .await;
+    let _ = next_presence(&mut pres, 2000).await.expect("initial presence");
+
+    // Drop connection -> client reconnects against server with 40ms init_delay.
+    mock.send(Ctl::DropAll);
+    let m2 = mock.clone();
+    assert!(
+        wait_until(3000, move || {
+            m2.frames_with_op("join-room").iter().any(|(c, _)| *c == 1)
+        })
+        .await
+        .is_some(),
+        "must rejoin on connection 1"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // On real Instant, if join-room or add-query raced ahead of init-ok, the
+    // server returned an error frame (counted as unrouted_replies or query error)
+    // and never delivered the rejoined room's refresh-presence.
+    let live = client.liveness().await;
+    let after = next_presence(&mut pres, 1000).await;
+    println!(
+        "MEASURED init_ordering counters={:?} presence_after_rejoin={:?}",
+        live.counters, after
+    );
+    assert_eq!(
+        live.counters.unrouted_replies, 0,
+        "join-room raced ahead of init-ok and was rejected by server"
+    );
+    assert!(
+        after.is_some(),
+        "rejoined room must receive refresh-presence after init-ok"
+    );
+    client.close().await;
+}

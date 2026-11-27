@@ -104,6 +104,11 @@ pub(crate) struct Opts {
     pub(crate) leave_delay: Duration,
     /// Never reply to `leave-room` (tests bounded leave timeout).
     pub(crate) drop_leave_ok: bool,
+    /// Delay before completing `init` and sending `init-ok`; any non-`init`
+    /// frame arriving before `init-ok` is rejected with a 400 error, matching
+    /// real Instant `session.clj` where `:init` and `:join-room`/`:add-query`
+    /// run on separate receive-q worker groups.
+    pub(crate) init_delay: Duration,
 }
 
 pub(crate) struct MockState {
@@ -231,6 +236,7 @@ impl Mock {
         let (mut write, mut read) = ws.split();
         let mut ctl_rx = self.ctl.subscribe();
         let (delayed_tx, mut delayed_rx) = tokio::sync::mpsc::unbounded_channel::<(bool, Value)>();
+        let mut authed = opts.init_delay.is_zero();
         let mut subs: Vec<Value> = vec![];
         let mut held_transacts: Vec<Value> = vec![];
         let mut rooms: BTreeMap<String, Value> = BTreeMap::new();
@@ -250,6 +256,14 @@ impl Mock {
                             self.state.lock().unwrap().conns[idx].frames.push((Instant::now(), v.clone()));
                             let op = v.get("op").and_then(|o| o.as_str()).unwrap_or("").to_string();
                             let mut replies: Vec<Value> = vec![];
+                            if op != "init" && !authed {
+                                replies.push(json!({
+                                    "op": "error", "status": 400,
+                                    "type": "validation-failed",
+                                    "original-event": v.clone(),
+                                    "message": "session not initialized before op",
+                                }));
+                            } else {
                             match op.as_str() {
                                 "init" => match &opts.refuse_init {
                                     Some(message) => replies.push(json!({
@@ -257,11 +271,27 @@ impl Mock {
                                         "original-event": {"op": "init", "app-id": v["app-id"]},
                                         "message": message,
                                     })),
-                                    None => replies.push(json!({
-                                        "op": "init-ok", "session-id": sess_id, "client-id": "c",
-                                        "attrs": attrs_json(),
-                                        "auth": {"user": null, "admin?": true, "app": {"id": "app"}},
-                                    })),
+                                    None => {
+                                        let ok = with_event_id(
+                                            json!({
+                                                "op": "init-ok", "session-id": sess_id, "client-id": "c",
+                                                "attrs": attrs_json(),
+                                                "auth": {"user": null, "admin?": true, "app": {"id": "app"}},
+                                            }),
+                                            &v,
+                                        );
+                                        if opts.init_delay.is_zero() {
+                                            authed = true;
+                                            replies.push(ok);
+                                        } else {
+                                            let tx = delayed_tx.clone();
+                                            let d = opts.init_delay;
+                                            tokio::spawn(async move {
+                                                tokio::time::sleep(d).await;
+                                                let _ = tx.send((false, ok));
+                                            });
+                                        }
+                                    }
                                 },
                                 "add-query" => {
                                     let q = v["q"].clone();
@@ -328,6 +358,7 @@ impl Mock {
                                 }
                                 _ => {}
                             }
+                            }
                             // The real server echoes the request's client-event-id on every reply.
                             let replies: Vec<Value> = replies.into_iter().map(|r| with_event_id(r, &v)).collect();
                             for r in replies {
@@ -348,6 +379,9 @@ impl Mock {
                     }
                 }
                 Some((is_leave_ok, delayed)) = delayed_rx.recv() => {
+                    if delayed.get("op").and_then(|o| o.as_str()) == Some("init-ok") {
+                        authed = true;
+                    }
                     if write.send(Message::Text(delayed.to_string().into())).await.is_err() {
                         end(self, EndKind::Error("send".into()));
                         return;
