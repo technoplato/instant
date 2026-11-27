@@ -85,6 +85,7 @@ pub(crate) enum Ctl {
     /// Reply to the pending transact at index `idx` (in arrival order).
     ReplyTransact { idx: usize, ok: bool },
     SendRaw(Value),
+    SendText(String),
 }
 
 #[derive(Default, Clone)]
@@ -358,6 +359,7 @@ impl Mock {
                             }
                         }
                         Ctl::SendRaw(v) => { let _ = write.send(Message::Text(v.to_string().into())).await; }
+                        Ctl::SendText(t) => { let _ = write.send(Message::Text(t.into())).await; }
                     }
                 }
             }
