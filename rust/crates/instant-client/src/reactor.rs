@@ -158,6 +158,9 @@ struct QuerySub {
     last_refresh_at: Option<Instant>,
     /// How many results the server has sent for this query.
     refreshes: u64,
+    /// Number of active subscribers sharing this query. The query is removed
+    /// and `remove-query` sent only when this drops to 0.
+    ref_count: usize,
 }
 
 impl QuerySub {
@@ -170,6 +173,7 @@ impl QuerySub {
             version: None,
             last_refresh_at: None,
             refreshes: 0,
+            ref_count: 1,
         }
     }
 
@@ -1172,7 +1176,8 @@ impl Reactor {
         let hash = ReactorState::query_hash(&query);
         let mut s = self.state.write().await;
 
-        if let Some(sub) = s.queries.get(&hash) {
+        if let Some(sub) = s.queries.get_mut(&hash) {
+            sub.ref_count += 1;
             // A later subscriber to the same query gets what it already
             // holds (its rows, or its error) at once, not only the next change.
             let mut rx = sub.result.subscribe();
@@ -1202,13 +1207,25 @@ impl Reactor {
     }
 
     /// Unsubscribe from a query.
+    ///
+    /// Decrements the query's reference count and removes it (sending
+    /// `remove-query`) only when the last subscriber leaves.
     pub async fn unsubscribe(&self, query: &Value) {
         let hash = ReactorState::query_hash(query);
         let mut s = self.state.write().await;
-        s.queries.remove(&hash);
-        s.requests
-            .retain(|_, r| !matches!(r, Request::AddQuery(h) if h == &hash));
-        self.enqueue(ClientMessage::RemoveQuery { q: query.clone() });
+        let remove = match s.queries.get_mut(&hash) {
+            Some(sub) => {
+                sub.ref_count = sub.ref_count.saturating_sub(1);
+                sub.ref_count == 0
+            }
+            None => false,
+        };
+        if remove {
+            s.queries.remove(&hash);
+            s.requests
+                .retain(|_, r| !matches!(r, Request::AddQuery(h) if h == &hash));
+            self.enqueue(ClientMessage::RemoveQuery { q: query.clone() });
+        }
     }
 
     /// Queue a message for the server with a new `client-event-id`.
@@ -3294,6 +3311,25 @@ mod tests {
             QueryState::Loading,
             "fresh subscription should start as Loading"
         );
+    }
+
+    #[tokio::test]
+    async fn ref_counted_unsubscribe_keeps_query_until_last_subscriber_leaves() {
+        let reactor = dummy_reactor();
+        let query = serde_json::json!({"todos": {}});
+        let hash = ReactorState::query_hash(&query);
+
+        let _rx1 = reactor.subscribe(query.clone()).await;
+        let _rx2 = reactor.subscribe(query.clone()).await;
+        assert_eq!(reactor.state.read().await.queries[&hash].ref_count, 2);
+
+        // First unsubscribe only drops the count to 1 — query stays alive.
+        reactor.unsubscribe(&query).await;
+        assert_eq!(reactor.state.read().await.queries[&hash].ref_count, 1);
+
+        // Second unsubscribe removes the query.
+        reactor.unsubscribe(&query).await;
+        assert!(!reactor.state.read().await.queries.contains_key(&hash));
     }
 
     #[tokio::test]

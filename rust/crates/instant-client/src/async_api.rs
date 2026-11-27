@@ -105,15 +105,42 @@ impl InstantAsync {
 
     /// Execute a one-shot query.
     pub async fn query(&self, q: &Value) -> Result<Value> {
+        struct UnsubGuard {
+            reactor: Arc<Reactor>,
+            query: Value,
+            active: bool,
+        }
+        impl Drop for UnsubGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let reactor = self.reactor.clone();
+                        let query = self.query.clone();
+                        handle.spawn(async move {
+                            reactor.unsubscribe(&query).await;
+                        });
+                    }
+                }
+            }
+        }
+
         let mut rx = self.reactor.subscribe(q.clone()).await;
+        let mut guard = UnsubGuard {
+            reactor: self.reactor.clone(),
+            query: q.clone(),
+            active: true,
+        };
         loop {
             if let Some(res) = rx.borrow().clone().into_result() {
+                guard.active = false;
                 self.reactor.unsubscribe(q).await;
                 return res;
             }
-            rx.changed()
-                .await
-                .map_err(|_| crate::error::ClientError::ConnectionClosed)?;
+            if rx.changed().await.is_err() {
+                guard.active = false;
+                self.reactor.unsubscribe(q).await;
+                return Err(crate::error::ClientError::ConnectionClosed);
+            }
         }
     }
 
@@ -131,7 +158,7 @@ impl InstantAsync {
     /// Subscribe to a query. Returns a Stream of query results.
     pub async fn subscribe(&self, q: &Value) -> QueryStream {
         let rx = self.reactor.subscribe(q.clone()).await;
-        QueryStream::new(rx)
+        QueryStream::new(rx, self.reactor.clone(), q.clone())
     }
 
     /// Join a room and get a stream of presence updates.
@@ -238,6 +265,8 @@ impl InstantAsync {
         let rx = self.reactor.subscribe(q.clone()).await;
         InfiniteQueryStream {
             rx,
+            reactor: self.reactor.clone(),
+            query: q.clone(),
             limit,
             loaded_pages: 1,
         }
@@ -303,6 +332,8 @@ impl InstantAsync {
 /// without busy-looping.
 pub struct QueryStream {
     rx: tokio::sync::watch::Receiver<QueryState>,
+    reactor: Arc<Reactor>,
+    query: Value,
     /// Boxed future for the next `changed()` notification. We store it so the
     /// waker stays registered across poll calls.
     pending: Option<
@@ -316,8 +347,29 @@ pub struct QueryStream {
 }
 
 impl QueryStream {
-    pub(crate) fn new(rx: tokio::sync::watch::Receiver<QueryState>) -> Self {
-        Self { rx, pending: None }
+    pub(crate) fn new(
+        rx: tokio::sync::watch::Receiver<QueryState>,
+        reactor: Arc<Reactor>,
+        query: Value,
+    ) -> Self {
+        Self {
+            rx,
+            reactor,
+            query,
+            pending: None,
+        }
+    }
+}
+
+impl Drop for QueryStream {
+    fn drop(&mut self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let reactor = self.reactor.clone();
+            let query = self.query.clone();
+            handle.spawn(async move {
+                reactor.unsubscribe(&query).await;
+            });
+        }
     }
 }
 
@@ -432,8 +484,22 @@ impl Stream for TopicStream {
 /// A paginated query stream that supports loading more pages.
 pub struct InfiniteQueryStream {
     rx: tokio::sync::watch::Receiver<QueryState>,
+    reactor: Arc<Reactor>,
+    query: Value,
     limit: i64,
     loaded_pages: usize,
+}
+
+impl Drop for InfiniteQueryStream {
+    fn drop(&mut self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let reactor = self.reactor.clone();
+            let query = self.query.clone();
+            handle.spawn(async move {
+                reactor.unsubscribe(&query).await;
+            });
+        }
+    }
 }
 
 impl InfiniteQueryStream {

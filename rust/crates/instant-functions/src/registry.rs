@@ -1,30 +1,33 @@
 //! ┌─────────────────────────────────────────────────────────┐
 //! │  REGISTRY                                               │
-//! │  Maps (entity, event kind) → handler functions          │
+//! │  Maps (entity, query, event kind) → fallible handlers   │
 //! ├─────────────────────────────────────────────────────────┤
 //! │                                                         │
-//! │  runtime.on_create::<Action>(handle_new_action);        │
-//! │  runtime.on_update::<UnlockState>(handle_unlock_change);│
-//! │  runtime.on_delete::<Action>(handle_action_deleted);    │
+//! │  registry.on_create::<Action>(q, handle_new_action);    │
+//! │  registry.on_update::<UnlockState>(q, handle_change);   │
+//! │  registry.on_delete::<Action>(q, handle_deleted);       │
 //! │                                                         │
 //! │  Each registration:                                     │
-//! │  1. Records the entity's COLLECTION_NAME                │
+//! │  1. Records the entity's COLLECTION_NAME and query      │
 //! │  2. Records the event kind (Create/Update/Delete)       │
-//! │  3. Records a type-erased handler fn                    │
+//! │  3. Wraps the typed fallible handler into an            │
+//! │     `ErasedHandler` that reports decode errors and      │
+//! │     handler `Err`s instead of dropping them silently    │
 //! │                                                         │
 //! ├─────────────────────────────────────────────────────────┤
 //! │  WHY: Decouples handler definition from subscription    │
-//! │  management. The runtime reads the registry to know     │
-//! │  which entities to subscribe to and which handlers      │
-//! │  to dispatch to.                                        │
+//! │  management while surfacing every decode or handler     │
+//! │  failure to the runtime so nothing vanishes silently.   │
 //! │                                                         │
-//! │  TESTED BY: inline #[cfg(test)] below                   │
-//! │  EDGE CASES: Multiple handlers for same entity,         │
-//! │              no handlers registered, duplicate kinds     │
+//! │  TESTED BY: inline #[cfg(test)] below and               │
+//! │             tests/runtime_reliability.rs                │
+//! │  EDGE CASES: Multiple handlers for same entity with     │
+//! │              different queries, decode failures,        │
+//! │              handler errors                             │
 //! └─────────────────────────────────────────────────────────┘
 
 use crate::context::{CreateContext, DeleteContext, EntityRow, UpdateContext};
-use crate::differ::TriggerEvent;
+use instant_client::InstantAsync;
 use instant_core::typed::InstantEntity;
 use std::future::Future;
 use std::pin::Pin;
@@ -38,19 +41,44 @@ pub enum EventKind {
     Delete,
 }
 
+/// Boxed error returned by a trigger handler.
+pub type HandlerError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Result returned by every trigger handler (`Ok(())` marks the row seen;
+/// `Err(..)` is reported and retried with backoff).
+pub type HandlerResult = std::result::Result<(), HandlerError>;
+
+/// Result of running one type-erased handler invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandlerOutcome {
+    /// Row decoded cleanly and handler returned `Ok(())`.
+    Ok,
+    /// `E::from_value` failed — the handler itself was never invoked and the
+    /// row is not marked seen.
+    DecodeFailed(String),
+    /// The handler ran and returned `Err(e)`.
+    Failed(String),
+}
+
 /// A type-erased async handler function.
 ///
-/// Takes raw trigger event data (id, new core value, optional previous core value)
-/// and a shared db handle. The registry wraps typed handlers into this
-/// signature so the runtime doesn't need to know about concrete entity types.
+/// Takes raw trigger event data (id, new core value, optional previous core
+/// value) and an optional typed `InstantAsync` handle. Returns
+/// [`HandlerOutcome`] so decode failures and handler errors are always visible
+/// to the runtime.
 pub type ErasedHandler = Arc<
-    dyn Fn(String, instant_core::value::Value, Option<instant_core::value::Value>, Arc<dyn std::any::Any + Send + Sync>)
-        -> Pin<Box<dyn Future<Output = ()> + Send>>
+    dyn Fn(
+            String,
+            instant_core::value::Value,
+            Option<instant_core::value::Value>,
+            Option<Arc<InstantAsync>>,
+        ) -> Pin<Box<dyn Future<Output = HandlerOutcome> + Send>>
         + Send
         + Sync,
 >;
 
 /// Registration entry for one handler.
+#[derive(Clone)]
 pub(crate) struct HandlerEntry {
     pub collection: &'static str,
     pub kind: EventKind,
@@ -73,22 +101,29 @@ impl HandlerRegistry {
 
     /// Register an `on_create` handler for entity `E`.
     ///
-    /// The handler receives a `CreateContext<E>` with the new row.
+    /// The handler receives a `CreateContext<E>` (carrying the decoded row and
+    /// the live `InstantAsync` client) and returns [`HandlerResult`].
     pub fn on_create<E, F, Fut>(&mut self, query: serde_json::Value, handler: F)
     where
         E: InstantEntity + Send + Sync + 'static,
         F: Fn(CreateContext<E>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future<Output = HandlerResult> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        let erased: ErasedHandler = Arc::new(move |id, data, _prev, _db| {
+        let erased: ErasedHandler = Arc::new(move |id, data, _prev, db| {
             let handler = handler.clone();
             Box::pin(async move {
-                if let Ok(entity) = E::from_value(&data) {
-                    let ctx = CreateContext {
-                        data: EntityRow { id, entity },
-                    };
-                    handler(ctx).await;
+                let entity = match E::from_value(&data) {
+                    Ok(e) => e,
+                    Err(msg) => return HandlerOutcome::DecodeFailed(msg),
+                };
+                let ctx = CreateContext {
+                    data: EntityRow { id, entity },
+                    db,
+                };
+                match handler(ctx).await {
+                    Ok(()) => HandlerOutcome::Ok,
+                    Err(e) => HandlerOutcome::Failed(e.to_string()),
                 }
             })
         });
@@ -101,30 +136,47 @@ impl HandlerRegistry {
     }
 
     /// Register an `on_update` handler for entity `E`.
+    ///
+    /// Both `data` and `previous` must decode as `E`; otherwise
+    /// [`HandlerOutcome::DecodeFailed`] is reported.
     pub fn on_update<E, F, Fut>(&mut self, query: serde_json::Value, handler: F)
     where
         E: InstantEntity + Send + Sync + 'static,
         F: Fn(UpdateContext<E>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future<Output = HandlerResult> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        let erased: ErasedHandler = Arc::new(move |id, data, prev, _db| {
+        let erased: ErasedHandler = Arc::new(move |id, data, prev, db| {
             let handler = handler.clone();
             Box::pin(async move {
-                let new_entity = E::from_value(&data);
-                let old_entity = prev.and_then(|p| E::from_value(&p).ok());
-                if let (Ok(new_e), Some(old_e)) = (new_entity, old_entity) {
-                    let ctx = UpdateContext {
-                        data: EntityRow {
-                            id: id.clone(),
-                            entity: new_e,
-                        },
-                        previous: EntityRow {
-                            id,
-                            entity: old_e,
-                        },
-                    };
-                    handler(ctx).await;
+                let new_e = match E::from_value(&data) {
+                    Ok(e) => e,
+                    Err(msg) => return HandlerOutcome::DecodeFailed(format!("new row: {msg}")),
+                };
+                let old_e = match prev {
+                    Some(p) => match E::from_value(&p) {
+                        Ok(e) => e,
+                        Err(msg) => {
+                            return HandlerOutcome::DecodeFailed(format!("previous row: {msg}"))
+                        }
+                    },
+                    None => {
+                        return HandlerOutcome::DecodeFailed(
+                            "missing previous row for update".to_string(),
+                        )
+                    }
+                };
+                let ctx = UpdateContext {
+                    data: EntityRow {
+                        id: id.clone(),
+                        entity: new_e,
+                    },
+                    previous: EntityRow { id, entity: old_e },
+                    db,
+                };
+                match handler(ctx).await {
+                    Ok(()) => HandlerOutcome::Ok,
+                    Err(e) => HandlerOutcome::Failed(e.to_string()),
                 }
             })
         });
@@ -141,17 +193,23 @@ impl HandlerRegistry {
     where
         E: InstantEntity + Send + Sync + 'static,
         F: Fn(DeleteContext<E>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future<Output = HandlerResult> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        let erased: ErasedHandler = Arc::new(move |id, data, _prev, _db| {
+        let erased: ErasedHandler = Arc::new(move |id, data, _prev, db| {
             let handler = handler.clone();
             Box::pin(async move {
-                if let Ok(entity) = E::from_value(&data) {
-                    let ctx = DeleteContext {
-                        data: EntityRow { id, entity },
-                    };
-                    handler(ctx).await;
+                let entity = match E::from_value(&data) {
+                    Ok(e) => e,
+                    Err(msg) => return HandlerOutcome::DecodeFailed(msg),
+                };
+                let ctx = DeleteContext {
+                    data: EntityRow { id, entity },
+                    db,
+                };
+                match handler(ctx).await {
+                    Ok(()) => HandlerOutcome::Ok,
+                    Err(e) => HandlerOutcome::Failed(e.to_string()),
                 }
             })
         });
@@ -172,7 +230,7 @@ impl HandlerRegistry {
         self.entries.is_empty()
     }
 
-    /// Which unique collections need subscriptions.
+    /// Which unique collections have registered handlers.
     pub fn collections(&self) -> Vec<&'static str> {
         let mut seen = std::collections::HashSet::new();
         self.entries
@@ -225,8 +283,13 @@ mod tests {
         }
         fn from_value(v: &CoreValue) -> Result<Self, String> {
             let obj = v.as_object().ok_or("expected object")?;
+            let title = obj
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or("missing title")?
+                .to_string();
             Ok(Todo {
-                title: obj.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                title,
                 done: obj.get("done").and_then(|v| v.as_bool()).unwrap_or(false),
             })
         }
@@ -242,7 +305,7 @@ mod tests {
     #[test]
     fn register_on_create() {
         let mut r = HandlerRegistry::new();
-        r.on_create::<Todo, _, _>(serde_json::json!({"todos": {}}), |_ctx| async {});
+        r.on_create::<Todo, _, _>(serde_json::json!({"todos": {}}), |_ctx| async { Ok(()) });
         assert_eq!(r.len(), 1);
         assert_eq!(r.entries[0].collection, "todos");
         assert_eq!(r.entries[0].kind, EventKind::Create);
@@ -252,44 +315,52 @@ mod tests {
     fn register_multiple_kinds() {
         let mut r = HandlerRegistry::new();
         let q = serde_json::json!({"todos": {}});
-        r.on_create::<Todo, _, _>(q.clone(), |_ctx| async {});
-        r.on_update::<Todo, _, _>(q.clone(), |_ctx| async {});
-        r.on_delete::<Todo, _, _>(q, |_ctx| async {});
+        r.on_create::<Todo, _, _>(q.clone(), |_ctx| async { Ok(()) });
+        r.on_update::<Todo, _, _>(q.clone(), |_ctx| async { Ok(()) });
+        r.on_delete::<Todo, _, _>(q, |_ctx| async { Ok(()) });
         assert_eq!(r.len(), 3);
         assert_eq!(r.collections(), vec!["todos"]);
     }
 
     #[tokio::test]
     async fn erased_handler_fires_with_typed_context() {
-        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
 
         let mut r = HandlerRegistry::new();
-        r.on_create::<Todo, _, _>(serde_json::json!({"todos": {}}), |ctx| async move {
-            assert_eq!(ctx.data.entity.title, "Buy milk");
-            assert!(!ctx.data.entity.done);
-            CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+        r.on_create::<Todo, _, _>(serde_json::json!({"todos": {}}), move |ctx| {
+            let c = c.clone();
+            async move {
+                assert_eq!(ctx.data.entity.title, "Buy milk");
+                assert!(!ctx.data.entity.done);
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
         });
 
         let handler = &r.entries[0].handler;
         let mut map = BTreeMap::new();
         map.insert("title".to_string(), CoreValue::from("Buy milk"));
         map.insert("done".to_string(), CoreValue::Bool(false));
-        let data = CoreValue::Object(map);
-        let db: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
-        (handler)("id-1".into(), data, None, db).await;
-
-        assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+        let outcome = (handler)("id-1".into(), CoreValue::Object(map), None, None).await;
+        assert_eq!(outcome, HandlerOutcome::Ok);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn update_handler_receives_previous() {
-        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
 
         let mut r = HandlerRegistry::new();
-        r.on_update::<Todo, _, _>(serde_json::json!({"todos": {}}), |ctx| async move {
-            assert!(!ctx.previous.entity.done);
-            assert!(ctx.data.entity.done);
-            CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+        r.on_update::<Todo, _, _>(serde_json::json!({"todos": {}}), move |ctx| {
+            let c = c.clone();
+            async move {
+                assert!(!ctx.previous.entity.done);
+                assert!(ctx.data.entity.done);
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
         });
 
         let handler = &r.entries[0].handler;
@@ -299,9 +370,38 @@ mod tests {
         let mut new_map = BTreeMap::new();
         new_map.insert("title".to_string(), CoreValue::from("Buy milk"));
         new_map.insert("done".to_string(), CoreValue::Bool(true));
-        let db: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
-        (handler)("id-1".into(), CoreValue::Object(new_map), Some(CoreValue::Object(old_map)), db).await;
+        let outcome = (handler)(
+            "id-1".into(),
+            CoreValue::Object(new_map),
+            Some(CoreValue::Object(old_map)),
+            None,
+        )
+        .await;
+        assert_eq!(outcome, HandlerOutcome::Ok);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
-        assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+    #[tokio::test]
+    async fn decode_failure_and_handler_error_are_returned_explicitly() {
+        let mut r = HandlerRegistry::new();
+        r.on_create::<Todo, _, _>(serde_json::json!({"todos": {}}), |_ctx| async {
+            Err("downstream failed".into())
+        });
+
+        let handler = &r.entries[0].handler;
+        // Missing required `title` -> DecodeFailed.
+        let bad_row = CoreValue::Object(BTreeMap::new());
+        assert_eq!(
+            (handler)("id-bad".into(), bad_row, None, None).await,
+            HandlerOutcome::DecodeFailed("missing title".into())
+        );
+
+        // Valid row -> handler runs and returns Failed.
+        let mut ok_row = BTreeMap::new();
+        ok_row.insert("title".to_string(), CoreValue::from("Valid"));
+        assert_eq!(
+            (handler)("id-err".into(), CoreValue::Object(ok_row), None, None).await,
+            HandlerOutcome::Failed("downstream failed".into())
+        );
     }
 }

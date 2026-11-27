@@ -77,22 +77,38 @@ fn register_logging(reg: &mut HandlerRegistry, log: &Log) {
     let l = log.clone();
     reg.on_create::<Todo, _, _>(json!({"todos": {}}), move |ctx| {
         let l = l.clone();
-        async move { l.lock().unwrap().push(format!("todos:create:{}:{}", ctx.data.id, ctx.data.entity.title)) }
+        async move {
+            l.lock()
+                .unwrap()
+                .push(format!("todos:create:{}:{}", ctx.data.id, ctx.data.entity.title));
+            Ok(())
+        }
     });
     let l = log.clone();
     reg.on_delete::<Todo, _, _>(json!({"todos": {}}), move |ctx| {
         let l = l.clone();
-        async move { l.lock().unwrap().push(format!("todos:delete:{}", ctx.data.id)) }
+        async move {
+            l.lock().unwrap().push(format!("todos:delete:{}", ctx.data.id));
+            Ok(())
+        }
     });
     let l = log.clone();
     reg.on_create::<Note, _, _>(json!({"notes": {}}), move |ctx| {
         let l = l.clone();
-        async move { l.lock().unwrap().push(format!("notes:create:{}:{}", ctx.data.id, ctx.data.entity.title)) }
+        async move {
+            l.lock()
+                .unwrap()
+                .push(format!("notes:create:{}:{}", ctx.data.id, ctx.data.entity.title));
+            Ok(())
+        }
     });
     let l = log.clone();
     reg.on_delete::<Note, _, _>(json!({"notes": {}}), move |ctx| {
         let l = l.clone();
-        async move { l.lock().unwrap().push(format!("notes:delete:{}", ctx.data.id)) }
+        async move {
+            l.lock().unwrap().push(format!("notes:delete:{}", ctx.data.id));
+            Ok(())
+        }
     });
 }
 

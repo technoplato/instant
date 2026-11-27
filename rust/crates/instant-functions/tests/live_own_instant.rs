@@ -86,17 +86,26 @@ fn register_all<E: InstantEntity + Send + Sync + 'static>(
     let (l, n) = (log.clone(), names.clone());
     reg.on_create::<E, _, _>(q.clone(), move |c| {
         let (l, n) = (l.clone(), n.clone());
-        async move { l.lock().unwrap().push(format!("{label}:create:{}", name_of(&n, &c.data.id))) }
+        async move {
+            l.lock().unwrap().push(format!("{label}:create:{}", name_of(&n, &c.data.id)));
+            Ok(())
+        }
     });
     let (l, n) = (log.clone(), names.clone());
     reg.on_update::<E, _, _>(q.clone(), move |c| {
         let (l, n) = (l.clone(), n.clone());
-        async move { l.lock().unwrap().push(format!("{label}:update:{}", name_of(&n, &c.data.id))) }
+        async move {
+            l.lock().unwrap().push(format!("{label}:update:{}", name_of(&n, &c.data.id)));
+            Ok(())
+        }
     });
     let (l, n) = (log.clone(), names.clone());
     reg.on_delete::<E, _, _>(q, move |c| {
         let (l, n) = (l.clone(), n.clone());
-        async move { l.lock().unwrap().push(format!("{label}:delete:{}", name_of(&n, &c.data.id))) }
+        async move {
+            l.lock().unwrap().push(format!("{label}:delete:{}", name_of(&n, &c.data.id)));
+            Ok(())
+        }
     });
 }
 

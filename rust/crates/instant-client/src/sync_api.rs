@@ -142,6 +142,7 @@ impl InstantSync {
                     QueryState::Loading => {}
                 }
                 if rx.changed().await.is_err() {
+                    reactor.unsubscribe(&q).await;
                     return QueryResult {
                         data: None,
                         error: Some("subscription closed".to_string()),

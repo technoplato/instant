@@ -24,7 +24,9 @@
 //! │  compile-time type safety from InstantDB schema.        │
 //! │  The commander's poll loop becomes reactive triggers.   │
 //! │                                                         │
-//! │  TESTED BY: tests/differ_test.rs, tests/context_test.rs │
+//! │  TESTED BY: inline #[cfg(test)], tests/runtime_socket,  │
+//! │             tests/runtime_reliability,                  │
+//! │             tests/live_own_instant                      │
 //! │  EDGE CASES: Empty snapshots, concurrent triggers,      │
 //! │              reconnect + re-diff after connection drop   │
 //! │                                                         │
