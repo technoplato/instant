@@ -1128,10 +1128,13 @@ dependencies = [
  "instant-core",
  "instant-schema",
  "instant-test",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

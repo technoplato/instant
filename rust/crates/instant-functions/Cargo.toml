@@ -17,3 +17,8 @@ tracing = "0.1"
 [dev-dependencies]
 instant-admin = { path = "../instant-admin" }
 instant-test = { path = "../instant-test" }
+# For the shared test support (the fake server and the live gate), which
+# lives in ../instant-client/tests/support and is included by path.
+tokio-tungstenite = { workspace = true }
+uuid = { workspace = true }
+reqwest = { workspace = true }
