@@ -29,7 +29,8 @@ async fn a_client_connects_and_reads_rows_from_the_fake_server() {
     let first = tokio::time::timeout(Duration::from_secs(5), todos.next())
         .await
         .expect("a first result within 5 s")
-        .expect("the stream is open");
+        .expect("the stream is open")
+        .expect("the query succeeded");
     assert_eq!(row_ids(&first, "todos"), vec!["t1", "t2"]);
 
     assert_eq!(mock.conn_count(), 1);

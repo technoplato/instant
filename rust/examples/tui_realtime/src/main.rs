@@ -209,7 +209,14 @@ async fn spawn_message_stream(
     let mut stream = ws_client.subscribe(&json!({"messages": {}})).await;
     tokio::spawn(async move {
         let mut prev_count: usize = usize::MAX; // force first log
-        while let Some(data) = stream.next().await {
+        while let Some(item) = stream.next().await {
+            let data = match item {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Log(format!("messages error: {e}")));
+                    continue;
+                }
+            };
             let msgs = data["messages"]
                 .as_array()
                 .cloned()
@@ -237,7 +244,14 @@ async fn spawn_counter_stream(
     let mut stream = ws_client.subscribe(&json!({"counters": {}})).await;
     tokio::spawn(async move {
         let mut prev_value: i64 = i64::MIN; // force first log
-        while let Some(data) = stream.next().await {
+        while let Some(item) = stream.next().await {
+            let data = match item {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Log(format!("counter error: {e}")));
+                    continue;
+                }
+            };
             let value = data["counters"]
                 .as_array()
                 .and_then(|a| a.first())

@@ -56,7 +56,7 @@
 use crate::auth::Auth;
 use crate::connection::{ClientOptions, ConnectionConfig};
 use crate::error::Result;
-use crate::reactor::Reactor;
+use crate::reactor::{QueryState, Reactor};
 use crate::streams::Streams;
 use futures_util::stream::Stream;
 use instant_core::instatx::TransactionChunk;
@@ -107,9 +107,9 @@ impl InstantAsync {
     pub async fn query(&self, q: &Value) -> Result<Value> {
         let mut rx = self.reactor.subscribe(q.clone()).await;
         loop {
-            if let Some(data) = rx.borrow().clone() {
+            if let Some(res) = rx.borrow().clone().into_result() {
                 self.reactor.unsubscribe(q).await;
-                return Ok(data);
+                return res;
             }
             rx.changed()
                 .await
@@ -294,13 +294,15 @@ impl InstantAsync {
 // Stream types
 // ---------------------------------------------------------------------------
 
-/// A stream of query results that updates when the server pushes new data.
+/// A stream of query results that updates when the server pushes new data
+/// or refuses the query.
 ///
-/// Wraps a `watch::Receiver` and yields each new `Value` when the reactor
-/// pushes a processed query result. Uses `watch::Receiver::changed()` to
-/// properly register the waker instead of busy-looping.
+/// Wraps a `watch::Receiver<QueryState>` and yields `Ok(Value)` on each new
+/// snapshot or `Err(ClientError::ServerError(..))` when the server refuses
+/// the query. Uses `watch::Receiver::changed()` to register the waker
+/// without busy-looping.
 pub struct QueryStream {
-    rx: tokio::sync::watch::Receiver<Option<Value>>,
+    rx: tokio::sync::watch::Receiver<QueryState>,
     /// Boxed future for the next `changed()` notification. We store it so the
     /// waker stays registered across poll calls.
     pending: Option<
@@ -314,46 +316,46 @@ pub struct QueryStream {
 }
 
 impl QueryStream {
-    pub(crate) fn new(rx: tokio::sync::watch::Receiver<Option<Value>>) -> Self {
+    pub(crate) fn new(rx: tokio::sync::watch::Receiver<QueryState>) -> Self {
         Self { rx, pending: None }
     }
 }
 
 impl Stream for QueryStream {
-    type Item = Value;
+    type Item = Result<Value>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        // Check if data is already available.
-        if this.rx.has_changed().unwrap_or(false) {
-            this.pending = None; // discard any pending future
-            match this.rx.borrow_and_update().clone() {
-                Some(data) => return Poll::Ready(Some(data)),
-                None => {} // initial None — fall through to wait
-            }
-        }
-
-        // No data yet — poll the changed() future to register our waker.
-        let fut = this.pending.get_or_insert_with(|| {
-            let mut rx = this.rx.clone();
-            Box::pin(async move { rx.changed().await })
-        });
-
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(())) => {
-                this.pending = None;
-                // Data arrived — read it.
-                match this.rx.borrow_and_update().clone() {
-                    Some(data) => Poll::Ready(Some(data)),
-                    None => Poll::Pending,
+        loop {
+            // Check if a result or error is already available.
+            if this.rx.has_changed().unwrap_or(false) {
+                this.pending = None; // discard any pending future
+                if let Some(item) = this.rx.borrow_and_update().clone().into_result() {
+                    return Poll::Ready(Some(item));
                 }
             }
-            Poll::Ready(Err(_)) => {
-                this.pending = None;
-                Poll::Ready(None) // sender dropped
+
+            // Still loading — poll the changed() future to register our waker.
+            let fut = this.pending.get_or_insert_with(|| {
+                let mut rx = this.rx.clone();
+                Box::pin(async move { rx.changed().await })
+            });
+
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => {
+                    this.pending = None;
+                    if let Some(item) = this.rx.borrow_and_update().clone().into_result() {
+                        return Poll::Ready(Some(item));
+                    }
+                    // Woke up while still Loading; loop to register the next waker.
+                }
+                Poll::Ready(Err(_)) => {
+                    this.pending = None;
+                    return Poll::Ready(None); // sender dropped
+                }
+                Poll::Pending => return Poll::Pending,
             }
-            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -429,17 +431,17 @@ impl Stream for TopicStream {
 
 /// A paginated query stream that supports loading more pages.
 pub struct InfiniteQueryStream {
-    rx: tokio::sync::watch::Receiver<Option<Value>>,
+    rx: tokio::sync::watch::Receiver<QueryState>,
     limit: i64,
     loaded_pages: usize,
 }
 
 impl InfiniteQueryStream {
-    /// Get the next page of results. Blocks until data is available.
-    pub async fn next_page(&mut self) -> Option<Value> {
+    /// Get the next page of results. Blocks until data or an error is available.
+    pub async fn next_page(&mut self) -> Option<Result<Value>> {
         loop {
-            if let Some(data) = self.rx.borrow().clone() {
-                return Some(data);
+            if let Some(res) = self.rx.borrow_and_update().clone().into_result() {
+                return Some(res);
             }
             if self.rx.changed().await.is_err() {
                 return None;

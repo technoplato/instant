@@ -574,7 +574,7 @@ async fn main() -> DynResult<()> {
                 _ = &mut shutdown_rx => break,
                 maybe_data = stream.next() => {
                     match maybe_data {
-                        Some(data) => {
+                        Some(Ok(data)) => {
                             let mut state = reader_state_task.lock().await;
                             match parse_segments(&data) {
                                 Ok(segments) => {
@@ -586,6 +586,10 @@ async fn main() -> DynResult<()> {
                                     state.last_error = Some(error);
                                 }
                             }
+                        }
+                        Some(Err(error)) => {
+                            let mut state = reader_state_task.lock().await;
+                            state.last_error = Some(error.to_string());
                         }
                         None => {
                             let mut state = reader_state_task.lock().await;

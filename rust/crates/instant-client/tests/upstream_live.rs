@@ -72,8 +72,9 @@ where
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, stream.next()).await {
-            Ok(Some(value)) if pred(&value) => return value,
-            Ok(Some(_)) => continue,
+            Ok(Some(Ok(value))) if pred(&value) => return value,
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(e))) => panic!("query stream returned an error: {e}"),
             Ok(None) => panic!("query stream ended before predicate matched"),
             Err(_) => panic!("timed out waiting for query predicate ({timeout:?})"),
         }

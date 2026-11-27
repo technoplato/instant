@@ -28,7 +28,11 @@ async fn connect(mock: &Mock) -> InstantAsync {
 }
 
 async fn next_within(s: &mut instant_client::async_api::QueryStream, ms: u64) -> Option<Value> {
-    tokio::time::timeout(Duration::from_millis(ms), s.next()).await.ok().flatten()
+    tokio::time::timeout(Duration::from_millis(ms), s.next())
+        .await
+        .ok()
+        .flatten()
+        .map(|r| r.expect("unexpected query error"))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

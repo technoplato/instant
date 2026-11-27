@@ -78,7 +78,7 @@
 //! └─────────────────────────────────────────────────────────────┘
 
 use crate::connection::{
-    Backoff, ClientOptions, ConnectionConfig, Incoming, NativeTransport, Transport,
+    Backoff, ClientOptions, ConnectionConfig, Incoming, NativeTransport, ServerFrame, Transport,
 };
 use crate::error::{ClientError, Result};
 use crate::protocol::{ClientMessage, ServerMessage};
@@ -98,12 +98,52 @@ use tokio::sync::{mpsc, watch, Mutex, RwLock};
 // Query subscription state
 // ---------------------------------------------------------------------------
 
+/// What a query's subscribers see: nothing yet, its rows, or the server's
+/// refusal of the query.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryState {
+    /// The server has not answered yet.
+    Loading,
+    /// The query's result, in user-facing shape: `{"todos": [{..}, ..]}`.
+    Data(Value),
+    /// The server refused or failed this query, in its words. A later result
+    /// (after a reconnect or a resubscribe) replaces it.
+    Error(String),
+}
+
+impl QueryState {
+    /// The result, if there is one.
+    pub fn data(&self) -> Option<&Value> {
+        match self {
+            QueryState::Data(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The result, if there is one, by value.
+    pub fn into_data(self) -> Option<Value> {
+        match self {
+            QueryState::Data(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// As a caller's result: `None` while loading, then the rows or the error.
+    pub fn into_result(self) -> Option<Result<Value>> {
+        match self {
+            QueryState::Loading => None,
+            QueryState::Data(v) => Some(Ok(v)),
+            QueryState::Error(e) => Some(Err(ClientError::ServerError(e))),
+        }
+    }
+}
+
 /// A registered query subscription.
 struct QuerySub {
     /// The original query (e.g. `{"todos": {}}`).
     query: Value,
     /// Channel to send processed, user-facing results to subscribers.
-    result: watch::Sender<Option<Value>>,
+    result: watch::Sender<QueryState>,
     /// The last processedTxId from the server for this query.
     processed_tx_id: Option<i64>,
     /// This query's own store, built from the server's last result for it and
@@ -121,7 +161,7 @@ struct QuerySub {
 }
 
 impl QuerySub {
-    fn new(query: Value, result: watch::Sender<Option<Value>>) -> Self {
+    fn new(query: Value, result: watch::Sender<QueryState>) -> Self {
         Self {
             query,
             result,
@@ -155,13 +195,18 @@ impl QuerySub {
     /// already have: a result restated without a change wakes nobody.
     fn publish(&self, data: Value) {
         self.result.send_if_modified(|current| {
-            if current.as_ref() == Some(&data) {
+            if current.data() == Some(&data) {
                 false
             } else {
-                *current = Some(data);
+                *current = QueryState::Data(data);
                 true
             }
         });
+    }
+
+    /// Tell this query's subscribers the server refused it.
+    fn publish_error(&self, message: String) {
+        let _ = self.result.send(QueryState::Error(message));
     }
 
     /// Record that the server just sent a result for this query.
@@ -182,6 +227,10 @@ struct PendingTx {
 struct PendingMutation {
     /// Unique event ID for this mutation.
     event_id: u64,
+    /// The `client-event-id` this write carries on the wire, on every send
+    /// (a reconnect re-sends it with the same id). The server's transact-ok or
+    /// error names it, so the answer reaches this write and no other.
+    client_event_id: String,
     /// The low-level tx steps (add-triple, retract-triple, etc.) in core Value format.
     tx_steps: Vec<Vec<instant_core::value::Value>>,
     /// The JSON tx steps sent to the server (for re-sending on reconnect).
@@ -207,7 +256,11 @@ pub struct ReactorState {
     /// processing. Updated on InitOk and RefreshOk.
     attrs_store: Option<AttrsStore>,
     queries: HashMap<String, QuerySub>,
-    pending_txs: Vec<PendingTx>,
+    /// Callers waiting for a write's result, by the write's event id.
+    pending_txs: HashMap<u64, PendingTx>,
+    /// Requests of this connection whose reply needs routing, by the
+    /// `client-event-id` they were sent with. Cleared on each new connection.
+    requests: HashMap<String, Request>,
     rooms: HashMap<String, RoomState>,
     /// Pending mutations applied optimistically but not yet confirmed.
     pending_mutations: Vec<PendingMutation>,
@@ -222,6 +275,41 @@ pub struct ReactorState {
     /// The server's words when it refused this client's init (a bad or revoked
     /// token). Cleared by the next init-ok.
     init_refused: Option<String>,
+}
+
+/// A request whose reply the reactor must hand to someone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Request {
+    /// The init of this connection.
+    Init,
+    /// An add-query for the query with this hash.
+    AddQuery(String),
+}
+
+/// A message on its way to the server, with the id it will carry.
+struct Outgoing {
+    id: String,
+    msg: ClientMessage,
+}
+
+/// A new `client-event-id`.
+fn new_event_id() -> String {
+    instant_core::utils::id::uuid_v4()
+}
+
+/// Messages the client sends again from what it holds when a connection
+/// opens (its queries, its rooms, its unconfirmed writes). A copy still in the
+/// queue from before the connection would be a second send.
+fn resent_from_state(msg: &ClientMessage) -> bool {
+    matches!(
+        msg,
+        ClientMessage::AddQuery { .. }
+            | ClientMessage::RemoveQuery { .. }
+            | ClientMessage::Transact { .. }
+            | ClientMessage::JoinRoom { .. }
+            | ClientMessage::LeaveRoom { .. }
+            | ClientMessage::SubscribeStream { .. }
+    )
 }
 
 struct RoomState {
@@ -242,7 +330,8 @@ impl ReactorState {
             user: None,
             attrs_store: None,
             queries: HashMap::new(),
-            pending_txs: Vec::new(),
+            pending_txs: HashMap::new(),
+            requests: HashMap::new(),
             rooms: HashMap::new(),
             pending_mutations: Vec::new(),
             next_event_id: 1,
@@ -521,6 +610,24 @@ pub struct Liveness {
     pub last_error: Option<String>,
     /// One entry per subscribed query.
     pub queries: Vec<QueryLiveness>,
+    /// What the client could not use, counted. Each is also a log line.
+    pub counters: Counters,
+}
+
+/// Things the server sent that the client could not hand to anyone. None of
+/// them is dropped in silence: each adds one here and writes a `tracing` line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Replies (an ok or an error) that named no request the client knows.
+    /// Such a reply is never given to some other caller.
+    pub unrouted_replies: u64,
+    /// Frames that were not JSON the client could read.
+    pub unparsed_frames: u64,
+    /// Frames with an `op` the client does not know.
+    pub unknown_ops: u64,
+    /// Refresh computations that carried no whole result (a delta, for
+    /// example). The client asks for that query again.
+    pub computations_without_result: u64,
 }
 
 /// One subscribed query's liveness. A socket can answer pings while a query
@@ -543,6 +650,7 @@ struct LinkStats {
     last_frame_at: Option<Instant>,
     connections: u64,
     last_error: Option<String>,
+    counters: Counters,
 }
 
 /// How one connection ended, and so what the connection task does next.
@@ -581,8 +689,8 @@ pub struct Reactor {
     shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
     /// Channel for sending outgoing messages to the server. The connection loop
     /// reads from this and writes to the WebSocket.
-    outgoing_tx: mpsc::UnboundedSender<ClientMessage>,
-    outgoing_rx: Mutex<Option<mpsc::UnboundedReceiver<ClientMessage>>>,
+    outgoing_tx: mpsc::UnboundedSender<Outgoing>,
+    outgoing_rx: Mutex<Option<mpsc::UnboundedReceiver<Outgoing>>>,
     /// Connection status for subscribers.
     status_tx: watch::Sender<ConnectionStatus>,
     status_rx: watch::Receiver<ConnectionStatus>,
@@ -795,7 +903,7 @@ impl Reactor {
         config: &ConnectionConfig,
         transport: NativeTransport,
         mut rx: mpsc::UnboundedReceiver<Incoming>,
-        outgoing_rx: &mut mpsc::UnboundedReceiver<ClientMessage>,
+        outgoing_rx: &mut mpsc::UnboundedReceiver<Outgoing>,
         reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
         shutdown_rx: &mut mpsc::Receiver<()>,
         errored: &mut bool,
@@ -804,24 +912,42 @@ impl Reactor {
             let _ = cx.status_tx.send(ConnectionStatus::Opened);
         }
 
-        // Send init message. A failure is a failed connection, with backoff.
-        if let Err(e) = transport.send(config.init_message()).await {
-            return SessionEnd::Failed {
-                reason: format!("could not send init: {e}"),
-                stable: false,
-            };
-        }
+        // Open the session: the init, then everything the client holds
+        // (queries, rooms, unconfirmed writes, read streams), then what is
+        // still queued. All of it under the state lock, so a write or a
+        // subscription made at this moment is sent exactly once: either it
+        // is already held and sent from there, or it is queued after.
+        let opening = async {
+            let mut s = cx.state.write().await;
+            let s = &mut *s;
 
-        // Re-subscribe existing queries, re-join rooms,
-        // and re-flush unconfirmed mutations.
-        {
-            let s = cx.state.read().await;
-            for sub in s.queries.values() {
+            // What was queued before this connection: the state-backed kinds
+            // are sent again from the state below, so their queued copies go.
+            let mut queued: Vec<Outgoing> = Vec::new();
+            while let Ok(out) = outgoing_rx.try_recv() {
+                if !resent_from_state(&out.msg) {
+                    queued.push(out);
+                }
+            }
+
+            // Requests of the last connection will never be answered here.
+            s.requests.clear();
+
+            let init_id = new_event_id();
+            s.requests.insert(init_id.clone(), Request::Init);
+            transport
+                .send_with_id(&init_id, config.init_message())
+                .await
+                .map_err(|e| format!("could not send init: {e}"))?;
+
+            for (hash, sub) in s.queries.iter() {
+                let id = new_event_id();
+                s.requests.insert(id.clone(), Request::AddQuery(hash.clone()));
                 let msg = ClientMessage::AddQuery {
                     q: sub.query.clone(),
                     return_type: None,
                 };
-                let _ = transport.send(msg).await;
+                let _ = transport.send_with_id(&id, msg).await;
             }
             for room in s.rooms.values() {
                 let msg = ClientMessage::JoinRoom {
@@ -831,13 +957,14 @@ impl Reactor {
                 };
                 let _ = transport.send(msg).await;
             }
-            // Re-flush pending mutations that weren't confirmed.
+            // Unconfirmed writes go again, each with the id it had, so the
+            // answer still reaches the caller who is waiting for it.
             for mutation in &s.pending_mutations {
                 if mutation.tx_id.is_none() {
                     let msg = ClientMessage::Transact {
                         tx_steps: mutation.tx_steps_json.clone(),
                     };
-                    let _ = transport.send(msg).await;
+                    let _ = transport.send_with_id(&mutation.client_event_id, msg).await;
                 }
             }
             // Re-subscribe active read streams.
@@ -848,6 +975,31 @@ impl Reactor {
                     offset: None,
                 };
                 let _ = transport.send(msg).await;
+            }
+            for out in queued {
+                let _ = transport.send_with_id(&out.id, out.msg).await;
+            }
+            Ok::<(), String>(())
+        };
+        // A peer that accepts the socket and then takes nothing must not hold
+        // the state lock: the opening has the same limit as the connect.
+        match tokio::time::timeout(cx.options.connect_timeout, opening).await {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => {
+                return SessionEnd::Failed {
+                    reason,
+                    stable: false,
+                };
+            }
+            Err(_) => {
+                let _ = transport.close().await;
+                return SessionEnd::Failed {
+                    reason: format!(
+                        "the server took nothing for {:?} after the socket opened",
+                        cx.options.connect_timeout
+                    ),
+                    stable: false,
+                };
             }
         }
 
@@ -902,15 +1054,12 @@ impl Reactor {
                                 },
                             };
                         }
-                        Incoming::Message(server_msg) => {
+                        Incoming::Message(frame) => {
                             let handled = Self::handle_server_message(
-                                cx.state,
+                                &cx,
                                 &transport,
-                                cx.status_tx,
-                                cx.auth_tx,
-                                cx.mutation_error_tx,
                                 authenticated_at.is_some(),
-                                server_msg,
+                                frame,
                             )
                             .await;
                             match handled {
@@ -933,11 +1082,26 @@ impl Reactor {
                         }
                     }
                 }
-                Some(out_msg) = outgoing_rx.recv() => {
-                    if let Err(e) = transport.send(out_msg).await {
+                Some(out) = outgoing_rx.recv() => {
+                    // A peer that stops reading must not stall this loop past
+                    // the silence timeout: the send has the same limit.
+                    let sent = tokio::time::timeout(
+                        cx.options.silence_timeout,
+                        transport.send_with_id(&out.id, out.msg),
+                    )
+                    .await;
+                    let failure = match sent {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(format!("could not send: {e}")),
+                        Err(_) => Some(format!(
+                            "a send did not finish in {:?}",
+                            cx.options.silence_timeout
+                        )),
+                    };
+                    if let Some(reason) = failure {
                         let _ = transport.close().await;
                         return SessionEnd::Failed {
-                            reason: format!("could not send: {e}"),
+                            reason,
                             stable: stable(authenticated_at),
                         };
                     }
@@ -981,33 +1145,34 @@ impl Reactor {
     ///
     /// If this is a new query, an `add-query` message is sent to the server so it
     /// begins streaming results for this query.
-    pub async fn subscribe(&self, query: Value) -> watch::Receiver<Option<Value>> {
+    pub async fn subscribe(&self, query: Value) -> watch::Receiver<QueryState> {
         let hash = ReactorState::query_hash(&query);
         let mut s = self.state.write().await;
 
         if let Some(sub) = s.queries.get(&hash) {
-            // A later subscriber to the same query gets the rows it already
-            // has at once, not only the next change.
+            // A later subscriber to the same query gets what it already
+            // holds (its rows, or its error) at once, not only the next change.
             let mut rx = sub.result.subscribe();
-            if rx.borrow().is_some() {
+            if *rx.borrow() != QueryState::Loading {
                 rx.mark_changed();
             }
             return rx;
         }
 
-        let (tx, rx) = watch::channel(None);
-        s.queries.insert(
-            hash,
-            QuerySub::new(query.clone(), tx),
-        );
+        let (tx, rx) = watch::channel(QueryState::Loading);
+        s.queries.insert(hash.clone(), QuerySub::new(query.clone(), tx));
 
-        // Drop the lock before sending to avoid deadlock.
-        drop(s);
-
-        // Tell the server we want results for this query.
-        let _ = self.outgoing_tx.send(ClientMessage::AddQuery {
-            q: query,
-            return_type: None,
+        // Tell the server we want results for this query. Queued under the
+        // state lock (see `run_session`), with an id so its answer, or its
+        // refusal, comes back to this query.
+        let id = new_event_id();
+        s.requests.insert(id.clone(), Request::AddQuery(hash));
+        let _ = self.outgoing_tx.send(Outgoing {
+            id,
+            msg: ClientMessage::AddQuery {
+                q: query,
+                return_type: None,
+            },
         });
 
         rx
@@ -1018,12 +1183,17 @@ impl Reactor {
         let hash = ReactorState::query_hash(query);
         let mut s = self.state.write().await;
         s.queries.remove(&hash);
+        s.requests
+            .retain(|_, r| !matches!(r, Request::AddQuery(h) if h == &hash));
+        self.enqueue(ClientMessage::RemoveQuery { q: query.clone() });
+    }
 
-        drop(s);
-
-        let _ = self
-            .outgoing_tx
-            .send(ClientMessage::RemoveQuery { q: query.clone() });
+    /// Queue a message for the server with a new `client-event-id`.
+    fn enqueue(&self, msg: ClientMessage) {
+        let _ = self.outgoing_tx.send(Outgoing {
+            id: new_event_id(),
+            msg,
+        });
     }
 
     /// Get a clone of the current attrs store, if the server has sent InitOk.
@@ -1074,30 +1244,40 @@ impl Reactor {
             })
             .unwrap_or_default();
 
-        {
+        let event_id = {
             let mut s = self.state.write().await;
             let event_id = s.next_event_id;
             s.next_event_id += 1;
+            let client_event_id = new_event_id();
 
             // Store the pending mutation for optimistic application.
             s.pending_mutations.push(PendingMutation {
                 event_id,
+                client_event_id: client_event_id.clone(),
                 tx_steps: core_steps,
                 tx_steps_json: tx_steps.clone(),
                 tx_id: None,
                 order: event_id,
             });
 
-            s.pending_txs.push(PendingTx {
-                result_sender: result_tx,
-            });
+            s.pending_txs.insert(
+                event_id,
+                PendingTx {
+                    result_sender: result_tx,
+                },
+            );
 
             // Re-evaluate all queries with optimistic updates applied.
             Self::recompute_queries_with_optimistic(&mut s);
-        }
 
-        // Send the transact message to the server via the outgoing channel.
-        let _ = self.outgoing_tx.send(ClientMessage::Transact { tx_steps });
+            // Send the transact message to the server via the outgoing
+            // channel, under the state lock (see `run_session`).
+            let _ = self.outgoing_tx.send(Outgoing {
+                id: client_event_id,
+                msg: ClientMessage::Transact { tx_steps },
+            });
+            event_id
+        };
 
         // Wait for server confirmation with a 30s timeout.
         // The JS SDK uses 6s per inflight mutation; we use a fixed 30s
@@ -1105,9 +1285,22 @@ impl Reactor {
         match tokio::time::timeout(std::time::Duration::from_secs(30), result_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(ClientError::ConnectionClosed),
-            Err(_) => Err(ClientError::Timeout(
-                "transaction timed out after 30s".into(),
-            )),
+            Err(_) => {
+                // The caller is told it timed out, so the write must not be
+                // sent again by a later reconnect. As the JS client does: an
+                // unconfirmed write that timed out is dropped.
+                let mut s = self.state.write().await;
+                s.pending_txs.remove(&event_id);
+                let before = s.pending_mutations.len();
+                s.pending_mutations
+                    .retain(|m| !(m.event_id == event_id && m.tx_id.is_none()));
+                if s.pending_mutations.len() != before {
+                    Self::recompute_queries_with_optimistic(&mut s);
+                }
+                Err(ClientError::Timeout(
+                    "transaction timed out after 30s".into(),
+                ))
+            }
         }
     }
 
@@ -1204,9 +1397,7 @@ impl Reactor {
             },
         );
 
-        drop(s);
-
-        let _ = self.outgoing_tx.send(ClientMessage::JoinRoom {
+        self.enqueue(ClientMessage::JoinRoom {
             room_type: room_type.to_string(),
             room_id: room_id.to_string(),
             data: initial_presence,
@@ -1221,9 +1412,7 @@ impl Reactor {
         let mut s = self.state.write().await;
         s.rooms.remove(&key);
 
-        drop(s);
-
-        let _ = self.outgoing_tx.send(ClientMessage::LeaveRoom {
+        self.enqueue(ClientMessage::LeaveRoom {
             room_type: room_type.to_string(),
             room_id: room_id.to_string(),
         });
@@ -1251,10 +1440,9 @@ impl Reactor {
 
         let (tx, rx) = mpsc::unbounded_channel();
         room.topic_senders.insert(topic.to_string(), tx);
-        drop(s);
 
         if !existed {
-            let _ = self.outgoing_tx.send(ClientMessage::JoinRoom {
+            self.enqueue(ClientMessage::JoinRoom {
                 room_type: room_type.to_string(),
                 room_id: room_id.to_string(),
                 data: None,
@@ -1266,7 +1454,7 @@ impl Reactor {
 
     /// Set this client's presence data in a room.
     pub async fn set_presence(&self, room_type: &str, room_id: &str, data: Value) {
-        let _ = self.outgoing_tx.send(ClientMessage::SetPresence {
+        self.enqueue(ClientMessage::SetPresence {
             room_type: room_type.to_string(),
             room_id: room_id.to_string(),
             data,
@@ -1282,11 +1470,14 @@ impl Reactor {
         data: Value,
     ) -> Result<()> {
         self.outgoing_tx
-            .send(ClientMessage::ClientBroadcast {
-                room_type: room_type.to_string(),
-                room_id: room_id.to_string(),
-                topic: topic.to_string(),
-                data,
+            .send(Outgoing {
+                id: new_event_id(),
+                msg: ClientMessage::ClientBroadcast {
+                    room_type: room_type.to_string(),
+                    room_id: room_id.to_string(),
+                    topic: topic.to_string(),
+                    data,
+                },
             })
             .map_err(|_| ClientError::Other("failed to send broadcast message".to_string()))
     }
@@ -1317,13 +1508,19 @@ impl Reactor {
     /// age of the last frame, how many sockets it has opened, why the last one
     /// ended, and when each query last got a result from the server.
     pub async fn liveness(&self) -> Liveness {
-        let (last_frame_age, connections, last_error) = match self.link.lock() {
+        let (last_frame_age, connections, last_error, counters) = match self.link.lock() {
             Ok(l) => (
                 l.last_frame_at.map(|t| t.elapsed()),
                 l.connections,
                 l.last_error.clone(),
+                l.counters,
             ),
-            Err(_) => (None, 0, Some("liveness lock poisoned".to_string())),
+            Err(_) => (
+                None,
+                0,
+                Some("liveness lock poisoned".to_string()),
+                Counters::default(),
+            ),
         };
         let s = self.state.read().await;
         let mut queries: Vec<QueryLiveness> = s
@@ -1342,6 +1539,7 @@ impl Reactor {
             connections,
             last_error,
             queries,
+            counters,
         }
     }
 
@@ -1388,7 +1586,7 @@ impl Reactor {
             s.pending_streams.insert(client_id.to_string(), tx);
         }
 
-        let _ = self.outgoing_tx.send(ClientMessage::StartStream {
+        self.enqueue(ClientMessage::StartStream {
             client_id: client_id.to_string(),
             reconnect_token: None,
             rule_params,
@@ -1405,7 +1603,7 @@ impl Reactor {
         offset: u64,
         done: bool,
     ) {
-        let _ = self.outgoing_tx.send(ClientMessage::AppendStream {
+        self.enqueue(ClientMessage::AppendStream {
             stream_id: stream_id.to_string(),
             chunks,
             offset,
@@ -1429,7 +1627,7 @@ impl Reactor {
             s.stream_subs.insert(sub_key, tx);
         }
 
-        let _ = self.outgoing_tx.send(ClientMessage::SubscribeStream {
+        self.enqueue(ClientMessage::SubscribeStream {
             stream_id: stream_id.map(|s| s.to_string()),
             client_id: client_id.map(|s| s.to_string()),
             offset,
@@ -1572,6 +1770,14 @@ impl Reactor {
             return;
         }
 
+        // With no query subscribed there is nothing to show a write on: a
+        // confirmed one is done. (A client that only writes would otherwise
+        // keep every write it ever made.)
+        if s.queries.is_empty() {
+            s.pending_mutations.retain(|m| m.tx_id.is_none());
+            return;
+        }
+
         // Find the minimum processedTxId across all queries.
         let min_processed = s
             .queries
@@ -1596,14 +1802,23 @@ impl Reactor {
     // -----------------------------------------------------------------------
 
     async fn handle_server_message(
-        state: &Arc<RwLock<ReactorState>>,
+        cx: &SessionCtx<'_>,
         _transport: &NativeTransport,
-        status_tx: &watch::Sender<ConnectionStatus>,
-        auth_tx: &watch::Sender<Option<Value>>,
-        mutation_error_tx: &mpsc::UnboundedSender<MutationError>,
         authenticated: bool,
-        msg: ServerMessage,
+        frame: ServerFrame,
     ) -> Handled {
+        let SessionCtx {
+            state,
+            status_tx,
+            auth_tx,
+            mutation_error_tx,
+            link,
+            ..
+        } = cx;
+        let ServerFrame {
+            client_event_id,
+            message: msg,
+        } = frame;
         match msg {
             ServerMessage::InitOk {
                 session_id,
@@ -1634,6 +1849,7 @@ impl Reactor {
                 }
 
                 s.init_refused = None;
+                s.requests.retain(|_, r| *r != Request::Init);
 
                 // Broadcast auth state to subscribers.
                 let _ = auth_tx.send(s.user.clone());
@@ -1651,6 +1867,9 @@ impl Reactor {
                 let hash = ReactorState::query_hash(&q);
                 let mut s = state.write().await;
                 let s = &mut *s;
+                if let Some(id) = &client_event_id {
+                    s.requests.remove(id);
+                }
 
                 // Extract page-info from the first result node if present.
                 let _page_info = result
@@ -1737,18 +1956,40 @@ impl Reactor {
             ServerMessage::TransactOk { tx_id } => {
                 let mut s = state.write().await;
 
-                // Mark the oldest unconfirmed pending mutation with the server tx_id.
-                if let Some(tx_id_val) = tx_id {
-                    if let Some(mutation) =
-                        s.pending_mutations.iter_mut().find(|m| m.tx_id.is_none())
-                    {
-                        mutation.tx_id = Some(tx_id_val);
+                // Which write this confirms: the one sent with this id. A
+                // frame without an id (not what the server sends) falls back
+                // to the oldest unconfirmed write, never the newest.
+                let position = match &client_event_id {
+                    Some(id) => s
+                        .pending_mutations
+                        .iter()
+                        .position(|m| &m.client_event_id == id),
+                    None => s.pending_mutations.iter().position(|m| m.tx_id.is_none()),
+                };
+                match position {
+                    Some(i) => {
+                        let event_id = s.pending_mutations[i].event_id;
+                        if tx_id.is_some() {
+                            s.pending_mutations[i].tx_id = tx_id;
+                        } else {
+                            // Confirmed without a tx-id: nothing to wait for.
+                            s.pending_mutations.remove(i);
+                        }
+                        // Resolve this write's caller, if it still waits.
+                        if let Some(pending) = s.pending_txs.remove(&event_id) {
+                            let _ = pending.result_sender.send(Ok(tx_id));
+                        }
                     }
-                }
-
-                // Resolve the pending oneshot.
-                if let Some(pending) = s.pending_txs.pop() {
-                    let _ = pending.result_sender.send(Ok(tx_id));
+                    None => {
+                        // A second answer to a write already answered, or to
+                        // one that timed out. It belongs to nobody.
+                        Self::unrouted(
+                            link,
+                            &format!(
+                                "transact-ok (tx-id {tx_id:?}) for client-event-id {client_event_id:?}, which is not a pending write"
+                            ),
+                        );
+                    }
                 }
 
                 // Clean up mutations that have been processed by all queries.
@@ -1931,36 +2172,106 @@ impl Reactor {
                 eprintln!("join-room-error for {}: {}", room_id, error);
             }
 
-            ServerMessage::Error { message, .. } => {
+            ServerMessage::Error {
+                message,
+                original_event,
+                status,
+                kind,
+                ..
+            } => {
                 let mut s = state.write().await;
+                let s = &mut *s;
+                let message = message.unwrap_or_else(|| {
+                    format!(
+                        "the server sent an error without a message (status {status:?}, type {kind:?})"
+                    )
+                });
+                // The request this error answers: the id on the frame, or the
+                // one inside the request the server sent back.
+                let event_id = client_event_id.or_else(|| {
+                    original_event
+                        .as_ref()
+                        .and_then(|e| e.get("client-event-id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                });
+                let original_op = original_event
+                    .as_ref()
+                    .and_then(|e| e.get("op"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let request = event_id.as_ref().and_then(|id| s.requests.remove(id));
 
-                // Before the init is accepted, an error is the server's answer
-                // to the init: it is not a failed write.
-                if !authenticated {
+                // 1. The init. Before the init is accepted, an error with no
+                //    other owner is the server's answer to it.
+                let is_init = request == Some(Request::Init)
+                    || original_op.as_deref() == Some("init")
+                    || (!authenticated && request.is_none() && original_op.is_none());
+                if is_init {
                     s.init_refused = Some(message.clone());
                     return Handled::InitRefused(message);
                 }
 
-                // Remove the failed mutation from the pending queue.
-                if let Some(failed) = s.pending_mutations.iter().position(|m| m.tx_id.is_none()) {
-                    let removed = s.pending_mutations.remove(failed);
+                // 2. A write: only the one that was sent with this id.
+                let write = event_id.as_ref().and_then(|id| {
+                    s.pending_mutations
+                        .iter()
+                        .position(|m| &m.client_event_id == id)
+                });
+                if let Some(i) = write {
+                    let removed = s.pending_mutations.remove(i);
                     let _ = mutation_error_tx.send(MutationError {
                         event_id: removed.event_id,
                         message: message.clone(),
                     });
                     // Recompute queries without the failed mutation.
-                    Self::recompute_queries_with_optimistic(&mut s);
+                    Self::recompute_queries_with_optimistic(s);
+                    if let Some(pending) = s.pending_txs.remove(&removed.event_id) {
+                        let _ = pending
+                            .result_sender
+                            .send(Err(ClientError::ServerError(message)));
+                    }
+                    return Handled::Continue;
                 }
 
-                // Resolve the pending oneshot with error.
-                if let Some(pending) = s.pending_txs.pop() {
-                    let _ = pending
-                        .result_sender
-                        .send(Err(ClientError::ServerError(message)));
+                // 3. A query: its subscribers get the error as an item.
+                let query_hash = match request {
+                    Some(Request::AddQuery(hash)) => Some(hash),
+                    _ if original_op.as_deref() == Some("add-query") => original_event
+                        .as_ref()
+                        .and_then(|e| e.get("q"))
+                        .map(ReactorState::query_hash),
+                    _ => None,
+                };
+                if let Some(sub) = query_hash.as_ref().and_then(|h| s.queries.get(h)) {
+                    tracing::warn!(
+                        query = %sub.query,
+                        "instant-client: the server refused a query: {message}"
+                    );
+                    sub.publish_error(message);
+                    return Handled::Continue;
                 }
+
+                // 4. Nobody's. It fails no write and no query; it is counted
+                //    and logged.
+                Self::unrouted(
+                    link,
+                    &format!(
+                        "error for client-event-id {event_id:?} (op {original_op:?}, status {status:?}, type {kind:?}): {message}"
+                    ),
+                );
             }
         }
         Handled::Continue
+    }
+
+    /// A reply that names no request this client knows: count it and log it.
+    /// It is never handed to another caller.
+    fn unrouted(link: &Arc<std::sync::Mutex<LinkStats>>, what: &str) {
+        if let Ok(mut l) = link.lock() {
+            l.counters.unrouted_replies += 1;
+        }
+        tracing::warn!("instant-client: a reply with no owner: {what}");
     }
 }
 
@@ -2558,6 +2869,7 @@ mod tests {
         // Build a PendingMutation with the optimistic steps.
         let mut mutations = vec![PendingMutation {
             event_id: 1,
+            client_event_id: "e-1".to_string(),
             tx_steps: optimistic_steps.clone(),
             tx_steps_json: Value::Null, // Not used in this test.
             tx_id: None,
@@ -2609,7 +2921,7 @@ mod tests {
         let server_store = store::create_store(&attrs_store, &core_triples, None, None);
 
         // Set up reactor state with the server store.
-        let (result_tx, _result_rx) = tokio::sync::watch::channel(None);
+        let (result_tx, _result_rx) = tokio::sync::watch::channel(QueryState::Loading);
         let q = serde_json::json!({"users": {}});
         let hash = ReactorState::query_hash(&q);
 
@@ -2639,6 +2951,7 @@ mod tests {
             .result
             .borrow()
             .clone()
+            .into_data()
             .expect("should have data");
         let handles: Vec<&str> = initial
             .get("users")
@@ -2661,6 +2974,7 @@ mod tests {
 
         state.pending_mutations.push(PendingMutation {
             event_id: state.next_event_id,
+            client_event_id: "e-1".to_string(),
             tx_steps: steps,
             tx_steps_json: Value::Null,
             tx_id: None,
@@ -2677,6 +2991,7 @@ mod tests {
             .result
             .borrow()
             .clone()
+            .into_data()
             .expect("data");
         let handles2: Vec<&str> = after_optimistic
             .get("users")
@@ -2722,6 +3037,7 @@ mod tests {
             .result
             .borrow()
             .clone()
+            .into_data()
             .expect("data");
         let handles3: Vec<&str> = after_refresh
             .get("users")
@@ -2750,7 +3066,7 @@ mod tests {
         state.attrs_store = None;
 
         // Add a query with processedTxId = 100.
-        let (tx, _rx) = tokio::sync::watch::channel(None);
+        let (tx, _rx) = tokio::sync::watch::channel(QueryState::Loading);
         state.queries.insert(
             "q1".to_string(),
             QuerySub {
@@ -2762,6 +3078,7 @@ mod tests {
         // Mutation 1: confirmed with tx_id = 100 (should be cleaned up).
         state.pending_mutations.push(PendingMutation {
             event_id: 1,
+            client_event_id: "e-1".to_string(),
             tx_steps: vec![],
             tx_steps_json: Value::Null,
             tx_id: Some(100),
@@ -2771,6 +3088,7 @@ mod tests {
         // Mutation 2: not yet confirmed (should be kept).
         state.pending_mutations.push(PendingMutation {
             event_id: 2,
+            client_event_id: "e-2".to_string(),
             tx_steps: vec![],
             tx_steps_json: Value::Null,
             tx_id: None,
@@ -2897,9 +3215,10 @@ mod tests {
         // After unsubscribe, the query is removed from internal state.
         // Subscribing again should create a fresh subscription.
         let rx2 = reactor.subscribe(query).await;
-        assert!(
-            rx2.borrow().is_none(),
-            "fresh subscription should start as None"
+        assert_eq!(
+            *rx2.borrow(),
+            QueryState::Loading,
+            "fresh subscription should start as Loading"
         );
     }
 

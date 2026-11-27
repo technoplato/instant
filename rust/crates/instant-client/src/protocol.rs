@@ -381,11 +381,25 @@ pub enum ServerMessage {
         txes: Value,
     },
 
+    /// The server refused or failed one request. `client-event-id` (on the
+    /// frame, read by the transport) and `original-event` say which one.
     #[serde(rename = "error")]
     Error {
-        message: String,
+        /// The server's words. It can be null: the server builds it from an
+        /// exception's message, which may be missing.
+        #[serde(default)]
+        message: Option<String>,
         #[serde(default)]
         hint: Option<Value>,
+        /// The request this error answers, as the server received it.
+        #[serde(rename = "original-event", default)]
+        original_event: Option<Value>,
+        /// HTTP-like status: 400 for a refused request, 500 for a failure.
+        #[serde(default)]
+        status: Option<i64>,
+        /// The error's kind, for example `validation-failed`.
+        #[serde(rename = "type", default)]
+        kind: Option<String>,
     },
 }
 
@@ -568,7 +582,29 @@ mod tests {
         let msg: ServerMessage = serde_json::from_value(json).unwrap();
         match msg {
             ServerMessage::Error { message, .. } => {
-                assert_eq!(message, "something went wrong");
+                assert_eq!(message.as_deref(), Some("something went wrong"));
+            }
+            _ => panic!("expected Error"),
+        }
+    }
+
+    #[test]
+    fn deserialize_error_with_its_original_event_and_a_null_message() {
+        let json = serde_json::json!({
+            "op": "error",
+            "status": 500,
+            "type": "validation-failed",
+            "message": null,
+            "client-event-id": "e-1",
+            "original-event": {"op": "add-query", "q": {"todos": {}}, "client-event-id": "e-1"},
+        });
+        let msg: ServerMessage = serde_json::from_value(json).unwrap();
+        match msg {
+            ServerMessage::Error { message, original_event, status, kind, .. } => {
+                assert_eq!(message, None);
+                assert_eq!(status, Some(500));
+                assert_eq!(kind.as_deref(), Some("validation-failed"));
+                assert_eq!(original_event.unwrap()["op"], "add-query");
             }
             _ => panic!("expected Error"),
         }

@@ -57,7 +57,7 @@
 
 use crate::connection::ConnectionConfig;
 use crate::error::{ClientError, Result};
-use crate::reactor::Reactor;
+use crate::reactor::{QueryState, Reactor};
 use instant_core::instatx::TransactionChunk;
 use serde_json::Value;
 use std::sync::Arc;
@@ -122,14 +122,24 @@ impl InstantSync {
         let q = q.clone();
         let result = self.runtime.block_on(async {
             let mut rx = reactor.subscribe(q.clone()).await;
-            // Wait for first non-None result
+            // Wait for first result or error
             loop {
-                if let Some(data) = rx.borrow().clone() {
-                    reactor.unsubscribe(&q).await;
-                    return QueryResult {
-                        data: Some(data),
-                        error: None,
-                    };
+                match rx.borrow().clone() {
+                    QueryState::Data(data) => {
+                        reactor.unsubscribe(&q).await;
+                        return QueryResult {
+                            data: Some(data),
+                            error: None,
+                        };
+                    }
+                    QueryState::Error(err) => {
+                        reactor.unsubscribe(&q).await;
+                        return QueryResult {
+                            data: None,
+                            error: Some(err),
+                        };
+                    }
+                    QueryState::Loading => {}
                 }
                 if rx.changed().await.is_err() {
                     return QueryResult {
@@ -163,8 +173,17 @@ impl InstantSync {
         self.runtime.spawn(async move {
             let mut rx = reactor.subscribe(q_clone).await;
             while rx.changed().await.is_ok() {
-                let data = rx.borrow().clone();
-                cb(QueryResult { data, error: None });
+                match rx.borrow().clone() {
+                    QueryState::Loading => {}
+                    QueryState::Data(data) => cb(QueryResult {
+                        data: Some(data),
+                        error: None,
+                    }),
+                    QueryState::Error(err) => cb(QueryResult {
+                        data: None,
+                        error: Some(err),
+                    }),
+                }
             }
         });
 

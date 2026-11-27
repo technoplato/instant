@@ -59,6 +59,6 @@ pub use auth::Auth;
 pub use connection::{ClientOptions, ConnectionConfig};
 pub use error::{ClientError, Result};
 pub use protocol::{ClientMessage, ServerMessage};
-pub use reactor::{ConnectionStatus, Liveness, QueryLiveness, Reactor};
+pub use reactor::{ConnectionStatus, Counters, Liveness, QueryLiveness, QueryState, Reactor};
 pub use rooms::Room;
 pub use sync_api::InstantSync;

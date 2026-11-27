@@ -69,6 +69,60 @@ async fn t09_refused_query_fails_no_unrelated_write() {
         "a refused query resolved an unrelated, unanswered write as {}",
         shown(&write_result)
     );
+    assert!(
+        matches!(&bad_result, Ok(Some(Err(e))) if e.to_string().contains("bad query on bad")),
+        "the refused query's subscriber should get an error item carrying the server's reason, got {bad_result:?}"
+    );
+}
+
+/// A refused one-shot query returns Err immediately, and an unrouted reply
+/// fails no pending write and increments the unrouted counter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_oneshot_query_and_unrouted_reply_are_handled_cleanly() {
+    let mock = Mock::start(Opts {
+        error_for_ns: Some("bad".into()),
+        hold_transacts: true,
+        ..Opts::default()
+    })
+    .await;
+    let client = Arc::new(connect(&mock).await);
+
+    // One-shot query refusal returns Err carrying the server's message.
+    let err = tokio::time::timeout(Duration::from_secs(3), client.query(&json!({"bad": {}})))
+        .await
+        .expect("refused one-shot query should not hang")
+        .expect_err("refused query must return Err");
+    assert!(
+        err.to_string().contains("bad query on bad"),
+        "unexpected error: {err}"
+    );
+
+    // An unrouted error or transact-ok never steals a pending write and is counted.
+    let c = client.clone();
+    let write = tokio::spawn(async move {
+        c.transact(&json!([["add-triple", "x2", attr_id("todos", "title"), "stay"]])).await
+    });
+    tokio::time::sleep(ms(200)).await;
+    mock.send(Ctl::SendRaw(json!({
+        "op": "error",
+        "status": 400,
+        "client-event-id": "unknown-event-id",
+        "message": "belongs to nobody"
+    })));
+    mock.send(Ctl::SendRaw(json!({
+        "op": "transact-ok",
+        "client-event-id": "unknown-tx-id",
+        "tx-id": 999
+    })));
+    tokio::time::sleep(ms(300)).await;
+    assert!(!write.is_finished(), "an unrouted reply must never resolve an unrelated pending write");
+    let live = client.liveness().await;
+    assert_eq!(live.counters.unrouted_replies, 2, "both unrouted replies should be counted");
+
+    // Now accept the real write and confirm it completes normally.
+    mock.send(Ctl::ReplyTransact { idx: 0, ok: true });
+    let res = tokio::time::timeout(Duration::from_secs(3), write).await;
+    assert!(matches!(res, Ok(Ok(Ok(Some(_))))), "real write should succeed: {res:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

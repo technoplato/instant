@@ -185,16 +185,26 @@ pub async fn run(
 
             tracing::info!("instant-functions: subscribed to '{collection}'");
 
-            while let Some(data) = stream.next().await {
-                dispatch_snapshot(
-                    &collection,
-                    &data,
-                    &mut differ,
-                    &registry,
-                    &semaphore,
-                    &db_handle,
-                )
-                .await;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(data) => {
+                        dispatch_snapshot(
+                            &collection,
+                            &data,
+                            &mut differ,
+                            &registry,
+                            &semaphore,
+                            &db_handle,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            collection = %collection,
+                            "instant-functions: subscription query refused: {err}"
+                        );
+                    }
+                }
             }
 
             tracing::warn!("instant-functions: subscription stream ended for '{collection}'");

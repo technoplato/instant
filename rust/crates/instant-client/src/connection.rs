@@ -150,12 +150,50 @@ impl ClientOptions {
 #[derive(Debug, Clone)]
 pub enum Incoming {
     /// A text frame that parsed as a server message.
-    Message(ServerMessage),
+    Message(ServerFrame),
     /// Any other frame (a Ping, a Pong, a frame that did not parse): the peer
     /// is alive.
     Alive,
     /// The socket ended, and why. Nothing follows it.
     Closed(CloseReason),
+}
+
+/// One server message with the id of the request it answers.
+#[derive(Debug, Clone)]
+pub struct ServerFrame {
+    /// The frame's `client-event-id`: the id the client put on the request
+    /// this message answers. Absent on messages the server sends by itself
+    /// (a refresh, a presence change).
+    pub client_event_id: Option<String>,
+    /// The message itself.
+    pub message: ServerMessage,
+}
+
+/// Read a text frame: the message, and the `client-event-id` beside it.
+pub fn parse_frame(text: &str) -> std::result::Result<ServerFrame, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    let client_event_id = match value.get("client-event-id") {
+        Some(serde_json::Value::String(id)) => Some(id.clone()),
+        Some(serde_json::Value::Null) | None => None,
+        Some(other) => Some(other.to_string()),
+    };
+    let message = serde_json::from_value::<ServerMessage>(value)?;
+    Ok(ServerFrame {
+        client_event_id,
+        message,
+    })
+}
+
+/// A client message as JSON with its `client-event-id` on it.
+pub fn frame_with_id(id: &str, msg: &ClientMessage) -> Result<String> {
+    let mut value = serde_json::to_value(msg)?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "client-event-id".to_string(),
+            serde_json::Value::String(id.to_string()),
+        );
+    }
+    Ok(serde_json::to_string(&value)?)
 }
 
 /// Why a socket ended.
@@ -181,7 +219,15 @@ impl std::fmt::Display for CloseReason {
 
 /// Platform-agnostic transport trait for sending/receiving WebSocket messages.
 pub trait Transport: Send + Sync {
+    /// Send a message with a new `client-event-id`.
     fn send(&self, msg: ClientMessage) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Send a message with the caller's `client-event-id`, so the caller can
+    /// match the server's reply (its ok, or its error) to this request.
+    fn send_with_id(
+        &self,
+        id: &str,
+        msg: ClientMessage,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
     fn is_open(&self) -> bool;
     fn close(&self) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Send a WebSocket Ping, so a peer that is alive answers with a frame.
@@ -229,9 +275,9 @@ impl NativeTransport {
                 };
                 match msg_result {
                     Ok(Message::Text(text)) => {
-                        match serde_json::from_str::<ServerMessage>(&text) {
-                            Ok(server_msg) => {
-                                if tx.send(Incoming::Message(server_msg)).is_err() {
+                        match parse_frame(&text) {
+                            Ok(frame) => {
+                                if tx.send(Incoming::Message(frame)).is_err() {
                                     return;
                                 }
                             }
@@ -281,7 +327,12 @@ impl NativeTransport {
 
 impl Transport for NativeTransport {
     async fn send(&self, msg: ClientMessage) -> Result<()> {
-        let json = serde_json::to_string(&msg)?;
+        let id = instant_core::utils::id::uuid_v4();
+        self.send_with_id(&id, msg).await
+    }
+
+    async fn send_with_id(&self, id: &str, msg: ClientMessage) -> Result<()> {
+        let json = frame_with_id(id, &msg)?;
         let mut guard = self.write.lock().await;
         if let Some(ref mut write) = *guard {
             write.send(Message::Text(json.into())).await?;
@@ -507,6 +558,30 @@ mod tests {
         assert_eq!((o.ping_interval, o.silence_timeout), (ms(100), ms(300)));
         assert_eq!((o.backoff_base, o.backoff_max), (ms(10), ms(40)));
         assert_eq!(o.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn parse_frame_reads_the_client_event_id_beside_the_message() {
+        let f = parse_frame(r#"{"op":"transact-ok","tx-id":7,"client-event-id":"e-9"}"#).unwrap();
+        assert_eq!(f.client_event_id.as_deref(), Some("e-9"));
+        assert!(matches!(f.message, ServerMessage::TransactOk { tx_id: Some(7) }));
+        let f = parse_frame(r#"{"op":"refresh-ok","computations":[]}"#).unwrap();
+        assert_eq!(f.client_event_id, None);
+        assert!(parse_frame(r#"{"op":"an-op-from-the-future"}"#).is_err());
+        assert!(parse_frame("not json").is_err());
+    }
+
+    #[test]
+    fn frame_with_id_puts_the_id_on_any_message() {
+        let msg = ClientMessage::AddQuery {
+            q: serde_json::json!({"todos": {}}),
+            return_type: None,
+        };
+        let text = frame_with_id("e-1", &msg).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["op"], "add-query");
+        assert_eq!(v["client-event-id"], "e-1");
+        assert!(v["q"]["todos"].is_object());
     }
 
     #[test]

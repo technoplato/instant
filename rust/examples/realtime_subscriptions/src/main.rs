@@ -70,7 +70,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Read stream updates
     let mut update_count = 0;
-    while let Some(data) = stream.next().await {
+    while let Some(item) = stream.next().await {
+        let data = item?;
         let msgs = data["messages"].as_array().map(|a| a.len()).unwrap_or(0);
         update_count += 1;
         println!("   [stream] Update #{update_count}: {msgs} total message(s)");
@@ -106,11 +107,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     // Read one update from each
-    if let Some(data) = msg_stream.next().await {
+    if let Some(item) = msg_stream.next().await {
+        let data = item?;
         let n = data["messages"].as_array().map(|a| a.len()).unwrap_or(0);
         println!("   [messages stream] {n} messages");
     }
-    if let Some(data) = counter_stream.next().await {
+    if let Some(item) = counter_stream.next().await {
+        let data = item?;
         let val = data["counters"]
             .as_array()
             .and_then(|a| a.first())
