@@ -106,6 +106,14 @@ struct QuerySub {
     result: watch::Sender<Option<Value>>,
     /// The last processedTxId from the server for this query.
     processed_tx_id: Option<i64>,
+    /// This query's own store, built from the server's last result for it and
+    /// nothing else. Keyed as the TypeScript client keys it: by the query's
+    /// hash (`ReactorState::queries`). One query's result never touches
+    /// another's rows.
+    server_store: Option<store::Store>,
+    /// The version the server gave that result, if it numbers them. A refresh
+    /// delta names the version it applies to, so the two are kept together.
+    version: Option<i64>,
     /// When the server last answered or refreshed this query.
     last_refresh_at: Option<Instant>,
     /// How many results the server has sent for this query.
@@ -118,9 +126,42 @@ impl QuerySub {
             query,
             result,
             processed_tx_id: None,
+            server_store: None,
+            version: None,
             last_refresh_at: None,
             refreshes: 0,
         }
+    }
+
+    /// Replace this query's store with the server's new result for it.
+    fn set_server_result(
+        &mut self,
+        attrs_store: &AttrsStore,
+        result: &Value,
+        version: Option<i64>,
+        processed_tx_id: Option<i64>,
+    ) {
+        let triples = extract_triples(result);
+        let core_triples: Vec<Vec<instant_core::value::Value>> = triples
+            .into_iter()
+            .map(|t| t.into_iter().map(json_to_core_value).collect())
+            .collect();
+        self.server_store = Some(store::create_store(attrs_store, &core_triples, None, None));
+        self.version = version;
+        self.mark_refreshed(processed_tx_id);
+    }
+
+    /// Send a result to this query's subscribers, unless it is the one they
+    /// already have: a result restated without a change wakes nobody.
+    fn publish(&self, data: Value) {
+        self.result.send_if_modified(|current| {
+            if current.as_ref() == Some(&data) {
+                false
+            } else {
+                *current = Some(data);
+                true
+            }
+        });
     }
 
     /// Record that the server just sent a result for this query.
@@ -168,8 +209,6 @@ pub struct ReactorState {
     queries: HashMap<String, QuerySub>,
     pending_txs: Vec<PendingTx>,
     rooms: HashMap<String, RoomState>,
-    /// The base store built from server query results (before optimistic updates).
-    server_store: Option<store::Store>,
     /// Pending mutations applied optimistically but not yet confirmed.
     pending_mutations: Vec<PendingMutation>,
     /// Counter for assigning unique event IDs and ordering.
@@ -205,7 +244,6 @@ impl ReactorState {
             queries: HashMap::new(),
             pending_txs: Vec::new(),
             rooms: HashMap::new(),
-            server_store: None,
             pending_mutations: Vec::new(),
             next_event_id: 1,
             pending_streams: HashMap::new(),
@@ -948,7 +986,13 @@ impl Reactor {
         let mut s = self.state.write().await;
 
         if let Some(sub) = s.queries.get(&hash) {
-            return sub.result.subscribe();
+            // A later subscriber to the same query gets the rows it already
+            // has at once, not only the next change.
+            let mut rx = sub.result.subscribe();
+            if rx.borrow().is_some() {
+                rx.mark_changed();
+            }
+            return rx;
         }
 
         let (tx, rx) = watch::channel(None);
@@ -1398,49 +1442,50 @@ impl Reactor {
     // Optimistic update helpers
     // -----------------------------------------------------------------------
 
-    /// Apply all pending mutations to the server store and re-evaluate all
-    /// query subscriptions. Called after any local mutation or server update.
+    /// Re-evaluate every query against its own store with the pending
+    /// mutations applied on top. Called after a local mutation is added or
+    /// removed, which can change any query's optimistic result.
     fn recompute_queries_with_optimistic(s: &mut ReactorState) {
+        let hashes: Vec<String> = s.queries.keys().cloned().collect();
+        Self::recompute_queries(s, &hashes);
+    }
+
+    /// Re-evaluate the named queries, each against its own store with the
+    /// pending mutations applied on top. A server result for one query
+    /// recomputes that query and no other.
+    fn recompute_queries(s: &mut ReactorState, hashes: &[String]) {
         let attrs_store = match s.attrs_store {
             Some(ref a) => a.clone(),
             None => return,
         };
-        let server_store = match s.server_store {
-            Some(ref st) => st,
-            None => return,
-        };
+        for hash in hashes {
+            let Some(sub) = s.queries.get(hash) else { continue };
+            let Some(server_store) = sub.server_store.as_ref() else { continue };
 
-        // Apply each pending mutation on top of the server store.
-        let mut optimistic_store = store::Store {
-            eav: server_store.eav.clone(),
-            aev: server_store.aev.clone(),
-            vae: server_store.vae.clone(),
-            cardinality_inference: server_store.cardinality_inference,
-            use_date_objects: server_store.use_date_objects,
-        };
-        let mut optimistic_attrs = attrs_store.clone();
-        for mutation in &s.pending_mutations {
-            let result = store::transact(&optimistic_store, &optimistic_attrs, &mutation.tx_steps);
-            optimistic_store = result.store;
-            optimistic_attrs = result.attrs_store;
-        }
+            // Apply each pending mutation on top of this query's store.
+            let mut optimistic_store = store::Store {
+                eav: server_store.eav.clone(),
+                aev: server_store.aev.clone(),
+                vae: server_store.vae.clone(),
+                cardinality_inference: server_store.cardinality_inference,
+                use_date_objects: server_store.use_date_objects,
+            };
+            let mut optimistic_attrs = attrs_store.clone();
+            for mutation in &s.pending_mutations {
+                let result =
+                    store::transact(&optimistic_store, &optimistic_attrs, &mutation.tx_steps);
+                optimistic_store = result.store;
+                optimistic_attrs = result.attrs_store;
+            }
 
-        // Re-evaluate every active query against the optimistic store.
-        for sub in s.queries.values() {
             let core_query = json_to_core_value(sub.query.clone());
             let mut ctx = QueryCtx {
-                store: store::Store {
-                    eav: optimistic_store.eav.clone(),
-                    aev: optimistic_store.aev.clone(),
-                    vae: optimistic_store.vae.clone(),
-                    cardinality_inference: optimistic_store.cardinality_inference,
-                    use_date_objects: optimistic_store.use_date_objects,
-                },
-                attrs_store: optimistic_attrs.clone(),
+                store: optimistic_store,
+                attrs_store: optimistic_attrs,
                 page_info: None,
             };
             let result = instaql::query(&mut ctx, &core_query);
-            let _ = sub.result.send(Some(core_value_to_json(&result.data)));
+            sub.publish(core_value_to_json(&result.data));
         }
     }
 
@@ -1601,9 +1646,11 @@ impl Reactor {
                 q,
                 result,
                 processed_tx_id,
+                version,
             } => {
                 let hash = ReactorState::query_hash(&q);
                 let mut s = state.write().await;
+                let s = &mut *s;
 
                 // Extract page-info from the first result node if present.
                 let _page_info = result
@@ -1613,36 +1660,22 @@ impl Reactor {
                     .and_then(|data| data.get("page-info"))
                     .cloned();
 
-                if let Some(ref mut attrs_store) = s.attrs_store {
-                    // Build the server store from triples.
-                    let triples = extract_triples(&result);
-                    let core_triples: Vec<Vec<instant_core::value::Value>> = triples
-                        .into_iter()
-                        .map(|t| t.into_iter().map(json_to_core_value).collect())
-                        .collect();
-                    let new_server_store =
-                        store::create_store(attrs_store, &core_triples, None, None);
-
-                    // Merge into the reactor's server store.
-                    // For simplicity, we replace the store with the latest
-                    // query result. A full implementation would merge EAV indexes.
-                    s.server_store = Some(new_server_store);
-
-                    // Track processedTxId for mutation cleanup.
+                if let Some(ref attrs_store) = s.attrs_store {
+                    // This query's store, from this query's triples only.
                     if let Some(sub) = s.queries.get_mut(&hash) {
-                        sub.mark_refreshed(processed_tx_id);
+                        sub.set_server_result(attrs_store, &result, version, processed_tx_id);
                     }
 
                     // Clean up confirmed mutations.
-                    Self::cleanup_confirmed_mutations(&mut s);
+                    Self::cleanup_confirmed_mutations(s);
 
-                    // Recompute all queries with optimistic updates on top.
-                    Self::recompute_queries_with_optimistic(&mut s);
+                    // Recompute this query, with optimistic updates on top.
+                    Self::recompute_queries(s, std::slice::from_ref(&hash));
                 } else {
                     // No attrs yet — pass raw result as fallback.
                     if let Some(sub) = s.queries.get_mut(&hash) {
                         sub.mark_refreshed(processed_tx_id);
-                        let _ = sub.result.send(Some(result));
+                        sub.publish(result);
                     }
                 }
             }
@@ -1653,6 +1686,7 @@ impl Reactor {
                 processed_tx_id,
             } => {
                 let mut s = state.write().await;
+                let s = &mut *s;
 
                 // Update attrs if the server sent new ones.
                 if let Some(attrs_val) = attrs {
@@ -1661,76 +1695,43 @@ impl Reactor {
                     }
                 }
 
-                // Process each computation and update the server store.
-                if let Some(comps) = computations.and_then(|c| {
-                    if c.is_array() || c.is_object() {
-                        Some(c)
-                    } else {
-                        None
+                // Each computation is one query's new result: it replaces
+                // that query's store, and only that query is recomputed.
+                // The server sends an array; an object keyed by the query's
+                // hash is accepted too.
+                let comps: Vec<(Option<String>, Value)> = match computations {
+                    Some(Value::Array(arr)) => arr.into_iter().map(|c| (None, c)).collect(),
+                    Some(Value::Object(obj)) => {
+                        obj.into_iter().map(|(k, c)| (Some(k), c)).collect()
                     }
-                }) {
-                    if let Some(arr) = comps.as_array() {
-                        for comp in arr {
-                            let query = match comp.get("instaql-query") {
-                                Some(q) => q,
-                                None => continue,
-                            };
-                            let result = match comp.get("instaql-result") {
-                                Some(r) => r,
-                                None => continue,
-                            };
-
-                            let hash = ReactorState::query_hash(query);
-
-                            if let Some(ref mut attrs_store) = s.attrs_store {
-                                // Update server store from fresh triples.
-                                let triples = extract_triples(result);
-                                let core_triples: Vec<Vec<instant_core::value::Value>> = triples
-                                    .into_iter()
-                                    .map(|t| t.into_iter().map(json_to_core_value).collect())
-                                    .collect();
-                                let new_store =
-                                    store::create_store(attrs_store, &core_triples, None, None);
-                                s.server_store = Some(new_store);
-
-                                // Track processedTxId for mutation cleanup.
-                                if let Some(sub) = s.queries.get_mut(&hash) {
-                                    sub.mark_refreshed(processed_tx_id);
-                                }
-                            }
-                        }
-                    } else if let Some(obj) = comps.as_object() {
-                        for (hash, comp) in obj {
-                            let _query = match comp.get("instaql-query") {
-                                Some(q) => q,
-                                None => continue,
-                            };
-                            let result = match comp.get("instaql-result") {
-                                Some(r) => r,
-                                None => continue,
-                            };
-
-                            if let Some(ref mut attrs_store) = s.attrs_store {
-                                let triples = extract_triples(result);
-                                let core_triples: Vec<Vec<instant_core::value::Value>> = triples
-                                    .into_iter()
-                                    .map(|t| t.into_iter().map(json_to_core_value).collect())
-                                    .collect();
-                                let new_store =
-                                    store::create_store(attrs_store, &core_triples, None, None);
-                                s.server_store = Some(new_store);
-
-                                if let Some(sub) = s.queries.get_mut(hash) {
-                                    sub.mark_refreshed(processed_tx_id);
-                                }
-                            }
+                    _ => Vec::new(),
+                };
+                let mut updated: Vec<String> = Vec::new();
+                for (key, comp) in &comps {
+                    let query = match comp.get("instaql-query") {
+                        Some(q) => q,
+                        None => continue,
+                    };
+                    let result = match comp.get("instaql-result") {
+                        Some(r) => r,
+                        None => continue,
+                    };
+                    let hash = match key {
+                        Some(k) if s.queries.contains_key(k) => k.clone(),
+                        _ => ReactorState::query_hash(query),
+                    };
+                    let version = comp.get("version").and_then(|v| v.as_i64());
+                    if let Some(ref attrs_store) = s.attrs_store {
+                        if let Some(sub) = s.queries.get_mut(&hash) {
+                            sub.set_server_result(attrs_store, result, version, processed_tx_id);
+                            updated.push(hash);
                         }
                     }
                 }
 
-                // Clean up confirmed mutations and recompute with optimistic.
-                Self::cleanup_confirmed_mutations(&mut s);
-                Self::recompute_queries_with_optimistic(&mut s);
+                // Clean up confirmed mutations and recompute what changed.
+                Self::cleanup_confirmed_mutations(s);
+                Self::recompute_queries(s, &updated);
             }
 
             ServerMessage::TransactOk { tx_id } => {
@@ -2619,12 +2620,12 @@ mod tests {
             admin_token: None,
         });
         state.attrs_store = Some(attrs_store.clone());
-        state.server_store = Some(server_store);
 
         state.queries.insert(
             hash.clone(),
             QuerySub {
                 processed_tx_id: Some(0),
+                server_store: Some(server_store),
                 ..QuerySub::new(q.clone(), result_tx)
             },
         );
@@ -2701,7 +2702,11 @@ mod tests {
             .into_iter()
             .map(|t| t.into_iter().map(json_to_core_value).collect())
             .collect();
-        state.server_store = Some(store::create_store(
+        state
+            .queries
+            .get_mut(&hash)
+            .expect("query")
+            .server_store = Some(store::create_store(
             &attrs_store,
             &core_triples2,
             None,
@@ -2743,7 +2748,6 @@ mod tests {
             admin_token: None,
         });
         state.attrs_store = None;
-        state.server_store = None;
 
         // Add a query with processedTxId = 100.
         let (tx, _rx) = tokio::sync::watch::channel(None);

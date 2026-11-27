@@ -62,8 +62,8 @@ async fn t05_two_subscriptions_keep_their_own_rows() {
     }
 }
 
-/// After both queries have answered, a one-shot read of either still sees its
-/// own rows, and a change to one reaches only its own subscriber.
+/// After both queries have answered, each still holds its own rows, and a
+/// change to one reaches only its own subscriber.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_to_one_query_reaches_only_its_own_subscriber() {
     let mock = Mock::start(Opts::default()).await;
@@ -78,15 +78,18 @@ async fn a_change_to_one_query_reaches_only_its_own_subscriber() {
     while next_within(&mut todos, 300).await.is_some() {}
     while next_within(&mut notes, 300).await.is_some() {}
 
-    let todos_now = client.query(&json!({"todos": {}})).await.expect("one-shot todos");
-    let notes_now = client.query(&json!({"notes": {}})).await.expect("one-shot notes");
+    // What each query holds now, read through a second subscriber.
+    let mut todos_again = client.subscribe(&json!({"todos": {}})).await;
+    let mut notes_again = client.subscribe(&json!({"notes": {}})).await;
+    let todos_now = next_within(&mut todos_again, 1000).await.unwrap_or(Value::Null);
+    let notes_now = next_within(&mut notes_again, 1000).await.unwrap_or(Value::Null);
     println!(
-        "MEASURED one_shot_after_both_answered todos={:?} notes={:?}",
+        "MEASURED held_after_both_answered todos={:?} notes={:?}",
         row_ids(&todos_now, "todos"),
         row_ids(&notes_now, "notes")
     );
-    assert_eq!(row_ids(&todos_now, "todos"), vec!["t1"], "a one-shot read of todos lost its row");
-    assert_eq!(row_ids(&notes_now, "notes"), vec!["n1"], "a one-shot read of notes lost its row");
+    assert_eq!(row_ids(&todos_now, "todos"), vec!["t1"], "todos lost its row");
+    assert_eq!(row_ids(&notes_now, "notes"), vec!["n1"], "notes lost its row");
 
     mock.put("notes", "n2", json!({"title": "y"}));
     mock.send(Ctl::Refresh { only: vec!["notes".into()] });
@@ -95,4 +98,31 @@ async fn a_change_to_one_query_reaches_only_its_own_subscriber() {
     let t = next_within(&mut todos, 500).await;
     println!("MEASURED todos_after_a_notes_change={:?}", t.as_ref().map(|v| row_ids(v, "todos")));
     assert!(t.is_none(), "todos was woken by a change to notes: {t:?}");
+}
+
+/// A second subscriber to a query that already has rows gets them at once,
+/// and a result restated without a change wakes nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_subscriber_gets_the_rows_at_once_and_a_restated_result_wakes_nobody() {
+    let mock = Mock::start(Opts::default()).await;
+    mock.put("todos", "t1", json!({"title": "a"}));
+    let client = connect(&mock).await;
+    let mut first = client.subscribe(&json!({"todos": {}})).await;
+    next_within(&mut first, 5000).await.expect("first subscriber's rows");
+
+    let mut second = client.subscribe(&json!({"todos": {}})).await;
+    let got = next_within(&mut second, 1000).await;
+    assert_eq!(
+        got.as_ref().map(|v| row_ids(v, "todos")),
+        Some(vec!["t1".to_string()]),
+        "a second subscriber to the same query waited for a change to see its rows"
+    );
+    assert_eq!(mock.frames_with_op("add-query").len(), 1, "one add-query for one query");
+
+    // The server restates the same result.
+    mock.send(Ctl::Refresh { only: vec![] });
+    let woke = next_within(&mut first, 500).await;
+    assert!(woke.is_none(), "a restated result woke its subscriber: {woke:?}");
+    let live = client.liveness().await;
+    assert_eq!(live.queries[0].refreshes, 2, "the refresh still counts as heard from the server");
 }

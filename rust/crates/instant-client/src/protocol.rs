@@ -215,6 +215,10 @@ pub enum ServerMessage {
         result: Value,
         #[serde(rename = "processed-tx-id", default)]
         processed_tx_id: Option<i64>,
+        /// The version of this result, when the server numbers them (a server
+        /// that sends refresh deltas does). Kept beside the query's store.
+        #[serde(default)]
+        version: Option<i64>,
     },
 
     #[serde(rename = "refresh-ok")]
