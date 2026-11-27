@@ -151,11 +151,103 @@ impl ClientOptions {
 pub enum Incoming {
     /// A text frame that parsed as a server message.
     Message(ServerFrame),
-    /// Any other frame (a Ping, a Pong, a frame that did not parse): the peer
+    /// A text frame (or element of a batch array) that could not be parsed as
+    /// a valid server message. Counted and logged loudly; still proves the peer
     /// is alive.
+    UnparsedFrame {
+        error: String,
+        raw_snippet: String,
+    },
+    /// A JSON object frame whose `op` this client does not recognize. Counted
+    /// and logged loudly; still proves the peer is alive.
+    UnknownOp {
+        op: String,
+        raw_snippet: String,
+    },
+    /// Any other control/binary frame (a Ping, a Pong, an empty batch): the
+    /// peer is alive.
     Alive,
     /// The socket ended, and why. Nothing follows it.
     Closed(CloseReason),
+}
+
+/// Truncate a raw frame preview safely on a UTF-8 character boundary.
+fn raw_snippet(s: &str) -> String {
+    const MAX_BYTES: usize = 300;
+    if s.len() <= MAX_BYTES {
+        return s.to_string();
+    }
+    let mut end = MAX_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+/// Parse one JSON value into an [`Incoming`] message, unknown-op notice, or
+/// unparsed-frame notice so nothing is dropped silently.
+fn parse_value_to_incoming(value: serde_json::Value) -> Incoming {
+    if !value.is_object() {
+        return Incoming::UnparsedFrame {
+            error: "expected a JSON object".to_string(),
+            raw_snippet: raw_snippet(&value.to_string()),
+        };
+    }
+    let client_event_id = match value.get("client-event-id") {
+        Some(serde_json::Value::String(id)) => Some(id.clone()),
+        Some(serde_json::Value::Null) | None => None,
+        Some(other) => Some(other.to_string()),
+    };
+    let op = value
+        .get("op")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    match <ServerMessage as serde::Deserialize>::deserialize(&value) {
+        Ok(message) => Incoming::Message(ServerFrame {
+            client_event_id,
+            message,
+        }),
+        Err(e) => {
+            let err_str = e.to_string();
+            let snippet = raw_snippet(&value.to_string());
+            if let Some(op_name) = op {
+                if err_str.contains(&format!("unknown variant `{op_name}`")) {
+                    return Incoming::UnknownOp {
+                        op: op_name,
+                        raw_snippet: snippet,
+                    };
+                }
+            }
+            Incoming::UnparsedFrame {
+                error: err_str,
+                raw_snippet: snippet,
+            }
+        }
+    }
+}
+
+/// Read one text frame — either a single JSON object or a JSON array batch of
+/// frames — returning every parsed message and every loud parse/op diagnostic.
+pub fn parse_frames(text: &str) -> Vec<Incoming> {
+    let value: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            return vec![Incoming::UnparsedFrame {
+                error: e.to_string(),
+                raw_snippet: raw_snippet(text),
+            }];
+        }
+    };
+    match value {
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                vec![Incoming::Alive]
+            } else {
+                items.into_iter().map(parse_value_to_incoming).collect()
+            }
+        }
+        other => vec![parse_value_to_incoming(other)],
+    }
 }
 
 /// One server message with the id of the request it answers.
@@ -275,23 +367,9 @@ impl NativeTransport {
                 };
                 match msg_result {
                     Ok(Message::Text(text)) => {
-                        match parse_frame(&text) {
-                            Ok(frame) => {
-                                if tx.send(Incoming::Message(frame)).is_err() {
-                                    return;
-                                }
-                            }
-                            Err(e) => {
-                                // TODO: route through recipe-logs once the
-                                // logging crate exists. For now, log to a
-                                // file if INSTANT_LOG is set.
-                                if std::env::var("INSTANT_LOG").is_ok() {
-                                    eprintln!("[ws] parse error: {e}");
-                                    eprintln!("[ws] raw: {}", &text[..text.len().min(300)]);
-                                }
-                                if tx.send(Incoming::Alive).is_err() {
-                                    return;
-                                }
+                        for incoming in parse_frames(&text) {
+                            if tx.send(incoming).is_err() {
+                                return;
                             }
                         }
                     }
@@ -569,6 +647,34 @@ mod tests {
         assert_eq!(f.client_event_id, None);
         assert!(parse_frame(r#"{"op":"an-op-from-the-future"}"#).is_err());
         assert!(parse_frame("not json").is_err());
+    }
+
+    #[test]
+    fn parse_frames_classifies_messages_batches_unknown_ops_and_malformed_json() {
+        let ok = parse_frames(r#"{"op":"transact-ok","tx-id":3,"client-event-id":"e-3"}"#);
+        assert_eq!(ok.len(), 1);
+        assert!(matches!(
+            &ok[0],
+            Incoming::Message(ServerFrame {
+                client_event_id: Some(id),
+                message: ServerMessage::TransactOk { tx_id: Some(3) }
+            }) if id == "e-3"
+        ));
+
+        let unknown = parse_frames(r#"{"op":"future-op","x":1}"#);
+        assert_eq!(unknown.len(), 1);
+        assert!(matches!(&unknown[0], Incoming::UnknownOp { op, .. } if op == "future-op"));
+
+        let bad_json = parse_frames("{broken");
+        assert!(matches!(&bad_json[0], Incoming::UnparsedFrame { .. }));
+
+        let bad_known = parse_frames(r#"{"op":"add-query-ok","q":{"todos":{}}}"#);
+        assert!(matches!(&bad_known[0], Incoming::UnparsedFrame { .. }));
+
+        let batch = parse_frames(r#"[{"op":"transact-ok","tx-id":1},{"op":"mystery-op"}]"#);
+        assert_eq!(batch.len(), 2);
+        assert!(matches!(&batch[0], Incoming::Message(_)));
+        assert!(matches!(&batch[1], Incoming::UnknownOp { op, .. } if op == "mystery-op"));
     }
 
     #[test]

@@ -280,6 +280,26 @@ pub enum ServerMessage {
         client_event_id: Option<String>,
     },
 
+    #[serde(rename = "remove-query-ok")]
+    RemoveQueryOk {
+        #[serde(default)]
+        q: Option<Value>,
+    },
+
+    #[serde(rename = "client-broadcast-ok")]
+    ClientBroadcastOk {
+        #[serde(rename = "room-id", default)]
+        room_id: Option<String>,
+        #[serde(default)]
+        topic: Option<String>,
+    },
+
+    #[serde(rename = "app-status-changed")]
+    AppStatusChanged {
+        #[serde(default)]
+        status: Option<String>,
+    },
+
     #[serde(rename = "join-room-ok")]
     JoinRoomOk {
         #[serde(rename = "room-id")]

@@ -270,7 +270,11 @@ impl Mock {
                                         replies.push(json!({"op": "add-query-ok", "q": q, "result": result, "processed-tx-id": 1}));
                                     }
                                 }
-                                "remove-query" => { let q = v["q"].clone(); subs.retain(|x| x != &q); }
+                                "remove-query" => {
+                                    let q = v["q"].clone();
+                                    subs.retain(|x| x != &q);
+                                    replies.push(json!({"op": "remove-query-ok", "q": q}));
+                                }
                                 "transact" => {
                                     if opts.hold_transacts {
                                         held_transacts.push(v.clone());

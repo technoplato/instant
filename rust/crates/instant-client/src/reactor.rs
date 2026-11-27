@@ -715,6 +715,7 @@ struct SessionCtx<'a> {
     status_tx: &'a watch::Sender<ConnectionStatus>,
     auth_tx: &'a watch::Sender<Option<Value>>,
     mutation_error_tx: &'a mpsc::UnboundedSender<MutationError>,
+    outgoing_tx: &'a mpsc::UnboundedSender<Outgoing>,
     options: &'a ClientOptions,
     link: &'a Arc<std::sync::Mutex<LinkStats>>,
 }
@@ -774,6 +775,7 @@ impl Reactor {
         let status_tx = self.status_tx.clone();
         let auth_tx = self.auth_tx.clone();
         let mutation_error_tx = self.mutation_error_tx.clone();
+        let outgoing_tx = self.outgoing_tx.clone();
         let options = self.options.clone();
         let link = self.link.clone();
         tokio::spawn(async move {
@@ -806,6 +808,7 @@ impl Reactor {
                                     status_tx: &status_tx,
                                     auth_tx: &auth_tx,
                                     mutation_error_tx: &mutation_error_tx,
+                                    outgoing_tx: &outgoing_tx,
                                     options: &options,
                                     link: &link,
                                 },
@@ -1040,6 +1043,26 @@ impl Reactor {
                     }
                     match incoming {
                         Incoming::Alive => {}
+                        Incoming::UnparsedFrame { error, raw_snippet } => {
+                            if let Ok(mut l) = cx.link.lock() {
+                                l.counters.unparsed_frames += 1;
+                            }
+                            tracing::warn!(
+                                error = %error,
+                                raw = %raw_snippet,
+                                "instant-client: unparsed server frame"
+                            );
+                        }
+                        Incoming::UnknownOp { op, raw_snippet } => {
+                            if let Ok(mut l) = cx.link.lock() {
+                                l.counters.unknown_ops += 1;
+                            }
+                            tracing::warn!(
+                                op = %op,
+                                raw = %raw_snippet,
+                                "instant-client: unknown server op"
+                            );
+                        }
                         Incoming::Closed(reason) => {
                             let _ = transport.close().await;
                             let stable = stable(authenticated_at);
@@ -1812,6 +1835,7 @@ impl Reactor {
             status_tx,
             auth_tx,
             mutation_error_tx,
+            outgoing_tx,
             link,
             ..
         } = cx;
@@ -1926,18 +1950,51 @@ impl Reactor {
                     _ => Vec::new(),
                 };
                 let mut updated: Vec<String> = Vec::new();
+                let mut resubscribe: Vec<(String, Value)> = Vec::new();
                 for (key, comp) in &comps {
-                    let query = match comp.get("instaql-query") {
-                        Some(q) => q,
-                        None => continue,
+                    let query = comp.get("instaql-query");
+                    let hash = match (key, query) {
+                        (Some(k), _) if s.queries.contains_key(k) => Some(k.clone()),
+                        (_, Some(q)) => Some(ReactorState::query_hash(q)),
+                        _ => None,
                     };
                     let result = match comp.get("instaql-result") {
                         Some(r) => r,
-                        None => continue,
+                        None => {
+                            if let Ok(mut l) = link.lock() {
+                                l.counters.computations_without_result += 1;
+                            }
+                            if let Some(h) = hash {
+                                if let Some(sub) = s.queries.get(&h) {
+                                    tracing::warn!(
+                                        query = %sub.query,
+                                        "instant-client: refresh-ok computation carried no instaql-result; resubscribing query"
+                                    );
+                                    resubscribe.push((h, sub.query.clone()));
+                                } else {
+                                    tracing::warn!(
+                                        query = ?query,
+                                        "instant-client: refresh-ok computation carried no instaql-result for unsubscribed query"
+                                    );
+                                }
+                            } else {
+                                tracing::warn!(
+                                    computation = %comp,
+                                    "instant-client: refresh-ok computation carried neither instaql-query nor instaql-result"
+                                );
+                            }
+                            continue;
+                        }
                     };
-                    let hash = match key {
-                        Some(k) if s.queries.contains_key(k) => k.clone(),
-                        _ => ReactorState::query_hash(query),
+                    let Some(hash) = hash else {
+                        if let Ok(mut l) = link.lock() {
+                            l.counters.computations_without_result += 1;
+                        }
+                        tracing::warn!(
+                            computation = %comp,
+                            "instant-client: refresh-ok computation carried no instaql-query"
+                        );
+                        continue;
                     };
                     let version = comp.get("version").and_then(|v| v.as_i64());
                     if let Some(ref attrs_store) = s.attrs_store {
@@ -1946,6 +2003,22 @@ impl Reactor {
                             updated.push(hash);
                         }
                     }
+                }
+
+                for (hash, q) in resubscribe {
+                    let _ = outgoing_tx.send(Outgoing {
+                        id: new_event_id(),
+                        msg: ClientMessage::RemoveQuery { q: q.clone() },
+                    });
+                    let add_id = new_event_id();
+                    s.requests.insert(add_id.clone(), Request::AddQuery(hash));
+                    let _ = outgoing_tx.send(Outgoing {
+                        id: add_id,
+                        msg: ClientMessage::AddQuery {
+                            q,
+                            return_type: None,
+                        },
+                    });
                 }
 
                 // Clean up confirmed mutations and recompute what changed.
@@ -2095,6 +2168,9 @@ impl Reactor {
 
             // Acknowledgement messages — no action needed.
             ServerMessage::AddQueryExists { .. }
+            | ServerMessage::RemoveQueryOk { .. }
+            | ServerMessage::ClientBroadcastOk { .. }
+            | ServerMessage::AppStatusChanged { .. }
             | ServerMessage::JoinRoomOk { .. }
             | ServerMessage::LeaveRoomOk { .. }
             | ServerMessage::SetPresenceOk { .. }
@@ -2165,11 +2241,9 @@ impl Reactor {
             ServerMessage::JoinRoomError { room_id, error } => {
                 // Remove the room state on error.
                 let mut s = state.write().await;
-                s.rooms.retain(|_, room| !(room.room_id == room_id));
-                // If there's a pending tx, resolve with error in case
-                // the join was part of a broader flow.
+                s.rooms.retain(|_, room| room.room_id != room_id);
                 drop(s);
-                eprintln!("join-room-error for {}: {}", room_id, error);
+                tracing::warn!(room_id = %room_id, error = %error, "instant-client: join-room-error");
             }
 
             ServerMessage::Error {
