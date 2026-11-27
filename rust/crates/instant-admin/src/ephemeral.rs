@@ -39,22 +39,34 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// An ephemeral InstantDB app (14-day TTL, no auth needed to create).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` redacts `admin_token` so `{:?}` logs never leak credentials.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct EphemeralApp {
     pub id: String,
     pub admin_token: String,
     pub title: String,
 }
 
+impl std::fmt::Debug for EphemeralApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralApp")
+            .field("id", &self.id)
+            .field("admin_token", &"[REDACTED]")
+            .field("title", &self.title)
+            .finish()
+    }
+}
+
 /// Response from creating an ephemeral app.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct EphemeralResponse {
     app: EphemeralAppData,
     #[serde(default)]
     expires_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct EphemeralAppData {
     id: String,
     #[serde(rename = "admin-token", alias = "admin_token", alias = "adminToken")]

@@ -60,8 +60,9 @@ pub use auth::Auth;
 pub use connection::{ClientOptions, ConnectionConfig};
 pub use error::{ClientError, Result};
 pub use presence::{
-    install_presence_panic_hook, shutdown_with_presence, wait_for_shutdown_signal,
-    PresenceHeartbeat, DEFAULT_PRESENCE_FLUSH_TIMEOUT, PANIC_EXIT_CODE,
+    install_presence_panic_hook, shutdown_with_presence, suppress_presence_panic_exit,
+    wait_for_shutdown_signal, PanicExitSuppressGuard, PresenceHeartbeat,
+    DEFAULT_PRESENCE_FLUSH_TIMEOUT, PANIC_EXIT_CODE,
 };
 pub use protocol::{ClientMessage, ServerMessage};
 pub use reactor::{ConnectionStatus, Counters, Liveness, QueryLiveness, QueryState, Reactor};

@@ -73,19 +73,14 @@ pub struct InstantSync {
 
 /// A subscription handle that can be used to stop watching a query.
 pub struct Subscription {
-    query: Value,
-    reactor: Arc<Reactor>,
-    runtime: tokio::runtime::Handle,
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        let reactor = self.reactor.clone();
-        let query = self.query.clone();
-        let rt = self.runtime.clone();
-        rt.spawn(async move {
-            reactor.unsubscribe(&query).await;
-        });
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
     }
 }
 
@@ -171,10 +166,39 @@ impl InstantSync {
     pub fn subscribe(&self, q: &Value, cb: impl Fn(QueryResult) + Send + 'static) -> Subscription {
         let reactor = self.reactor.clone();
         let q_clone = q.clone();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Register synchronously when called from a blocking thread (outside a
+        // Tokio worker). When called from inside a Tokio worker (where
+        // `block_on` would panic), the spawned task strictly serializes
+        // `subscribe` before `unsubscribe` and exits without touching ref_count
+        // if `Subscription` was already dropped before the task ran.
+        let pre_subscribed = if tokio::runtime::Handle::try_current().is_err() {
+            Some(self.runtime.block_on(reactor.subscribe(q_clone.clone())))
+        } else {
+            None
+        };
+
         self.runtime.spawn(async move {
-            let mut rx = reactor.subscribe(q_clone).await;
-            while rx.changed().await.is_ok() {
-                match rx.borrow().clone() {
+            let mut rx = match pre_subscribed {
+                Some(rx) => rx,
+                None => {
+                    if !matches!(
+                        cancel_rx.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ) {
+                        return;
+                    }
+                    reactor.subscribe(q_clone.clone()).await
+                }
+            };
+
+            let cancelled = !matches!(
+                cancel_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+            if !cancelled {
+                match rx.borrow_and_update().clone() {
                     QueryState::Loading => {}
                     QueryState::Data(data) => cb(QueryResult {
                         data: Some(data),
@@ -185,13 +209,34 @@ impl InstantSync {
                         error: Some(err),
                     }),
                 }
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancel_rx => break,
+                        res = rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            match rx.borrow_and_update().clone() {
+                                QueryState::Loading => {}
+                                QueryState::Data(data) => cb(QueryResult {
+                                    data: Some(data),
+                                    error: None,
+                                }),
+                                QueryState::Error(err) => cb(QueryResult {
+                                    data: None,
+                                    error: Some(err),
+                                }),
+                            }
+                        }
+                    }
+                }
             }
+            reactor.unsubscribe(&q_clone).await;
         });
 
         Subscription {
-            query: q.clone(),
-            reactor: self.reactor.clone(),
-            runtime: self.runtime.clone(),
+            cancel_tx: Some(cancel_tx),
         }
     }
 

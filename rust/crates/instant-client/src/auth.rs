@@ -72,11 +72,23 @@ pub struct Auth {
 }
 
 /// A user returned from auth operations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` redacts `refresh_token` so `{:?}` logs never leak credentials.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: String,
     pub email: Option<String>,
     pub refresh_token: String,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("id", &self.id)
+            .field("email", &self.email)
+            .field("refresh_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Result of magic code verification.

@@ -51,6 +51,39 @@ fn test_files() -> Vec<PathBuf> {
     out
 }
 
+/// Every `.rs` file in a `src/` folder of a crate or an example (to scan inline
+/// `#[cfg(test)]` modules as well).
+fn src_files() -> Vec<PathBuf> {
+    let root = workspace_root();
+    let mut out = vec![];
+    for group in ["crates", "examples"] {
+        let Ok(members) = std::fs::read_dir(root.join(group)) else { continue };
+        for member in members.flatten() {
+            rs_files_under(&member.path().join("src"), &mut out);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Extract lines inside inline `#[cfg(test)]` sections of a source file
+/// (everything from `#[cfg(test)]` through the end of the file, preserving line
+/// numbers).
+fn inline_cfg_test_lines(text: &str) -> Vec<(usize, &str)> {
+    let mut in_cfg_test = false;
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("#[cfg(test)]") {
+            in_cfg_test = true;
+        }
+        if in_cfg_test && !trimmed.starts_with("//") {
+            out.push((i + 1, line));
+        }
+    }
+    out
+}
+
 /// The code of a file without its `//` comment lines.
 fn code_lines(text: &str) -> Vec<(usize, &str)> {
     text.lines()
@@ -67,9 +100,28 @@ const CLOUD_BY_DEFAULT: &[&str] = &[
     "AdminClient::new(",
     "Auth::new(",
     "Storage::new(",
+    "DbPool::init(",
+    "#[instant_test",
     "DEFAULT_WS_URI",
     "DEFAULT_API_URI",
     "api.instantdb.com",
+];
+
+/// Calls that are NEVER allowed in any `#[cfg(test)]` block (even pure sync
+/// unit tests that inspect default URI strings).
+const ALWAYS_FORBIDDEN_IN_INLINE_TESTS: &[&str] = &[
+    "create_ephemeral_app(",
+    "create_ephemeral_client(",
+    "DbPool::init(",
+    "#[instant_test",
+];
+
+/// Pure synchronous unit-test files that test the library's own default URI
+/// constructors without opening sockets or making HTTP requests.
+const SYNC_DEFAULT_URI_UNIT_TEST_FILES: &[&str] = &[
+    "crates/instant-client/src/auth.rs",
+    "crates/instant-client/src/connection.rs",
+    "crates/instant-admin/src/subscribe.rs",
 ];
 
 /// `ConnectionConfig::admin(..)` and friends default to Cloud's socket; each
@@ -80,11 +132,9 @@ const CONFIG_CONSTRUCTORS: &[&str] = &[
     "ConnectionConfig::anonymous(",
 ];
 
-fn problems_in(path: &Path, text: &str) -> Vec<String> {
-    let shown = path.strip_prefix(workspace_root()).unwrap_or(path).display().to_string();
+fn problems_in_lines(shown: &str, lines: &[(usize, &str)]) -> Vec<String> {
     let mut problems = vec![];
-    let lines = code_lines(text);
-    for (n, line) in &lines {
+    for (n, line) in lines {
         for needle in CLOUD_BY_DEFAULT {
             if line.contains(needle) {
                 problems.push(format!("{shown}:{n}: `{needle}` aims at Instant Cloud by default"));
@@ -132,6 +182,44 @@ fn problems_in(path: &Path, text: &str) -> Vec<String> {
     problems
 }
 
+fn problems_in(path: &Path, text: &str) -> Vec<String> {
+    let shown = path.strip_prefix(workspace_root()).unwrap_or(path).display().to_string();
+    let lines = code_lines(text);
+    problems_in_lines(&shown, &lines)
+}
+
+fn problems_in_inline_tests(path: &Path, text: &str) -> Vec<String> {
+    let shown = path
+        .strip_prefix(workspace_root())
+        .unwrap_or(path)
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let lines = inline_cfg_test_lines(text);
+    if lines.is_empty() {
+        return vec![];
+    }
+    if SYNC_DEFAULT_URI_UNIT_TEST_FILES.contains(&shown.as_str()) {
+        let mut problems = vec![];
+        for (n, line) in &lines {
+            for needle in ALWAYS_FORBIDDEN_IN_INLINE_TESTS {
+                if line.contains(needle) {
+                    problems.push(format!(
+                        "{shown}:{n}: `{needle}` in inline #[cfg(test)] aims at Instant Cloud by default"
+                    ));
+                }
+            }
+            if line.trim_start().starts_with("#[tokio::test") || line.contains("async fn ") {
+                problems.push(format!(
+                    "{shown}:{n}: async test is not allowed in sync default-URI unit-test allowlist"
+                ));
+            }
+        }
+        return problems;
+    }
+    problems_in_lines(&shown, &lines)
+}
+
 #[test]
 fn no_test_file_aims_at_instant_cloud_by_default() {
     let files = test_files();
@@ -150,6 +238,10 @@ fn no_test_file_aims_at_instant_cloud_by_default() {
         }
         let text = std::fs::read_to_string(file).expect("read a test file");
         problems.extend(problems_in(file, &text));
+    }
+    for file in &src_files() {
+        let text = std::fs::read_to_string(file).expect("read a src file");
+        problems.extend(problems_in_inline_tests(file, &text));
     }
     assert!(
         problems.is_empty(),

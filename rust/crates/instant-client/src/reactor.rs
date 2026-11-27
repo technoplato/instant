@@ -161,7 +161,23 @@ struct QuerySub {
     /// Number of active subscribers sharing this query. The query is removed
     /// and `remove-query` sent only when this drops to 0.
     ref_count: usize,
+    /// Whether a missing-result recovery resubscribe (`remove-query` + `add-query`)
+    /// is currently awaiting `add-query-ok` for this query.
+    resubscribe_in_flight: bool,
+    /// Consecutive missing-result recovery resubscribes without an intervening
+    /// valid `refresh-ok` (capped to avoid unbounded storms).
+    resubscribe_attempts: u32,
+    /// When the last missing-result recovery resubscribe was sent.
+    last_resubscribe_at: Option<Instant>,
 }
+
+/// Cap on consecutive missing-result recovery resubscribes per query without an
+/// intervening valid `refresh-ok` (or reconnect).
+const MAX_RESUBSCRIBE_ATTEMPTS: u32 = 5;
+
+/// Base backoff between repeated missing-result recovery resubscribes after the
+/// first immediate recovery attempt.
+const RESUBSCRIBE_BACKOFF_BASE: Duration = Duration::from_millis(200);
 
 impl QuerySub {
     fn new(query: Value, result: watch::Sender<QueryState>) -> Self {
@@ -174,6 +190,9 @@ impl QuerySub {
             last_refresh_at: None,
             refreshes: 0,
             ref_count: 1,
+            resubscribe_in_flight: false,
+            resubscribe_attempts: 0,
+            last_resubscribe_at: None,
         }
     }
 
@@ -323,7 +342,7 @@ fn resent_from_state(msg: &ClientMessage) -> bool {
 struct PendingRoomAck {
     event_id: String,
     room_id: String,
-    tx: tokio::sync::oneshot::Sender<()>,
+    tx: tokio::sync::oneshot::Sender<bool>,
 }
 
 struct RoomState {
@@ -363,9 +382,49 @@ impl ReactorState {
     }
 
     fn query_hash(q: &Value) -> String {
-        let s = serde_json::to_string(q).unwrap_or_default();
+        let s = canonical_json(q);
         format!("{:x}", fnv_hash(s.as_bytes()))
     }
+}
+
+/// Deterministic canonical JSON string independent of object key insertion order
+/// (remains canonical even if `serde_json/preserve_order` is enabled anywhere in
+/// the workspace).
+fn canonical_json(value: &Value) -> String {
+    fn write_canon(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(map) => {
+                out.push('{');
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for (i, k) in keys.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                    out.push(':');
+                    write_canon(&map[*k], out);
+                }
+                out.push('}');
+            }
+            Value::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_canon(item, out);
+                }
+                out.push(']');
+            }
+            other => {
+                out.push_str(&serde_json::to_string(other).unwrap_or_default());
+            }
+        }
+    }
+    let mut out = String::new();
+    write_canon(value, &mut out);
+    out
 }
 
 /// FNV-1a hash for query dedup (not cryptographic, just for keying).
@@ -919,10 +978,42 @@ impl Reactor {
     /// Sends the init, asks again for everything the client holds (queries,
     /// rooms, unconfirmed writes, read streams), then reads and writes until
     /// the socket ends, goes silent, is refused, or the client asks to stop or
-    /// reconnect. Says how it ended.
+    /// reconnect. Says how it ended. Always clears per-session request and room
+    /// ack waiters on exit so callers never stall behind a dead socket.
     #[allow(clippy::too_many_arguments)]
     async fn run_session(
         cx: SessionCtx<'_>,
+        config: &ConnectionConfig,
+        transport: NativeTransport,
+        rx: mpsc::UnboundedReceiver<Incoming>,
+        outgoing_rx: &mut mpsc::UnboundedReceiver<Outgoing>,
+        reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
+        shutdown_rx: &mut mpsc::Receiver<()>,
+        errored: &mut bool,
+    ) -> SessionEnd {
+        let end = Self::run_session_inner(
+            &cx,
+            config,
+            transport,
+            rx,
+            outgoing_rx,
+            reconnect_rx,
+            shutdown_rx,
+            errored,
+        )
+        .await;
+        {
+            let mut s = cx.state.write().await;
+            s.requests.clear();
+            s.pending_leaves.clear();
+            s.pending_presence_acks.clear();
+        }
+        end
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_session_inner(
+        cx: &SessionCtx<'_>,
         config: &ConnectionConfig,
         transport: NativeTransport,
         mut rx: mpsc::UnboundedReceiver<Incoming>,
@@ -935,15 +1026,16 @@ impl Reactor {
             let _ = cx.status_tx.send(ConnectionStatus::Opened);
         }
 
-        // Open the session: the init, then everything the client holds
-        // (queries, rooms, unconfirmed writes, read streams), then what is
         // Open the session with ONLY `init`. Real Instant servers (`session.clj`)
         // dispatch `:init` and `:join-room`/`:add-query`/`:transact` onto
         // separate receive-q worker groups, so sending rooms, queries, or writes
         // before `init-ok` arrives races against authentication and fails.
         // Everything held (queries, rooms, unconfirmed writes, read streams) and
         // queued is flushed immediately once `init-ok` arrives below.
-        let opening = async {
+        //
+        // Release `cx.state.write()` BEFORE network I/O so a stalled socket
+        // never blocks state readers/writers.
+        let init_id = {
             let mut s = cx.state.write().await;
             s.requests.clear();
             s.pending_leaves.clear();
@@ -951,19 +1043,29 @@ impl Reactor {
 
             let init_id = new_event_id();
             s.requests.insert(init_id.clone(), Request::Init);
-            transport
-                .send_with_id(&init_id, config.init_message())
-                .await
-                .map_err(|e| format!("could not send init: {e}"))?;
-            Ok::<(), String>(())
+            init_id
         };
-        // A peer that accepts the socket and then takes nothing must not hold
-        // the state lock: the opening has the same limit as the connect.
-        match tokio::time::timeout(cx.options.connect_timeout, opening).await {
+        let send_init = tokio::time::timeout(
+            cx.options.connect_timeout,
+            transport.send_with_id(&init_id, config.init_message()),
+        );
+        let init_sent = tokio::select! {
+            res = send_init => res,
+            _ = shutdown_rx.recv() => {
+                let _ = transport.close().await;
+                return SessionEnd::Shutdown;
+            }
+            Some(()) = reconnect_rx.recv() => {
+                let _ = transport.close().await;
+                return SessionEnd::Forced;
+            }
+        };
+        match init_sent {
             Ok(Ok(())) => {}
-            Ok(Err(reason)) => {
+            Ok(Err(e)) => {
+                let _ = transport.close().await;
                 return SessionEnd::Failed {
-                    reason,
+                    reason: format!("could not send init: {e}"),
                     stable: false,
                 };
             }
@@ -985,12 +1087,16 @@ impl Reactor {
             l.last_frame_at = Some(last_frame);
         }
         let mut authenticated_at: Option<Instant> = None;
+        // Explicit init deadline: a server/proxy that answers WebSocket Pings
+        // while `:init` is wedged must still time out at `connect_timeout`.
+        let init_deadline = tokio::time::Instant::now() + cx.options.connect_timeout;
         let stable = |since: Option<Instant>| {
             since.is_some_and(|t| t.elapsed() >= cx.options.backoff_reset_after)
         };
+        let ping_interval = cx.options.ping_interval.max(Duration::from_millis(1));
         let mut ping = tokio::time::interval_at(
-            tokio::time::Instant::now() + cx.options.ping_interval,
-            cx.options.ping_interval,
+            tokio::time::Instant::now() + ping_interval,
+            ping_interval,
         );
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1004,6 +1110,7 @@ impl Reactor {
                         Some(i) => i,
                         // The read task ended without saying why.
                         None => {
+                            let _ = transport.close().await;
                             return SessionEnd::Closed {
                                 reason: "the socket ended".to_string(),
                                 stable: stable(authenticated_at),
@@ -1016,23 +1123,26 @@ impl Reactor {
                     }
                     match incoming {
                         Incoming::Alive => {}
-                        Incoming::UnparsedFrame { error, raw_snippet } => {
+                        Incoming::UnparsedFrame { error, op, len, keys } => {
                             if let Ok(mut l) = cx.link.lock() {
                                 l.counters.unparsed_frames += 1;
                             }
                             tracing::warn!(
                                 error = %error,
-                                raw = %raw_snippet,
+                                op = ?op,
+                                len = len,
+                                keys = ?keys,
                                 "instant-client: unparsed server frame"
                             );
                         }
-                        Incoming::UnknownOp { op, raw_snippet } => {
+                        Incoming::UnknownOp { op, len, keys } => {
                             if let Ok(mut l) = cx.link.lock() {
                                 l.counters.unknown_ops += 1;
                             }
                             tracing::warn!(
                                 op = %op,
-                                raw = %raw_snippet,
+                                len = len,
+                                keys = ?keys,
                                 "instant-client: unknown server op"
                             );
                         }
@@ -1052,7 +1162,7 @@ impl Reactor {
                         }
                         Incoming::Message(frame) => {
                             let handled = Self::handle_server_message(
-                                &cx,
+                                cx,
                                 &transport,
                                 authenticated_at.is_some(),
                                 frame,
@@ -1061,19 +1171,22 @@ impl Reactor {
                             match handled {
                                 Handled::Continue => {}
                                 Handled::InitOk => {
-                                    // Flush everything held (queries, rooms with
+                                    // Snapshot everything held (queries, rooms with
                                     // latest presence, unconfirmed writes, read
                                     // streams) and non-state-backed queued frames
-                                    // NOW that the server has initialized this
-                                    // session. Held under the state lock so
-                                    // concurrent callers never double-send.
-                                    let resume = async {
+                                    // under `cx.state.write()`, then RELEASE the
+                                    // lock BEFORE sending over the network so a
+                                    // stalled socket never holds the state lock.
+                                    let to_send: Vec<Outgoing> = {
                                         let mut s = cx.state.write().await;
                                         let s = &mut *s;
 
                                         let mut queued: Vec<Outgoing> = Vec::new();
                                         while let Ok(out) = outgoing_rx.try_recv() {
                                             if resent_from_state(&out.msg) {
+                                                // Clean up any pre-init-ok request entry
+                                                // (e.g. AddQuery) for the discarded frame.
+                                                s.requests.remove(&out.id);
                                                 continue;
                                             }
                                             if let ClientMessage::SetPresence {
@@ -1090,66 +1203,86 @@ impl Reactor {
                                             }
                                             queued.push(out);
                                         }
+                                        // Remove any stale AddQuery entries before registering
+                                        // fresh ids for the resumed session.
+                                        s.requests.retain(|_, r| !matches!(r, Request::AddQuery(_)));
 
-                                        for (hash, sub) in s.queries.iter() {
+                                        let mut frames: Vec<Outgoing> = Vec::new();
+                                        for (hash, sub) in s.queries.iter_mut() {
+                                            sub.resubscribe_in_flight = false;
+                                            sub.resubscribe_attempts = 0;
+                                            sub.last_resubscribe_at = None;
                                             let id = new_event_id();
                                             s.requests
                                                 .insert(id.clone(), Request::AddQuery(hash.clone()));
-                                            let msg = ClientMessage::AddQuery {
-                                                q: sub.query.clone(),
-                                                return_type: None,
-                                            };
-                                            transport
-                                                .send_with_id(&id, msg)
-                                                .await
-                                                .map_err(|e| format!("could not send add-query: {e}"))?;
+                                            frames.push(Outgoing {
+                                                id,
+                                                msg: ClientMessage::AddQuery {
+                                                    q: sub.query.clone(),
+                                                    return_type: None,
+                                                },
+                                            });
                                         }
                                         for room in s.rooms.values() {
-                                            let msg = ClientMessage::JoinRoom {
-                                                room_type: room.room_type.clone(),
-                                                room_id: room.room_id.clone(),
-                                                data: room.latest_presence.clone(),
-                                            };
-                                            transport
-                                                .send(msg)
-                                                .await
-                                                .map_err(|e| format!("could not send join-room: {e}"))?;
+                                            frames.push(Outgoing {
+                                                id: new_event_id(),
+                                                msg: ClientMessage::JoinRoom {
+                                                    room_type: room.room_type.clone(),
+                                                    room_id: room.room_id.clone(),
+                                                    data: room.latest_presence.clone(),
+                                                },
+                                            });
                                         }
                                         for mutation in &s.pending_mutations {
                                             if mutation.tx_id.is_none() {
-                                                let msg = ClientMessage::Transact {
-                                                    tx_steps: mutation.tx_steps_json.clone(),
-                                                };
-                                                transport
-                                                    .send_with_id(&mutation.client_event_id, msg)
-                                                    .await
-                                                    .map_err(|e| format!("could not send transact: {e}"))?;
+                                                frames.push(Outgoing {
+                                                    id: mutation.client_event_id.clone(),
+                                                    msg: ClientMessage::Transact {
+                                                        tx_steps: mutation.tx_steps_json.clone(),
+                                                    },
+                                                });
                                             }
                                         }
-                                        for (key, _) in &s.stream_subs {
-                                            let msg = ClientMessage::SubscribeStream {
-                                                stream_id: Some(key.clone()),
-                                                client_id: None,
-                                                offset: None,
-                                            };
-                                            transport
-                                                .send(msg)
-                                                .await
-                                                .map_err(|e| {
-                                                    format!("could not send subscribe-stream: {e}")
-                                                })?;
+                                        for key in s.stream_subs.keys() {
+                                            frames.push(Outgoing {
+                                                id: new_event_id(),
+                                                msg: ClientMessage::SubscribeStream {
+                                                    stream_id: Some(key.clone()),
+                                                    client_id: None,
+                                                    offset: None,
+                                                },
+                                            });
                                         }
-                                        for out in queued {
-                                            transport
-                                                .send_with_id(&out.id, out.msg)
-                                                .await
-                                                .map_err(|e| format!("could not send queued frame: {e}"))?;
-                                        }
-                                        Ok::<(), String>(())
+                                        frames.extend(queued);
+                                        frames
                                     };
-                                    match tokio::time::timeout(cx.options.connect_timeout, resume)
-                                        .await
-                                    {
+
+                                    let send_resume = tokio::time::timeout(
+                                        cx.options.connect_timeout,
+                                        async {
+                                            for out in to_send {
+                                                transport
+                                                    .send_with_id(&out.id, out.msg)
+                                                    .await
+                                                    .map_err(|e| {
+                                                        format!("could not send resume frame: {e}")
+                                                    })?;
+                                            }
+                                            Ok::<(), String>(())
+                                        },
+                                    );
+                                    let resumed = tokio::select! {
+                                        res = send_resume => res,
+                                        _ = shutdown_rx.recv() => {
+                                            let _ = transport.close().await;
+                                            return SessionEnd::Shutdown;
+                                        }
+                                        Some(()) = reconnect_rx.recv() => {
+                                            let _ = transport.close().await;
+                                            return SessionEnd::Forced;
+                                        }
+                                    };
+                                    match resumed {
                                         Ok(Ok(())) => {
                                             authenticated_at = Some(Instant::now());
                                             *errored = false;
@@ -1223,9 +1356,32 @@ impl Reactor {
                     return SessionEnd::Shutdown;
                 }
                 _ = ping.tick() => {
-                    // A peer that is alive answers with a Pong, which is a
-                    // frame. A failed send shows up as silence or as an error.
-                    let _ = transport.ping().await;
+                    // Bound ping sends so a peer with a full TCP receive window
+                    // cannot hang the session loop; treat failure/timeout as dead.
+                    let ping_timeout = cx.options.silence_timeout.max(Duration::from_millis(1));
+                    let pinged = tokio::time::timeout(ping_timeout, transport.ping()).await;
+                    let failure = match pinged {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(format!("could not send ping: {e}")),
+                        Err(_) => Some(format!("ping did not finish in {ping_timeout:?}")),
+                    };
+                    if let Some(reason) = failure {
+                        let _ = transport.close().await;
+                        return SessionEnd::Failed {
+                            reason,
+                            stable: stable(authenticated_at),
+                        };
+                    }
+                }
+                _ = tokio::time::sleep_until(init_deadline), if authenticated_at.is_none() => {
+                    let _ = transport.close().await;
+                    return SessionEnd::Failed {
+                        reason: format!(
+                            "no init-ok from the server for {:?}",
+                            cx.options.connect_timeout
+                        ),
+                        stable: false,
+                    };
                 }
                 _ = tokio::time::sleep_until(silence_deadline) => {
                     let _ = transport.close().await;
@@ -1246,19 +1402,19 @@ impl Reactor {
     /// Leaves every active room first and waits up to
     /// [`ClientOptions::leave_timeout`] for the server's `leave-room-ok` before
     /// closing the socket, preventing instant-close ghost members.
+    /// Also drains active queries, pending transactions, and pending write
+    /// streams so downstream `QueryStream`s end cleanly and waiters fail
+    /// immediately with [`ClientError::ConnectionClosed`].
     pub async fn stop(&self) {
-        let is_live = matches!(
-            self.connection_status(),
-            ConnectionStatus::Authenticated | ConnectionStatus::Opened
-        );
+        let is_live = self.connection_status() == ConnectionStatus::Authenticated;
 
-        let mut leave_waiters: Vec<(String, tokio::sync::oneshot::Receiver<()>)> = Vec::new();
+        let mut leave_waiters: Vec<(String, tokio::sync::oneshot::Receiver<bool>)> = Vec::new();
         {
             let mut s = self.state.write().await;
             let rooms: Vec<RoomState> = s.rooms.drain().map(|(_, r)| r).collect();
             for room in rooms {
-                let id = new_event_id();
                 if is_live {
+                    let id = new_event_id();
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     s.pending_leaves.push(PendingRoomAck {
                         event_id: id.clone(),
@@ -1266,14 +1422,14 @@ impl Reactor {
                         tx,
                     });
                     leave_waiters.push((id.clone(), rx));
+                    let _ = self.outgoing_tx.send(Outgoing {
+                        id,
+                        msg: ClientMessage::LeaveRoom {
+                            room_type: room.room_type,
+                            room_id: room.room_id,
+                        },
+                    });
                 }
-                let _ = self.outgoing_tx.send(Outgoing {
-                    id,
-                    msg: ClientMessage::LeaveRoom {
-                        room_type: room.room_type,
-                        room_id: room.room_id,
-                    },
-                });
             }
         }
 
@@ -1308,6 +1464,23 @@ impl Reactor {
                 }
             })
             .await;
+        }
+
+        // End active QueryStreams and immediately fail any pending transactions
+        // or write streams instead of leaving callers waiting for timeouts.
+        {
+            let mut s = self.state.write().await;
+            s.queries.clear();
+            for (_, pending) in s.pending_txs.drain() {
+                let _ = pending
+                    .result_sender
+                    .send(Err(ClientError::ConnectionClosed));
+            }
+            s.pending_streams.clear();
+            s.stream_subs.clear();
+            s.requests.clear();
+            s.pending_leaves.clear();
+            s.pending_presence_acks.clear();
         }
     }
 
@@ -1384,24 +1557,30 @@ impl Reactor {
         self.state.read().await.attrs_store.clone()
     }
 
-    /// Wait until the server has sent InitOk (attrs catalog) or `timeout`.
+    /// Wait until the session is authenticated (attrs catalog loaded AND resume
+    /// finished) or `timeout`.
     ///
     /// `transact_chunks` needs this catalog. Call after `start()` instead of
     /// sleeping a guessed number of milliseconds.
     pub async fn wait_for_attrs(&self, timeout: std::time::Duration) -> Result<AttrsStore> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut status_rx = self.status_rx.clone();
         loop {
-            if let Some(attrs) = self.attrs_store().await {
-                return Ok(attrs);
+            if *status_rx.borrow_and_update() == ConnectionStatus::Authenticated {
+                if let Some(attrs) = self.attrs_store().await {
+                    return Ok(attrs);
+                }
             }
             // A refused init is an answer: say so now, in the server's words.
             if let Some(reason) = self.state.read().await.init_refused.clone() {
                 return Err(ClientError::AuthFailed(reason));
             }
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 return Err(ClientError::AttrsNotReady);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let wait = (deadline - now).min(std::time::Duration::from_millis(25));
+            let _ = tokio::time::timeout(wait, status_rx.changed()).await;
         }
     }
 
@@ -1412,6 +1591,49 @@ impl Reactor {
     /// Use [`transact_chunks`](Self::transact_chunks) for high-level ops
     /// (`update`, `create`, `delete`, `link`, `unlink`).
     pub async fn transact(&self, tx_steps: Value) -> Result<Option<i64>> {
+        struct TxCancelGuard {
+            state: Arc<RwLock<ReactorState>>,
+            handle: Option<tokio::runtime::Handle>,
+            event_id: u64,
+            active: bool,
+        }
+
+        impl Drop for TxCancelGuard {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                if let Ok(mut s) = self.state.try_write() {
+                    s.pending_txs.remove(&self.event_id);
+                    let before = s.pending_mutations.len();
+                    s.pending_mutations
+                        .retain(|m| !(m.event_id == self.event_id && m.tx_id.is_none()));
+                    if s.pending_mutations.len() != before {
+                        Reactor::recompute_queries_with_optimistic(&mut s);
+                    }
+                } else {
+                    let handle = self
+                        .handle
+                        .clone()
+                        .or_else(|| tokio::runtime::Handle::try_current().ok());
+                    if let Some(handle) = handle {
+                        let state = self.state.clone();
+                        let event_id = self.event_id;
+                        handle.spawn(async move {
+                            let mut s = state.write().await;
+                            s.pending_txs.remove(&event_id);
+                            let before = s.pending_mutations.len();
+                            s.pending_mutations
+                                .retain(|m| !(m.event_id == event_id && m.tx_id.is_none()));
+                            if s.pending_mutations.len() != before {
+                                Reactor::recompute_queries_with_optimistic(&mut s);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
         // Convert JSON tx steps to core Value for optimistic application.
@@ -1462,12 +1684,33 @@ impl Reactor {
             event_id
         };
 
+        let mut cancel_guard = TxCancelGuard {
+            state: self.state.clone(),
+            handle: tokio::runtime::Handle::try_current().ok(),
+            event_id,
+            active: true,
+        };
+
         // Wait for server confirmation with a 30s timeout.
         // The JS SDK uses 6s per inflight mutation; we use a fixed 30s
         // which is generous enough for batched operations.
         match tokio::time::timeout(std::time::Duration::from_secs(30), result_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ClientError::ConnectionClosed),
+            Ok(Ok(result)) => {
+                cancel_guard.active = false;
+                result
+            }
+            Ok(Err(_)) => {
+                let mut s = self.state.write().await;
+                s.pending_txs.remove(&event_id);
+                let before = s.pending_mutations.len();
+                s.pending_mutations
+                    .retain(|m| !(m.event_id == event_id && m.tx_id.is_none()));
+                if s.pending_mutations.len() != before {
+                    Self::recompute_queries_with_optimistic(&mut s);
+                }
+                cancel_guard.active = false;
+                Err(ClientError::ConnectionClosed)
+            }
             Err(_) => {
                 // The caller is told it timed out, so the write must not be
                 // sent again by a later reconnect. As the JS client does: an
@@ -1480,6 +1723,7 @@ impl Reactor {
                 if s.pending_mutations.len() != before {
                     Self::recompute_queries_with_optimistic(&mut s);
                 }
+                cancel_guard.active = false;
                 Err(ClientError::Timeout(
                     "transaction timed out after 30s".into(),
                 ))
@@ -1594,37 +1838,33 @@ impl Reactor {
     }
 
     /// Leave a room and wait (up to [`ClientOptions::leave_timeout`]) for the
-    /// server's `leave-room-ok` when the socket is open so an immediate
-    /// subsequent `close()` does not cancel the leave on the server.
+    /// server's `leave-room-ok` when the session is authenticated so an
+    /// immediate subsequent `close()` does not cancel the leave on the server.
     pub async fn leave_room(&self, room_type: &str, room_id: &str) {
         let key = format!("{}:{}", room_type, room_id);
-        let is_live = matches!(
-            self.connection_status(),
-            ConnectionStatus::Authenticated | ConnectionStatus::Opened
-        );
+        let is_live = self.connection_status() == ConnectionStatus::Authenticated;
         let id = new_event_id();
         let waiter = {
             let mut s = self.state.write().await;
             s.rooms.remove(&key);
-            let rx = if is_live {
+            if is_live {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 s.pending_leaves.push(PendingRoomAck {
                     event_id: id.clone(),
                     room_id: room_id.to_string(),
                     tx,
                 });
+                let _ = self.outgoing_tx.send(Outgoing {
+                    id: id.clone(),
+                    msg: ClientMessage::LeaveRoom {
+                        room_type: room_type.to_string(),
+                        room_id: room_id.to_string(),
+                    },
+                });
                 Some(rx)
             } else {
                 None
-            };
-            let _ = self.outgoing_tx.send(Outgoing {
-                id: id.clone(),
-                msg: ClientMessage::LeaveRoom {
-                    room_type: room_type.to_string(),
-                    room_id: room_id.to_string(),
-                },
-            });
-            rx
+            }
         };
 
         if let Some(rx) = waiter {
@@ -1699,43 +1939,39 @@ impl Reactor {
         timeout: std::time::Duration,
     ) -> bool {
         let key = format!("{}:{}", room_type, room_id);
-        let is_live = matches!(
-            self.connection_status(),
-            ConnectionStatus::Authenticated | ConnectionStatus::Opened
-        );
+        let is_live = self.connection_status() == ConnectionStatus::Authenticated;
         let id = new_event_id();
         let waiter = {
             let mut s = self.state.write().await;
             if let Some(room) = s.rooms.get_mut(&key) {
                 room.latest_presence = Some(data.clone());
             }
-            let rx = if is_live {
+            if is_live {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 s.pending_presence_acks.push(PendingRoomAck {
                     event_id: id.clone(),
                     room_id: room_id.to_string(),
                     tx,
                 });
+                let _ = self.outgoing_tx.send(Outgoing {
+                    id: id.clone(),
+                    msg: ClientMessage::SetPresence {
+                        room_type: room_type.to_string(),
+                        room_id: room_id.to_string(),
+                        data,
+                    },
+                });
                 Some(rx)
             } else {
                 None
-            };
-            let _ = self.outgoing_tx.send(Outgoing {
-                id: id.clone(),
-                msg: ClientMessage::SetPresence {
-                    room_type: room_type.to_string(),
-                    room_id: room_id.to_string(),
-                    data,
-                },
-            });
-            rx
+            }
         };
 
         let Some(rx) = waiter else {
             return false;
         };
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(())) => true,
+            Ok(Ok(true)) => true,
             _ => {
                 let mut s = self.state.write().await;
                 s.pending_presence_acks.retain(|p| p.event_id != id);
@@ -1953,6 +2189,15 @@ impl Reactor {
             };
             let mut optimistic_attrs = attrs_store.clone();
             for mutation in &s.pending_mutations {
+                // Skip mutations already incorporated into this query's server
+                // snapshot (`tx_id <= processed_tx_id`), matching Instant's
+                // Reactor.js so confirmed writes never overwrite newer server data.
+                if matches!(
+                    (mutation.tx_id, sub.processed_tx_id),
+                    (Some(tx), Some(p)) if tx <= p
+                ) {
+                    continue;
+                }
                 let result =
                     store::transact(&optimistic_store, &optimistic_attrs, &mutation.tx_steps);
                 optimistic_store = result.store;
@@ -2047,18 +2292,20 @@ impl Reactor {
     }
 
     /// Remove pending mutations that have been confirmed by the server and
-    /// processed by all active queries.
-    fn cleanup_confirmed_mutations(s: &mut ReactorState) {
+    /// processed by all active queries. Returns `true` if any mutation was
+    /// removed.
+    fn cleanup_confirmed_mutations(s: &mut ReactorState) -> bool {
         if s.pending_mutations.is_empty() {
-            return;
+            return false;
         }
+        let before = s.pending_mutations.len();
 
         // With no query subscribed there is nothing to show a write on: a
         // confirmed one is done. (A client that only writes would otherwise
         // keep every write it ever made.)
         if s.queries.is_empty() {
             s.pending_mutations.retain(|m| m.tx_id.is_none());
-            return;
+            return s.pending_mutations.len() != before;
         }
 
         // Find the minimum processedTxId across all queries.
@@ -2078,6 +2325,7 @@ impl Reactor {
                 }
             });
         }
+        s.pending_mutations.len() != before
     }
 
     // -----------------------------------------------------------------------
@@ -2148,12 +2396,18 @@ impl Reactor {
                 processed_tx_id,
                 version,
             } => {
-                let hash = ReactorState::query_hash(&q);
                 let mut s = state.write().await;
                 let s = &mut *s;
-                if let Some(id) = &client_event_id {
-                    s.requests.remove(id);
-                }
+                let requested_hash = client_event_id
+                    .as_ref()
+                    .and_then(|id| s.requests.remove(id))
+                    .and_then(|req| match req {
+                        Request::AddQuery(h) => Some(h),
+                        _ => None,
+                    });
+                let hash = requested_hash
+                    .filter(|h| s.queries.contains_key(h))
+                    .unwrap_or_else(|| ReactorState::query_hash(&q));
 
                 // Extract page-info from the first result node if present.
                 let _page_info = result
@@ -2167,17 +2421,25 @@ impl Reactor {
                     // This query's store, from this query's triples only.
                     if let Some(sub) = s.queries.get_mut(&hash) {
                         sub.set_server_result(attrs_store, &result, version, processed_tx_id);
+                        sub.resubscribe_in_flight = false;
                     }
 
                     // Clean up confirmed mutations.
-                    Self::cleanup_confirmed_mutations(s);
+                    let cleaned = Self::cleanup_confirmed_mutations(s);
 
-                    // Recompute this query, with optimistic updates on top.
-                    Self::recompute_queries(s, std::slice::from_ref(&hash));
+                    // Recompute this query (or all queries if confirmed
+                    // mutations were just cleaned up), with optimistic updates
+                    // on top.
+                    if cleaned {
+                        Self::recompute_queries_with_optimistic(s);
+                    } else {
+                        Self::recompute_queries(s, std::slice::from_ref(&hash));
+                    }
                 } else {
                     // No attrs yet — pass raw result as fallback.
                     if let Some(sub) = s.queries.get_mut(&hash) {
                         sub.mark_refreshed(processed_tx_id);
+                        sub.resubscribe_in_flight = false;
                         sub.publish(result);
                     }
                 }
@@ -2211,6 +2473,9 @@ impl Reactor {
                 };
                 let mut updated: Vec<String> = Vec::new();
                 let mut resubscribe: Vec<(String, Value)> = Vec::new();
+                let mut missing_result_hashes: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let now = Instant::now();
                 for (key, comp) in &comps {
                     let query = comp.get("instaql-query");
                     let hash = match (key, query) {
@@ -2218,29 +2483,69 @@ impl Reactor {
                         (_, Some(q)) => Some(ReactorState::query_hash(q)),
                         _ => None,
                     };
-                    let result = match comp.get("instaql-result") {
+                    let result = match comp.get("instaql-result").filter(|v| v.is_array()) {
                         Some(r) => r,
                         None => {
                             if let Ok(mut l) = link.lock() {
                                 l.counters.computations_without_result += 1;
                             }
                             if let Some(h) = hash {
-                                if let Some(sub) = s.queries.get(&h) {
-                                    tracing::warn!(
-                                        query = %sub.query,
-                                        "instant-client: refresh-ok computation carried no instaql-result; resubscribing query"
-                                    );
-                                    resubscribe.push((h, sub.query.clone()));
+                                missing_result_hashes.insert(h.clone());
+                                if let Some(sub) = s.queries.get_mut(&h) {
+                                    let should_resub = if sub.resubscribe_in_flight {
+                                        tracing::debug!(
+                                            query = %sub.query,
+                                            "instant-client: refresh-ok computation carried no array instaql-result; resubscribe already in flight"
+                                        );
+                                        false
+                                    } else if sub.resubscribe_attempts >= MAX_RESUBSCRIBE_ATTEMPTS {
+                                        tracing::warn!(
+                                            query = %sub.query,
+                                            attempts = sub.resubscribe_attempts,
+                                            "instant-client: missing-result resubscribe cap reached; skipping resubscribe"
+                                        );
+                                        false
+                                    } else if sub.resubscribe_attempts > 0 {
+                                        let backoff = RESUBSCRIBE_BACKOFF_BASE.saturating_mul(
+                                            1u32.checked_shl(sub.resubscribe_attempts - 1)
+                                                .unwrap_or(u32::MAX),
+                                        );
+                                        let ready = sub
+                                            .last_resubscribe_at
+                                            .is_none_or(|t| now.saturating_duration_since(t) >= backoff);
+                                        if !ready {
+                                            tracing::debug!(
+                                                query = %sub.query,
+                                                attempts = sub.resubscribe_attempts,
+                                                "instant-client: backing off missing-result resubscribe"
+                                            );
+                                        }
+                                        ready
+                                    } else {
+                                        true
+                                    };
+                                    if should_resub {
+                                        tracing::warn!(
+                                            query = %sub.query,
+                                            attempt = sub.resubscribe_attempts + 1,
+                                            "instant-client: refresh-ok computation carried no array instaql-result; resubscribing query"
+                                        );
+                                        sub.resubscribe_in_flight = true;
+                                        sub.resubscribe_attempts =
+                                            sub.resubscribe_attempts.saturating_add(1);
+                                        sub.last_resubscribe_at = Some(now);
+                                        resubscribe.push((h, sub.query.clone()));
+                                    }
                                 } else {
                                     tracing::warn!(
                                         query = ?query,
-                                        "instant-client: refresh-ok computation carried no instaql-result for unsubscribed query"
+                                        "instant-client: refresh-ok computation carried no array instaql-result for unsubscribed query"
                                     );
                                 }
                             } else {
                                 tracing::warn!(
-                                    computation = %comp,
-                                    "instant-client: refresh-ok computation carried neither instaql-query nor instaql-result"
+                                    computation_keys = ?comp.as_object().map(|m| m.keys().collect::<Vec<_>>()),
+                                    "instant-client: refresh-ok computation carried neither instaql-query nor array instaql-result"
                                 );
                             }
                             continue;
@@ -2251,7 +2556,7 @@ impl Reactor {
                             l.counters.computations_without_result += 1;
                         }
                         tracing::warn!(
-                            computation = %comp,
+                            computation_keys = ?comp.as_object().map(|m| m.keys().collect::<Vec<_>>()),
                             "instant-client: refresh-ok computation carried no instaql-query"
                         );
                         continue;
@@ -2260,12 +2565,34 @@ impl Reactor {
                     if let Some(ref attrs_store) = s.attrs_store {
                         if let Some(sub) = s.queries.get_mut(&hash) {
                             sub.set_server_result(attrs_store, result, version, processed_tx_id);
+                            sub.resubscribe_in_flight = false;
+                            sub.resubscribe_attempts = 0;
+                            sub.last_resubscribe_at = None;
                             updated.push(hash);
                         }
                     }
                 }
 
+                // Instant's `refresh-ok` carries a session-wide `processed-tx-id`
+                // covering every active subscription (session.clj:560-611).
+                // Advance `processed_tx_id` monotonically on unchanged queries
+                // that already have a server store (without touching `refreshes`
+                // or `last_refresh_at`) so confirmed mutations are freed
+                // promptly even when a second query stays quiet.
+                if let Some(ptx) = processed_tx_id {
+                    for (hash, sub) in s.queries.iter_mut() {
+                        if missing_result_hashes.contains(hash) || sub.server_store.is_none() {
+                            continue;
+                        }
+                        if sub.processed_tx_id.is_none_or(|cur| ptx > cur) {
+                            sub.processed_tx_id = Some(ptx);
+                        }
+                    }
+                }
+
                 for (hash, q) in resubscribe {
+                    s.requests
+                        .retain(|_, r| !matches!(r, Request::AddQuery(existing) if existing == &hash));
                     let _ = outgoing_tx.send(Outgoing {
                         id: new_event_id(),
                         msg: ClientMessage::RemoveQuery { q: q.clone() },
@@ -2282,8 +2609,12 @@ impl Reactor {
                 }
 
                 // Clean up confirmed mutations and recompute what changed.
-                Self::cleanup_confirmed_mutations(s);
-                Self::recompute_queries(s, &updated);
+                let cleaned = Self::cleanup_confirmed_mutations(s);
+                if cleaned {
+                    Self::recompute_queries_with_optimistic(s);
+                } else {
+                    Self::recompute_queries(s, &updated);
+                }
             }
 
             ServerMessage::TransactOk { tx_id } => {
@@ -2326,7 +2657,9 @@ impl Reactor {
                 }
 
                 // Clean up mutations that have been processed by all queries.
-                Self::cleanup_confirmed_mutations(&mut s);
+                if Self::cleanup_confirmed_mutations(&mut s) {
+                    Self::recompute_queries_with_optimistic(&mut s);
+                }
             }
 
             ServerMessage::RefreshPresence {
@@ -2559,7 +2892,34 @@ impl Reactor {
                     return Handled::Continue;
                 }
 
-                // 4. Nobody's. It fails no write and no query; it is counted
+                // 4. A room presence or leave request: unblock its waiter
+                //    immediately with `false` instead of stalling for timeout.
+                if let Some(id) = event_id.as_deref() {
+                    if let Some(pos) = s
+                        .pending_presence_acks
+                        .iter()
+                        .position(|p| p.event_id == id)
+                    {
+                        let ack = s.pending_presence_acks.remove(pos);
+                        tracing::warn!(
+                            room_id = %ack.room_id,
+                            "instant-client: set-presence refused by server: {message}"
+                        );
+                        let _ = ack.tx.send(false);
+                        return Handled::Continue;
+                    }
+                    if let Some(pos) = s.pending_leaves.iter().position(|p| p.event_id == id) {
+                        let ack = s.pending_leaves.remove(pos);
+                        tracing::warn!(
+                            room_id = %ack.room_id,
+                            "instant-client: leave-room refused by server: {message}"
+                        );
+                        let _ = ack.tx.send(false);
+                        return Handled::Continue;
+                    }
+                }
+
+                // 5. Nobody's. It fails no write and no query; it is counted
                 //    and logged.
                 Self::unrouted(
                     link,
@@ -2610,20 +2970,37 @@ fn matching_room_keys(
     keys
 }
 
-/// Resolve one pending `leave-room-ok` or `set-presence-ok` waiter, preferring
-/// an exact `client-event-id` match and falling back to the oldest matching
-/// `room_id`.
+/// Resolve one pending `leave-room-ok` or `set-presence-ok` waiter.
+///
+/// When `client_event_id` is `Some(id)`, matches strictly by `event_id` so an
+/// earlier unconfirmed heartbeat ack can never prematurely resolve a later
+/// confirmed publish/leave for the same room. Falls back to oldest matching
+/// `room_id` ONLY when `client_event_id` is `None`.
 fn resolve_room_ack(
     pending: &mut Vec<PendingRoomAck>,
     client_event_id: Option<&str>,
     room_id: &str,
 ) {
-    let pos = client_event_id
-        .and_then(|id| pending.iter().position(|p| p.event_id == id))
-        .or_else(|| pending.iter().position(|p| p.room_id == room_id));
+    let pos = match client_event_id {
+        Some(id) => pending.iter().position(|p| p.event_id == id),
+        None => pending.iter().position(|p| p.room_id == room_id),
+    };
     if let Some(idx) = pos {
         let ack = pending.remove(idx);
-        let _ = ack.tx.send(());
+        let _ = ack.tx.send(true);
+    }
+}
+
+/// Upper bound on array indices accepted by Clojure editscript presence patches
+/// so a malformed/adversarial server index cannot OOM the client by padding.
+const MAX_PRESENCE_ARRAY_INDEX: usize = 10_000;
+
+fn parse_array_index(seg: &Value) -> Option<usize> {
+    let idx = seg.as_u64().and_then(|n| usize::try_from(n).ok())?;
+    if idx <= MAX_PRESENCE_ARRAY_INDEX {
+        Some(idx)
+    } else {
+        None
     }
 }
 
@@ -2653,20 +3030,35 @@ fn apply_presence_edits(root: &mut Value, edits: &Value) -> usize {
         };
         match op {
             "+" => match parts.get(2) {
-                Some(val) => editscript_insert(root, path, val.clone()),
+                Some(val) => {
+                    if !editscript_insert(root, path, val.clone()) {
+                        tracing::warn!(edit = %edit, "instant-client: malformed path in patch-presence `+` edit");
+                        malformed += 1;
+                    }
+                }
                 None => {
                     tracing::warn!(edit = %edit, "instant-client: patch-presence `+` edit missing value");
                     malformed += 1;
                 }
             },
             "r" => match parts.get(2) {
-                Some(val) => editscript_replace(root, path, val.clone()),
+                Some(val) => {
+                    if !editscript_replace(root, path, val.clone()) {
+                        tracing::warn!(edit = %edit, "instant-client: malformed path in patch-presence `r` edit");
+                        malformed += 1;
+                    }
+                }
                 None => {
                     tracing::warn!(edit = %edit, "instant-client: patch-presence `r` edit missing value");
                     malformed += 1;
                 }
             },
-            "-" => editscript_delete(root, path),
+            "-" => {
+                if !editscript_delete(root, path) {
+                    tracing::warn!(edit = %edit, "instant-client: malformed path in patch-presence `-` edit");
+                    malformed += 1;
+                }
+            }
             other => {
                 tracing::warn!(op = %other, edit = %edit, "instant-client: unknown patch-presence edit op");
                 malformed += 1;
@@ -2677,7 +3069,7 @@ fn apply_presence_edits(root: &mut Value, edits: &Value) -> usize {
 }
 
 fn ensure_container_for_next(slot: &mut Value, next_segment: &Value) {
-    if next_segment.as_u64().is_some() {
+    if parse_array_index(next_segment).is_some() {
         if !slot.is_array() {
             *slot = Value::Array(Vec::new());
         }
@@ -2686,7 +3078,15 @@ fn ensure_container_for_next(slot: &mut Value, next_segment: &Value) {
     }
 }
 
+fn validate_editscript_path(path: &[Value]) -> bool {
+    path.iter()
+        .all(|seg| seg.is_string() || parse_array_index(seg).is_some())
+}
+
 fn walk_to_parent_mut<'a>(root: &'a mut Value, path: &[Value]) -> Option<&'a mut Value> {
+    if !validate_editscript_path(path) {
+        return None;
+    }
     let mut cur = root;
     for i in 0..path.len().saturating_sub(1) {
         let seg = &path[i];
@@ -2696,18 +3096,16 @@ fn walk_to_parent_mut<'a>(root: &'a mut Value, path: &[Value]) -> Option<&'a mut
                 *cur = Value::Object(serde_json::Map::new());
             }
             let obj = cur.as_object_mut()?;
-            let entry = obj
-                .entry(key.to_string())
-                .or_insert_with(|| {
-                    if next.as_u64().is_some() {
-                        Value::Array(Vec::new())
-                    } else {
-                        Value::Object(serde_json::Map::new())
-                    }
-                });
+            let entry = obj.entry(key.to_string()).or_insert_with(|| {
+                if parse_array_index(next).is_some() {
+                    Value::Array(Vec::new())
+                } else {
+                    Value::Object(serde_json::Map::new())
+                }
+            });
             ensure_container_for_next(entry, next);
             cur = entry;
-        } else if let Some(idx) = seg.as_u64().map(|n| n as usize) {
+        } else if let Some(idx) = parse_array_index(seg) {
             if !cur.is_array() {
                 *cur = Value::Array(Vec::new());
             }
@@ -2724,84 +3122,99 @@ fn walk_to_parent_mut<'a>(root: &'a mut Value, path: &[Value]) -> Option<&'a mut
     Some(cur)
 }
 
-fn editscript_insert(root: &mut Value, path: &[Value], value: Value) {
+fn editscript_insert(root: &mut Value, path: &[Value], value: Value) -> bool {
     if path.is_empty() {
         *root = value;
-        return;
+        return true;
     }
     let Some(parent) = walk_to_parent_mut(root, path) else {
-        return;
+        return false;
     };
     let last = &path[path.len() - 1];
-    if let Some(idx) = last.as_u64().map(|n| n as usize) {
+    if let Some(idx) = parse_array_index(last) {
         if let Some(arr) = parent.as_array_mut() {
             let pos = idx.min(arr.len());
             arr.insert(pos, value);
-            return;
+            return true;
         }
         if let Some(obj) = parent.as_object_mut() {
             obj.insert(idx.to_string(), value);
+            return true;
         }
+        false
     } else if let Some(key) = last.as_str() {
         if !parent.is_object() {
             *parent = Value::Object(serde_json::Map::new());
         }
         if let Some(obj) = parent.as_object_mut() {
             obj.insert(key.to_string(), value);
+            return true;
         }
+        false
+    } else {
+        false
     }
 }
 
-fn editscript_replace(root: &mut Value, path: &[Value], value: Value) {
+fn editscript_replace(root: &mut Value, path: &[Value], value: Value) -> bool {
     if path.is_empty() {
         *root = value;
-        return;
+        return true;
     }
     let Some(parent) = walk_to_parent_mut(root, path) else {
-        return;
+        return false;
     };
     let last = &path[path.len() - 1];
-    if let Some(idx) = last.as_u64().map(|n| n as usize) {
+    if let Some(idx) = parse_array_index(last) {
         if let Some(arr) = parent.as_array_mut() {
             if idx < arr.len() {
                 arr[idx] = value;
             } else if idx == arr.len() {
                 arr.push(value);
             }
-            return;
+            return true;
         }
         if let Some(obj) = parent.as_object_mut() {
             obj.insert(idx.to_string(), value);
+            return true;
         }
+        false
     } else if let Some(key) = last.as_str() {
         if !parent.is_object() {
             *parent = Value::Object(serde_json::Map::new());
         }
         if let Some(obj) = parent.as_object_mut() {
             obj.insert(key.to_string(), value);
+            return true;
         }
+        false
+    } else {
+        false
     }
 }
 
-fn editscript_delete(root: &mut Value, path: &[Value]) {
+fn editscript_delete(root: &mut Value, path: &[Value]) -> bool {
+    if !validate_editscript_path(path) {
+        return false;
+    }
     if path.is_empty() {
         *root = Value::Object(serde_json::Map::new());
-        return;
+        return true;
     }
     let mut cur = root;
     for seg in &path[..path.len() - 1] {
         if let Some(key) = seg.as_str() {
             match cur.as_object_mut().and_then(|o| o.get_mut(key)) {
                 Some(next) => cur = next,
-                None => return,
+                None => return true,
             }
-        } else if let Some(idx) = seg.as_u64().map(|n| n as usize) {
+        } else if let Some(idx) = parse_array_index(seg) {
             match cur.as_array_mut().and_then(|a| a.get_mut(idx)) {
                 Some(next) => cur = next,
-                None => return,
+                None => return true,
             }
         } else {
-            return;
+            return false;
         }
     }
     let last = &path[path.len() - 1];
@@ -2809,7 +3222,8 @@ fn editscript_delete(root: &mut Value, path: &[Value]) {
         if let Some(obj) = cur.as_object_mut() {
             obj.remove(key);
         }
-    } else if let Some(idx) = last.as_u64().map(|n| n as usize) {
+        true
+    } else if let Some(idx) = parse_array_index(last) {
         if let Some(arr) = cur.as_array_mut() {
             if idx < arr.len() {
                 arr.remove(idx);
@@ -2817,6 +3231,9 @@ fn editscript_delete(root: &mut Value, path: &[Value]) {
         } else if let Some(obj) = cur.as_object_mut() {
             obj.remove(&idx.to_string());
         }
+        true
+    } else {
+        false
     }
 }
 
@@ -4077,5 +4494,17 @@ mod tests {
             .wait_for_attrs(std::time::Duration::from_millis(200))
             .await;
         assert!(ok.is_ok(), "wait_for_attrs should succeed once Authenticated");
+    }
+
+    #[test]
+    fn sf5_canonical_json_sorts_object_keys_recursively() {
+        let a = serde_json::json!({"todos": {"$": {"where": {"b": 2, "a": 1}}}});
+        let b = serde_json::json!({"todos": {"$": {"where": {"a": 1, "b": 2}}}});
+        assert_eq!(super::canonical_json(&a), super::canonical_json(&b));
+        assert_eq!(ReactorState::query_hash(&a), ReactorState::query_hash(&b));
+        assert_eq!(
+            super::canonical_json(&a),
+            r#"{"todos":{"$":{"where":{"a":1,"b":2}}}}"#
+        );
     }
 }

@@ -61,7 +61,10 @@ use serde_json::Value;
 // ---------------------------------------------------------------------------
 
 /// Messages sent from the client to the InstantDB server over WebSocket.
-#[derive(Debug, Clone, Serialize)]
+///
+/// `Debug` redacts credential/token fields (`refresh_token`, `admin_token`,
+/// `reconnect_token`, `token`) so `{:?}` logs never leak secrets.
+#[derive(Clone, Serialize)]
 #[serde(tag = "op")]
 pub enum ClientMessage {
     #[serde(rename = "init")]
@@ -195,7 +198,10 @@ pub enum ClientMessage {
 // ---------------------------------------------------------------------------
 
 /// Messages received from the InstantDB server over WebSocket.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// `Debug` redacts `original_event`, `token`, and any credential fields inside
+/// `InitOk::{user, auth}` so `{:?}` logs never leak secrets.
+#[derive(Clone, Deserialize)]
 #[serde(tag = "op")]
 pub enum ServerMessage {
     #[serde(rename = "init-ok")]
@@ -426,6 +432,363 @@ pub enum ServerMessage {
         #[serde(rename = "type", default)]
         kind: Option<String>,
     },
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower == "authorization"
+        || lower == "cookie"
+}
+
+fn redact_json_secrets(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_secret_key(k) {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                } else {
+                    out.insert(k.clone(), redact_json_secrets(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_json_secrets).collect()),
+        other => other.clone(),
+    }
+}
+
+impl std::fmt::Debug for ClientMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClientMessage::Init {
+                app_id,
+                refresh_token,
+                admin_token,
+                versions,
+            } => f
+                .debug_struct("Init")
+                .field("app_id", app_id)
+                .field(
+                    "refresh_token",
+                    &refresh_token.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field("admin_token", &admin_token.as_ref().map(|_| "[REDACTED]"))
+                .field("versions", versions)
+                .finish(),
+            ClientMessage::AddQuery { q, return_type } => f
+                .debug_struct("AddQuery")
+                .field("q", q)
+                .field("return_type", return_type)
+                .finish(),
+            ClientMessage::RemoveQuery { q } => {
+                f.debug_struct("RemoveQuery").field("q", q).finish()
+            }
+            ClientMessage::Transact { tx_steps } => {
+                f.debug_struct("Transact").field("tx_steps", tx_steps).finish()
+            }
+            ClientMessage::JoinRoom {
+                room_type,
+                room_id,
+                data,
+            } => f
+                .debug_struct("JoinRoom")
+                .field("room_type", room_type)
+                .field("room_id", room_id)
+                .field("data", data)
+                .finish(),
+            ClientMessage::LeaveRoom { room_type, room_id } => f
+                .debug_struct("LeaveRoom")
+                .field("room_type", room_type)
+                .field("room_id", room_id)
+                .finish(),
+            ClientMessage::SetPresence {
+                room_type,
+                room_id,
+                data,
+            } => f
+                .debug_struct("SetPresence")
+                .field("room_type", room_type)
+                .field("room_id", room_id)
+                .field("data", data)
+                .finish(),
+            ClientMessage::ClientBroadcast {
+                room_type,
+                room_id,
+                topic,
+                data,
+            } => f
+                .debug_struct("ClientBroadcast")
+                .field("room_type", room_type)
+                .field("room_id", room_id)
+                .field("topic", topic)
+                .field("data", data)
+                .finish(),
+            ClientMessage::StartStream {
+                client_id,
+                reconnect_token,
+                rule_params,
+            } => f
+                .debug_struct("StartStream")
+                .field("client_id", client_id)
+                .field(
+                    "reconnect_token",
+                    &reconnect_token.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field("rule_params", rule_params)
+                .finish(),
+            ClientMessage::AppendStream {
+                stream_id,
+                chunks,
+                offset,
+                done,
+            } => f
+                .debug_struct("AppendStream")
+                .field("stream_id", stream_id)
+                .field("chunks", chunks)
+                .field("offset", offset)
+                .field("done", done)
+                .finish(),
+            ClientMessage::SubscribeStream {
+                stream_id,
+                client_id,
+                offset,
+            } => f
+                .debug_struct("SubscribeStream")
+                .field("stream_id", stream_id)
+                .field("client_id", client_id)
+                .field("offset", offset)
+                .finish(),
+            ClientMessage::UnsubscribeStream { subscribe_event_id } => f
+                .debug_struct("UnsubscribeStream")
+                .field("subscribe_event_id", subscribe_event_id)
+                .finish(),
+            ClientMessage::StartSync { q } => f.debug_struct("StartSync").field("q", q).finish(),
+            ClientMessage::RemoveSync {
+                subscription_id,
+                keep_subscription,
+            } => f
+                .debug_struct("RemoveSync")
+                .field("subscription_id", subscription_id)
+                .field("keep_subscription", keep_subscription)
+                .finish(),
+            ClientMessage::ResyncTable {
+                subscription_id,
+                tx_id,
+                token: _,
+            } => f
+                .debug_struct("ResyncTable")
+                .field("subscription_id", subscription_id)
+                .field("tx_id", tx_id)
+                .field("token", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ServerMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerMessage::InitOk {
+                session_id,
+                client_id,
+                user,
+                auth,
+                attrs,
+            } => f
+                .debug_struct("InitOk")
+                .field("session_id", session_id)
+                .field("client_id", client_id)
+                .field("user", &user.as_ref().map(redact_json_secrets))
+                .field("auth", &auth.as_ref().map(redact_json_secrets))
+                .field("attrs", attrs)
+                .finish(),
+            ServerMessage::AddQueryOk {
+                q,
+                result,
+                processed_tx_id,
+                version,
+            } => f
+                .debug_struct("AddQueryOk")
+                .field("q", q)
+                .field("result", result)
+                .field("processed_tx_id", processed_tx_id)
+                .field("version", version)
+                .finish(),
+            ServerMessage::RefreshOk {
+                computations,
+                attrs,
+                processed_tx_id,
+            } => f
+                .debug_struct("RefreshOk")
+                .field("computations", computations)
+                .field("attrs", attrs)
+                .field("processed_tx_id", processed_tx_id)
+                .finish(),
+            ServerMessage::TransactOk { tx_id } => {
+                f.debug_struct("TransactOk").field("tx_id", tx_id).finish()
+            }
+            ServerMessage::RefreshPresence {
+                room_type,
+                room_id,
+                data,
+            } => f
+                .debug_struct("RefreshPresence")
+                .field("room_type", room_type)
+                .field("room_id", room_id)
+                .field("data", data)
+                .finish(),
+            ServerMessage::PatchPresence {
+                room_type,
+                room_id,
+                edits,
+            } => f
+                .debug_struct("PatchPresence")
+                .field("room_type", room_type)
+                .field("room_id", room_id)
+                .field("edits", edits)
+                .finish(),
+            ServerMessage::ServerBroadcast {
+                room_type,
+                room_id,
+                topic,
+                data,
+            } => f
+                .debug_struct("ServerBroadcast")
+                .field("room_type", room_type)
+                .field("room_id", room_id)
+                .field("topic", topic)
+                .field("data", data)
+                .finish(),
+            ServerMessage::AddQueryExists { client_event_id } => f
+                .debug_struct("AddQueryExists")
+                .field("client_event_id", client_event_id)
+                .finish(),
+            ServerMessage::RemoveQueryOk { q } => {
+                f.debug_struct("RemoveQueryOk").field("q", q).finish()
+            }
+            ServerMessage::ClientBroadcastOk { room_id, topic } => f
+                .debug_struct("ClientBroadcastOk")
+                .field("room_id", room_id)
+                .field("topic", topic)
+                .finish(),
+            ServerMessage::AppStatusChanged { status } => f
+                .debug_struct("AppStatusChanged")
+                .field("status", status)
+                .finish(),
+            ServerMessage::JoinRoomOk { room_id } => {
+                f.debug_struct("JoinRoomOk").field("room_id", room_id).finish()
+            }
+            ServerMessage::JoinRoomError { room_id, error } => f
+                .debug_struct("JoinRoomError")
+                .field("room_id", room_id)
+                .field("error", error)
+                .finish(),
+            ServerMessage::LeaveRoomOk { room_id } => {
+                f.debug_struct("LeaveRoomOk").field("room_id", room_id).finish()
+            }
+            ServerMessage::SetPresenceOk { room_id } => f
+                .debug_struct("SetPresenceOk")
+                .field("room_id", room_id)
+                .finish(),
+            ServerMessage::StartStreamOk {
+                client_event_id,
+                stream_id,
+                offset,
+            } => f
+                .debug_struct("StartStreamOk")
+                .field("client_event_id", client_event_id)
+                .field("stream_id", stream_id)
+                .field("offset", offset)
+                .finish(),
+            ServerMessage::AppendFailed { stream_id } => f
+                .debug_struct("AppendFailed")
+                .field("stream_id", stream_id)
+                .finish(),
+            ServerMessage::StreamFlushed {
+                stream_id,
+                offset,
+                done,
+            } => f
+                .debug_struct("StreamFlushed")
+                .field("stream_id", stream_id)
+                .field("offset", offset)
+                .field("done", done)
+                .finish(),
+            ServerMessage::StreamAppend {
+                client_event_id,
+                stream_id,
+                content,
+                offset,
+                done,
+                error,
+            } => f
+                .debug_struct("StreamAppend")
+                .field("client_event_id", client_event_id)
+                .field("stream_id", stream_id)
+                .field("content", content)
+                .field("offset", offset)
+                .field("done", done)
+                .field("error", error)
+                .finish(),
+            ServerMessage::StartSyncOk {
+                client_event_id,
+                subscription_id,
+                q,
+                token,
+            } => f
+                .debug_struct("StartSyncOk")
+                .field("client_event_id", client_event_id)
+                .field("subscription_id", subscription_id)
+                .field("q", q)
+                .field("token", &token.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            ServerMessage::SyncLoadBatch {
+                subscription_id,
+                join_rows,
+            } => f
+                .debug_struct("SyncLoadBatch")
+                .field("subscription_id", subscription_id)
+                .field("join_rows", join_rows)
+                .finish(),
+            ServerMessage::SyncInitFinish {
+                subscription_id,
+                tx_id,
+            } => f
+                .debug_struct("SyncInitFinish")
+                .field("subscription_id", subscription_id)
+                .field("tx_id", tx_id)
+                .finish(),
+            ServerMessage::SyncUpdateTriples {
+                subscription_id,
+                txes,
+            } => f
+                .debug_struct("SyncUpdateTriples")
+                .field("subscription_id", subscription_id)
+                .field("txes", txes)
+                .finish(),
+            ServerMessage::Error {
+                message,
+                hint,
+                original_event,
+                status,
+                kind,
+            } => f
+                .debug_struct("Error")
+                .field("message", message)
+                .field("hint", hint)
+                .field(
+                    "original_event",
+                    &original_event.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field("status", status)
+                .field("kind", kind)
+                .finish(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -29,9 +29,70 @@
 
 use crate::async_api::InstantAsync;
 use serde_json::{Map, Value};
+use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+thread_local! {
+    /// Depth counter suppressing [`install_presence_panic_hook`]'s fatal exit
+    /// on the current thread while running inside a supervised/caught panic
+    /// scope (such as `instant-functions` handler execution).
+    static SUPPRESS_PANIC_EXIT: Cell<usize> = const { Cell::new(0) };
+    /// Per-thread recursion guard preventing infinite recursion if the panic
+    /// hook itself panics on the same thread.
+    static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// RAII guard that suppresses [`install_presence_panic_hook`]'s fatal
+/// `process::exit(101)` on the current thread while active.
+///
+/// Nestable. Intended for scopes where a panic will be caught and handled
+/// (e.g., `std::panic::catch_unwind` or supervised `tokio::spawn` tasks).
+pub struct PanicExitSuppressGuard(());
+
+impl PanicExitSuppressGuard {
+    /// Suppress [`install_presence_panic_hook`]'s fatal exit on the current
+    /// thread until the returned guard is dropped.
+    pub fn enter() -> Self {
+        SUPPRESS_PANIC_EXIT.with(|c| c.set(c.get().saturating_add(1)));
+        Self(())
+    }
+}
+
+impl Drop for PanicExitSuppressGuard {
+    fn drop(&mut self) {
+        SUPPRESS_PANIC_EXIT.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+/// Poll `fut` while suppressing [`install_presence_panic_hook`]'s fatal exit on
+/// every `poll` invocation, so panics inside a supervised task caught via
+/// `tokio::spawn(...).await` unwind cleanly instead of terminating the process.
+///
+/// The guard is only active synchronously inside `Future::poll`, never across
+/// `.await` suspension points, so unrelated tasks sharing the same Tokio worker
+/// thread remain protected by the presence panic hook.
+pub fn suppress_presence_panic_exit<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    struct Suppressed<F>(F);
+
+    impl<F: Future> Future for Suppressed<F> {
+        type Output = F::Output;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let _guard = PanicExitSuppressGuard::enter();
+            // SAFETY: `Suppressed` does not move `self.0`; it only projects a
+            // pinned mutable reference to poll it.
+            let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
+            inner.poll(cx)
+        }
+    }
+
+    Suppressed(fut)
+}
 
 /// Default bounded flush timeout for publishing final/failed presence before
 /// leaving or exiting.
@@ -124,6 +185,22 @@ pub async fn shutdown_with_presence(
 /// rather than nested `block_on`, so even a panic inside a Tokio worker task
 /// reports failure immediately and terminates the process instead of leaving a
 /// zombie socket answering server pings.
+///
+/// **Runtime requirement:** `runtime` MUST be a **multi-thread** Tokio runtime
+/// (`tokio::runtime::Builder::new_multi_thread()` / `flavor = "multi_thread"`
+/// with at least 2 worker threads). On a `current_thread` runtime, blocking the
+/// single worker thread inside the panic hook would starve the runtime from
+/// driving the spawned flush task until `flush_timeout` expires.
+///
+/// **Caught-task panics:** Panics that occur inside [`PanicExitSuppressGuard`]
+/// or [`suppress_presence_panic_exit`] (such as `instant-functions` supervised
+/// trigger handlers) invoke the previous panic hook and unwind normally without
+/// calling `std::process::exit`.
+///
+/// **Concurrent panics:** If a second thread panics while the first panicking
+/// thread is flushing its failure presence, the second thread parks briefly
+/// beyond `flush_timeout` so the first thread can finish its bounded flush
+/// before exiting.
 pub fn install_presence_panic_hook(
     client: Arc<InstantAsync>,
     room_type: impl Into<String>,
@@ -138,10 +215,25 @@ pub fn install_presence_panic_hook(
     let entered = Arc::new(AtomicBool::new(false));
 
     std::panic::set_hook(Box::new(move |info| {
+        // Supervised/caught panic scopes (e.g. instant-functions handlers)
+        // unwind cleanly without killing the daemon process.
+        if SUPPRESS_PANIC_EXIT.with(|c| c.get() > 0) {
+            prev_hook(info);
+            return;
+        }
+
+        // Guard against recursive panics on the same thread during shutdown.
+        if IN_PANIC_HOOK.with(|c| c.replace(true)) {
+            std::process::exit(PANIC_EXIT_CODE);
+        }
+
         prev_hook(info);
 
-        // Guard against recursive panics during shutdown.
+        // If another thread already entered the fatal flush path, park briefly
+        // longer than its bounded flush so we don't abort the process before it
+        // delivers `status: "failed"`, then exit as a safety backstop.
         if entered.swap(true, Ordering::SeqCst) {
+            std::thread::sleep(flush_timeout + Duration::from_millis(250));
             std::process::exit(PANIC_EXIT_CODE);
         }
 

@@ -192,17 +192,20 @@ pub enum Incoming {
     /// A text frame that parsed as a server message.
     Message(ServerFrame),
     /// A text frame (or element of a batch array) that could not be parsed as
-    /// a valid server message. Counted and logged loudly; still proves the peer
-    /// is alive.
+    /// a valid server message. Counted and logged loudly with safe metadata
+    /// only (never raw unredacted JSON values); still proves the peer is alive.
     UnparsedFrame {
         error: String,
-        raw_snippet: String,
+        op: Option<String>,
+        len: usize,
+        keys: Vec<String>,
     },
     /// A JSON object frame whose `op` this client does not recognize. Counted
-    /// and logged loudly; still proves the peer is alive.
+    /// and logged loudly with safe metadata only; still proves the peer is alive.
     UnknownOp {
         op: String,
-        raw_snippet: String,
+        len: usize,
+        keys: Vec<String>,
     },
     /// Any other control/binary frame (a Ping, a Pong, an empty batch): the
     /// peer is alive.
@@ -211,34 +214,24 @@ pub enum Incoming {
     Closed(CloseReason),
 }
 
-/// Truncate a raw frame preview safely on a UTF-8 character boundary.
-fn raw_snippet(s: &str) -> String {
-    const MAX_BYTES: usize = 300;
-    if s.len() <= MAX_BYTES {
-        return s.to_string();
-    }
-    let mut end = MAX_BYTES;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &s[..end])
-}
-
 /// Parse one JSON value into an [`Incoming`] message, unknown-op notice, or
-/// unparsed-frame notice so nothing is dropped silently.
+/// unparsed-frame notice so nothing is dropped silently and no raw secret
+/// payload is ever retained for logging.
 fn parse_value_to_incoming(value: serde_json::Value) -> Incoming {
-    if !value.is_object() {
+    let Some(obj) = value.as_object() else {
         return Incoming::UnparsedFrame {
             error: "expected a JSON object".to_string(),
-            raw_snippet: raw_snippet(&value.to_string()),
+            op: None,
+            len: value.to_string().len(),
+            keys: Vec::new(),
         };
-    }
-    let client_event_id = match value.get("client-event-id") {
+    };
+    let client_event_id = match obj.get("client-event-id") {
         Some(serde_json::Value::String(id)) => Some(id.clone()),
         Some(serde_json::Value::Null) | None => None,
         Some(other) => Some(other.to_string()),
     };
-    let op = value
+    let op = obj
         .get("op")
         .and_then(|v| v.as_str())
         .map(str::to_string);
@@ -249,18 +242,29 @@ fn parse_value_to_incoming(value: serde_json::Value) -> Incoming {
         }),
         Err(e) => {
             let err_str = e.to_string();
-            let snippet = raw_snippet(&value.to_string());
+            let mut keys: Vec<String> = obj.keys().cloned().collect();
+            keys.sort();
+            let len = value.to_string().len();
             if let Some(op_name) = op {
                 if err_str.contains(&format!("unknown variant `{op_name}`")) {
                     return Incoming::UnknownOp {
                         op: op_name,
-                        raw_snippet: snippet,
+                        len,
+                        keys,
                     };
                 }
+                return Incoming::UnparsedFrame {
+                    error: err_str,
+                    op: Some(op_name),
+                    len,
+                    keys,
+                };
             }
             Incoming::UnparsedFrame {
                 error: err_str,
-                raw_snippet: snippet,
+                op: None,
+                len,
+                keys,
             }
         }
     }
@@ -274,7 +278,9 @@ pub fn parse_frames(text: &str) -> Vec<Incoming> {
         Err(e) => {
             return vec![Incoming::UnparsedFrame {
                 error: e.to_string(),
-                raw_snippet: raw_snippet(text),
+                op: None,
+                len: text.len(),
+                keys: Vec::new(),
             }];
         }
     };
@@ -373,10 +379,26 @@ pub trait Transport: Send + Sync {
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// Maximum time `NativeTransport::close()` waits to send the WebSocket Close
+/// frame before aborting the underlying halves and read task.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// WebSocket transport using tokio-tungstenite.
 pub struct NativeTransport {
     write: Arc<Mutex<Option<futures_util::stream::SplitSink<WsStream, Message>>>>,
     open: Arc<std::sync::atomic::AtomicBool>,
+    read_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for NativeTransport {
+    fn drop(&mut self) {
+        self.open.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut guard) = self.read_task.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl NativeTransport {
@@ -393,16 +415,21 @@ impl NativeTransport {
         let open_clone = open.clone();
 
         let (tx, rx) = mpsc::unbounded_channel();
-
-        // Share the write half so the read task can send Pong responses.
         let write = Arc::new(Mutex::new(Some(write)));
-        let write_for_pong = write.clone();
 
-        // Spawn a task to read incoming messages and respond to Pings.
-        tokio::spawn(async move {
+        // Spawn a task to read incoming messages. `tokio-tungstenite` queues
+        // and flushes Pong frames automatically inside `read.next()` without
+        // blocking on write, so we never contend on `write` from the read task.
+        // Selecting on `tx.closed()` also exits promptly if the receiver drops.
+        let read_handle = tokio::spawn(async move {
             let mut read = read;
             let reason = loop {
-                let Some(msg_result) = read.next().await else {
+                let next = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    msg = read.next() => msg,
+                };
+                let Some(msg_result) = next else {
                     break CloseReason::Eof;
                 };
                 match msg_result {
@@ -413,22 +440,11 @@ impl NativeTransport {
                             }
                         }
                     }
-                    Ok(Message::Ping(payload)) => {
-                        // Respond to server Ping with Pong to keep connection alive.
-                        {
-                            let mut guard = write_for_pong.lock().await;
-                            if let Some(ref mut w) = *guard {
-                                let _ = w.send(Message::Pong(payload)).await;
-                            }
-                        }
-                        if tx.send(Incoming::Alive).is_err() {
-                            return;
-                        }
-                    }
                     Ok(Message::Close(_)) => break CloseReason::CloseFrame,
                     Err(e) => break CloseReason::Error(e.to_string()),
                     Ok(_) => {
-                        // A Pong or a binary frame: the peer is alive.
+                        // Ping (auto-answered with Pong by tungstenite on the
+                        // next read poll), Pong, or binary: the peer is alive.
                         if tx.send(Incoming::Alive).is_err() {
                             return;
                         }
@@ -439,7 +455,14 @@ impl NativeTransport {
             let _ = tx.send(Incoming::Closed(reason));
         });
 
-        Ok((NativeTransport { write, open }, rx))
+        Ok((
+            NativeTransport {
+                write,
+                open,
+                read_task: std::sync::Mutex::new(Some(read_handle)),
+            },
+            rx,
+        ))
     }
 }
 
@@ -466,9 +489,17 @@ impl Transport for NativeTransport {
 
     async fn close(&self) -> Result<()> {
         self.open.store(false, std::sync::atomic::Ordering::SeqCst);
-        let mut guard = self.write.lock().await;
-        if let Some(mut write) = guard.take() {
-            let _ = write.close().await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+            let mut guard = self.write.lock().await;
+            if let Some(mut write) = guard.take() {
+                let _ = write.close().await;
+            }
+        })
+        .await;
+        if let Ok(mut guard) = self.read_task.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
         }
         Ok(())
     }

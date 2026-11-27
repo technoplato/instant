@@ -537,14 +537,19 @@ async fn sf1_close_ends_streams_and_pending_ops_and_cancelled_tx_reverts() {
 
     client.close().await;
 
-    // QueryStream must terminate with None.
-    let ended = tokio::time::timeout(Duration::from_secs(2), sub.next())
-        .await
-        .expect("QueryStream must end promptly after close()");
-    assert!(
-        ended.is_none(),
-        "QueryStream must yield None on close(), got {ended:?}"
-    );
+    // QueryStream must terminate with None promptly after close() (draining at
+    // most the already-buffered optimistic snapshot from `tx_task`).
+    let mut terminated = false;
+    for _ in 0..4 {
+        let next = tokio::time::timeout(Duration::from_secs(2), sub.next())
+            .await
+            .expect("QueryStream must end promptly after close()");
+        if next.is_none() {
+            terminated = true;
+            break;
+        }
+    }
+    assert!(terminated, "QueryStream must yield None on close()");
 
     // Pending transact must fail promptly with ConnectionClosed.
     let tx_res = tokio::time::timeout(Duration::from_secs(2), tx_task)

@@ -65,31 +65,9 @@ impl std::fmt::Display for GateError {
     }
 }
 
-/// The host part of an http(s) URL, lower-cased, without port or path.
-fn host_of(uri: &str) -> Option<(&'static str, String)> {
-    let (scheme, rest) = if let Some(r) = uri.strip_prefix("http://") {
-        ("http", r)
-    } else if let Some(r) = uri.strip_prefix("https://") {
-        ("https", r)
-    } else {
-        return None;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // Drop any userinfo, then the port. An IPv6 literal keeps its brackets.
-    let hostport = authority.rsplit('@').next().unwrap_or("");
-    let host = if hostport.starts_with('[') {
-        hostport.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
-    } else {
-        hostport.split(':').next().unwrap_or("").to_string()
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some((scheme, host.to_ascii_lowercase()))
-}
-
 fn is_instant_cloud(host: &str) -> bool {
-    host == "instantdb.com" || host.ends_with(".instantdb.com")
+    let canonical = host.trim_end_matches('.');
+    canonical == "instantdb.com" || canonical.ends_with(".instantdb.com")
 }
 
 /// The pure gate: what the two variables' values mean.
@@ -102,11 +80,24 @@ pub(crate) fn resolve(api_uri: Option<&str>, allow_cloud: Option<&str>) -> Resul
         None | Some("") => return Ok(None),
         Some(v) => v,
     };
-    let (scheme, host) = host_of(raw).ok_or_else(|| GateError::NotAUrl(raw.to_string()))?;
-    if is_instant_cloud(&host) && allow_cloud.map(str::trim) != Some("1") {
-        return Err(GateError::CloudRefused(host));
+    let parsed = url::Url::parse(raw).map_err(|_| GateError::NotAUrl(raw.to_string()))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(GateError::NotAUrl(raw.to_string()));
     }
-    let api_uri = raw.trim_end_matches('/').to_string();
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| GateError::NotAUrl(raw.to_string()))?
+        .to_ascii_lowercase();
+    let canonical_host = host.trim_end_matches('.');
+    if canonical_host.is_empty() {
+        return Err(GateError::NotAUrl(raw.to_string()));
+    }
+    if is_instant_cloud(canonical_host) && allow_cloud.map(str::trim) != Some("1") {
+        return Err(GateError::CloudRefused(canonical_host.to_string()));
+    }
+    let api_uri = parsed.as_str().trim_end_matches('/').to_string();
     let ws_scheme = if scheme == "https" { "wss" } else { "ws" };
     let after_scheme = &api_uri[scheme.len() + 3..];
     let ws_uri = format!("{ws_scheme}://{after_scheme}/runtime/session");

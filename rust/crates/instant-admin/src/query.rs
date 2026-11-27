@@ -40,7 +40,9 @@ use crate::error::Result;
 use serde_json::{json, Value};
 
 /// Impersonation mode for queries/transactions.
-#[derive(Debug, Clone)]
+///
+/// `Debug` redacts [`Impersonate::Token`] so `{:?}` logs never leak credentials.
+#[derive(Clone)]
 pub enum Impersonate {
     /// Query as a specific user by email.
     Email(String),
@@ -48,6 +50,16 @@ pub enum Impersonate {
     Token(String),
     /// Query as guest.
     Guest,
+}
+
+impl std::fmt::Debug for Impersonate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Impersonate::Email(email) => f.debug_tuple("Email").field(email).finish(),
+            Impersonate::Token(_) => f.debug_tuple("Token").field(&"[REDACTED]").finish(),
+            Impersonate::Guest => f.write_str("Guest"),
+        }
+    }
 }
 
 impl AdminClient {

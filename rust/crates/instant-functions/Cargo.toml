@@ -22,3 +22,4 @@ instant-test = { path = "../instant-test" }
 tokio-tungstenite = { workspace = true }
 uuid = { workspace = true }
 reqwest = { workspace = true }
+url = { workspace = true }

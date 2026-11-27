@@ -108,12 +108,17 @@ impl InstantAsync {
         struct UnsubGuard {
             reactor: Arc<Reactor>,
             query: Value,
+            handle: Option<tokio::runtime::Handle>,
             active: bool,
         }
         impl Drop for UnsubGuard {
             fn drop(&mut self) {
                 if self.active {
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let handle = self
+                        .handle
+                        .clone()
+                        .or_else(|| tokio::runtime::Handle::try_current().ok());
+                    if let Some(handle) = handle {
                         let reactor = self.reactor.clone();
                         let query = self.query.clone();
                         handle.spawn(async move {
@@ -128,17 +133,18 @@ impl InstantAsync {
         let mut guard = UnsubGuard {
             reactor: self.reactor.clone(),
             query: q.clone(),
+            handle: tokio::runtime::Handle::try_current().ok(),
             active: true,
         };
         loop {
             if let Some(res) = rx.borrow().clone().into_result() {
-                guard.active = false;
                 self.reactor.unsubscribe(q).await;
+                guard.active = false;
                 return res;
             }
             if rx.changed().await.is_err() {
-                guard.active = false;
                 self.reactor.unsubscribe(q).await;
+                guard.active = false;
                 return Err(crate::error::ClientError::ConnectionClosed);
             }
         }
@@ -282,6 +288,7 @@ impl InstantAsync {
             rx,
             reactor: self.reactor.clone(),
             query: q.clone(),
+            handle: tokio::runtime::Handle::try_current().ok(),
             limit,
             loaded_pages: 1,
         }
@@ -349,6 +356,7 @@ pub struct QueryStream {
     rx: tokio::sync::watch::Receiver<QueryState>,
     reactor: Arc<Reactor>,
     query: Value,
+    handle: Option<tokio::runtime::Handle>,
     /// Boxed future for the next `changed()` notification. We store it so the
     /// waker stays registered across poll calls.
     pending: Option<
@@ -371,6 +379,7 @@ impl QueryStream {
             rx,
             reactor,
             query,
+            handle: tokio::runtime::Handle::try_current().ok(),
             pending: None,
         }
     }
@@ -378,7 +387,11 @@ impl QueryStream {
 
 impl Drop for QueryStream {
     fn drop(&mut self) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = self
+            .handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
             let reactor = self.reactor.clone();
             let query = self.query.clone();
             handle.spawn(async move {
@@ -502,13 +515,18 @@ pub struct InfiniteQueryStream {
     rx: tokio::sync::watch::Receiver<QueryState>,
     reactor: Arc<Reactor>,
     query: Value,
+    handle: Option<tokio::runtime::Handle>,
     limit: i64,
     loaded_pages: usize,
 }
 
 impl Drop for InfiniteQueryStream {
     fn drop(&mut self) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = self
+            .handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
             let reactor = self.reactor.clone();
             let query = self.query.clone();
             handle.spawn(async move {
