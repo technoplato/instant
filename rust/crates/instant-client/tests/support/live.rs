@@ -134,6 +134,7 @@ pub(crate) fn require() -> LiveTarget {
 }
 
 /// A new small app on the live server.
+#[derive(Clone)]
 pub(crate) struct LiveApp {
     pub(crate) id: String,
     pub(crate) admin_token: String,
@@ -173,4 +174,30 @@ pub(crate) async fn make_app(target: &LiveTarget, title: &str) -> LiveApp {
         id: app.id,
         admin_token: app.admin_token,
     }
+}
+
+/// Delete a temporary app created via `make_app` when `INSTANT_TEST_OWNER_TOKEN_FILE`
+/// is set. Returns the HTTP status code (expected 200).
+pub(crate) async fn delete_app(target: &LiveTarget, app: &LiveApp) -> Option<u16> {
+    let Ok(path) = std::env::var(OWNER_TOKEN_FILE_VAR) else {
+        return None;
+    };
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{OWNER_TOKEN_FILE_VAR}: cannot read the file: {e}"));
+    let state: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("{OWNER_TOKEN_FILE_VAR}: not JSON: {e}"));
+    let owner = state["ownerToken"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{OWNER_TOKEN_FILE_VAR}: no ownerToken field"))
+        .to_string();
+    let resp = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("http client")
+        .delete(format!("{}/dash/apps/{}", target.api_uri, app.id))
+        .bearer_auth(owner)
+        .send()
+        .await
+        .expect("DELETE /dash/apps/{id}");
+    Some(resp.status().as_u16())
 }

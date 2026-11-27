@@ -70,6 +70,31 @@ use tokio_tungstenite::tungstenite::Message;
 /// Default InstantDB WebSocket endpoint.
 pub const DEFAULT_WS_URI: &str = "wss://api.instantdb.com/runtime/session";
 
+/// The `@instantdb/core` protocol version advertised on `init`.
+///
+/// Instant's server keys session features on `@instantdb/core` (`session.clj`):
+/// - `> v0.17.5` turns on incremental editscript `patch-presence`
+/// - `> v0.20.4` drops the full attribute catalog from every `refresh-ok`
+/// - `> v0.22.75` turns on batched JSON array messages
+///
+/// Advertising `"v0.22.75"` (matching Swift's `InstantLiveTransport.swift`)
+/// enables the first two while keeping batched array frames off.
+pub const DEFAULT_CORE_PROTOCOL_VERSION: &str = "v0.22.75";
+
+/// Default `versions` map sent on `init`.
+pub fn default_client_versions() -> std::collections::BTreeMap<String, String> {
+    let mut versions = std::collections::BTreeMap::new();
+    versions.insert(
+        "@instantdb/core".to_string(),
+        DEFAULT_CORE_PROTOCOL_VERSION.to_string(),
+    );
+    versions.insert(
+        "instant-client-rust".to_string(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+    versions
+}
+
 /// How often the client pings the server. The server pings every 5 s too.
 pub const DEFAULT_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -555,6 +580,7 @@ impl ConnectionConfig {
             app_id: self.app_id.clone(),
             refresh_token: self.refresh_token.clone(),
             admin_token: self.admin_token.clone(),
+            versions: Some(default_client_versions()),
         }
     }
 }
@@ -751,10 +777,18 @@ mod tests {
                 app_id,
                 refresh_token,
                 admin_token,
+                versions,
             } => {
                 assert_eq!(app_id, "app-1");
                 assert_eq!(refresh_token.as_deref(), Some("refresh-tok"));
                 assert!(admin_token.is_none());
+                assert_eq!(
+                    versions
+                        .as_ref()
+                        .and_then(|v| v.get("@instantdb/core"))
+                        .map(String::as_str),
+                    Some(DEFAULT_CORE_PROTOCOL_VERSION)
+                );
             }
             _ => panic!("expected Init"),
         }
@@ -788,10 +822,18 @@ mod tests {
                 app_id,
                 admin_token,
                 refresh_token,
+                versions,
             } => {
                 assert_eq!(app_id, "app-2");
                 assert_eq!(admin_token.as_deref(), Some("admin-tok"));
                 assert!(refresh_token.is_none());
+                assert_eq!(
+                    versions
+                        .as_ref()
+                        .and_then(|v| v.get("@instantdb/core"))
+                        .map(String::as_str),
+                    Some("v0.22.75")
+                );
             }
             _ => panic!("expected Init"),
         }

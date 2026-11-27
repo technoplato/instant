@@ -72,6 +72,11 @@ pub enum ClientMessage {
         refresh_token: Option<String>,
         #[serde(rename = "__admin-token", skip_serializing_if = "Option::is_none")]
         admin_token: Option<String>,
+        /// Client library versions advertised to the server (e.g.
+        /// `"@instantdb/core": "v0.22.75"`), gating `patch-presence` and
+        /// omitting the full attribute catalog from `refresh-ok`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        versions: Option<std::collections::BTreeMap<String, String>>,
     },
 
     #[serde(rename = "add-query")]
@@ -433,15 +438,19 @@ mod tests {
 
     #[test]
     fn serialize_init() {
+        let mut versions = std::collections::BTreeMap::new();
+        versions.insert("@instantdb/core".into(), "v0.22.75".into());
         let msg = ClientMessage::Init {
             app_id: "app-123".into(),
             refresh_token: None,
             admin_token: Some("tok-abc".into()),
+            versions: Some(versions),
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["op"], "init");
         assert_eq!(json["app-id"], "app-123");
         assert_eq!(json["__admin-token"], "tok-abc");
+        assert_eq!(json["versions"]["@instantdb/core"], "v0.22.75");
         assert!(json.get("refresh-token").is_none());
     }
 
