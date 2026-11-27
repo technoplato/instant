@@ -259,7 +259,7 @@ impl Mock {
                                     if opts.error_for_ns.as_deref() == Some(ns.as_str()) {
                                         replies.push(json!({
                                             "op": "error", "status": 400,
-                                            "original-event": {"op": "add-query", "q": q},
+                                            "original-event": v.clone(),
                                             "type": "validation-failed",
                                             "message": format!("bad query on {ns}"),
                                         }));
@@ -299,6 +299,8 @@ impl Mock {
                                 }
                                 _ => {}
                             }
+                            // The real server echoes the request's client-event-id on every reply.
+                            let replies: Vec<Value> = replies.into_iter().map(|r| with_event_id(r, &v)).collect();
                             for r in replies {
                                 if write.send(Message::Text(r.to_string().into())).await.is_err() { end(self, EndKind::Error("send".into())); return; }
                             }
@@ -348,9 +350,10 @@ impl Mock {
                                     let txid = { let mut s = self.state.lock().unwrap(); s.tx_counter += 1; s.tx_counter };
                                     json!({"op": "transact-ok", "tx-id": txid})
                                 } else {
-                                    json!({"op": "error", "status": 400, "original-event": {"op": "transact"},
+                                    json!({"op": "error", "status": 400, "original-event": held_transacts[i].clone(),
                                            "type": "permission-denied", "message": format!("transact #{i} refused")})
                                 };
+                                let f = with_event_id(f, &held_transacts[i]);
                                 let _ = write.send(Message::Text(f.to_string().into())).await;
                             }
                         }
@@ -363,6 +366,14 @@ impl Mock {
         let _keep = (write, read, ctl_rx);
         std::future::pending::<()>().await;
     }
+}
+
+/// A reply with the request's `client-event-id` on it, when the request had one.
+fn with_event_id(mut reply: Value, request: &Value) -> Value {
+    if let (Some(id), Some(obj)) = (request.get("client-event-id"), reply.as_object_mut()) {
+        obj.insert("client-event-id".to_string(), id.clone());
+    }
+    reply
 }
 
 /// Simple evaluator: `{ns: {}}` or `{ns: {"$": {"where": {field: value}}}}`.
