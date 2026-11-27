@@ -141,8 +141,11 @@ fn no_test_file_aims_at_instant_cloud_by_default() {
     );
     let mut problems = vec![];
     for file in &files {
-        // These two files name the forbidden calls in order to forbid them.
-        if file.ends_with("no_cloud_by_default.rs") || file.ends_with("support/live.rs") {
+        // These files name the forbidden calls in order to forbid or refuse them.
+        if file.ends_with("no_cloud_by_default.rs")
+            || file.ends_with("support/live.rs")
+            || file.ends_with("live_gate.rs")
+        {
             continue;
         }
         let text = std::fs::read_to_string(file).expect("read a test file");

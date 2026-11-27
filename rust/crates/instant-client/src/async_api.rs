@@ -78,7 +78,8 @@ pub struct InstantAsync {
 impl InstantAsync {
     /// Create and start a new async client.
     pub async fn new(config: ConnectionConfig) -> Result<Self> {
-        let auth = Auth::new(&config.app_id);
+        // Auth calls go to the server the socket names, never to a default.
+        let auth = Auth::with_api_uri(&config.app_id, &config.api_uri());
         let reactor = Arc::new(Reactor::new(config));
         reactor.start().await?;
         if let Err(e) = reactor

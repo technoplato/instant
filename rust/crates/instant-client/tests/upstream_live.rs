@@ -1,40 +1,61 @@
-//! Correctness and performance tests against live Instant (`api.instantdb.com`).
-//!
-//! Each test creates a throwaway ephemeral app via `/dash/apps/ephemeral`
-//! (no dashboard credentials). Failures here mean the Rust client diverged
-//! from upstream Instant's HTTP auth, WebSocket rooms, or query/transact
-//! protocol.
+//! ┌────────────────────────────────────────────────────────────────────────────┐
+//! │  LIVE TESTS (ignored unless a server is named)                             │
+//! ├────────────────────────────────────────────────────────────────────────────┤
+//! │  Correctness and performance tests against a real Instant server.          │
+//! │                                                                            │
+//! │  They are `#[ignore]`d and gated: none runs, and none makes a connection,  │
+//! │  unless `INSTANT_TEST_API_URI` names the server (see `support/live.rs`).   │
+//! │  They never fall back to Instant Cloud.                                    │
+//! │                                                                            │
+//! │    INSTANT_TEST_API_URI=http://127.0.0.1:28888 \                           │
+//! │      cargo test -p instant-client --test upstream_live -- --ignored        │
+//! │                                                                            │
+//! │  Each test makes its own new small app on that server. Failures here mean  │
+//! │  the Rust client diverged from Instant's HTTP auth, WebSocket rooms, or    │
+//! │  query/transact protocol.                                                  │
+//! │                                                                            │
+//! │  WHY: these 8 tests used to create apps on Instant Cloud on every          │
+//! │  `cargo test --workspace` (offline-by-default gate).                       │
+//! │                                                                            │
+//! │  HISTORY: git log --oneline --follow --                                    │
+//! │    crates/instant-client/tests/upstream_live.rs                            │
+//! └────────────────────────────────────────────────────────────────────────────┘
+
+mod support;
 
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use instant_admin::ephemeral::create_ephemeral_app;
 use instant_admin::AdminClient;
 use instant_client::auth::Auth;
 use instant_client::{ConnectionConfig, InstantAsync};
 use instant_core::instatx::tx;
 use instant_core::value::Value as CoreValue;
 use serde_json::{json, Value};
+use support::live::{self, LiveTarget};
 
 const READY: Duration = Duration::from_secs(30);
 const STEP: Duration = Duration::from_secs(20);
 const PERF_P50: Duration = Duration::from_secs(5);
 
-async fn ephemeral(label: &str) -> (String, String) {
-    let app = create_ephemeral_app(label)
-        .await
-        .unwrap_or_else(|e| panic!("create ephemeral app {label}: {e}"));
-    (app.id, app.admin_token)
+/// The named live server and a new app on it. Panics, without touching the
+/// network, when `INSTANT_TEST_API_URI` is unset.
+async fn ephemeral(label: &str) -> (LiveTarget, String, String) {
+    let target = live::require();
+    let app = live::make_app(&target, label).await;
+    (target, app.id, app.admin_token)
 }
 
-async fn connect_admin(app_id: &str, admin_token: &str) -> InstantAsync {
-    InstantAsync::new(ConnectionConfig::admin(app_id, admin_token))
+async fn connect_admin(target: &LiveTarget, app_id: &str, admin_token: &str) -> InstantAsync {
+    let config = ConnectionConfig::admin(app_id, admin_token).with_ws_uri(&target.ws_uri);
+    InstantAsync::new(config)
         .await
         .unwrap_or_else(|e| panic!("InstantAsync admin connect: {e}"))
 }
 
-async fn connect_user(app_id: &str, refresh_token: &str) -> InstantAsync {
-    InstantAsync::new(ConnectionConfig::user(app_id, refresh_token))
+async fn connect_user(target: &LiveTarget, app_id: &str, refresh_token: &str) -> InstantAsync {
+    let config = ConnectionConfig::user(app_id, refresh_token).with_ws_uri(&target.ws_uri);
+    InstantAsync::new(config)
         .await
         .unwrap_or_else(|e| panic!("InstantAsync user connect: {e}"))
 }
@@ -100,9 +121,10 @@ fn new_id() -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: set INSTANT_TEST_API_URI and run with --ignored"]
 async fn guest_sign_in_connects_as_user() {
-    let (app_id, _) = ephemeral("upstream-guest").await;
-    let auth = Auth::new(&app_id);
+    let (target, app_id, _) = ephemeral("upstream-guest").await;
+    let auth = Auth::with_api_uri(&app_id, &target.api_uri);
     let user = auth
         .sign_in_as_guest()
         .await
@@ -110,7 +132,7 @@ async fn guest_sign_in_connects_as_user() {
     assert!(!user.id.is_empty());
     assert!(!user.refresh_token.is_empty());
 
-    let client = connect_user(&app_id, &user.refresh_token).await;
+    let client = connect_user(&target, &app_id, &user.refresh_token).await;
     let session = tokio::time::timeout(READY, async {
         loop {
             if let Some(id) = client.session_id().await {
@@ -132,9 +154,10 @@ async fn guest_sign_in_connects_as_user() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: set INSTANT_TEST_API_URI and run with --ignored"]
 async fn magic_code_roundtrip_without_email() {
-    let (app_id, admin_token) = ephemeral("upstream-magic").await;
-    let admin = AdminClient::new(&app_id, &admin_token);
+    let (target, app_id, admin_token) = ephemeral("upstream-magic").await;
+    let admin = AdminClient::with_api_uri(&app_id, &admin_token, &target.api_uri);
     let email = format!("alice-{}@example.com", &new_id()[..8]);
     let magic = admin
         .create_magic_code(&email)
@@ -142,7 +165,7 @@ async fn magic_code_roundtrip_without_email() {
         .expect("admin create_magic_code");
     assert!(!magic.code.is_empty());
 
-    let auth = Auth::new(&app_id);
+    let auth = Auth::with_api_uri(&app_id, &target.api_uri);
     let result = auth
         .sign_in_with_magic_code(&email, &magic.code)
         .await
@@ -156,17 +179,18 @@ async fn magic_code_roundtrip_without_email() {
         .expect("sign_in_with_custom_token");
     assert_eq!(via_custom.id, result.user.id);
 
-    let client = connect_user(&app_id, &result.user.refresh_token).await;
+    let client = connect_user(&target, &app_id, &result.user.refresh_token).await;
     let user = client.user().await.expect("WS user after magic-code login");
     assert!(json_contains(&user, &result.user.id));
     client.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: set INSTANT_TEST_API_URI and run with --ignored"]
 async fn transact_is_visible_on_subscribe() {
-    let (app_id, admin_token) = ephemeral("upstream-crud").await;
-    let writer = connect_admin(&app_id, &admin_token).await;
-    let reader = connect_admin(&app_id, &admin_token).await;
+    let (target, app_id, admin_token) = ephemeral("upstream-crud").await;
+    let writer = connect_admin(&target, &app_id, &admin_token).await;
+    let reader = connect_admin(&target, &app_id, &admin_token).await;
 
     let q = json!({"todos": {}});
     let mut stream = reader.subscribe(&q).await;
@@ -197,10 +221,11 @@ async fn transact_is_visible_on_subscribe() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: set INSTANT_TEST_API_URI and run with --ignored"]
 async fn two_clients_share_presence_and_publish() {
-    let (app_id, admin_token) = ephemeral("upstream-presence").await;
-    let a = connect_admin(&app_id, &admin_token).await;
-    let b = connect_admin(&app_id, &admin_token).await;
+    let (target, app_id, admin_token) = ephemeral("upstream-presence").await;
+    let a = connect_admin(&target, &app_id, &admin_token).await;
+    let b = connect_admin(&target, &app_id, &admin_token).await;
 
     let room_a = a.room("chat", "lobby");
     let room_b = b.room("chat", "lobby");
@@ -232,10 +257,11 @@ async fn two_clients_share_presence_and_publish() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: set INSTANT_TEST_API_URI and run with --ignored"]
 async fn topic_broadcast_roundtrip() {
-    let (app_id, admin_token) = ephemeral("upstream-topic").await;
-    let a = connect_admin(&app_id, &admin_token).await;
-    let b = connect_admin(&app_id, &admin_token).await;
+    let (target, app_id, admin_token) = ephemeral("upstream-topic").await;
+    let a = connect_admin(&target, &app_id, &admin_token).await;
+    let b = connect_admin(&target, &app_id, &admin_token).await;
 
     let _pa = a.join_room("chat", "lobby").await;
     let _pb = b.join_room("chat", "lobby").await;
@@ -262,12 +288,13 @@ async fn topic_broadcast_roundtrip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: set INSTANT_TEST_API_URI and run with --ignored"]
 async fn change_current_user_reconnects_as_guest() {
-    let (app_id, admin_token) = ephemeral("upstream-change-user").await;
-    let client = connect_admin(&app_id, &admin_token).await;
+    let (target, app_id, admin_token) = ephemeral("upstream-change-user").await;
+    let client = connect_admin(&target, &app_id, &admin_token).await;
     let admin_session = client.session_id().await;
 
-    let guest = Auth::new(&app_id)
+    let guest = Auth::with_api_uri(&app_id, &target.api_uri)
         .sign_in_as_guest()
         .await
         .expect("guest");
@@ -290,10 +317,11 @@ async fn change_current_user_reconnects_as_guest() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: set INSTANT_TEST_API_URI and run with --ignored"]
 async fn perf_transact_visible_p50() {
-    let (app_id, admin_token) = ephemeral("upstream-perf-crud").await;
-    let writer = connect_admin(&app_id, &admin_token).await;
-    let reader = connect_admin(&app_id, &admin_token).await;
+    let (target, app_id, admin_token) = ephemeral("upstream-perf-crud").await;
+    let writer = connect_admin(&target, &app_id, &admin_token).await;
+    let reader = connect_admin(&target, &app_id, &admin_token).await;
     let q = json!({"notes": {}});
     let mut stream = reader.subscribe(&q).await;
     let _ = tokio::time::timeout(STEP, stream.next()).await;
@@ -324,10 +352,11 @@ async fn perf_transact_visible_p50() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: set INSTANT_TEST_API_URI and run with --ignored"]
 async fn perf_presence_p50() {
-    let (app_id, admin_token) = ephemeral("upstream-perf-presence").await;
-    let a = connect_admin(&app_id, &admin_token).await;
-    let b = connect_admin(&app_id, &admin_token).await;
+    let (target, app_id, admin_token) = ephemeral("upstream-perf-presence").await;
+    let a = connect_admin(&target, &app_id, &admin_token).await;
+    let b = connect_admin(&target, &app_id, &admin_token).await;
     let mut presence = b.join_room("chat", "lobby").await;
     let _ = a.join_room("chat", "lobby").await;
     let _ = tokio::time::timeout(STEP, presence.next()).await;

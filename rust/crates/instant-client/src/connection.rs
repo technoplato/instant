@@ -226,6 +226,23 @@ impl ConnectionConfig {
         self
     }
 
+    /// The HTTP API base that belongs to this connection's socket.
+    ///
+    /// `ws://host:port/runtime/session` gives `http://host:port`, and `wss`
+    /// gives `https`. A client pointed at its own Instant server must send its
+    /// auth calls there too, never to Instant Cloud.
+    pub fn api_uri(&self) -> String {
+        let (scheme, rest) = if let Some(r) = self.ws_uri.strip_prefix("wss://") {
+            ("https", r)
+        } else if let Some(r) = self.ws_uri.strip_prefix("ws://") {
+            ("http", r)
+        } else {
+            return self.ws_uri.clone();
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        format!("{scheme}://{authority}")
+    }
+
     /// Build the init message for this connection.
     pub fn init_message(&self) -> ClientMessage {
         ClientMessage::Init {
@@ -326,6 +343,18 @@ mod tests {
             }
             _ => panic!("expected Init"),
         }
+    }
+
+    #[test]
+    fn api_uri_follows_the_socket_host() {
+        let cloud = ConnectionConfig::admin("app-1", "tok");
+        assert_eq!(cloud.api_uri(), "https://api.instantdb.com");
+        let own = ConnectionConfig::admin("app-1", "tok")
+            .with_ws_uri("ws://127.0.0.1:28888/runtime/session");
+        assert_eq!(own.api_uri(), "http://127.0.0.1:28888");
+        let tls = ConnectionConfig::admin("app-1", "tok")
+            .with_ws_uri("wss://instant.example.test/runtime/session?x=1");
+        assert_eq!(tls.api_uri(), "https://instant.example.test");
     }
 
     #[test]
