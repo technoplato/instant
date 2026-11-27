@@ -164,7 +164,14 @@ async fn batch_array_frames_are_decoded_and_unknown_items_counted() {
 
     let after = next_within(&mut s, 2000).await.expect("refresh inside batch array must be delivered");
     assert_eq!(row_ids(&after, "todos"), vec!["t1", "t2"]);
-    let live = client.liveness().await;
+    // Item 1 (`batch-unknown-op`) is processed on the next reactor loop turn
+    // after item 0 wakes `s`; wait briefly for the reactor to drain it.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let mut live = client.liveness().await;
+    while live.counters.unknown_ops < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        live = client.liveness().await;
+    }
     assert_eq!(live.counters.unknown_ops, 1, "unknown op inside batch must be counted");
     assert_eq!(live.counters.unparsed_frames, 0, "valid batch items must not count as unparsed");
 }
