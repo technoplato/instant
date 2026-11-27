@@ -937,35 +937,14 @@ impl Reactor {
 
         // Open the session: the init, then everything the client holds
         // (queries, rooms, unconfirmed writes, read streams), then what is
-        // still queued. All of it under the state lock, so a write or a
-        // subscription made at this moment is sent exactly once: either it
-        // is already held and sent from there, or it is queued after.
+        // Open the session with ONLY `init`. Real Instant servers (`session.clj`)
+        // dispatch `:init` and `:join-room`/`:add-query`/`:transact` onto
+        // separate receive-q worker groups, so sending rooms, queries, or writes
+        // before `init-ok` arrives races against authentication and fails.
+        // Everything held (queries, rooms, unconfirmed writes, read streams) and
+        // queued is flushed immediately once `init-ok` arrives below.
         let opening = async {
             let mut s = cx.state.write().await;
-            let s = &mut *s;
-
-            // What was queued before this connection: the state-backed kinds
-            // are sent again from the state below, so their queued copies go.
-            // Likewise a queued SetPresence for a room we hold is superseded by
-            // the JoinRoom below, which already carries `room.latest_presence`.
-            let mut queued: Vec<Outgoing> = Vec::new();
-            while let Ok(out) = outgoing_rx.try_recv() {
-                if resent_from_state(&out.msg) {
-                    continue;
-                }
-                if let ClientMessage::SetPresence {
-                    room_type, room_id, ..
-                } = &out.msg
-                {
-                    if s.rooms.contains_key(&format!("{room_type}:{room_id}")) {
-                        continue;
-                    }
-                }
-                queued.push(out);
-            }
-
-            // Requests and room acks of the last connection will never be
-            // answered on this new socket.
             s.requests.clear();
             s.pending_leaves.clear();
             s.pending_presence_acks.clear();
@@ -976,46 +955,6 @@ impl Reactor {
                 .send_with_id(&init_id, config.init_message())
                 .await
                 .map_err(|e| format!("could not send init: {e}"))?;
-
-            for (hash, sub) in s.queries.iter() {
-                let id = new_event_id();
-                s.requests.insert(id.clone(), Request::AddQuery(hash.clone()));
-                let msg = ClientMessage::AddQuery {
-                    q: sub.query.clone(),
-                    return_type: None,
-                };
-                let _ = transport.send_with_id(&id, msg).await;
-            }
-            for room in s.rooms.values() {
-                let msg = ClientMessage::JoinRoom {
-                    room_type: room.room_type.clone(),
-                    room_id: room.room_id.clone(),
-                    data: room.latest_presence.clone(),
-                };
-                let _ = transport.send(msg).await;
-            }
-            // Unconfirmed writes go again, each with the id it had, so the
-            // answer still reaches the caller who is waiting for it.
-            for mutation in &s.pending_mutations {
-                if mutation.tx_id.is_none() {
-                    let msg = ClientMessage::Transact {
-                        tx_steps: mutation.tx_steps_json.clone(),
-                    };
-                    let _ = transport.send_with_id(&mutation.client_event_id, msg).await;
-                }
-            }
-            // Re-subscribe active read streams.
-            for (key, _) in &s.stream_subs {
-                let msg = ClientMessage::SubscribeStream {
-                    stream_id: Some(key.clone()),
-                    client_id: None,
-                    offset: None,
-                };
-                let _ = transport.send(msg).await;
-            }
-            for out in queued {
-                let _ = transport.send_with_id(&out.id, out.msg).await;
-            }
             Ok::<(), String>(())
         };
         // A peer that accepts the socket and then takes nothing must not hold
@@ -1122,10 +1061,122 @@ impl Reactor {
                             match handled {
                                 Handled::Continue => {}
                                 Handled::InitOk => {
-                                    authenticated_at = Some(Instant::now());
-                                    *errored = false;
-                                    if let Ok(mut l) = cx.link.lock() {
-                                        l.last_error = None;
+                                    // Flush everything held (queries, rooms with
+                                    // latest presence, unconfirmed writes, read
+                                    // streams) and non-state-backed queued frames
+                                    // NOW that the server has initialized this
+                                    // session. Held under the state lock so
+                                    // concurrent callers never double-send.
+                                    let resume = async {
+                                        let mut s = cx.state.write().await;
+                                        let s = &mut *s;
+
+                                        let mut queued: Vec<Outgoing> = Vec::new();
+                                        while let Ok(out) = outgoing_rx.try_recv() {
+                                            if resent_from_state(&out.msg) {
+                                                continue;
+                                            }
+                                            if let ClientMessage::SetPresence {
+                                                room_type,
+                                                room_id,
+                                                ..
+                                            } = &out.msg
+                                            {
+                                                if s.rooms.contains_key(&format!(
+                                                    "{room_type}:{room_id}"
+                                                )) {
+                                                    continue;
+                                                }
+                                            }
+                                            queued.push(out);
+                                        }
+
+                                        for (hash, sub) in s.queries.iter() {
+                                            let id = new_event_id();
+                                            s.requests
+                                                .insert(id.clone(), Request::AddQuery(hash.clone()));
+                                            let msg = ClientMessage::AddQuery {
+                                                q: sub.query.clone(),
+                                                return_type: None,
+                                            };
+                                            transport
+                                                .send_with_id(&id, msg)
+                                                .await
+                                                .map_err(|e| format!("could not send add-query: {e}"))?;
+                                        }
+                                        for room in s.rooms.values() {
+                                            let msg = ClientMessage::JoinRoom {
+                                                room_type: room.room_type.clone(),
+                                                room_id: room.room_id.clone(),
+                                                data: room.latest_presence.clone(),
+                                            };
+                                            transport
+                                                .send(msg)
+                                                .await
+                                                .map_err(|e| format!("could not send join-room: {e}"))?;
+                                        }
+                                        for mutation in &s.pending_mutations {
+                                            if mutation.tx_id.is_none() {
+                                                let msg = ClientMessage::Transact {
+                                                    tx_steps: mutation.tx_steps_json.clone(),
+                                                };
+                                                transport
+                                                    .send_with_id(&mutation.client_event_id, msg)
+                                                    .await
+                                                    .map_err(|e| format!("could not send transact: {e}"))?;
+                                            }
+                                        }
+                                        for (key, _) in &s.stream_subs {
+                                            let msg = ClientMessage::SubscribeStream {
+                                                stream_id: Some(key.clone()),
+                                                client_id: None,
+                                                offset: None,
+                                            };
+                                            transport
+                                                .send(msg)
+                                                .await
+                                                .map_err(|e| {
+                                                    format!("could not send subscribe-stream: {e}")
+                                                })?;
+                                        }
+                                        for out in queued {
+                                            transport
+                                                .send_with_id(&out.id, out.msg)
+                                                .await
+                                                .map_err(|e| format!("could not send queued frame: {e}"))?;
+                                        }
+                                        Ok::<(), String>(())
+                                    };
+                                    match tokio::time::timeout(cx.options.connect_timeout, resume)
+                                        .await
+                                    {
+                                        Ok(Ok(())) => {
+                                            authenticated_at = Some(Instant::now());
+                                            *errored = false;
+                                            if let Ok(mut l) = cx.link.lock() {
+                                                l.last_error = None;
+                                            }
+                                            let _ = cx
+                                                .status_tx
+                                                .send(ConnectionStatus::Authenticated);
+                                        }
+                                        Ok(Err(reason)) => {
+                                            let _ = transport.close().await;
+                                            return SessionEnd::Failed {
+                                                reason,
+                                                stable: false,
+                                            };
+                                        }
+                                        Err(_) => {
+                                            let _ = transport.close().await;
+                                            return SessionEnd::Failed {
+                                                reason: format!(
+                                                    "session resume did not finish in {:?}",
+                                                    cx.options.connect_timeout
+                                                ),
+                                                stable: false,
+                                            };
+                                        }
                                     }
                                 }
                                 Handled::InitRefused(message) => {
@@ -1139,7 +1190,7 @@ impl Reactor {
                         }
                     }
                 }
-                Some(out) = outgoing_rx.recv() => {
+                Some(out) = outgoing_rx.recv(), if authenticated_at.is_some() => {
                     // A peer that stops reading must not stall this loop past
                     // the silence timeout: the send has the same limit.
                     let sent = tokio::time::timeout(
@@ -2041,7 +2092,6 @@ impl Reactor {
     ) -> Handled {
         let SessionCtx {
             state,
-            status_tx,
             auth_tx,
             mutation_error_tx,
             outgoing_tx,
@@ -2084,10 +2134,11 @@ impl Reactor {
                 s.init_refused = None;
                 s.requests.retain(|_, r| *r != Request::Init);
 
-                // Broadcast auth state to subscribers.
+                // Broadcast auth state to subscribers. `ConnectionStatus::Authenticated`
+                // is announced by `run_session` right after held queries/rooms/writes
+                // finish flushing so callers see an authenticated, resumed session.
                 let _ = auth_tx.send(s.user.clone());
 
-                let _ = status_tx.send(ConnectionStatus::Authenticated);
                 return Handled::InitOk;
             }
 
