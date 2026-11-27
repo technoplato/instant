@@ -435,6 +435,21 @@ async fn __presence_child_entry() {
             let _ = std::io::stdout().flush();
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
+        "concurrent_panic" => {
+            // Thread 1 panics first and begins the delayed failed-presence flush.
+            // Thread 2 panics 15ms later; it must NOT abort the process before
+            // Thread 1 finishes flushing `status: "failed"` to the server.
+            let t1 = std::thread::spawn(|| {
+                panic!("primary worker panicked first");
+            });
+            std::thread::sleep(Duration::from_millis(15));
+            let t2 = std::thread::spawn(|| {
+                panic!("secondary worker panicked concurrently");
+            });
+            let _ = t1.join();
+            let _ = t2.join();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
         _ => {
             let sig = wait_for_shutdown_signal().await;
             shutdown_with_presence(
@@ -633,4 +648,66 @@ async fn reconnect_waits_for_init_ok_before_rejoining_rooms_and_queries() {
         "rejoined room must receive refresh-presence after init-ok"
     );
     client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sf4_concurrent_panic_does_not_abort_before_first_thread_flushes_presence() {
+    use instant_client::PANIC_EXIT_CODE;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mock = Mock::start(Opts {
+        set_presence_delay: Duration::from_millis(140),
+        ..Opts::default()
+    })
+    .await;
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = tokio::process::Command::new(exe)
+        .args(["--exact", "__presence_child_entry", "--ignored", "--nocapture"])
+        .env("INSTANT_T18_WS_URL", mock.url())
+        .env("INSTANT_T18_MODE", "concurrent_panic")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn child");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut ready = false;
+    while let Ok(Ok(Some(line))) =
+        tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
+    {
+        if line.starts_with("READY ") {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "child never printed READY");
+    let panic_start = std::time::Instant::now();
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("concurrent-panic child must exit")
+        .expect("wait child");
+    let elapsed = panic_start.elapsed();
+
+    let sets = mock.frames_with_op("set-presence");
+    println!(
+        "MEASURED sf4_concurrent_panic exit={exit:?} elapsed={elapsed:?} sets={sets:?}"
+    );
+    assert_eq!(exit.code(), Some(PANIC_EXIT_CODE));
+    assert!(
+        sets.iter().any(|(_, f)| {
+            f["data"]["status"] == "failed"
+                && f["data"]["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("primary worker panicked first")
+        }),
+        "primary panicking thread must flush failed presence (got {sets:?})"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(120),
+        "secondary panicking thread aborted the process after {elapsed:?} BEFORE the primary thread's 140ms presence flush completed"
+    );
 }

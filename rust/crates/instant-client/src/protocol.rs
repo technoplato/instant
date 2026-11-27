@@ -975,4 +975,91 @@ mod tests {
             _ => panic!("expected SyncInitFinish"),
         }
     }
+
+    #[test]
+    fn mf7_debug_redacts_secrets_in_client_and_server_messages() {
+        let init = ClientMessage::Init {
+            app_id: "app-1".into(),
+            refresh_token: Some("secret-refresh-tok-777".into()),
+            admin_token: Some("secret-admin-tok-888".into()),
+            versions: None,
+        };
+        let init_dbg = format!("{init:?}");
+        assert!(
+            !init_dbg.contains("secret-refresh-tok-777"),
+            "ClientMessage::Init Debug leaked refresh_token: {init_dbg}"
+        );
+        assert!(
+            !init_dbg.contains("secret-admin-tok-888"),
+            "ClientMessage::Init Debug leaked admin_token: {init_dbg}"
+        );
+        assert!(init_dbg.contains("[REDACTED]"));
+
+        let start_stream = ClientMessage::StartStream {
+            client_id: "c1".into(),
+            reconnect_token: Some("secret-reconnect-tok-555".into()),
+            rule_params: None,
+        };
+        let ss_dbg = format!("{start_stream:?}");
+        assert!(
+            !ss_dbg.contains("secret-reconnect-tok-555"),
+            "ClientMessage::StartStream Debug leaked reconnect_token: {ss_dbg}"
+        );
+
+        let resync = ClientMessage::ResyncTable {
+            subscription_id: "sub-1".into(),
+            tx_id: 1,
+            token: "secret-resync-tok-444".into(),
+        };
+        let resync_dbg = format!("{resync:?}");
+        assert!(
+            !resync_dbg.contains("secret-resync-tok-444"),
+            "ClientMessage::ResyncTable Debug leaked token: {resync_dbg}"
+        );
+
+        let err_msg = ServerMessage::Error {
+            message: Some("bad init".into()),
+            hint: None,
+            original_event: Some(serde_json::json!({
+                "op": "init",
+                "__admin-token": "secret-echoed-admin-999",
+                "refresh-token": "secret-echoed-refresh-666"
+            })),
+            status: Some(400),
+            kind: Some("validation-failed".into()),
+        };
+        let err_dbg = format!("{err_msg:?}");
+        assert!(
+            !err_dbg.contains("secret-echoed-admin-999")
+                && !err_dbg.contains("secret-echoed-refresh-666"),
+            "ServerMessage::Error Debug leaked original_event tokens: {err_dbg}"
+        );
+        assert!(err_dbg.contains("[REDACTED]"));
+
+        let init_ok = ServerMessage::InitOk {
+            session_id: "s1".into(),
+            client_id: None,
+            user: Some(serde_json::json!({"id": "u1", "refresh_token": "secret-user-ref-333"})),
+            auth: Some(serde_json::json!({"user": {"refresh_token": "secret-auth-ref-222"}})),
+            attrs: None,
+        };
+        let init_ok_dbg = format!("{init_ok:?}");
+        assert!(
+            !init_ok_dbg.contains("secret-user-ref-333")
+                && !init_ok_dbg.contains("secret-auth-ref-222"),
+            "ServerMessage::InitOk Debug leaked user/auth tokens: {init_ok_dbg}"
+        );
+
+        let start_sync_ok = ServerMessage::StartSyncOk {
+            client_event_id: None,
+            subscription_id: "sub-1".into(),
+            q: serde_json::json!({"todos": {}}),
+            token: Some("secret-sync-tok-111".into()),
+        };
+        let sso_dbg = format!("{start_sync_ok:?}");
+        assert!(
+            !sso_dbg.contains("secret-sync-tok-111"),
+            "ServerMessage::StartSyncOk Debug leaked token: {sso_dbg}"
+        );
+    }
 }

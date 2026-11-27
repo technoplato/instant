@@ -862,4 +862,31 @@ mod tests {
             _ => panic!("expected Init"),
         }
     }
+
+    #[test]
+    fn mf7_parse_frames_never_retains_raw_secret_tokens() {
+        let unparsed_json = r#"{"op":"init","__admin-token":"secret-admin-raw-111","broken"#;
+        let frames1 = parse_frames(unparsed_json);
+        let dbg1 = format!("{frames1:?}");
+        assert!(
+            !dbg1.contains("secret-admin-raw-111"),
+            "UnparsedFrame leaked raw token: {dbg1}"
+        );
+
+        let malformed_known = r#"{"op":"add-query-ok","q":{"todos":{}},"__admin-token":"secret-admin-raw-222","refresh-token":"secret-refresh-raw-222"}"#;
+        let frames2 = parse_frames(malformed_known);
+        let dbg2 = format!("{frames2:?}");
+        assert!(
+            !dbg2.contains("secret-admin-raw-222") && !dbg2.contains("secret-refresh-raw-222"),
+            "UnparsedFrame for malformed known op leaked tokens: {dbg2}"
+        );
+
+        let unknown_op = r#"{"op":"mystery-future-op","__admin-token":"secret-admin-raw-333","refresh-token":"secret-refresh-raw-333"}"#;
+        let frames3 = parse_frames(unknown_op);
+        let dbg3 = format!("{frames3:?}");
+        assert!(
+            !dbg3.contains("secret-admin-raw-333") && !dbg3.contains("secret-refresh-raw-333"),
+            "UnknownOp leaked tokens: {dbg3}"
+        );
+    }
 }

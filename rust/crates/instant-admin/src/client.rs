@@ -189,3 +189,62 @@ impl AdminClient {
         Ok(body)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AppUser;
+    use crate::ephemeral::EphemeralApp;
+    use crate::query::Impersonate;
+
+    #[test]
+    fn mf7_admin_types_debug_redact_secrets() {
+        let client = AdminClient::with_api_uri(
+            "app-1",
+            "secret-admin-client-tok-111",
+            "http://127.0.0.1:1",
+        );
+        let client_dbg = format!("{client:?}");
+        assert!(
+            !client_dbg.contains("secret-admin-client-tok-111"),
+            "AdminClient Debug leaked admin_token: {client_dbg}"
+        );
+        assert!(client_dbg.contains("[REDACTED]"));
+
+        let user = AppUser {
+            id: "u1".into(),
+            email: "ada@example.test".into(),
+            refresh_token: Some("secret-appuser-refresh-222".into()),
+        };
+        let user_dbg = format!("{user:?}");
+        assert!(
+            !user_dbg.contains("secret-appuser-refresh-222"),
+            "AppUser Debug leaked refresh_token: {user_dbg}"
+        );
+        assert!(user_dbg.contains("[REDACTED]"));
+
+        let eph = EphemeralApp {
+            id: "app-2".into(),
+            admin_token: "secret-ephemeral-admin-333".into(),
+            title: "test".into(),
+        };
+        let eph_dbg = format!("{eph:?}");
+        assert!(
+            !eph_dbg.contains("secret-ephemeral-admin-333"),
+            "EphemeralApp Debug leaked admin_token: {eph_dbg}"
+        );
+        assert!(eph_dbg.contains("[REDACTED]"));
+
+        let imp = Impersonate::Token("secret-impersonate-tok-444".into());
+        let imp_dbg = format!("{imp:?}");
+        assert!(
+            !imp_dbg.contains("secret-impersonate-tok-444"),
+            "Impersonate::Token Debug leaked token: {imp_dbg}"
+        );
+        assert!(imp_dbg.contains("[REDACTED]"));
+
+        // Non-secret variants still format normally.
+        let imp_email = Impersonate::Email("ada@example.test".into());
+        assert!(format!("{imp_email:?}").contains("ada@example.test"));
+    }
+}

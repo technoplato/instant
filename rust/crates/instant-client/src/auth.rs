@@ -563,4 +563,29 @@ mod tests {
         assert!(body.get("app-id").is_none());
         assert!(body.get("refresh-token").is_none());
     }
+
+    #[test]
+    fn mf7_user_debug_redacts_refresh_token() {
+        let user = User {
+            id: "u1".into(),
+            email: Some("ada@example.test".into()),
+            refresh_token: "secret-user-refresh-tok-999".into(),
+        };
+        let dbg = format!("{user:?}");
+        assert!(
+            !dbg.contains("secret-user-refresh-tok-999"),
+            "User Debug leaked refresh_token: {dbg}"
+        );
+        assert!(dbg.contains("[REDACTED]"));
+
+        let res = AuthResult {
+            user,
+            created: true,
+        };
+        let res_dbg = format!("{res:?}");
+        assert!(
+            !res_dbg.contains("secret-user-refresh-tok-999"),
+            "AuthResult Debug leaked refresh_token: {res_dbg}"
+        );
+    }
 }

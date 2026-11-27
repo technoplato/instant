@@ -3914,4 +3914,168 @@ mod tests {
         assert!(doc.get("p2").is_none());
         assert_eq!(doc["p3"]["data"]["status"], "new");
     }
+
+    #[test]
+    fn mf1_recompute_skips_confirmed_mutation_at_or_below_processed_tx_id() {
+        use instant_core::instatx::tx;
+        use instant_core::val;
+
+        let attrs_store = load_zeneca_attrs();
+        let aid_id = "5a4f5a6d-ba83-4bf0-ae78-27a863300224";
+        let aid_handle = "6a089759-2a2f-4898-9bb8-a7bc9f6f791a";
+        let joe_id = "ce942051-2d74-404a-9c7d-4aa3f2d54ae4";
+
+        // Server already processed tx 11, where another client overwrote joe's handle to "server-v2".
+        let server_triples = vec![
+            vec![
+                json_to_core_value(serde_json::json!(joe_id)),
+                json_to_core_value(serde_json::json!(aid_id)),
+                json_to_core_value(serde_json::json!(joe_id)),
+                json_to_core_value(serde_json::json!(2000)),
+            ],
+            vec![
+                json_to_core_value(serde_json::json!(joe_id)),
+                json_to_core_value(serde_json::json!(aid_handle)),
+                json_to_core_value(serde_json::json!("server-v2")),
+                json_to_core_value(serde_json::json!(2000)),
+            ],
+        ];
+        let server_store = store::create_store(&attrs_store, &server_triples, None, None);
+
+        let mut state = ReactorState::new(ConnectionConfig {
+            app_id: "test".to_string(),
+            ws_uri: "ws://localhost:0".to_string(),
+            refresh_token: None,
+            admin_token: None,
+        });
+        state.attrs_store = Some(attrs_store.clone());
+
+        let q1 = serde_json::json!({"users": {}});
+        let h1 = ReactorState::query_hash(&q1);
+        let (tx1, _rx1) = tokio::sync::watch::channel(QueryState::Loading);
+        state.queries.insert(
+            h1.clone(),
+            QuerySub {
+                processed_tx_id: Some(11),
+                server_store: Some(server_store),
+                ..QuerySub::new(q1, tx1)
+            },
+        );
+
+        // Confirmed older mutation (tx_id = 10 <= processed_tx_id 11) still sitting in
+        // pending_mutations (e.g. because another query lagged). It must NOT replay over v2.
+        let steps = instaml::transform(
+            &TransformCtx {
+                attrs_store: &attrs_store,
+                schema: None,
+                stores: None,
+            },
+            &[tx("users", joe_id).update(val!({"handle": "stale-optimistic-v1"}))],
+        );
+        state.pending_mutations.push(PendingMutation {
+            event_id: 1,
+            client_event_id: "e-1".to_string(),
+            tx_steps: steps,
+            tx_steps_json: Value::Null,
+            tx_id: Some(10),
+            order: 1,
+        });
+
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        let data = state.queries[&h1]
+            .result
+            .borrow()
+            .clone()
+            .into_data()
+            .expect("query data");
+        let handle = data["users"][0]["handle"].as_str().unwrap_or("");
+        assert_eq!(
+            handle, "server-v2",
+            "confirmed mutation with tx_id <= processed_tx_id must not overwrite newer server data"
+        );
+    }
+
+    #[test]
+    fn mf3_resolve_room_ack_does_not_fallback_to_room_id_when_event_id_present() {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut pending = vec![PendingRoomAck {
+            event_id: "final-2".to_string(),
+            room_id: "mac".to_string(),
+            tx,
+        }];
+
+        // Earlier unconfirmed heartbeat ack arrives with a DIFFERENT client-event-id.
+        // Must NOT prematurely resolve "final-2".
+        super::resolve_room_ack(&mut pending, Some("earlier-heartbeat-1"), "mac");
+        assert_eq!(
+            pending.len(),
+            1,
+            "mismatched client-event-id must not resolve another waiter for the same room"
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Matching client-event-id resolves it.
+        super::resolve_room_ack(&mut pending, Some("final-2"), "mac");
+        assert!(pending.is_empty());
+        assert!(rx.try_recv().is_ok());
+
+        // When client-event-id is None, fallback to room_id still works.
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        pending.push(PendingRoomAck {
+            event_id: "ev-3".to_string(),
+            room_id: "mac".to_string(),
+            tx: tx2,
+        });
+        super::resolve_room_ack(&mut pending, None, "mac");
+        assert!(pending.is_empty());
+        assert!(rx2.try_recv().is_ok());
+    }
+
+    #[test]
+    fn sf5_apply_presence_edits_caps_array_padding_and_counts_invalid_segments() {
+        let mut doc = serde_json::json!({});
+        let malformed = super::apply_presence_edits(
+            &mut doc,
+            &serde_json::json!([
+                [["p1", 10_001, "x"], "+", 1],
+                [[true], "+", 1],
+                [[null], "r", 1],
+                [[{"bad": 1}], "-"]
+            ]),
+        );
+        assert_eq!(
+            malformed, 4,
+            "oversized array index (>10_000) and invalid path segments must all count as malformed"
+        );
+        assert!(
+            doc.get("p1").is_none() || doc["p1"].as_array().is_none_or(|a| a.len() <= 10_000),
+            "oversized array index must not pad array past cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn mf4_wait_for_attrs_waits_until_authenticated_not_just_attrs_present() {
+        let reactor = dummy_reactor();
+        {
+            let mut s = reactor.state.write().await;
+            s.attrs_store = Some(AttrsStore::new(HashMap::new(), None));
+        }
+        let _ = reactor.status_tx.send(ConnectionStatus::Opened);
+
+        // Status is Opened (resume not finished yet): wait_for_attrs must NOT return Ok yet.
+        let res = reactor
+            .wait_for_attrs(std::time::Duration::from_millis(60))
+            .await;
+        assert!(
+            matches!(res, Err(ClientError::AttrsNotReady)),
+            "wait_for_attrs returned early while status was Opened"
+        );
+
+        // Once Authenticated is published, wait_for_attrs succeeds immediately.
+        let _ = reactor.status_tx.send(ConnectionStatus::Authenticated);
+        let ok = reactor
+            .wait_for_attrs(std::time::Duration::from_millis(200))
+            .await;
+        assert!(ok.is_ok(), "wait_for_attrs should succeed once Authenticated");
+    }
 }

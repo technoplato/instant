@@ -44,6 +44,10 @@ fn instant_cloud_is_refused_unless_allowed_by_name() {
         "http://api.instantdb.com:443/x",
         "https://user@api.instantdb.com",
         "https://instantdb.com",
+        "https://api.instantdb.com.",
+        "https://instantdb.com.",
+        "https://api.instantdb.com.:443/",
+        "https://api.instantdb.com\\@127.0.0.1",
     ] {
         assert!(
             matches!(resolve(Some(uri), None), Err(GateError::CloudRefused(_))),

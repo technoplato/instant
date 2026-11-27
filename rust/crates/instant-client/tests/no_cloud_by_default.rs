@@ -175,4 +175,14 @@ fn the_scan_catches_what_it_should() {
     assert_eq!(problems_in(p, live_unignored).len(), 1);
     let live_ignored = "#[tokio::test]\n#[ignore = \"live\"]\nasync fn t() { let t = live::require(); }";
     assert_eq!(problems_in(p, live_ignored).len(), 0);
+    assert_eq!(
+        problems_in(p, "let pool = DbPool::init(4).await;").len(),
+        1,
+        "DbPool::init( hits Instant Cloud by default"
+    );
+    assert_eq!(
+        problems_in(p, "#[instant_test]\nasync fn t(db: EphemeralDb) {}").len(),
+        1,
+        "#[instant_test expands to DbPool::init(4) against Instant Cloud"
+    );
 }

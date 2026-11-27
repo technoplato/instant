@@ -80,6 +80,8 @@ pub(crate) enum Ctl {
     /// Send refresh-ok to every live connection, one computation per
     /// subscribed query whose namespace is in `only` (all when empty).
     Refresh { only: Vec<String> },
+    /// Same as `Refresh`, with a caller-specified `processed-tx-id`.
+    RefreshWithTx { only: Vec<String>, tx_id: i64 },
     CloseAll,
     DropAll,
     HangAll,
@@ -109,6 +111,15 @@ pub(crate) struct Opts {
     /// real Instant `session.clj` where `:init` and `:join-room`/`:add-query`
     /// run on separate receive-q worker groups.
     pub(crate) init_delay: Duration,
+    /// Never send `init-ok` while still answering WebSocket pings (tests
+    /// pre-`init-ok` connect_timeout deadline).
+    pub(crate) drop_init_ok: bool,
+    /// Delay before sending `set-presence-ok`.
+    pub(crate) set_presence_delay: Duration,
+    /// Reply to `set-presence` with an `error` frame echoing `client-event-id`.
+    pub(crate) error_on_set_presence: bool,
+    /// Never reply to `add-query` (tests in-flight resubscribe dedup).
+    pub(crate) drop_add_query_ok: bool,
 }
 
 pub(crate) struct MockState {
@@ -236,7 +247,7 @@ impl Mock {
         let (mut write, mut read) = ws.split();
         let mut ctl_rx = self.ctl.subscribe();
         let (delayed_tx, mut delayed_rx) = tokio::sync::mpsc::unbounded_channel::<(bool, Value)>();
-        let mut authed = opts.init_delay.is_zero();
+        let mut authed = opts.init_delay.is_zero() && !opts.drop_init_ok;
         let mut subs: Vec<Value> = vec![];
         let mut held_transacts: Vec<Value> = vec![];
         let mut rooms: BTreeMap<String, Value> = BTreeMap::new();
@@ -272,24 +283,29 @@ impl Mock {
                                         "message": message,
                                     })),
                                     None => {
-                                        let ok = with_event_id(
-                                            json!({
-                                                "op": "init-ok", "session-id": sess_id, "client-id": "c",
-                                                "attrs": attrs_json(),
-                                                "auth": {"user": null, "admin?": true, "app": {"id": "app"}},
-                                            }),
-                                            &v,
-                                        );
-                                        if opts.init_delay.is_zero() {
-                                            authed = true;
-                                            replies.push(ok);
+                                        if opts.drop_init_ok {
+                                            // Leave the socket open and keep answering Pings,
+                                            // never sending init-ok.
                                         } else {
-                                            let tx = delayed_tx.clone();
-                                            let d = opts.init_delay;
-                                            tokio::spawn(async move {
-                                                tokio::time::sleep(d).await;
-                                                let _ = tx.send((false, ok));
-                                            });
+                                            let ok = with_event_id(
+                                                json!({
+                                                    "op": "init-ok", "session-id": sess_id, "client-id": "c",
+                                                    "attrs": attrs_json(),
+                                                    "auth": {"user": null, "admin?": true, "app": {"id": "app"}},
+                                                }),
+                                                &v,
+                                            );
+                                            if opts.init_delay.is_zero() {
+                                                authed = true;
+                                                replies.push(ok);
+                                            } else {
+                                                let tx = delayed_tx.clone();
+                                                let d = opts.init_delay;
+                                                tokio::spawn(async move {
+                                                    tokio::time::sleep(d).await;
+                                                    let _ = tx.send((false, ok));
+                                                });
+                                            }
                                         }
                                     }
                                 },
@@ -305,8 +321,10 @@ impl Mock {
                                         }));
                                     } else {
                                         if !subs.contains(&q) { subs.push(q.clone()); }
-                                        let result = self.result_for(&q);
-                                        replies.push(json!({"op": "add-query-ok", "q": q, "result": result, "processed-tx-id": 1}));
+                                        if !opts.drop_add_query_ok {
+                                            let result = self.result_for(&q);
+                                            replies.push(json!({"op": "add-query-ok", "q": q, "result": result, "processed-tx-id": 1}));
+                                        }
                                     }
                                 }
                                 "remove-query" => {
@@ -334,7 +352,28 @@ impl Mock {
                                     let room = v["room-id"].as_str().unwrap_or("").to_string();
                                     let data = v.get("data").cloned().unwrap_or(Value::Null);
                                     rooms.insert(room.clone(), data.clone());
-                                    replies.push(json!({"op": "set-presence-ok", "room-id": room}));
+                                    if opts.error_on_set_presence {
+                                        replies.push(json!({
+                                            "op": "error",
+                                            "status": 400,
+                                            "type": "permission-denied",
+                                            "original-event": v.clone(),
+                                            "message": "set-presence refused",
+                                        }));
+                                    } else if opts.set_presence_delay.is_zero() {
+                                        replies.push(json!({"op": "set-presence-ok", "room-id": room}));
+                                    } else {
+                                        let reply = with_event_id(
+                                            json!({"op": "set-presence-ok", "room-id": room}),
+                                            &v,
+                                        );
+                                        let tx = delayed_tx.clone();
+                                        let d = opts.set_presence_delay;
+                                        tokio::spawn(async move {
+                                            tokio::time::sleep(d).await;
+                                            let _ = tx.send((false, reply));
+                                        });
+                                    }
                                 }
                                 "leave-room" => {
                                     let room = v["room-id"].as_str().unwrap_or("").to_string();
@@ -403,6 +442,19 @@ impl Mock {
                             }
                             if !comps.is_empty() {
                                 let f = json!({"op": "refresh-ok", "computations": comps, "processed-tx-id": 2});
+                                if write.send(Message::Text(f.to_string().into())).await.is_err() { end(self, EndKind::Error("send".into())); return; }
+                            }
+                        }
+                        Ctl::RefreshWithTx { only, tx_id } => {
+                            let mut comps = vec![];
+                            for q in &subs {
+                                let ns = q.as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default();
+                                if only.is_empty() || only.contains(&ns) {
+                                    comps.push(json!({"instaql-query": q, "instaql-result": self.result_for(q)}));
+                                }
+                            }
+                            if !comps.is_empty() {
+                                let f = json!({"op": "refresh-ok", "computations": comps, "processed-tx-id": tx_id});
                                 if write.send(Message::Text(f.to_string().into())).await.is_err() { end(self, EndKind::Error("send".into())); return; }
                             }
                         }
