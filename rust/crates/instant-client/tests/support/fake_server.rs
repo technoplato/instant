@@ -1,0 +1,373 @@
+//! ┌───────────────────────────────────────────────────────────────────────────────┐
+//! │  FAKE INSTANT SERVER (test support)                                           │
+//! ├───────────────────────────────────────────────────────────────────────────────┤
+//! │  A fake Instant server for tests. It speaks just enough of the session        │
+//! │  protocol (init, add-query, remove-query, transact, rooms) for                │
+//! │  instant-client's reactor, and lets a test close, drop or hang the socket,    │
+//! │  push refresh-ok frames, and script error and transact replies.               │
+//! │                                                                               │
+//! │  It listens on 127.0.0.1 only, on a port the OS picks, so no test that uses   │
+//! │  it leaves this machine. Its frames were checked against the real server's    │
+//! │  (init-ok, add-query-ok, refresh-ok, and error with `original-event`).        │
+//! │                                                                               │
+//! │  WHY: before this, no test in the workspace opened a socket, so none covered  │
+//! │  a drop, a reconnect, two subscriptions or an error.                          │
+//! │                                                                               │
+//! │  HISTORY: git log --oneline --follow --                                       │
+//! │    crates/instant-client/tests/support/fake_server.rs                         │
+//! └───────────────────────────────────────────────────────────────────────────────┘
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::Message;
+
+pub(crate) const NAMESPACES: &[&str] = &["todos", "notes"];
+pub(crate) const FIELDS: &[&str] = &["id", "title", "status", "n"];
+
+pub(crate) fn attr_id(ns: &str, field: &str) -> String {
+    format!("a-{ns}-{field}")
+}
+
+pub(crate) fn attrs_json() -> Value {
+    let mut v = vec![];
+    for ns in NAMESPACES {
+        for f in FIELDS {
+            v.push(json!({
+                "id": attr_id(ns, f),
+                "value-type": "blob",
+                "cardinality": "one",
+                "forward-identity": [format!("f-{ns}-{f}"), ns, f],
+                "unique?": *f == "id",
+                "index?": *f == "id",
+            }));
+        }
+    }
+    Value::Array(v)
+}
+
+/// ns -> id -> fields (without "id")
+pub(crate) type Db = BTreeMap<String, BTreeMap<String, BTreeMap<String, Value>>>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum EndKind {
+    CloseFrame,
+    Eof,
+    Error(String),
+    ServerClosed,
+    ServerDropped,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConnRecord {
+    pub(crate) opened_at: Instant,
+    pub(crate) frames: Vec<(Instant, Value)>,
+    pub(crate) ended: Option<(Instant, EndKind)>,
+    pub(crate) pongs: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Ctl {
+    /// Send refresh-ok to every live connection, one computation per
+    /// subscribed query whose namespace is in `only` (all when empty).
+    Refresh { only: Vec<String> },
+    CloseAll,
+    DropAll,
+    HangAll,
+    Ping,
+    /// Reply to the pending transact at index `idx` (in arrival order).
+    ReplyTransact { idx: usize, ok: bool },
+    SendRaw(Value),
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Opts {
+    /// Reply to add-query with an error frame when its namespace is this.
+    pub(crate) error_for_ns: Option<String>,
+    /// Hold transact replies until the test sends ReplyTransact.
+    pub(crate) hold_transacts: bool,
+}
+
+pub(crate) struct MockState {
+    pub(crate) db: Db,
+    pub(crate) conns: Vec<ConnRecord>,
+    pub(crate) tx_counter: i64,
+}
+
+#[derive(Clone)]
+pub(crate) struct Mock {
+    pub(crate) addr: SocketAddr,
+    pub(crate) state: Arc<Mutex<MockState>>,
+    pub(crate) ctl: broadcast::Sender<Ctl>,
+}
+
+impl Mock {
+    pub(crate) async fn start(opts: Opts) -> Mock {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(MockState {
+            db: Db::new(),
+            conns: vec![],
+            tx_counter: 100,
+        }));
+        let (ctl, _) = broadcast::channel(1024);
+        let mock = Mock { addr, state, ctl };
+        let m2 = mock.clone();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = match listener.accept().await {
+                    Ok(x) => x,
+                    Err(_) => return,
+                };
+                let m = m2.clone();
+                let opts = opts.clone();
+                tokio::spawn(async move {
+                    m.serve_conn(tcp, opts).await;
+                });
+            }
+        });
+        mock
+    }
+
+    pub(crate) fn url(&self) -> String {
+        format!("ws://{}/runtime/session", self.addr)
+    }
+
+    pub(crate) fn put(&self, ns: &str, id: &str, fields: Value) {
+        let mut s = self.state.lock().unwrap();
+        let mut map = BTreeMap::new();
+        for (k, v) in fields.as_object().unwrap() {
+            map.insert(k.clone(), v.clone());
+        }
+        s.db.entry(ns.to_string()).or_default().insert(id.to_string(), map);
+    }
+
+    pub(crate) fn delete(&self, ns: &str, id: &str) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(t) = s.db.get_mut(ns) {
+            t.remove(id);
+        }
+    }
+
+    pub(crate) fn conn_count(&self) -> usize {
+        self.state.lock().unwrap().conns.len()
+    }
+
+    pub(crate) fn conns(&self) -> Vec<ConnRecord> {
+        self.state.lock().unwrap().conns.clone()
+    }
+
+    /// Frames with the given op received on any connection, in order.
+    pub(crate) fn frames_with_op(&self, op: &str) -> Vec<(usize, Value)> {
+        let s = self.state.lock().unwrap();
+        let mut out = vec![];
+        for (i, c) in s.conns.iter().enumerate() {
+            for (_, f) in &c.frames {
+                if f.get("op").and_then(|o| o.as_str()) == Some(op) {
+                    out.push((i, f.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn send(&self, c: Ctl) {
+        let _ = self.ctl.send(c);
+    }
+
+    fn result_for(&self, q: &Value) -> Value {
+        let s = self.state.lock().unwrap();
+        result_for_db(&s.db, q)
+    }
+
+    async fn serve_conn(&self, tcp: tokio::net::TcpStream, opts: Opts) {
+        let ws = match tokio_tungstenite::accept_async(tcp).await {
+            Ok(ws) => ws,
+            Err(_) => return,
+        };
+        let idx = {
+            let mut s = self.state.lock().unwrap();
+            s.conns.push(ConnRecord {
+                opened_at: Instant::now(),
+                frames: vec![],
+                ended: None,
+                pongs: 0,
+            });
+            s.conns.len() - 1
+        };
+        let (mut write, mut read) = ws.split();
+        let mut ctl_rx = self.ctl.subscribe();
+        let mut subs: Vec<Value> = vec![];
+        let mut held_transacts: Vec<Value> = vec![];
+        let mut rooms: BTreeMap<String, Value> = BTreeMap::new();
+        let sess_id = uuid::Uuid::new_v4().to_string();
+        let end = |me: &Mock, k: EndKind| {
+            let mut s = me.state.lock().unwrap();
+            if s.conns[idx].ended.is_none() {
+                s.conns[idx].ended = Some((Instant::now(), k));
+            }
+        };
+        loop {
+            tokio::select! {
+                msg = read.next() => {
+                    match msg {
+                        Some(Ok(Message::Text(t))) => {
+                            let v: Value = match serde_json::from_str(&t) { Ok(v) => v, Err(_) => continue };
+                            self.state.lock().unwrap().conns[idx].frames.push((Instant::now(), v.clone()));
+                            let op = v.get("op").and_then(|o| o.as_str()).unwrap_or("").to_string();
+                            let mut replies: Vec<Value> = vec![];
+                            match op.as_str() {
+                                "init" => replies.push(json!({
+                                    "op": "init-ok", "session-id": sess_id, "client-id": "c",
+                                    "attrs": attrs_json(),
+                                    "auth": {"user": null, "admin?": true, "app": {"id": "app"}},
+                                })),
+                                "add-query" => {
+                                    let q = v["q"].clone();
+                                    let ns = q.as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default();
+                                    if opts.error_for_ns.as_deref() == Some(ns.as_str()) {
+                                        replies.push(json!({
+                                            "op": "error", "status": 400,
+                                            "original-event": {"op": "add-query", "q": q},
+                                            "type": "validation-failed",
+                                            "message": format!("bad query on {ns}"),
+                                        }));
+                                    } else {
+                                        if !subs.contains(&q) { subs.push(q.clone()); }
+                                        let result = self.result_for(&q);
+                                        replies.push(json!({"op": "add-query-ok", "q": q, "result": result, "processed-tx-id": 1}));
+                                    }
+                                }
+                                "remove-query" => { let q = v["q"].clone(); subs.retain(|x| x != &q); }
+                                "transact" => {
+                                    if opts.hold_transacts {
+                                        held_transacts.push(v.clone());
+                                    } else {
+                                        let txid = { let mut s = self.state.lock().unwrap(); s.tx_counter += 1; s.tx_counter };
+                                        replies.push(json!({"op": "transact-ok", "tx-id": txid}));
+                                    }
+                                }
+                                "join-room" => {
+                                    let room = v["room-id"].as_str().unwrap_or("").to_string();
+                                    let data = v.get("data").cloned().unwrap_or(Value::Null);
+                                    rooms.insert(room.clone(), data.clone());
+                                    replies.push(json!({"op": "join-room-ok", "room-id": room}));
+                                    replies.push(json!({"op": "refresh-presence", "room-id": room,
+                                        "data": {sess_id.clone(): {"data": data, "peer-id": sess_id}}}));
+                                }
+                                "set-presence" => {
+                                    let room = v["room-id"].as_str().unwrap_or("").to_string();
+                                    let data = v.get("data").cloned().unwrap_or(Value::Null);
+                                    rooms.insert(room.clone(), data.clone());
+                                    replies.push(json!({"op": "set-presence-ok", "room-id": room}));
+                                }
+                                "leave-room" => {
+                                    let room = v["room-id"].as_str().unwrap_or("").to_string();
+                                    rooms.remove(&room);
+                                    replies.push(json!({"op": "leave-room-ok", "room-id": room}));
+                                }
+                                _ => {}
+                            }
+                            for r in replies {
+                                if write.send(Message::Text(r.to_string().into())).await.is_err() { end(self, EndKind::Error("send".into())); return; }
+                            }
+                        }
+                        Some(Ok(Message::Pong(_))) => { self.state.lock().unwrap().conns[idx].pongs += 1; }
+                        Some(Ok(Message::Close(_))) => { end(self, EndKind::CloseFrame); return; }
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => { end(self, EndKind::Error(e.to_string())); return; }
+                        None => { end(self, EndKind::Eof); return; }
+                    }
+                }
+                c = ctl_rx.recv() => {
+                    let c = match c { Ok(c) => c, Err(_) => continue };
+                    match c {
+                        Ctl::Refresh { only } => {
+                            let mut comps = vec![];
+                            for q in &subs {
+                                let ns = q.as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default();
+                                if only.is_empty() || only.contains(&ns) {
+                                    comps.push(json!({"instaql-query": q, "instaql-result": self.result_for(q)}));
+                                }
+                            }
+                            if !comps.is_empty() {
+                                let f = json!({"op": "refresh-ok", "computations": comps, "processed-tx-id": 2});
+                                if write.send(Message::Text(f.to_string().into())).await.is_err() { end(self, EndKind::Error("send".into())); return; }
+                            }
+                        }
+                        Ctl::CloseAll => {
+                            let _ = write.send(Message::Close(None)).await;
+                            end(self, EndKind::ServerClosed);
+                            // Drain until the client answers or 1 s passes.
+                            let _ = tokio::time::timeout(Duration::from_secs(1), async { while let Some(Ok(_)) = read.next().await {} }).await;
+                            return;
+                        }
+                        Ctl::DropAll => { end(self, EndKind::ServerDropped); return; }
+                        Ctl::HangAll => {
+                            // Leave the loop, then keep the TCP connection open,
+                            // reading nothing and answering nothing.
+                            break;
+                        }
+                        Ctl::Ping => { let _ = write.send(Message::Ping(vec![1, 2, 3].into())).await; }
+                        Ctl::ReplyTransact { idx: i, ok } => {
+                            if i < held_transacts.len() {
+                                let f = if ok {
+                                    let txid = { let mut s = self.state.lock().unwrap(); s.tx_counter += 1; s.tx_counter };
+                                    json!({"op": "transact-ok", "tx-id": txid})
+                                } else {
+                                    json!({"op": "error", "status": 400, "original-event": {"op": "transact"},
+                                           "type": "permission-denied", "message": format!("transact #{i} refused")})
+                                };
+                                let _ = write.send(Message::Text(f.to_string().into())).await;
+                            }
+                        }
+                        Ctl::SendRaw(v) => { let _ = write.send(Message::Text(v.to_string().into())).await; }
+                    }
+                }
+            }
+        }
+        // Only HangAll breaks out of the loop: hold both halves and go silent.
+        let _keep = (write, read, ctl_rx);
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Simple evaluator: `{ns: {}}` or `{ns: {"$": {"where": {field: value}}}}`.
+pub(crate) fn result_for_db(db: &Db, q: &Value) -> Value {
+    let mut triples = vec![];
+    let ts = 1_700_000_000_000i64;
+    if let Some(obj) = q.as_object() {
+        for (ns, sub) in obj {
+            let wh = sub.get("$").and_then(|d| d.get("where")).and_then(|w| w.as_object()).cloned();
+            if let Some(rows) = db.get(ns) {
+                for (id, fields) in rows {
+                    if let Some(w) = &wh {
+                        if !w.iter().all(|(k, v)| fields.get(k) == Some(v)) {
+                            continue;
+                        }
+                    }
+                    triples.push(json!([id, attr_id(ns, "id"), id, ts]));
+                    for (k, v) in fields {
+                        triples.push(json!([id, attr_id(ns, k), v, ts]));
+                    }
+                }
+            }
+        }
+    }
+    json!([{"data": {"datalog-result": {"join-rows": [triples]}}, "child-nodes": []}])
+}
+
+pub(crate) fn row_ids(v: &Value, ns: &str) -> Vec<String> {
+    let mut ids: Vec<String> = v
+        .get(ns)
+        .and_then(|a| a.as_array())
+        .map(|a| a.iter().filter_map(|r| r.get("id").and_then(|i| i.as_str()).map(String::from)).collect())
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
