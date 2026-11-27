@@ -416,3 +416,15 @@ pub(crate) fn row_ids(v: &Value, ns: &str) -> Vec<String> {
     ids.sort();
     ids
 }
+
+/// Poll `pred` every 15 ms until it returns true, or return `None` after `max_ms`.
+pub(crate) async fn wait_until(max_ms: u64, mut pred: impl FnMut() -> bool) -> Option<Duration> {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(max_ms) {
+        if pred() {
+            return Some(t0.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    None
+}

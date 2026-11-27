@@ -130,3 +130,62 @@ async fn a_second_subscriber_gets_the_rows_at_once_and_a_restated_result_wakes_n
     let live = client.liveness().await;
     assert_eq!(live.queries[0].refreshes, 2, "the refresh still counts as heard from the server");
 }
+
+/// Audit M9 / t19: a one-shot `query()` of the same shape as a live
+/// subscription must not drop the live subscription or send `remove-query`.
+/// A one-shot `query()` with no live subscriber still sends `remove-query`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t19_one_shot_query_keeps_the_live_subscription() {
+    let mock = Mock::start(Opts::default()).await;
+    mock.put("todos", "t1", json!({"title": "a"}));
+    mock.put("notes", "n1", json!({"title": "x"}));
+    let client = connect(&mock).await;
+
+    let q_todos = json!({"todos": {}});
+    let mut live = client.subscribe(&q_todos).await;
+    let first = next_within(&mut live, 5000).await.expect("initial live result");
+    assert_eq!(row_ids(&first, "todos"), vec!["t1"]);
+
+    // One-shot read of the exact same query shape.
+    let once = client.query(&q_todos).await.expect("one-shot query");
+    assert_eq!(row_ids(&once, "todos"), vec!["t1"]);
+
+    // Give any stray remove-query time to reach the server.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let removes_after_shared = mock.frames_with_op("remove-query").len();
+
+    // A later change must still arrive on the live subscription.
+    mock.put("todos", "t2", json!({"title": "b"}));
+    mock.send(Ctl::Refresh { only: vec!["todos".into()] });
+    let next = next_within(&mut live, 2000).await;
+
+    // A one-shot read on a query with NO live subscriber still unsubscribes.
+    let notes_once = client.query(&json!({"notes": {}})).await.expect("notes one-shot");
+    assert_eq!(row_ids(&notes_once, "notes"), vec!["n1"]);
+    let m2 = mock.clone();
+    let removed_notes = wait_until(2000, move || {
+        m2.frames_with_op("remove-query")
+            .iter()
+            .any(|(_, f)| f.get("q") == Some(&json!({"notes": {}})))
+    })
+    .await;
+
+    println!(
+        "MEASURED t19 removes_after_shared={removes_after_shared} live_after_refresh={:?} removed_unshared_notes={:?}",
+        next.as_ref().map(|v| row_ids(v, "todos")),
+        removed_notes
+    );
+    assert_eq!(
+        removes_after_shared, 0,
+        "a one-shot query on a shared shape must not send remove-query"
+    );
+    assert_eq!(
+        next.as_ref().map(|v| row_ids(v, "todos")),
+        Some(vec!["t1".to_string(), "t2".to_string()]),
+        "the live subscription must keep receiving refreshes after a one-shot query"
+    );
+    assert!(
+        removed_notes.is_some(),
+        "an unshared one-shot query must still send remove-query when done"
+    );
+}
