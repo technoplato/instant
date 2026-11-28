@@ -10,11 +10,12 @@
    [instant.reactive.receive-queue :as receive-queue]
    [instant.reactive.session :as session]
    [instant.reactive.store :as rs]
-   [instant.util.hazelcast :as hazelcast]
+   instant.util.hazelcast
    [instant.util.tracer :as tracer]
    [instant.work-queue :as work-queue])
   (:import
    (com.hazelcast.core HazelcastInstance)
+   (instant.util.hazelcast JoinRoomMergeV3)
    (java.util.concurrent CountDownLatch TimeUnit)))
 
 (defn- with-ephemeral-env [f]
@@ -176,7 +177,7 @@
                   release-join (promise)]
               (with-redefs [eph/enqueue-room-map-update
                             (fn [s rk action & more]
-                              (if (instance? instant.util.hazelcast.JoinRoomMergeV3 action)
+                              (if (instance? JoinRoomMergeV3 action)
                                 (do
                                   (deliver join-at-enqueue true)
                                   (deref release-join 5000 :timeout)
@@ -185,8 +186,7 @@
                 (let [join-fut (future
                                  (eph/join-room! store app-id sess-id nil room-id {:trial i}))]
                   ;; Wait until join-room! has passed register-session! and reached enqueue.
-                  (when (= :timeout (deref join-at-enqueue 200 :timeout))
-                    nil)
+                  (is (true? (deref join-at-enqueue 5000 :timeout)))
                   ;; Close completes completely before join-room! resumes.
                   (session/on-close store socket)
                   (deliver release-join true)
@@ -212,12 +212,13 @@
                         join-room-logger/log-join-room! (constantly nil)]
             (dotimes [i 50]
               (let [{sess-id :id :as socket} (open-authed-session! store app-id)
+                    sess-snapshot (into {} (rs/session store sess-id))
                     room-id (str "room-join-race-" i)
                     start-latch (CountDownLatch. 1)
                     join-fut (future
                                (.await start-latch 5 TimeUnit/SECONDS)
                                (session/handle-receive store
-                                                       (rs/session store sess-id)
+                                                       sess-snapshot
                                                        {:op :join-room
                                                         :room-id room-id
                                                         :data {:trial i}}
@@ -252,12 +253,9 @@
           (is (not (contains? (:sessions @eph/room-maps) sess-id))))))))
 
 (deftest orphan-session-sweep-interval-validation
-  (let [get-interval (resolve 'instant.config/get-orphan-session-sweep-interval-ms)]
-    (is (some? get-interval) "instant.config/get-orphan-session-sweep-interval-ms should exist")
-    (when get-interval
-      (is (= 60000 (get-interval nil)))
-      (is (= 60000 (get-interval "")))
-      (is (= 5000 (get-interval "5000")))
-      (is (= 60000 (get-interval "bad")))
-      (is (= 60000 (get-interval "100")))
-      (is (= 60000 (get-interval "9999999"))))))
+  (is (= 60000 (config/get-orphan-session-sweep-interval-ms nil)))
+  (is (= 60000 (config/get-orphan-session-sweep-interval-ms "")))
+  (is (= 5000 (config/get-orphan-session-sweep-interval-ms "5000")))
+  (is (= 60000 (config/get-orphan-session-sweep-interval-ms "bad")))
+  (is (= 60000 (config/get-orphan-session-sweep-interval-ms "100")))
+  (is (= 60000 (config/get-orphan-session-sweep-interval-ms "9999999"))))

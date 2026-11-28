@@ -112,18 +112,15 @@
               (Server/.stop server))))))))
 
 (deftest fast-session-ws-opts-validation
-  (let [get-opts (resolve 'instant.config/get-fast-session-ws-opts)]
-    (is (some? get-opts) "instant.config/get-fast-session-ws-opts should exist")
-    (when get-opts
-      (testing "defaults when unset or blank"
-        (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (get-opts nil nil)))
-        (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (get-opts "" "   "))))
-      (testing "valid bounded overrides"
-        (is (= {:ping-interval-ms 1500 :idle-timeout-ms 5000} (get-opts "1500" "5000")))
-        (is (= {:ping-interval-ms 500 :idle-timeout-ms 1000} (get-opts "500" "1000"))))
-      (testing "malformed or out-of-bounds values fall back safely"
-        (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (get-opts "not-a-number" "nope")))
-        (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (get-opts "-1" "0")))
-        (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (get-opts "100" "99999999"))))
-      (testing "idle-timeout-ms below ping-interval-ms falls back safely to defaults"
-        (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (get-opts "10000" "5000")))))))
+  (testing "defaults when unset or blank"
+    (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (config/get-fast-session-ws-opts nil nil)))
+    (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (config/get-fast-session-ws-opts "" "   "))))
+  (testing "valid bounded overrides"
+    (is (= {:ping-interval-ms 1500 :idle-timeout-ms 5000} (config/get-fast-session-ws-opts "1500" "5000")))
+    (is (= {:ping-interval-ms 500 :idle-timeout-ms 1000} (config/get-fast-session-ws-opts "500" "1000"))))
+  (testing "malformed or out-of-bounds values fall back safely"
+    (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (config/get-fast-session-ws-opts "not-a-number" "nope")))
+    (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (config/get-fast-session-ws-opts "-1" "0")))
+    (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (config/get-fast-session-ws-opts "100" "99999999"))))
+  (testing "idle-timeout-ms below ping-interval-ms falls back safely to defaults"
+    (is (= {:ping-interval-ms 2000 :idle-timeout-ms 7000} (config/get-fast-session-ws-opts "10000" "5000")))))
