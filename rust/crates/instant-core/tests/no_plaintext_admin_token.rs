@@ -58,7 +58,7 @@ fn tracked_files(root: &Path) -> Vec<String> {
 
 fn indexed_file_text(root: &Path, path: &str) -> Option<String> {
     let output = Command::new("git")
-        .args(["show", &format!(":{path}")])
+        .args(["show", &format!(":./{path}")])
         .current_dir(root)
         .output()
         .ok()?;
