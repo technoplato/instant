@@ -1,0 +1,13 @@
+[package]
+name = "instant-test"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+instant-core = { workspace = true }
+instant-admin = { workspace = true }
+instant-schema = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

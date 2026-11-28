@@ -1,0 +1,16 @@
+[package]
+name = "instant-schema"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { workspace = true }
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
+
+[dev-dependencies]
+instant-core = { workspace = true }
+serde_json = { workspace = true }
