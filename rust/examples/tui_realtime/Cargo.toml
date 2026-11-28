@@ -1,0 +1,16 @@
+[package]
+name = "tui-realtime"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+instant-admin = { path = "../../crates/instant-admin" }
+instant-client = { path = "../../crates/instant-client" }
+instant-core = { path = "../../crates/instant-core" }
+tui-common = { path = "../tui_common" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+futures-util = { workspace = true }
