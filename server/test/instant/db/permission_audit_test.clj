@@ -7,9 +7,11 @@
    [instant.core :as core]
    [instant.db.datalog :as d]
    [instant.db.instaql :as iq]
+   [instant.db.model.attr :as attr-model]
    [instant.db.permission-audit :as permission-audit]
    [instant.db.permissioned-transaction :as permissioned-tx]
    [instant.fixtures :refer [with-empty-app]]
+   [instant.flags :as flags]
    [instant.grouped-queue :as grouped-queue]
    [instant.isn :as isn]
    [instant.jdbc.aurora :as aurora]
@@ -200,6 +202,69 @@
         (permission-audit/clear-app! app-a)
         (is (empty? (permission-audit/list-events app-a)))
         (is (= 1 (count (permission-audit/list-events app-b)))))
+
+      (testing "sanitize-event rejects blank app-id and non-string/non-UUID map values"
+        (permission-audit/clear-app! app-a)
+        (is (nil? (permission-audit/record-event!
+                   {:app-id ""
+                    :kind "write-denied"
+                    :entity-type "todos"
+                    :action "create"
+                    :count 1})))
+        (is (nil? (permission-audit/record-event!
+                   {:app-id "   "
+                    :kind "write-denied"
+                    :entity-type "todos"
+                    :action "create"
+                    :count 1})))
+        (is (nil? (permission-audit/record-event!
+                   {:app-id {:secret "leaked-app"}
+                    :kind "write-denied"
+                    :entity-type "todos"
+                    :action "create"
+                    :count 1})))
+        (is (nil? (permission-audit/record-event!
+                   {:id {:secret "leaked-id"}
+                    :app-id app-a
+                    :kind "write-denied"
+                    :entity-type "todos"
+                    :action "create"
+                    :count 1})))
+        (is (nil? (permission-audit/record-event!
+                   {:id "   "
+                    :app-id app-a
+                    :kind "write-denied"
+                    :entity-type "todos"
+                    :action "create"
+                    :count 1})))
+        (is (nil? (permission-audit/record-event!
+                   {:app-id app-a
+                    :kind "write-denied"
+                    :entity-type "todos"
+                    :action "create"
+                    :auth-user-id {:email "leaked@example.invalid"}
+                    :count 1})))
+        (is (nil? (permission-audit/record-event!
+                   {:app-id app-a
+                    :kind "write-denied"
+                    :entity-type "todos"
+                    :action "create"
+                    :auth-user-id "   "
+                    :count 1})))
+        (is (empty? (permission-audit/list-events app-a)))
+        (let [custom-id (random-uuid)
+              valid (permission-audit/record-event!
+                     {:id custom-id
+                      :app-id (str app-a)
+                      :kind "write-denied"
+                      :entity-type "todos"
+                      :action "create"
+                      :auth-user-id (str user-id)
+                      :count 1})]
+          (is (some? valid))
+          (is (= (str custom-id) (:id valid)))
+          (is (= (str app-a) (:app-id valid)))
+          (is (= (str user-id) (:auth-user-id valid)))))
       (finally
         (permission-audit/clear-app! app-a)
         (permission-audit/clear-app! app-b)))))
@@ -528,13 +593,393 @@
                 (is (= 200 (:status by-etype)))
                 (is (= ["notes"] (mapv :entity-type (get-in by-etype [:body :events]))))
                 (is (= 400 (:status bad-limit)))))
+
+            (testing "JWT bearer token is rejected cleanly with 401/403 (never 500)"
+              (let [jwt-resp (http-req {:method :get
+                                        :uri "/admin/permission-events"
+                                        :headers {"app-id" (str app-a-id)
+                                                  "authorization" "Bearer eyJhbGciOiJIUzI1NiJ9.foo.bar"}})]
+                (is (contains? #{401 403} (:status jwt-resp)))))
+
+            (testing "case-insensitive bearer prefix is accepted"
+              (let [lower-resp (http-req {:method :get
+                                          :uri "/admin/permission-events"
+                                          :headers {"app-id" (str app-a-id)
+                                                    "authorization" (str "bearer " token-a)}})
+                    upper-resp (http-req {:method :get
+                                          :uri "/admin/permission-events"
+                                          :headers {"app-id" (str app-a-id)
+                                                    "authorization" (str "BEARER " token-a)}})]
+                (is (= 200 (:status lower-resp)))
+                (is (= 3 (count (get-in lower-resp [:body :events]))))
+                (is (= 200 (:status upper-resp)))
+                (is (= 3 (count (get-in upper-resp [:body :events]))))))
+
+            (testing "unknown kind and duplicate query params are rejected with 400"
+              (let [headers {"app-id" (str app-a-id)
+                             "authorization" (str "Bearer " token-a)}
+                    unknown-kind (http-req {:method :get
+                                            :uri "/admin/permission-events"
+                                            :query-string "kind=bogus"
+                                            :headers headers})
+                    dup-kind (http-req {:method :get
+                                        :uri "/admin/permission-events"
+                                        :query-string "kind=write-denied&kind=query-rows-hidden"
+                                        :headers headers})
+                    dup-etype (http-req {:method :get
+                                         :uri "/admin/permission-events"
+                                         :query-string "entity_type=todos&entity_type=notes"
+                                         :headers headers})
+                    blank-kind (http-req {:method :get
+                                          :uri "/admin/permission-events"
+                                          :query-string "kind="
+                                          :headers headers})
+                    blank-etype (http-req {:method :get
+                                           :uri "/admin/permission-events"
+                                           :query-string "entity_type="
+                                           :headers headers})]
+                (is (= 400 (:status unknown-kind)))
+                (is (= 400 (:status dup-kind)))
+                (is (= 400 (:status dup-etype)))
+                (is (= 400 (:status blank-kind)))
+                (is (= 400 (:status blank-etype)))))
             (finally
               (permission-audit/clear-app! app-a-id)
               (permission-audit/clear-app! app-b-id))))))))
 
 (deftest client-permission-warnings-opt-in-test
   (with-empty-app
-    (fn [{app-id :id make-ctx :make-ctx}]
+    (fn [{app-id :id admin-token :admin-token make-ctx :make-ctx}]
+      (with-empty-app
+        (fn [{other-app-token :admin-token}]
+          (try
+            (permission-audit/clear-app! app-id)
+            (let [attr->id (test-util/make-attrs
+                            app-id
+                            [[:todos/id :unique?]
+                             [:todos/title]
+                             [:todos/ownerId]])
+                  owner-id (random-uuid)
+                  other-id (random-uuid)
+                  refresh-token-id (random-uuid)
+                  secret-title "HIDDEN_CLIENT_DIAG_SECRET_VALUE"]
+              (app-user-model/create! {:id owner-id
+                                       :app-id app-id
+                                       :email "owner@example.invalid"})
+              (refresh-token-model/create! {:id refresh-token-id
+                                            :app-id app-id
+                                            :user-id owner-id})
+              (let [seed (fn [owner title]
+                           (let [eid (random-uuid)]
+                             [[:add-triple eid (:todos/id attr->id) eid]
+                              [:add-triple eid (:todos/title attr->id) title]
+                              [:add-triple eid (:todos/ownerId attr->id) (str owner)]]))]
+                (permissioned-tx/transact!
+                 (make-ctx {:admin? true})
+                 (vec (concat
+                       (seed owner-id "visible-todo")
+                       (seed other-id secret-title)
+                       (seed other-id secret-title)
+                       (seed other-id secret-title)))))
+              (rule-model/put!
+               {:app-id app-id
+                :code {"todos" {"allow" {"view" "auth.id == data.ownerId"}}}})
+
+              (testing "unauthenticated and regular WS clients cannot self-enable :permission-warnings by default"
+                (permission-audit/clear-app! app-id)
+                (with-test-sockets
+                  (fn [{:keys [socket-1 socket-2 blocking-send]}]
+                    (blocking-send :init-ok socket-1 {:op :init
+                                                      :app-id app-id
+                                                      :refresh-token refresh-token-id
+                                                      :features ["permission-diagnostics"]})
+                    (blocking-send :init-ok socket-2 {:op :init
+                                                      :app-id app-id
+                                                      :features ["permission-diagnostics"]})
+                    (let [user-ok (blocking-send :add-query-ok socket-1
+                                                 {:op :add-query
+                                                  :q {:todos {}}
+                                                  :include-permission-diagnostics true})
+                          anon-ok (blocking-send :add-query-ok socket-2
+                                                 {:op :add-query
+                                                  :q {:todos {}}
+                                                  :include-permission-diagnostics true})]
+                      (is (not (contains? user-ok :permission-warnings)))
+                      (is (not (contains? anon-ok :permission-warnings)))
+                      ;; Server-side audit recording remains active even when client warnings are suppressed
+                      (is (seq (permission-audit/list-events app-id {:kind "query-rows-hidden"})))))))
+
+              (testing "HTTP /runtime/framework/query suppresses :permission-warnings by default"
+                (permission-audit/clear-app! app-id)
+                (let [body-opt-in (http-req {:method :post
+                                             :uri "/runtime/framework/query"
+                                             :headers {"app-id" (str app-id)
+                                                       "authorization" (str "Bearer " refresh-token-id)}
+                                             :body {:query {:todos {}}
+                                                    :include-permission-diagnostics true}})
+                      header-opt-in (http-req {:method :post
+                                               :uri "/runtime/framework/query"
+                                               :headers {"app-id" (str app-id)
+                                                         "x-instant-permission-diagnostics" "true"}
+                                               :body {:query {:todos {}}}})]
+                  (is (= 200 (:status body-opt-in)))
+                  (is (not (contains? (:body body-opt-in) :permission-warnings)))
+                  (is (= 200 (:status header-opt-in)))
+                  (is (not (contains? (:body header-opt-in) :permission-warnings)))
+                  (is (seq (permission-audit/list-events app-id {:kind "query-rows-hidden"})))))
+
+              (testing "unauthenticated POST /admin/query with as-guest or as-token rejects permission diagnostics with 401/403"
+                (let [guest-body (http-req {:method :post
+                                            :uri "/admin/query"
+                                            :headers {"app-id" (str app-id)
+                                                      "as-guest" "true"}
+                                            :body {:query {:todos {}}
+                                                   :include-permission-diagnostics true}})
+                      guest-header (http-req {:method :post
+                                              :uri "/admin/query"
+                                              :headers {"app-id" (str app-id)
+                                                        "as-guest" "true"
+                                                        "x-instant-permission-diagnostics" "true"}
+                                              :body {:query {:todos {}}}})
+                      guest-wrong-token (http-req {:method :post
+                                                   :uri "/admin/query"
+                                                   :headers {"app-id" (str app-id)
+                                                             "as-guest" "true"
+                                                             "authorization" (str "Bearer " other-app-token)}
+                                                   :body {:query {:todos {}}
+                                                          :include-permission-diagnostics true}})
+                      guest-jwt (http-req {:method :post
+                                           :uri "/admin/query"
+                                           :headers {"app-id" (str app-id)
+                                                     "as-guest" "true"
+                                                     "authorization" "Bearer eyJhbGciOiJIUzI1NiJ9.foo.bar"}
+                                           :body {:query {:todos {}}
+                                                  :include-permission-diagnostics true}})
+                      token-no-admin (http-req {:method :post
+                                                :uri "/admin/query"
+                                                :headers {"app-id" (str app-id)
+                                                          "as-token" (str refresh-token-id)}
+                                                :body {:query {:todos {}}
+                                                       :include-permission-diagnostics true}})
+                      token-user-bearer (http-req {:method :post
+                                                   :uri "/admin/query"
+                                                   :headers {"app-id" (str app-id)
+                                                             "as-token" (str refresh-token-id)
+                                                             "authorization" (str "Bearer " refresh-token-id)}
+                                                   :body {:query {:todos {}}
+                                                          :include-permission-diagnostics true}})
+                      guest-normal (http-req {:method :post
+                                              :uri "/admin/query"
+                                              :headers {"app-id" (str app-id)
+                                                        "as-guest" "true"}
+                                              :body {:query {:todos {}}}})]
+                  (is (contains? #{401 403} (:status guest-body)))
+                  (is (contains? #{401 403} (:status guest-header)))
+                  (is (contains? #{401 403} (:status guest-wrong-token)))
+                  (is (contains? #{401 403} (:status guest-jwt)))
+                  (is (contains? #{401 403} (:status token-no-admin)))
+                  (is (contains? #{401 403} (:status token-user-bearer)))
+                  (is (= 200 (:status guest-normal)))
+                  (is (not (contains? (:body guest-normal) :permission-warnings)))))
+
+              (testing "explicit server config flag enables opted-in client diagnostics and defaults to false"
+                (let [flag-var (resolve 'instant.config/allow-client-permission-diagnostics?)]
+                  (is (some? flag-var))
+                  (when flag-var
+                    (is (false? (@flag-var)))
+                    (with-redefs-fn {flag-var (constantly true)}
+                      (fn []
+                        (let [default-resp (http-req {:method :post
+                                                      :uri "/runtime/framework/query"
+                                                      :headers {"app-id" (str app-id)
+                                                                "authorization" (str "Bearer " refresh-token-id)}
+                                                      :body {:query {:todos {}}}})
+                              opt-in-resp (http-req {:method :post
+                                                     :uri "/runtime/framework/query"
+                                                     :headers {"app-id" (str app-id)
+                                                               "authorization" (str "Bearer " refresh-token-id)}
+                                                     :body {:query {:todos {}}
+                                                            :include-permission-diagnostics true}})]
+                          (is (= 200 (:status default-resp)))
+                          (is (not (contains? (:body default-resp) :permission-warnings)))
+                          (is (= 200 (:status opt-in-resp)))
+                          (is (= [{:entity-type "todos" :action "view" :hidden-count 3}]
+                                 (get-in opt-in-resp [:body :permission-warnings])))
+                          (is (not (string/includes? (pr-str (:body opt-in-resp)) secret-title))))
+                        (with-test-sockets
+                          (fn [{:keys [socket-1 socket-2 blocking-send]}]
+                            (blocking-send :init-ok socket-1 {:op :init
+                                                              :app-id app-id
+                                                              :refresh-token refresh-token-id})
+                            (blocking-send :init-ok socket-2 {:op :init
+                                                              :app-id app-id
+                                                              :refresh-token refresh-token-id
+                                                              :features ["permission-diagnostics"]})
+                            (let [default-ok (blocking-send :add-query-ok socket-1
+                                                            {:op :add-query
+                                                             :q {:todos {}}
+                                                             :include-permission-diagnostics true})
+                                  opt-in-ok (blocking-send :add-query-ok socket-2
+                                                           {:op :add-query
+                                                            :q {:todos {}}})]
+                              (is (not (contains? default-ok :permission-warnings)))
+                              (is (= [{:entity-type "todos" :action "view" :hidden-count 3}]
+                                     (:permission-warnings opt-in-ok)))))))))))
+
+              (testing "GET /admin/permission-events still returns audit events with verified admin token"
+                (let [resp (http-req {:method :get
+                                      :uri "/admin/permission-events"
+                                      :headers {"app-id" (str app-id)
+                                                "authorization" (str "Bearer " admin-token)}})]
+                  (is (= 200 (:status resp)))
+                  (is (seq (get-in resp [:body :events]))))))
+            (finally
+              (permission-audit/clear-app! app-id))))))))
+
+(deftest admin-diagnostics-and-rule-wheres-test
+  (with-empty-app
+    (fn [{app-id :id admin-token :admin-token make-ctx :make-ctx}]
+      (try
+        (permission-audit/clear-app! app-id)
+        (let [attr->id (test-util/make-attrs
+                        app-id
+                        [[:todos/id :unique?]
+                         [:todos/title]
+                         [:todos/ownerId]
+                         [:secrets/id :unique?]
+                         [:secrets/body]])
+              owner-id (random-uuid)
+              other-id (random-uuid)
+              refresh-token-id (random-uuid)
+              secret-title "RULE_WHERES_HIDDEN_SECRET"]
+          (app-user-model/create! {:id owner-id
+                                   :app-id app-id
+                                   :email "owner@example.invalid"})
+          (refresh-token-model/create! {:id refresh-token-id
+                                        :app-id app-id
+                                        :user-id owner-id})
+          (let [seed-todo (fn [owner title]
+                            (let [eid (random-uuid)]
+                              [[:add-triple eid (:todos/id attr->id) eid]
+                               [:add-triple eid (:todos/title attr->id) title]
+                               [:add-triple eid (:todos/ownerId attr->id) (str owner)]]))
+                seed-secret (fn [body]
+                              (let [eid (random-uuid)]
+                                [[:add-triple eid (:secrets/id attr->id) eid]
+                                 [:add-triple eid (:secrets/body attr->id) body]]))]
+            (permissioned-tx/transact!
+             (make-ctx {:admin? true})
+             (vec (concat
+                   (seed-todo owner-id "mine-1")
+                   (seed-todo other-id secret-title)
+                   (seed-todo other-id secret-title)
+                   (seed-todo other-id secret-title)
+                   (seed-secret "classified-1")
+                   (seed-secret "classified-2")))))
+          (rule-model/put!
+           {:app-id app-id
+            :code {"todos" {"allow" {"view" "auth.id == data.ownerId"}}
+                   "secrets" {"allow" {"view" "false"}}}})
+
+          (with-redefs [flags/use-rule-wheres? (constantly true)]
+            (testing "admin-authenticated POST /admin/query returns exact :permission-warnings even under use-rule-wheres? true"
+              (permission-audit/clear-app! app-id)
+              (let [as-email-body (http-req {:method :post
+                                             :uri "/admin/query"
+                                             :headers {"app-id" (str app-id)
+                                                       "authorization" (str "Bearer " admin-token)
+                                                       "as-email" "owner@example.invalid"}
+                                             :body {:query {:todos {}}
+                                                    :include-permission-diagnostics true}})
+                    as-guest-header (http-req {:method :post
+                                               :uri "/admin/query"
+                                               :headers {"app-id" (str app-id)
+                                                         "authorization" (str "Bearer " admin-token)
+                                                         "as-guest" "true"
+                                                         "x-instant-permission-diagnostics" "true"}
+                                               :body {:query {:todos {}}}})
+                    as-token-body (http-req {:method :post
+                                             :uri "/admin/query"
+                                             :headers {"app-id" (str app-id)
+                                                       "authorization" (str "Bearer " admin-token)
+                                                       "as-token" (str refresh-token-id)}
+                                             :body {:query {:todos {}}
+                                                    :include-permission-diagnostics true}})
+                    false-rule-body (http-req {:method :post
+                                               :uri "/admin/query"
+                                               :headers {"app-id" (str app-id)
+                                                         "authorization" (str "Bearer " admin-token)
+                                                         "as-guest" "true"}
+                                               :body {:query {:secrets {}}
+                                                      :include-permission-diagnostics true}})
+                    as-email-default (http-req {:method :post
+                                                :uri "/admin/query"
+                                                :headers {"app-id" (str app-id)
+                                                          "authorization" (str "Bearer " admin-token)
+                                                          "as-email" "owner@example.invalid"}
+                                                :body {:query {:todos {}}}})]
+                (is (= 200 (:status as-email-body)))
+                (is (= 1 (count (get-in as-email-body [:body :todos]))))
+                (is (= [{:entity-type "todos" :action "view" :hidden-count 3}]
+                       (get-in as-email-body [:body :permission-warnings])))
+                (is (not (string/includes? (pr-str (:body as-email-body)) secret-title)))
+
+                (is (= 200 (:status as-guest-header)))
+                (is (= 0 (count (get-in as-guest-header [:body :todos]))))
+                (is (= [{:entity-type "todos" :action "view" :hidden-count 4}]
+                       (get-in as-guest-header [:body :permission-warnings])))
+
+                (is (= 200 (:status as-token-body)))
+                (is (= [{:entity-type "todos" :action "view" :hidden-count 3}]
+                       (get-in as-token-body [:body :permission-warnings])))
+
+                (is (= 200 (:status false-rule-body)))
+                (is (= 0 (count (get-in false-rule-body [:body :secrets]))))
+                (is (= [{:entity-type "secrets" :action "view" :hidden-count 2}]
+                       (get-in false-rule-body [:body :permission-warnings])))
+
+                (is (= 200 (:status as-email-default)))
+                (is (not (contains? (:body as-email-default) :permission-warnings)))))
+
+            (testing "server-side GET /admin/permission-events records both hidden rows and short-circuited view:false queries under use-rule-wheres? true"
+              (permission-audit/clear-app! app-id)
+              ;; 1. Normal runtime query hitting short-circuited view:"false" rule
+              (let [fw-resp (http-req {:method :post
+                                       :uri "/runtime/framework/query"
+                                       :headers {"app-id" (str app-id)
+                                                 "authorization" (str "Bearer " refresh-token-id)}
+                                       :body {:query {:secrets {}}}})]
+                (is (= 200 (:status fw-resp)))
+                (is (not (contains? (:body fw-resp) :permission-warnings))))
+              ;; 2. Admin diagnostic query hitting pushable view rule (exact hidden rows)
+              (let [admin-resp (http-req {:method :post
+                                          :uri "/admin/query"
+                                          :headers {"app-id" (str app-id)
+                                                    "authorization" (str "Bearer " admin-token)
+                                                    "as-email" "owner@example.invalid"}
+                                          :body {:query {:todos {}}
+                                                 :include-permission-diagnostics true}})]
+                (is (= 200 (:status admin-resp))))
+              (let [events-resp (http-req {:method :get
+                                           :uri "/admin/permission-events"
+                                           :query-string "kind=query-rows-hidden"
+                                           :headers {"app-id" (str app-id)
+                                                     "authorization" (str "Bearer " admin-token)}})
+                    events (get-in events-resp [:body :events])
+                    by-etype (into {} (map (juxt :entity-type identity) events))]
+                (is (= 200 (:status events-resp)))
+                (is (contains? by-etype "secrets"))
+                (is (= "false" (get-in by-etype ["secrets" :rule])))
+                (is (= "view" (get-in by-etype ["secrets" :action])))
+                (is (pos-int? (get-in by-etype ["secrets" :count])))
+                (is (contains? by-etype "todos"))
+                (is (= 3 (get-in by-etype ["todos" :count])))))))
+        (finally
+          (permission-audit/clear-app! app-id))))))
+
+(deftest admin-ws-permission-diagnostics-hash-consistency-test
+  (with-empty-app
+    (fn [{app-id :id make-ctx :make-ctx :as app}]
       (try
         (permission-audit/clear-app! app-id)
         (let [attr->id (test-util/make-attrs
@@ -544,102 +989,106 @@
                          [:todos/ownerId]])
               owner-id (random-uuid)
               other-id (random-uuid)
-              refresh-token-id (random-uuid)
-              secret-title "HIDDEN_CLIENT_DIAG_SECRET_VALUE"]
+              visible-eid (random-uuid)
+              secret-title "WS_ADMIN_DIAG_SECRET_VALUE"]
           (app-user-model/create! {:id owner-id
                                    :app-id app-id
                                    :email "owner@example.invalid"})
-          (refresh-token-model/create! {:id refresh-token-id
-                                        :app-id app-id
-                                        :user-id owner-id})
-          (let [seed (fn [owner title]
-                       (let [eid (random-uuid)]
-                         [[:add-triple eid (:todos/id attr->id) eid]
-                          [:add-triple eid (:todos/title attr->id) title]
-                          [:add-triple eid (:todos/ownerId attr->id) (str owner)]]))]
+          (let [seed (fn [eid owner title]
+                       [[:add-triple eid (:todos/id attr->id) eid]
+                        [:add-triple eid (:todos/title attr->id) title]
+                        [:add-triple eid (:todos/ownerId attr->id) (str owner)]])]
             (permissioned-tx/transact!
              (make-ctx {:admin? true})
              (vec (concat
-                   (seed owner-id "visible-todo")
-                   (seed other-id secret-title)
-                   (seed other-id secret-title)
-                   (seed other-id secret-title)))))
+                   (seed visible-eid owner-id "visible-todo")
+                   (seed (random-uuid) other-id secret-title)
+                   (seed (random-uuid) other-id secret-title)
+                   (seed (random-uuid) other-id secret-title)))))
           (rule-model/put!
            {:app-id app-id
             :code {"todos" {"allow" {"view" "auth.id == data.ownerId"}}}})
 
-          (testing "WebSocket session surfaces :permission-warnings only when opted in"
+          (with-redefs [flags/use-rule-wheres? (constantly true)]
             (with-test-sockets
               (fn [{:keys [store socket-1 socket-2 send-msg read-msg blocking-send]}]
-                ;; socket-1: default session (NOT opted in)
-                (blocking-send :init-ok socket-1 {:op :init
-                                                  :app-id app-id
-                                                  :refresh-token refresh-token-id})
-                ;; socket-2: opted-in session via :features ["permission-diagnostics"]
-                (blocking-send :init-ok socket-2 {:op :init
-                                                  :app-id app-id
-                                                  :refresh-token refresh-token-id
-                                                  :features ["permission-diagnostics"]})
-                (let [q {:todos {}}
-                      default-ok (blocking-send :add-query-ok socket-1 {:op :add-query :q q})
-                      opt-in-ok (blocking-send :add-query-ok socket-2 {:op :add-query :q q})]
-                  (is (not (contains? default-ok :permission-warnings)))
-                  (is (= [{:entity-type "todos" :action "view" :hidden-count 3}]
-                         (:permission-warnings opt-in-ok)))
-                  (is (not (string/includes? (pr-str opt-in-ok) secret-title)))
+                (let [attrs (attr-model/get-by-app-id app-id)
+                      owner {:id owner-id :email "owner@example.invalid"}]
+                  ;; socket-1: verified admin session WITHOUT permission-diagnostics feature
+                  (session/admin-init! store (:id socket-1)
+                                       {:app app
+                                        :attrs attrs
+                                        :admin? false
+                                        :current-user owner
+                                        :inference? false
+                                        :creator {:id (random-uuid)}})
+                  ;; socket-2: verified admin session WITH permission-diagnostics feature
+                  (session/admin-init! store (:id socket-2)
+                                       {:app app
+                                        :attrs attrs
+                                        :admin? false
+                                        :current-user owner
+                                        :inference? false
+                                        :creator {:id (random-uuid)}
+                                        :features ["permission-diagnostics"]})
 
-                  ;; Insert another hidden todo (visible rows unchanged, hidden count 3 -> 4)
-                  (let [extra-id (random-uuid)]
-                    (permissioned-tx/transact!
-                     (make-ctx {:admin? true})
-                     [[:add-triple extra-id (:todos/id attr->id) extra-id]
-                      [:add-triple extra-id (:todos/title attr->id) secret-title]
-                      [:add-triple extra-id (:todos/ownerId attr->id) (str other-id)]])
-                    (rs/mark-stale-topics! store
-                                           app-id
-                                           1
-                                           (isn/test-isn 1)
-                                           [(d/pat->coarse-topic [:ea extra-id (:todos/id attr->id)])]
-                                           {})
-                    (send-msg socket-2 {:session-id (:id socket-2) :op :refresh})
-                    (let [refresh-msg (read-msg socket-2)
-                          [comp] (:computations refresh-msg)]
-                      (is (= :refresh-ok (:op refresh-msg)))
-                      (is (= [{:entity-type "todos" :action "view" :hidden-count 4}]
-                             (:permission-warnings comp)))
-                      (is (not (string/includes? (pr-str comp) secret-title)))))
+                  (testing "per-query :include-permission-diagnostics is ignored on WS :add-query so hash stays consistent"
+                    (let [add-ok (blocking-send :add-query-ok socket-1
+                                                {:op :add-query
+                                                 :q {:todos {}}
+                                                 :include-permission-diagnostics true})]
+                      (is (not (contains? add-ok :permission-warnings)))
+                      (rs/mark-stale-topics! store
+                                             app-id
+                                             1
+                                             (isn/test-isn 1)
+                                             [(d/pat->coarse-topic [:ea visible-eid (:todos/id attr->id)])]
+                                             {})
+                      (is (= 1 (count (rs/get-stale-instaql-queries store app-id (:id socket-1)))))
+                      (send-msg socket-1 {:session-id (:id socket-1) :op :refresh})
+                      (is (empty? (rs/get-stale-instaql-queries store app-id (:id socket-1))))
+                      ;; Zero spurious :refresh-ok when nothing changed
+                      (is (= :timeout (ua/<!!-timeout (:ws-conn socket-1) 150)))))
 
-                  ;; Query with 0 hidden rows on opted-in session returns empty vector
-                  (let [no-hidden-ok (blocking-send :add-query-ok socket-2
-                                                    {:op :add-query
-                                                     :q {:todos {:$ {:where {:ownerId (str owner-id)}}}}})]
-                    (is (= [] (:permission-warnings no-hidden-ok))))
+                  (testing "verified admin WS session with :features [\"permission-diagnostics\"] has consistent result-hash and live refresh"
+                    (let [add-ok (blocking-send :add-query-ok socket-2
+                                                {:op :add-query
+                                                 :q {:todos {}}})]
+                      (is (= [{:entity-type "todos" :action "view" :hidden-count 3}]
+                             (:permission-warnings add-ok)))
+                      (is (not (string/includes? (pr-str add-ok) secret-title)))
 
-                  ;; Per-query opt-in works on a default session too
-                  (let [per-query-ok (blocking-send :add-query-ok socket-1
-                                                    {:op :add-query
-                                                     :q {:todos {:$ {:where {:title {:$ne "nonexistent"}}}}}
-                                                     :include-permission-diagnostics true})]
-                    (is (= [{:entity-type "todos" :action "view" :hidden-count 4}]
-                           (:permission-warnings per-query-ok))))))))
+                      ;; Mark stale with ZERO data changes -> must NOT emit spurious :refresh-ok
+                      (rs/mark-stale-topics! store
+                                             app-id
+                                             2
+                                             (isn/test-isn 2)
+                                             [(d/pat->coarse-topic [:ea visible-eid (:todos/id attr->id)])]
+                                             {})
+                      (is (= 1 (count (rs/get-stale-instaql-queries store app-id (:id socket-2)))))
+                      (send-msg socket-2 {:session-id (:id socket-2) :op :refresh})
+                      (is (empty? (rs/get-stale-instaql-queries store app-id (:id socket-2))))
+                      (is (= :timeout (ua/<!!-timeout (:ws-conn socket-2) 150)))
 
-          (testing "HTTP /runtime/framework/query surfaces :permission-warnings only when opted in"
-            (let [default-resp (http-req {:method :post
-                                          :uri "/runtime/framework/query"
-                                          :headers {"app-id" (str app-id)
-                                                    "authorization" (str "Bearer " refresh-token-id)}
-                                          :body {:query {:todos {}}}})
-                  opt-in-resp (http-req {:method :post
-                                         :uri "/runtime/framework/query"
-                                         :headers {"app-id" (str app-id)
-                                                   "authorization" (str "Bearer " refresh-token-id)}
-                                         :body {:query {:todos {}}
-                                                :include-permission-diagnostics true}})]
-              (is (= 200 (:status default-resp)))
-              (is (not (contains? (:body default-resp) :permission-warnings)))
-              (is (= 200 (:status opt-in-resp)))
-              (is (= [{:entity-type "todos" :action "view" :hidden-count 4}]
-                     (get-in opt-in-resp [:body :permission-warnings])))
-              (is (not (string/includes? (pr-str (:body opt-in-resp)) secret-title))))))
+                      ;; Insert 1 more hidden todo -> :refresh emits :refresh-ok with updated hidden-count 4
+                      (let [extra-id (random-uuid)]
+                        (permissioned-tx/transact!
+                         (make-ctx {:admin? true})
+                         [[:add-triple extra-id (:todos/id attr->id) extra-id]
+                          [:add-triple extra-id (:todos/title attr->id) secret-title]
+                          [:add-triple extra-id (:todos/ownerId attr->id) (str other-id)]])
+                        (rs/mark-stale-topics! store
+                                               app-id
+                                               3
+                                               (isn/test-isn 3)
+                                               [(d/pat->coarse-topic [:ea extra-id (:todos/id attr->id)])]
+                                               {})
+                        (send-msg socket-2 {:session-id (:id socket-2) :op :refresh})
+                        (let [refresh-msg (read-msg socket-2)
+                              [comp] (:computations refresh-msg)]
+                          (is (= :refresh-ok (:op refresh-msg)))
+                          (is (= [{:entity-type "todos" :action "view" :hidden-count 4}]
+                                 (:permission-warnings comp)))
+                          (is (not (string/includes? (pr-str comp) secret-title))))))))))))
         (finally
           (permission-audit/clear-app! app-id))))))
