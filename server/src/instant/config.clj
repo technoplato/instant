@@ -502,4 +502,19 @@
     (get-google-oauth-client)
     config))
 
+(def ^:dynamic *allow-client-permission-diagnostics*
+  nil)
+
+(defn allow-client-permission-diagnostics?
+  "Returns true only when the server explicitly opts in to returning hidden-row
+   `:permission-warnings` to non-admin runtime clients (via
+   ALLOW_CLIENT_PERMISSION_DIAGNOSTICS=true). Defaults to false so untrusted
+   clients cannot use hidden-row warnings as an existence oracle."
+  []
+  (if (some? *allow-client-permission-diagnostics*)
+    (boolean *allow-client-permission-diagnostics*)
+    (= "true" (some-> (System/getenv "ALLOW_CLIENT_PERMISSION_DIAGNOSTICS")
+                      string/trim
+                      string/lower-case))))
+
 (defonce fewer-vfutures? true)

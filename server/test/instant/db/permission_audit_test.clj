@@ -783,48 +783,45 @@
                   (is (not (contains? (:body guest-normal) :permission-warnings)))))
 
               (testing "explicit server config flag enables opted-in client diagnostics and defaults to false"
-                (let [flag-var (resolve 'instant.config/allow-client-permission-diagnostics?)]
-                  (is (some? flag-var))
-                  (when flag-var
-                    (is (false? (@flag-var)))
-                    (with-redefs-fn {flag-var (constantly true)}
-                      (fn []
-                        (let [default-resp (http-req {:method :post
-                                                      :uri "/runtime/framework/query"
-                                                      :headers {"app-id" (str app-id)
-                                                                "authorization" (str "Bearer " refresh-token-id)}
-                                                      :body {:query {:todos {}}}})
-                              opt-in-resp (http-req {:method :post
-                                                     :uri "/runtime/framework/query"
-                                                     :headers {"app-id" (str app-id)
-                                                               "authorization" (str "Bearer " refresh-token-id)}
-                                                     :body {:query {:todos {}}
-                                                            :include-permission-diagnostics true}})]
-                          (is (= 200 (:status default-resp)))
-                          (is (not (contains? (:body default-resp) :permission-warnings)))
-                          (is (= 200 (:status opt-in-resp)))
-                          (is (= [{:entity-type "todos" :action "view" :hidden-count 3}]
-                                 (get-in opt-in-resp [:body :permission-warnings])))
-                          (is (not (string/includes? (pr-str (:body opt-in-resp)) secret-title))))
-                        (with-test-sockets
-                          (fn [{:keys [socket-1 socket-2 blocking-send]}]
-                            (blocking-send :init-ok socket-1 {:op :init
-                                                              :app-id app-id
-                                                              :refresh-token refresh-token-id})
-                            (blocking-send :init-ok socket-2 {:op :init
-                                                              :app-id app-id
-                                                              :refresh-token refresh-token-id
-                                                              :features ["permission-diagnostics"]})
-                            (let [default-ok (blocking-send :add-query-ok socket-1
-                                                            {:op :add-query
-                                                             :q {:todos {}}
-                                                             :include-permission-diagnostics true})
-                                  opt-in-ok (blocking-send :add-query-ok socket-2
-                                                           {:op :add-query
-                                                            :q {:todos {}}})]
-                              (is (not (contains? default-ok :permission-warnings)))
-                              (is (= [{:entity-type "todos" :action "view" :hidden-count 3}]
-                                     (:permission-warnings opt-in-ok)))))))))))
+                (is (false? (config/allow-client-permission-diagnostics?)))
+                (binding [config/*allow-client-permission-diagnostics* true]
+                  (is (true? (config/allow-client-permission-diagnostics?)))
+                  (let [default-resp (http-req {:method :post
+                                                :uri "/runtime/framework/query"
+                                                :headers {"app-id" (str app-id)
+                                                          "authorization" (str "Bearer " refresh-token-id)}
+                                                :body {:query {:todos {}}}})
+                        opt-in-resp (http-req {:method :post
+                                               :uri "/runtime/framework/query"
+                                               :headers {"app-id" (str app-id)
+                                                         "authorization" (str "Bearer " refresh-token-id)}
+                                               :body {:query {:todos {}}
+                                                      :include-permission-diagnostics true}})]
+                    (is (= 200 (:status default-resp)))
+                    (is (not (contains? (:body default-resp) :permission-warnings)))
+                    (is (= 200 (:status opt-in-resp)))
+                    (is (= [{:entity-type "todos" :action "view" :hidden-count 3}]
+                           (get-in opt-in-resp [:body :permission-warnings])))
+                    (is (not (string/includes? (pr-str (:body opt-in-resp)) secret-title))))
+                  (with-test-sockets
+                    (fn [{:keys [socket-1 socket-2 blocking-send]}]
+                      (blocking-send :init-ok socket-1 {:op :init
+                                                        :app-id app-id
+                                                        :refresh-token refresh-token-id})
+                      (blocking-send :init-ok socket-2 {:op :init
+                                                        :app-id app-id
+                                                        :refresh-token refresh-token-id
+                                                        :features ["permission-diagnostics"]})
+                      (let [default-ok (blocking-send :add-query-ok socket-1
+                                                      {:op :add-query
+                                                       :q {:todos {}}
+                                                       :include-permission-diagnostics true})
+                            opt-in-ok (blocking-send :add-query-ok socket-2
+                                                     {:op :add-query
+                                                      :q {:todos {}}})]
+                        (is (not (contains? default-ok :permission-warnings)))
+                        (is (= [{:entity-type "todos" :action "view" :hidden-count 3}]
+                               (:permission-warnings opt-in-ok))))))))
 
               (testing "GET /admin/permission-events still returns audit events with verified admin token"
                 (let [resp (http-req {:method :get

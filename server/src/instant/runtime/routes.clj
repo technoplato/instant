@@ -728,19 +728,25 @@
         auth-token (http-util/req->bearer-token req)
         app-id (req->app-id-untrusted! req)
         include-permission-diagnostics?
-        (boolean (or (-> req :body :include-permission-diagnostics)
-                     (= "true" (get-in req [:headers "x-instant-permission-diagnostics"]))))
+        (and (config/allow-client-permission-diagnostics?)
+             (or (true? (-> req :body :include-permission-diagnostics))
+                 (= "true" (some-> (get-in req [:headers "x-instant-permission-diagnostics"])
+                                   string-util/coerce-non-blank-str
+                                   string/lower-case))))
         user (when auth-token
                (app-user-model/get-by-refresh-token {:refresh-token auth-token
                                                      :app-id app-id}))
         attrs (attr-model/get-by-app-id app-id)
-        ctx {:db {:conn-pool (aurora/conn-pool :read)}
-             :app-id app-id
-             :attrs attrs
-             :datalog-query-fn d/query
-             :datalog-loader (d/make-loader)
-             :current-user user
-             :versions (-> req :body :versions)}
+        ctx (cond-> {:db {:conn-pool (aurora/conn-pool :read)}
+                     :app-id app-id
+                     :attrs attrs
+                     :datalog-query-fn d/query
+                     :datalog-loader (d/make-loader)
+                     :current-user user
+                     :versions (-> req :body :versions)}
+              include-permission-diagnostics?
+              (assoc :include-permission-diagnostics? true
+                     :use-rule-wheres? false))
         nodes (iq/permissioned-query ctx query)
         result (collect-instaql-results-for-client nodes)
         permission-warnings (when include-permission-diagnostics?

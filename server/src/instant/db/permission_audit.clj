@@ -18,7 +18,7 @@
 
 (def ^:private max-rule-length 1024)
 
-(def ^:private valid-kinds
+(def valid-kinds
   #{"write-denied" "query-rows-hidden"})
 
 (def ^:private valid-actions
@@ -27,6 +27,23 @@
 (defonce ^:private store*
   (atom {:seq 0
          :apps {}}))
+
+(defn- coerce-id-str
+  "Accepts only a UUID or a non-blank string, returning its trimmed string
+   representation. Rejects blank strings and arbitrary maps/collections so
+   structured values are never stringified into audit records."
+  [v]
+  (cond
+    (uuid? v)
+    (str v)
+
+    (string? v)
+    (let [trimmed (string/trim v)]
+      (when-not (string/blank? trimmed)
+        trimmed))
+
+    :else
+    nil))
 
 (defn normalize-action
   "Coerces a permission action keyword/string into the closed set of audit
@@ -61,7 +78,14 @@
 
 (defn- sanitize-event
   [{:keys [id app-id kind entity-type action rule auth-user-id count timestamp-ms]}]
-  (let [app-id-str (some-> app-id str)
+  (let [app-id-str (coerce-id-str app-id)
+        id-str (if (nil? id)
+                 (str (random-uuid))
+                 (coerce-id-str id))
+        auth-user-id-str (when (some? auth-user-id)
+                           (coerce-id-str auth-user-id))
+        auth-user-id-valid? (or (nil? auth-user-id)
+                                (some? auth-user-id-str))
         kind-str (when (or (string? kind) (keyword? kind))
                    (name kind))
         entity-type-str (when (or (string? entity-type) (keyword? entity-type))
@@ -74,19 +98,19 @@
                    timestamp-ms
                    (System/currentTimeMillis)))]
     (when (and app-id-str
+               id-str
+               auth-user-id-valid?
                (contains? valid-kinds kind-str)
                entity-type-str
                action-str
                cnt)
-      {:id (if (and (string? id) (not (string/blank? id)))
-             id
-             (str (or id (random-uuid))))
+      {:id id-str
        :app-id app-id-str
        :kind kind-str
        :entity-type entity-type-str
        :action action-str
        :rule (sanitize-rule rule)
-       :auth-user-id (some-> auth-user-id str)
+       :auth-user-id auth-user-id-str
        :count cnt
        :timestamp-ms ts})))
 
@@ -133,7 +157,7 @@
   ([app-id]
    (list-events app-id nil))
   ([app-id {:keys [limit since-ms kind entity-type]}]
-   (let [app-id-str (some-> app-id str)
+   (let [app-id-str (coerce-id-str app-id)
          eff-limit (-> (or limit default-limit)
                        long
                        (max 1)
@@ -143,7 +167,8 @@
          etype-str (when (or (string? entity-type) (keyword? entity-type))
                      (name entity-type))
          since (when (some? since-ms) (long since-ms))
-         events (some-> @store* :apps (get app-id-str) :events)]
+         events (when app-id-str
+                  (some-> @store* :apps (get app-id-str) :events))]
      (if-not (seq events)
        []
        (->> (rseq (vec events))
@@ -157,7 +182,7 @@
 (defn clear-app!
   "Removes all stored permission audit events for `app-id`."
   [app-id]
-  (when-let [app-id-str (some-> app-id str)]
+  (when-let [app-id-str (coerce-id-str app-id)]
     (swap! store* update :apps dissoc app-id-str))
   nil)
 

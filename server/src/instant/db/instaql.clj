@@ -2196,8 +2196,14 @@
              (ucoll/map-by :key (cel/eval-programs! ctx programs))))))
 
 (defn use-rule-wheres? [ctx o]
-  (if (contains? ctx :use-rule-wheres?)
+  (cond
+    (contains? ctx :use-rule-wheres?)
     (:use-rule-wheres? ctx)
+
+    (:include-permission-diagnostics? ctx)
+    false
+
+    :else
     (let [app-id (:app-id ctx)
           query-hash (instaql-util/forms-hash o)]
       (flags/use-rule-wheres? {:app-id app-id
@@ -2366,28 +2372,56 @@
    nil
    etype+eid->check))
 
+(defn- short-circuited-by-etype
+  "Captures entity types whose view rule short-circuited during SQL rule-where
+   pushdown (e.g. `view: \"false\"` or an unsatisfied auth guard) with zero
+   extra DB work. Returns nil when no entity type was short-circuited."
+  [{:keys [rule-wheres rules]}]
+  (when (seq rule-wheres)
+    (reduce-kv
+     (fn [acc etype {:keys [short-circuit?]}]
+       (if short-circuit?
+         (let [program (rule-model/get-program! rules etype "view")
+               rule (if (some? (:display-code program))
+                      (:display-code program)
+                      (:code program))]
+           (assoc acc etype {:count 1
+                             :rule rule
+                             :short-circuited? true}))
+         acc))
+     nil
+     rule-wheres)))
+
 (defn- record-hidden-rows-and-warnings!
   "Records one privacy-safe `query-rows-hidden` audit event per entity type
-   with hidden rows, and returns deterministic client-safe warning summaries."
-  [{:keys [app-id current-user testing-rule-wheres]} etype+eid->check]
-  (when-let [hidden (hidden-rows-by-etype etype+eid->check)]
-    (let [sorted-hidden (sort-by key hidden)]
-      (when-not testing-rule-wheres
-        (let [auth-user-id (some-> current-user :id)]
-          (doseq [[etype {:keys [count rule]}] sorted-hidden]
-            (permission-audit/record-event!
-             {:app-id app-id
-              :kind "query-rows-hidden"
-              :entity-type etype
-              :action "view"
-              :rule rule
-              :auth-user-id auth-user-id
-              :count count}))))
-      (mapv (fn [[etype {:keys [count]}]]
-              {:entity-type etype
-               :action "view"
-               :hidden-count count})
-            sorted-hidden))))
+   with hidden rows (or short-circuited view rules under SQL pushdown), and
+   returns deterministic warning summaries."
+  [{:keys [app-id current-user testing-rule-wheres] :as ctx} etype+eid->check]
+  (let [row-hidden (hidden-rows-by-etype etype+eid->check)
+        short-circuited (short-circuited-by-etype ctx)
+        hidden (cond
+                 (and short-circuited row-hidden) (merge short-circuited row-hidden)
+                 row-hidden row-hidden
+                 :else short-circuited)]
+    (when hidden
+      (let [sorted-hidden (sort-by key hidden)]
+        (when-not testing-rule-wheres
+          (let [auth-user-id (some-> current-user :id)]
+            (doseq [[etype {:keys [count rule]}] sorted-hidden]
+              (permission-audit/record-event!
+               {:app-id app-id
+                :kind "query-rows-hidden"
+                :entity-type etype
+                :action "view"
+                :rule rule
+                :auth-user-id auth-user-id
+                :count count}))))
+        (mapv (fn [[etype {:keys [count short-circuited?]}]]
+                (cond-> {:entity-type etype
+                         :action "view"
+                         :hidden-count count}
+                  short-circuited? (assoc :short-circuited? true)))
+              sorted-hidden)))))
 
 (defn permissioned-query [{:keys [app-id current-user admin?] :as ctx} o]
   (tracer/with-span! {:name "instaql/permissioned-query"

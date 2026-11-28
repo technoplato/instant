@@ -130,11 +130,19 @@
   (contains? features :permission-diagnostics))
 
 (defn- requested-features
-  "Features a client asks for by name at init, beyond what its version implies."
-  [event]
-  (cond-> #{}
-    (some #{"refresh-delta"} (:features event)) (conj :refresh-delta)
-    (some #{"permission-diagnostics"} (:features event)) (conj :permission-diagnostics)))
+  "Features a client asks for by name at init, beyond what its version implies.
+   `:permission-diagnostics` is granted only when `allow-permission-diagnostics?`
+   is true (verified admin session or explicit server configuration)."
+  ([event]
+   (requested-features event false))
+  ([event allow-permission-diagnostics?]
+   (cond-> #{}
+     (some #{"refresh-delta"} (:features event))
+     (conj :refresh-delta)
+
+     (and allow-permission-diagnostics?
+          (some #{"permission-diagnostics"} (:features event)))
+     (conj :permission-diagnostics))))
 
 (defn auth-and-creator-attrs [auth creator versions]
   (cond-> {:app-id (-> auth :app :id)
@@ -184,7 +192,10 @@
         auth        {:app    app
                      :user   user
                      :admin? admin?}
-        features (into (get-supported-features versions) (requested-features event))]
+        allow-permission-diagnostics? (or (boolean admin?)
+                                          (config/allow-client-permission-diagnostics?))
+        features (into (get-supported-features versions)
+                       (requested-features event allow-permission-diagnostics?))]
     (tracer/add-data! {:attributes (auth-and-creator-attrs auth creator versions)})
     (apply rs/assoc-session! store sess-id
            :session/auth auth
@@ -229,13 +240,17 @@
         auth {:app app
               :user user
               :admin? admin?}
-        creator (:creator ctx)]
+        creator (:creator ctx)
+        allow-permission-diagnostics? (if (contains? ctx :admin-authenticated?)
+                                        (or (boolean (:admin-authenticated? ctx))
+                                            (config/allow-client-permission-diagnostics?))
+                                        true)]
     (apply rs/assoc-session! store sess-id
            :session/auth auth
            :session/creator creator
            :session/inference? (:inference? ctx)
            :session/features (into (get-supported-features (:versions ctx))
-                                   (requested-features ctx))
+                                   (requested-features ctx allow-permission-diagnostics?))
            (concat (when-let [versions (:versions ctx)]
                      [:session/versions versions])
                    [:session/attrs-hash (hash attrs)]))))
@@ -299,7 +314,7 @@
                                       aggregate (assoc :aggregate aggregate)))))))
     computation))
 
-(defn- handle-add-query! [store sess-id {:keys [q client-event-id return-type include-permission-diagnostics] :as _event}]
+(defn- handle-add-query! [store sess-id {:keys [q client-event-id return-type] :as _event}]
   (let [{:keys [app user admin?]} (get-auth! store sess-id)
         {app-id :id} app
         instaql-queries (rs/session-instaql-queries store app-id sess-id)]
@@ -321,8 +336,7 @@
             attrs (attr-model/get-by-app-id app-id)
             {:keys [session/inference? session/features]} (rs/session store sess-id)
             refresh-delta? (supports-refresh-delta? features)
-            permission-diagnostics? (or (supports-permission-diagnostics? features)
-                                        (boolean include-permission-diagnostics))
+            permission-diagnostics? (supports-permission-diagnostics? features)
             ctx (cond-> {:db {:conn-pool (aurora/conn-pool (db-read-level app-id))}
                          :datalog-loader (rs/upsert-datalog-loader! store sess-id d/make-loader)
                          :session-id     sess-id
@@ -332,7 +346,8 @@
                          :admin?         admin?
                          :current-user   user}
                   refresh-delta? (assoc :include-version? true)
-                  permission-diagnostics? (assoc :include-permission-diagnostics? true))
+                  permission-diagnostics? (assoc :include-permission-diagnostics? true
+                                                 :use-rule-wheres? false))
             {:keys [instaql-result result-meta version permission-warnings]}
             (rq/instaql-query-reactive! store ctx q return-type inference?)
             delta-triples (when refresh-delta?
@@ -536,7 +551,8 @@
                      :current-user current-user
                      :admin? admin?}
               refresh-delta? (assoc :include-version? true)
-              permission-diagnostics? (assoc :include-permission-diagnostics? true))
+              permission-diagnostics? (assoc :include-permission-diagnostics? true
+                                             :use-rule-wheres? false))
         start-ms (System/currentTimeMillis)
         {:keys [instaql-result result-meta result-changed? instaql-topic? version permission-warnings]}
         (rq/instaql-query-reactive! store ctx query return-type inference?)
