@@ -301,7 +301,8 @@
 (defn process-event [store room-key last-data room-data]
   (let [{:keys [app-id room-id]} room-key
         {:keys [session-ids]} (get-in @room-maps [:rooms room-key])]
-    (when (seq session-ids) ;; if we have sessions in that room locally
+    (when (and (seq session-ids)
+               (seq room-data)) ;; if we have sessions in that room locally
       (let [edits (when last-data
                     (editscript/get-edits
                      (editscript/diff last-data room-data {:algo :a-star :str-diff :none})))]
@@ -366,29 +367,48 @@
                                  :session-id sess-id
                                  :app-id app-id)))))
 
-(defn process-rooms-map-updates [room-key action-q]
-  (let [items (ArrayList.)]
-    (LinkedBlockingQueue/.drainTo action-q items)
-    (when-not (.isEmpty items)
-      (let [promises (mapv :promise items)
-            actions (mapv :action items)]
-        (try
-          (.executeOnKey (get-hz-rooms-map)
-                         room-key
-                         (hazelcast/->PresenceEntryProcessor actions))
-          (doseq [p promises]
-            (deliver p {:ok true}))
-          (catch Throwable t
-            (doseq [p promises]
-              (deliver p {:error t}))))))))
+(defn process-rooms-map-updates
+  ([room-key action-q]
+   (process-rooms-map-updates rs/store room-key action-q))
+  ([store room-key action-q]
+   (let [items (ArrayList.)]
+     (LinkedBlockingQueue/.drainTo action-q items)
+     (when-not (.isEmpty items)
+       (let [{live-items true
+              skipped-items false}
+             (group-by (fn [{:keys [require-live-session-id]}]
+                         (or (nil? require-live-session-id)
+                             (some? (rs/session store require-live-session-id))))
+                       items)]
+         (doseq [{:keys [promise]} skipped-items]
+           (deliver promise {:ok true :skipped true}))
+         (when (seq live-items)
+           (let [promises (mapv :promise live-items)
+                 actions (mapv :action live-items)]
+             (try
+               (.executeOnKey (get-hz-rooms-map)
+                              room-key
+                              (hazelcast/->PresenceEntryProcessor actions))
+               (doseq [p promises]
+                 (deliver p {:ok true}))
+               (catch Throwable t
+                 (doseq [p promises]
+                   (deliver p {:error t})))))))))))
 
-(defn enqueue-room-map-update [store room-key action]
-  (let [p (promise)
-        item {:action action
-              :promise p}]
-    (work-queue/offer-work (rs/eph-update-queue store) room-key item)
-    (when-let [error (:error @p)]
-      (throw error))))
+(defn enqueue-room-map-update
+  ([store room-key action]
+   (enqueue-room-map-update store room-key action nil))
+  ([store room-key action opts]
+   (let [p (promise)
+         item (cond-> {:action action
+                       :promise p}
+                (:require-live-session-id opts)
+                (assoc :require-live-session-id (:require-live-session-id opts)))]
+     (work-queue/offer-work (rs/eph-update-queue store) room-key item)
+     (let [res @p]
+       (when-let [error (:error res)]
+         (throw error))
+       res))))
 
 (defn broadcast [app-id session-ids base-msg]
   (.publish (get-hz-broadcast-topic)
@@ -414,7 +434,7 @@
            (update-in [:rooms room-key :session-ids]
                       (fnil conj #{}) sess-id))))))
 
-(defn remove-session! [store app-id room-id sess-id]
+(defn- unregister-session! [app-id room-id sess-id]
   (let [room-key (hazelcast/room-key app-id room-id)]
     (swap! room-maps
            (fn [m]
@@ -425,8 +445,15 @@
                  true (coll/disj-in [:sessions sess-id] room-id)
                  (empty? session-ids) (medley/dissoc-in [:rooms room-key])
                  (seq session-ids) (assoc-in [:rooms room-key :session-ids]
-                                             session-ids)))))
-    (enqueue-room-map-update store room-key (hazelcast/remove-session-action sess-id))))
+                                             session-ids)))))))
+
+(defn remove-session! [store app-id room-id sess-id]
+  (let [room-key (hazelcast/room-key app-id room-id)]
+    ;; Apply the shared Hazelcast removal before removing local room tracking
+    ;; so an interrupt or error cannot leave the session untracked locally
+    ;; while still present in the shared room map.
+    (enqueue-room-map-update store room-key (hazelcast/remove-session-action sess-id))
+    (unregister-session! app-id room-id sess-id)))
 
 (defn clean-orphan-sessions [_time]
   (tracer/with-span! {:name "clean-orphan-sessions"}
@@ -495,13 +522,39 @@
                sess-id)))
 
 (defn join-room! [store app-id sess-id current-user room-id data]
-  (register-session! app-id room-id sess-id)
-  (enqueue-room-map-update store
-                           (hazelcast/room-key app-id room-id)
-                           (hazelcast/join-room-action sess-id
-                                                       (:instance-id @hz)
-                                                       (:id current-user)
-                                                       data)))
+  (when (rs/session store sess-id)
+    (let [room-key (hazelcast/room-key app-id room-id)
+          needs-hz-cleanup? (volatile! false)
+          joined? (volatile! false)]
+      (register-session! app-id room-id sess-id)
+      (try
+        (when (rs/session store sess-id)
+          (vreset! needs-hz-cleanup? true)
+          (let [{:keys [skipped]}
+                (enqueue-room-map-update store
+                                         room-key
+                                         (hazelcast/join-room-action sess-id
+                                                                     (:instance-id @hz)
+                                                                     (:id current-user)
+                                                                     data)
+                                         {:require-live-session-id sess-id})]
+            (if skipped
+              (vreset! needs-hz-cleanup? false)
+              (vreset! joined? true))))
+        (finally
+          (when-not (rs/session store sess-id)
+            (vreset! joined? false)
+            (if @needs-hz-cleanup?
+              ;; Session closed while join was in flight; clear interrupted
+              ;; status so cleanup completes before returning.
+              (let [was-interrupted? (Thread/interrupted)]
+                (try
+                  (remove-session! store app-id room-id sess-id)
+                  (finally
+                    (when was-interrupted?
+                      (.interrupt (Thread/currentThread))))))
+              (unregister-session! app-id room-id sess-id)))))
+      @joined?)))
 
 (defn leave-room! [store app-id sess-id room-id]
   (remove-session! store app-id room-id sess-id))
@@ -613,21 +666,25 @@
           (work-queue/create-work-queue (ua/make-virtual-thread-executor)
                                         {:init-fn (fn [_k] (LinkedBlockingQueue.))
                                          :add-fn (fn [_k q op]
-                                                   (LinkedBlockingQueue/.put q op)
+                                                   ;; Use non-interruptible offer on the unbounded queue so
+                                                   ;; cancelling a caller thread never drops an update mid-enqueue.
+                                                   (LinkedBlockingQueue/.offer q op)
                                                    q)
                                          :empty?-fn (fn [_k q]
                                                       (LinkedBlockingQueue/.isEmpty q))
-                                         :process-fn process-rooms-map-updates})))
+                                         :process-fn (partial process-rooms-map-updates store)})))
 
 (defn start []
   (init-store rs/store)
   (def hz
     (delay
       (init-hz (config/get-env) rs/store {})))
-  (def clean-orphan-sessions-schedule
-    (chime-core/chime-at
-     (chime-core/periodic-seq (.plusMillis (Instant/now) 60000) (Duration/ofMinutes 1))
-     clean-orphan-sessions))
+  (let [sweep-interval-ms (config/get-orphan-session-sweep-interval-ms)]
+    (def clean-orphan-sessions-schedule
+      (chime-core/chime-at
+       (chime-core/periodic-seq (.plusMillis (Instant/now) sweep-interval-ms)
+                                (Duration/ofMillis sweep-interval-ms))
+       clean-orphan-sessions)))
 
   (let [^Future f (future @hz)
         hz-realized (.get f (* 60 1000 2) java.util.concurrent.TimeUnit/MILLISECONDS)]

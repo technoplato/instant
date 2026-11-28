@@ -51,6 +51,12 @@
                            receive-queue/receive-q
                            {:id (squuid)}))
 
+(defn session-get-fast [_req]
+  (session/undertow-config rs/store
+                           receive-queue/receive-q
+                           (assoc (config/get-fast-session-ws-opts)
+                                  :id (squuid))))
+
 ;; ---
 ;; sse
 
@@ -767,9 +773,10 @@
   (POST "/runtime/oauth/token" [] oauth-token-callback)
   (POST "/runtime/:app_id/oauth/token" [] (http-util/with-rate-limiting oauth-token-callback))
   (POST "/runtime/oauth/id_token" [] oauth-id-token-callback)
-  ;; The realtime transports (`/runtime/session` and `/runtime/sse`) are gated
-  ;; by the rate-limit check in `session.clj`, so we leave off route wrapper
+  ;; The realtime transports (`/runtime/session`, `/runtime/session-fast`, and `/runtime/sse`)
+  ;; are gated by the rate-limit check in `session.clj`, so we leave off route wrapper
   (GET "/runtime/session" [] session-get)
+  (GET "/runtime/session-fast" [] session-get-fast)
   (GET "/runtime/sse" [] sse-get)
   (POST "/runtime/sse" [] sse-post)
   (POST "/runtime/signout" [] signout-post)
