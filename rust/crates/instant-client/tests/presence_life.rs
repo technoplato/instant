@@ -413,20 +413,56 @@ async fn __presence_child_entry() {
 
     let mut base = serde_json::Map::new();
     base.insert("role".into(), json!("daemon"));
-    install_presence_panic_hook(
-        client.clone(),
-        "daemon",
-        "mac",
-        base,
-        tokio::runtime::Handle::current(),
-        Duration::from_millis(300),
-    );
+    match mode.as_str() {
+        "double_install" => {
+            let mut base1 = base.clone();
+            base1.insert("generation".into(), json!(1));
+            install_presence_panic_hook(
+                client.clone(),
+                "daemon",
+                "mac",
+                base1,
+                tokio::runtime::Handle::current(),
+                Duration::from_millis(300),
+            );
+            let mut base2 = base;
+            base2.insert("generation".into(), json!(2));
+            install_presence_panic_hook(
+                client.clone(),
+                "daemon",
+                "mac",
+                base2,
+                tokio::runtime::Handle::current(),
+                Duration::from_millis(300),
+            );
+        }
+        "duration_max" => {
+            install_presence_panic_hook(
+                client.clone(),
+                "daemon",
+                "mac",
+                base,
+                tokio::runtime::Handle::current(),
+                Duration::MAX,
+            );
+        }
+        _ => {
+            install_presence_panic_hook(
+                client.clone(),
+                "daemon",
+                "mac",
+                base,
+                tokio::runtime::Handle::current(),
+                Duration::from_millis(300),
+            );
+        }
+    }
 
     println!("READY {}", std::process::id());
     let _ = std::io::stdout().flush();
 
     match mode.as_str() {
-        "panic" => {
+        "panic" | "double_install" => {
             let h = tokio::spawn(async {
                 panic!("the work loop died");
             });
@@ -435,7 +471,7 @@ async fn __presence_child_entry() {
             let _ = std::io::stdout().flush();
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
-        "concurrent_panic" => {
+        "concurrent_panic" | "duration_max" => {
             // Thread 1 panics first and begins the delayed failed-presence flush.
             // Thread 2 panics 15ms later; it must NOT abort the process before
             // Thread 1 finishes flushing `status: "failed"` to the server.
@@ -709,5 +745,131 @@ async fn sf4_concurrent_panic_does_not_abort_before_first_thread_flushes_presenc
     assert!(
         elapsed >= Duration::from_millis(120),
         "secondary panicking thread aborted the process after {elapsed:?} BEFORE the primary thread's 140ms presence flush completed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sf4_r2_double_install_replaces_target_and_flushes_without_premature_exit() {
+    use instant_client::PANIC_EXIT_CODE;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mock = Mock::start(Opts::default()).await;
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = tokio::process::Command::new(exe)
+        .args(["--exact", "__presence_child_entry", "--ignored", "--nocapture"])
+        .env("INSTANT_T18_WS_URL", mock.url())
+        .env("INSTANT_T18_MODE", "double_install")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn child");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut ready = false;
+    while let Ok(Ok(Some(line))) =
+        tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
+    {
+        if line.starts_with("READY ") {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "child never printed READY");
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("double-install child must exit")
+        .expect("wait child");
+
+    let sets = mock.frames_with_op("set-presence");
+    println!(
+        "MEASURED sf4_r2_double_install exit={exit:?} sets={sets:?}"
+    );
+    assert_eq!(exit.code(), Some(PANIC_EXIT_CODE));
+    assert!(
+        sets.iter().any(|(_, f)| {
+            f["data"]["status"] == "failed"
+                && f["data"]["generation"] == 2
+                && f["data"]["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("the work loop died")
+        }),
+        "double-installed presence panic hook must flush failed presence with the latest target (generation=2) instead of colliding on IN_PANIC_HOOK and exiting early (got {sets:?})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sf4_r2_duration_max_flush_timeout_does_not_overflow() {
+    use instant_client::PANIC_EXIT_CODE;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mock = Mock::start(Opts {
+        set_presence_delay: Duration::from_millis(120),
+        ..Opts::default()
+    })
+    .await;
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = tokio::process::Command::new(exe)
+        .args(["--exact", "__presence_child_entry", "--ignored", "--nocapture"])
+        .env("INSTANT_T18_WS_URL", mock.url())
+        .env("INSTANT_T18_MODE", "duration_max")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn child");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf).await;
+        buf
+    });
+    let mut lines = BufReader::new(stdout).lines();
+    let mut ready = false;
+    while let Ok(Ok(Some(line))) =
+        tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
+    {
+        if line.starts_with("READY ") {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "child never printed READY");
+    let panic_start = std::time::Instant::now();
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("duration_max child must exit")
+        .expect("wait child");
+    let elapsed = panic_start.elapsed();
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    let sets = mock.frames_with_op("set-presence");
+    println!(
+        "MEASURED sf4_r2_duration_max exit={exit:?} elapsed={elapsed:?} sets={sets:?}"
+    );
+    assert_eq!(exit.code(), Some(PANIC_EXIT_CODE));
+    assert!(
+        !stderr_text.contains("overflow when adding durations"),
+        "Duration::MAX flush_timeout must not overflow when adding slack (stderr: {stderr_text})"
+    );
+    assert!(
+        sets.iter().any(|(_, f)| {
+            f["data"]["status"] == "failed"
+                && f["data"]["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("primary worker panicked first")
+        }),
+        "Duration::MAX flush_timeout must still flush failed presence (got {sets:?}, stderr: {stderr_text})"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "Duration::MAX overflowed and aborted after {elapsed:?} before the 120ms flush completed (stderr: {stderr_text})"
     );
 }

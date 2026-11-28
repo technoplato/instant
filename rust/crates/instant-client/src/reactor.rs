@@ -4507,4 +4507,104 @@ mod tests {
             r#"{"todos":{"$":{"where":{"a":1,"b":2}}}}"#
         );
     }
+
+    #[test]
+    fn mf1_r2_mark_refreshed_preserves_and_advances_processed_tx_id_monotonically() {
+        let (tx, _rx) = tokio::sync::watch::channel(QueryState::Loading);
+        let mut sub = QuerySub::new(serde_json::json!({"todos": {}}), tx);
+        assert_eq!(sub.processed_tx_id, None);
+
+        sub.mark_refreshed(Some(102));
+        assert_eq!(sub.processed_tx_id, Some(102));
+        assert_eq!(sub.refreshes, 1);
+
+        // A RefreshOk lacking `processed_tx_id` must NOT regress `Some(102)` back to `None`.
+        sub.mark_refreshed(None);
+        assert_eq!(
+            sub.processed_tx_id,
+            Some(102),
+            "mark_refreshed(None) regressed processed_tx_id from Some(102) to None"
+        );
+        assert_eq!(sub.refreshes, 2);
+
+        // An older `processed_tx_id` must NOT regress `Some(102)` backwards either.
+        sub.mark_refreshed(Some(50));
+        assert_eq!(
+            sub.processed_tx_id,
+            Some(102),
+            "mark_refreshed(Some(50)) regressed processed_tx_id from Some(102)"
+        );
+
+        // A higher `processed_tx_id` advances monotonically.
+        sub.mark_refreshed(Some(105));
+        assert_eq!(sub.processed_tx_id, Some(105));
+    }
+
+    #[test]
+    fn mf7_r2_malformed_patch_presence_warn_does_not_log_raw_payload_values() {
+        use std::sync::{Arc, Mutex};
+
+        struct FieldCollector(String);
+        impl tracing::field::Visit for FieldCollector {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={:?} ", field.name(), value));
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.push_str(&format!("{}={} ", field.name(), value));
+            }
+        }
+
+        struct CaptureSubscriber(Arc<Mutex<Vec<String>>>);
+        impl tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut collector = FieldCollector(String::new());
+                event.record(&mut collector);
+                self.0.lock().unwrap().push(collector.0);
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let subscriber = CaptureSubscriber(captured.clone());
+        let mut doc = serde_json::json!({});
+
+        tracing::subscriber::with_default(subscriber, || {
+            let malformed = super::apply_presence_edits(
+                &mut doc,
+                &serde_json::json!([
+                    [["peer-1", 10_001], "+", {"secret_note": "PRIVATE-PRESENCE-VALUE-1"}],
+                    [["peer-1", "data"], "bogus-op", {"secret_note": "PRIVATE-PRESENCE-VALUE-2"}],
+                    {"not_an_array": "PRIVATE-PRESENCE-VALUE-3"}
+                ]),
+            );
+            assert_eq!(malformed, 3);
+            let malformed_root = super::apply_presence_edits(
+                &mut doc,
+                &serde_json::json!({"not_an_array": "PRIVATE-PRESENCE-VALUE-4"}),
+            );
+            assert_eq!(malformed_root, 1);
+        });
+
+        let joined = captured.lock().unwrap().join("\n");
+        for needle in [
+            "PRIVATE-PRESENCE-VALUE-1",
+            "PRIVATE-PRESENCE-VALUE-2",
+            "PRIVATE-PRESENCE-VALUE-3",
+            "PRIVATE-PRESENCE-VALUE-4",
+        ] {
+            assert!(
+                !joined.contains(needle),
+                "malformed patch-presence warn leaked raw user presence payload `{needle}`: {joined}"
+            );
+        }
+    }
 }

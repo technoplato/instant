@@ -1425,4 +1425,38 @@ mod tests {
             "ServerMessage::StartSyncOk Debug leaked token: {sso_dbg}"
         );
     }
+
+    #[test]
+    fn mf7_server_error_hint_debug_redacts_secrets() {
+        let err_msg = ServerMessage::Error {
+            message: Some("invalid credentials".into()),
+            hint: Some(serde_json::json!({
+                "token": "secret-tok",
+                "nested": {
+                    "refresh_token": "secret-nested-refresh-999"
+                },
+                "field": "auth"
+            })),
+            original_event: None,
+            status: Some(400),
+            kind: Some("validation-failed".into()),
+        };
+        let err_dbg = format!("{err_msg:?}");
+        assert!(
+            !err_dbg.contains("secret-tok"),
+            "ServerMessage::Error Debug leaked hint token: {err_dbg}"
+        );
+        assert!(
+            !err_dbg.contains("secret-nested-refresh-999"),
+            "ServerMessage::Error Debug leaked nested hint token: {err_dbg}"
+        );
+        assert!(
+            err_dbg.contains("[REDACTED]"),
+            "ServerMessage::Error Debug should redact secret hint fields: {err_dbg}"
+        );
+        assert!(
+            err_dbg.contains("auth"),
+            "non-secret hint fields should still format normally: {err_dbg}"
+        );
+    }
 }

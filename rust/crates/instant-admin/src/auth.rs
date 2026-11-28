@@ -218,3 +218,24 @@ fn urlencoded(s: &str) -> String {
         .replace('=', "%3D")
         .replace('?', "%3F")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mf7_magic_code_debug_redacts_code() {
+        let code = MagicCode {
+            code: "123456".into(),
+        };
+        let dbg = format!("{code:?}");
+        assert!(
+            !dbg.contains("123456"),
+            "MagicCode Debug leaked code: {dbg}"
+        );
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "MagicCode Debug should format code as [REDACTED]: {dbg}"
+        );
+    }
+}
