@@ -14,7 +14,6 @@
    [instant.util.tracer :as tracer]
    [instant.work-queue :as work-queue])
   (:import
-   (com.hazelcast.core HazelcastInstance)
    (instant.util.hazelcast JoinRoomMergeV3)
    (java.util.concurrent CountDownLatch TimeUnit)))
 
@@ -36,6 +35,9 @@
                                     (a/put! fake-ws-conn msg)))
                   receive-queue/put! (fn [_q _event] nil)]
       (try
+        ;; Eagerly realize Hazelcast on the test thread (mirroring eph/start)
+        ;; so concurrent :join-room cancellation cannot interrupt Delay.realize.
+        @eph-hz
         (f store)
         (finally
           (when-let [q (rs/eph-event-queue store)]
@@ -43,7 +45,7 @@
           (when-let [q (rs/eph-update-queue store)]
             (work-queue/shutdown q))
           (when (realized? eph-hz)
-            (HazelcastInstance/.shutdown (:hz @eph-hz))))))))
+            (eph/shutdown-hz eph-hz)))))))
 
 (defn- open-authed-session! [store app-id]
   (let [sess-id (random-uuid)
