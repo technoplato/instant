@@ -7,7 +7,6 @@
    [instant.core :as core]
    [instant.db.datalog :as d]
    [instant.db.instaql :as iq]
-   [instant.db.model.attr :as attr-model]
    [instant.db.permission-audit :as permission-audit]
    [instant.db.permissioned-transaction :as permissioned-tx]
    [instant.fixtures :refer [with-empty-app]]

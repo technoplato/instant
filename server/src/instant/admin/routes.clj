@@ -6,6 +6,7 @@
    [instant.db.datalog :as d]
    [instant.db.instaql :as iq]
    [instant.db.model.attr :as attr-model]
+   [instant.db.permission-audit :as permission-audit]
    [instant.db.permissioned-transaction :as permissioned-tx]
    [instant.flags :as flags]
    [instant.jdbc.aurora :as aurora]
@@ -152,6 +153,7 @@
 (defn query-post [req]
   (let [query (ex/get-param! req [:body :query] #(when (map? %) %))
         inference? (-> req :body :inference? boolean)
+        include-permission-diagnostics? (-> req :body :include-permission-diagnostics boolean)
         {:keys [app-id] :as perms} (get-perms! req :data/read)
         _ (rate-limit! app-id "query")
         attrs (attr-model/get-by-app-id app-id)
@@ -164,8 +166,12 @@
                     :versions (-> req :body :versions)}
                    perms)
         nodes (iq/permissioned-query ctx query)
-        result (instaql-nodes->object-tree ctx nodes)]
-    (response/ok result)))
+        result (instaql-nodes->object-tree ctx nodes)
+        permission-warnings (when include-permission-diagnostics?
+                              (vec (or (::iq/permission-warnings (meta nodes)) [])))]
+    (response/ok (cond-> result
+                   include-permission-diagnostics?
+                   (assoc :permission-warnings permission-warnings)))))
 
 (defn query-sse [req]
   (let [query (ex/get-param! req [:body :query] #(when (map? %) %))
@@ -788,6 +794,76 @@
                             app-id)]
     (response/ok {:attrs soft-deleted-attrs :grace-period-days sweeper/grace-period-days})))
 
+;; -----------------
+;; Permission events
+
+(defn- query-param [req k-str k-kw]
+  (or (get-in req [:query-params k-str])
+      (get-in req [:query-params k-kw])
+      (get-in req [:params k-kw])
+      (get-in req [:params k-str])))
+
+(defn- parse-optional-long-param! [req k-str k-kw min-val]
+  (when-some [raw (query-param req k-str k-kw)]
+    (let [parsed (cond
+                   (integer? raw) (long raw)
+                   (string? raw) (parse-long (string/trim raw))
+                   :else nil)]
+      (if (and (some? parsed) (>= parsed min-val))
+        parsed
+        (ex/throw-malformed-param! [:query-params k-kw] raw)))))
+
+(defn- auth-permission-events! [req]
+  (let [auth-header (get-in req [:headers "authorization"])
+        token (when (and (string? auth-header)
+                         (string/starts-with? auth-header "Bearer "))
+                (http-util/coerce-bearer-token auth-header))]
+    (if-not token
+      {:error (response/unauthorized {:type :unauthorized
+                                      :message "Missing or invalid authorization token."})}
+      (let [app-id (ex/get-some-param! req
+                                       [[:headers "app-id"]
+                                        [:query-params "app_id"]
+                                        [:params :app_id]]
+                                       uuid-util/coerce)]
+        (if-not (token-util/is-platform-token? token)
+          (if-let [{authed-app-id :app_id} (app-admin-token-model/fetch {:app-id app-id :token token})]
+            {:app-id authed-app-id}
+            {:error (response/forbidden {:type :forbidden
+                                         :message "This admin token is not valid for the requested app."})})
+          (try
+            (let [{user-id :id} (req->superadmin-user! :data/read req)
+                  app (app-model/get-by-id-and-creator! {:user-id user-id
+                                                         :app-id app-id})]
+              {:app-id (:id app)})
+            (catch Exception e
+              (let [t (::ex/type (ex-data (ex/find-instant-exception e)))]
+                (if (contains? #{::ex/record-not-found ::ex/permission-denied} t)
+                  {:error (response/forbidden {:type :forbidden
+                                               :message "Not authorized for the requested app."})}
+                  (throw e))))))))))
+
+(defn permission-events-get [req]
+  (let [{:keys [app-id error]} (auth-permission-events! req)]
+    (if error
+      error
+      (do
+        (when (flags/app-rate-limited? app-id)
+          (ex/throw-rate-limited!))
+        (let [limit (some-> (parse-optional-long-param! req "limit" :limit 1)
+                            (min permission-audit/max-limit))
+              since-ms (parse-optional-long-param! req "since_ms" :since_ms 0)
+              kind (some-> (query-param req "kind" :kind)
+                           string-util/coerce-non-blank-str)
+              entity-type (some-> (query-param req "entity_type" :entity_type)
+                                  string-util/coerce-non-blank-str)
+              events (permission-audit/list-events app-id
+                                                   {:limit limit
+                                                    :since-ms since-ms
+                                                    :kind kind
+                                                    :entity-type entity-type})]
+          (response/ok {:events events}))))))
+
 (defroutes routes
   (POST "/admin/query" []
     (with-rate-limiting query-post))
@@ -829,6 +905,8 @@
     (with-rate-limiting files-delete)) ;; bulk delete
 
   (GET "/admin/soft_deleted_attrs" [] soft-deleted-attrs-get)
+
+  (GET "/admin/permission-events" [] permission-events-get)
 
   (GET "/admin/schema" [] schema-get)
 

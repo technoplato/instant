@@ -126,11 +126,15 @@
 (defn supports-refresh-delta? [features]
   (contains? features :refresh-delta))
 
+(defn supports-permission-diagnostics? [features]
+  (contains? features :permission-diagnostics))
+
 (defn- requested-features
   "Features a client asks for by name at init, beyond what its version implies."
   [event]
   (cond-> #{}
-    (some #{"refresh-delta"} (:features event)) (conj :refresh-delta)))
+    (some #{"refresh-delta"} (:features event)) (conj :refresh-delta)
+    (some #{"permission-diagnostics"} (:features event)) (conj :permission-diagnostics)))
 
 (defn auth-and-creator-attrs [auth creator versions]
   (cond-> {:app-id (-> auth :app :id)
@@ -295,7 +299,7 @@
                                       aggregate (assoc :aggregate aggregate)))))))
     computation))
 
-(defn- handle-add-query! [store sess-id {:keys [q client-event-id return-type] :as _event}]
+(defn- handle-add-query! [store sess-id {:keys [q client-event-id return-type include-permission-diagnostics] :as _event}]
   (let [{:keys [app user admin?]} (get-auth! store sess-id)
         {app-id :id} app
         instaql-queries (rs/session-instaql-queries store app-id sess-id)]
@@ -317,6 +321,8 @@
             attrs (attr-model/get-by-app-id app-id)
             {:keys [session/inference? session/features]} (rs/session store sess-id)
             refresh-delta? (supports-refresh-delta? features)
+            permission-diagnostics? (or (supports-permission-diagnostics? features)
+                                        (boolean include-permission-diagnostics))
             ctx (cond-> {:db {:conn-pool (aurora/conn-pool (db-read-level app-id))}
                          :datalog-loader (rs/upsert-datalog-loader! store sess-id d/make-loader)
                          :session-id     sess-id
@@ -325,8 +331,10 @@
                          :table-info     table-info
                          :admin?         admin?
                          :current-user   user}
-                  refresh-delta? (assoc :include-version? true))
-            {:keys [instaql-result result-meta version]} (rq/instaql-query-reactive! store ctx q return-type inference?)
+                  refresh-delta? (assoc :include-version? true)
+                  permission-diagnostics? (assoc :include-permission-diagnostics? true))
+            {:keys [instaql-result result-meta version permission-warnings]}
+            (rq/instaql-query-reactive! store ctx q return-type inference?)
             delta-triples (when refresh-delta?
                             (join-rows-triples instaql-result))]
         (when delta-triples
@@ -338,7 +346,8 @@
                                                       :processed-tx-id processed-tx-id
                                                       :processed-isn processed-isn
                                                       :client-event-id client-event-id}
-                                               delta-triples (assoc :version version)))))))
+                                               delta-triples (assoc :version version)
+                                               permission-diagnostics? (assoc :permission-warnings permission-warnings)))))))
 
 (defn- handle-start-sync! [store sess-id {:keys [q client-event-id op] :as _event}]
   (let [{:keys [app user admin?]} (get-auth! store sess-id)
@@ -516,6 +525,7 @@
            instaql-query/forms-hash]}]
   (let [{:keys [session/inference? session/features]} (rs/session store sess-id)
         refresh-delta? (supports-refresh-delta? features)
+        permission-diagnostics? (supports-permission-diagnostics? features)
         ctx (cond-> {:db {:conn-pool (aurora/conn-pool (db-read-level app-id))}
                      :skip-unchanged-result? true
                      :session-id sess-id
@@ -525,9 +535,10 @@
                      :table-info table-info
                      :current-user current-user
                      :admin? admin?}
-              refresh-delta? (assoc :include-version? true))
+              refresh-delta? (assoc :include-version? true)
+              permission-diagnostics? (assoc :include-permission-diagnostics? true))
         start-ms (System/currentTimeMillis)
-        {:keys [instaql-result result-meta result-changed? instaql-topic? version]}
+        {:keys [instaql-result result-meta result-changed? instaql-topic? version permission-warnings]}
         (rq/instaql-query-reactive! store ctx query return-type inference?)
         end-ms (System/currentTimeMillis)]
     (cond-> {:instaql-query query
@@ -537,7 +548,8 @@
              :result-changed? result-changed?
              :duration-ms (- end-ms start-ms)
              :instaql-topic? instaql-topic?}
-      refresh-delta? (assoc :version version))))
+      refresh-delta? (assoc :version version)
+      permission-diagnostics? (assoc :permission-warnings permission-warnings))))
 
 (defn- handle-refresh! [store sess-id event debug-info]
   (e2e-tracer/invalidator-tracking-step! {:tx-id (:tx-id event)

@@ -13,6 +13,7 @@
    [instant.db.model.entity :as entity-model]
    [instant.db.model.triple :as triple-model]
    [instant.db.hint-testing :as hint-testing]
+   [instant.db.permission-audit :as permission-audit]
    [instant.db.query-circuit-breaker :as circuit-breaker]
    [instant.flags :as flags]
    [instant.jdbc.aurora :as aurora]
@@ -2343,6 +2344,51 @@
               {}
               o)))
 
+(defn- hidden-rows-by-etype
+  "Counts entities whose row-level `view` rule evaluated false/nil in
+   `etype+eid->check`. Returns nil when every entity passed so the common path
+   allocates nothing."
+  [etype+eid->check]
+  (reduce-kv
+   (fn [acc k {:keys [result program]}]
+     (if (and (= 2 (count k)) (not result))
+       (let [etype (first k)
+             rule (if (some? (:display-code program))
+                    (:display-code program)
+                    (:code program))]
+         (update acc etype
+                 (fn [entry]
+                   {:count (inc (long (or (:count entry) 0)))
+                    :rule (if (some? (:rule entry))
+                            (:rule entry)
+                            rule)})))
+       acc))
+   nil
+   etype+eid->check))
+
+(defn- record-hidden-rows-and-warnings!
+  "Records one privacy-safe `query-rows-hidden` audit event per entity type
+   with hidden rows, and returns deterministic client-safe warning summaries."
+  [{:keys [app-id current-user testing-rule-wheres]} etype+eid->check]
+  (when-let [hidden (hidden-rows-by-etype etype+eid->check)]
+    (let [sorted-hidden (sort-by key hidden)]
+      (when-not testing-rule-wheres
+        (let [auth-user-id (some-> current-user :id)]
+          (doseq [[etype {:keys [count rule]}] sorted-hidden]
+            (permission-audit/record-event!
+             {:app-id app-id
+              :kind "query-rows-hidden"
+              :entity-type etype
+              :action "view"
+              :rule rule
+              :auth-user-id auth-user-id
+              :count count}))))
+      (mapv (fn [[etype {:keys [count]}]]
+              {:entity-type etype
+               :action "view"
+               :hidden-count count})
+            sorted-hidden))))
+
 (defn permissioned-query [{:keys [app-id current-user admin?] :as ctx} o]
   (tracer/with-span! {:name "instaql/permissioned-query"
                       :attributes {:app-id app-id
@@ -2381,9 +2427,12 @@
                                          ::seeks-permission-helpers? seeks-permission-helpers?}
                                         res)
             etype+eid->check (get-etype+eid-check-result! ctx perm-helpers rule-params)
+            permission-warnings (record-hidden-rows-and-warnings! ctx etype+eid->check)
             res' (tracer/with-span! {:name "instaql/map-permissioned-node"}
                    (mapv (partial permissioned-node ctx etype+eid->check) res))]
-        res'))))
+        (if permission-warnings
+          (with-meta res' {::permission-warnings permission-warnings})
+          res')))))
 
 (defn permissioned-query-check [{:keys [app-id] :as ctx} o rules-override]
   (let [ctx (assoc ctx :preloaded-refs (cel/create-preloaded-refs-cache))

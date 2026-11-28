@@ -727,6 +727,9 @@
   (let [query (ex/get-param! req [:body :query] #(when (map? %) %))
         auth-token (http-util/req->bearer-token req)
         app-id (req->app-id-untrusted! req)
+        include-permission-diagnostics?
+        (boolean (or (-> req :body :include-permission-diagnostics)
+                     (= "true" (get-in req [:headers "x-instant-permission-diagnostics"]))))
         user (when auth-token
                (app-user-model/get-by-refresh-token {:refresh-token auth-token
                                                      :app-id app-id}))
@@ -739,8 +742,12 @@
              :current-user user
              :versions (-> req :body :versions)}
         nodes (iq/permissioned-query ctx query)
-        result (collect-instaql-results-for-client nodes)]
-    (response/ok {:result result :attrs attrs})))
+        result (collect-instaql-results-for-client nodes)
+        permission-warnings (when include-permission-diagnostics?
+                              (vec (or (::iq/permission-warnings (meta nodes)) [])))]
+    (response/ok (cond-> {:result result :attrs attrs}
+                   include-permission-diagnostics?
+                   (assoc :permission-warnings permission-warnings)))))
 
 (defroutes routes
   (POST "/runtime/auth/send_magic_code" []
