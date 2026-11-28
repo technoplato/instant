@@ -166,6 +166,7 @@ impl InstantSync {
     pub fn subscribe(&self, q: &Value, cb: impl Fn(QueryResult) + Send + 'static) -> Subscription {
         let reactor = self.reactor.clone();
         let q_clone = q.clone();
+        let handle = self.runtime.clone();
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
         // Register synchronously when called from a blocking thread (outside a
@@ -180,6 +181,24 @@ impl InstantSync {
         };
 
         self.runtime.spawn(async move {
+            struct UnsubGuard {
+                reactor: Arc<Reactor>,
+                query: Value,
+                handle: tokio::runtime::Handle,
+                active: bool,
+            }
+            impl Drop for UnsubGuard {
+                fn drop(&mut self) {
+                    if self.active {
+                        let reactor = self.reactor.clone();
+                        let query = self.query.clone();
+                        self.handle.spawn(async move {
+                            reactor.unsubscribe(&query).await;
+                        });
+                    }
+                }
+            }
+
             let mut rx = match pre_subscribed {
                 Some(rx) => rx,
                 None => {
@@ -191,6 +210,12 @@ impl InstantSync {
                     }
                     reactor.subscribe(q_clone.clone()).await
                 }
+            };
+            let mut guard = UnsubGuard {
+                reactor: reactor.clone(),
+                query: q_clone.clone(),
+                handle,
+                active: true,
             };
 
             let cancelled = !matches!(
@@ -233,6 +258,7 @@ impl InstantSync {
                 }
             }
             reactor.unsubscribe(&q_clone).await;
+            guard.active = false;
         });
 
         Subscription {

@@ -33,9 +33,22 @@ use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Once};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+struct PresencePanicTarget {
+    client: Arc<InstantAsync>,
+    room_type: String,
+    room_id: String,
+    base_fields: Map<String, Value>,
+    runtime: tokio::runtime::Handle,
+    flush_timeout: Duration,
+}
+
+static PRESENCE_PANIC_TARGET: Mutex<Option<Arc<PresencePanicTarget>>> = Mutex::new(None);
+static PRESENCE_PANIC_HOOK_INSTALLED: Once = Once::new();
+static PRESENCE_PANIC_ENTERED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Depth counter suppressing [`install_presence_panic_hook`]'s fatal exit
@@ -201,6 +214,10 @@ pub async fn shutdown_with_presence(
 /// thread is flushing its failure presence, the second thread parks briefly
 /// beyond `flush_timeout` so the first thread can finish its bounded flush
 /// before exiting.
+///
+/// **Repeated installation:** Safe to call multiple times in one process. The
+/// panic-hook wrapper is installed once, and subsequent calls atomically
+/// replace the process-wide flush target instead of chaining hooks.
 pub fn install_presence_panic_hook(
     client: Arc<InstantAsync>,
     room_type: impl Into<String>,
@@ -209,77 +226,103 @@ pub fn install_presence_panic_hook(
     runtime: tokio::runtime::Handle,
     flush_timeout: Duration,
 ) {
-    let room_type = room_type.into();
-    let room_id = room_id.into();
-    let prev_hook = std::panic::take_hook();
-    let entered = Arc::new(AtomicBool::new(false));
+    let target = Arc::new(PresencePanicTarget {
+        client,
+        room_type: room_type.into(),
+        room_id: room_id.into(),
+        base_fields,
+        runtime,
+        flush_timeout,
+    });
+    let _old = {
+        let mut slot = PRESENCE_PANIC_TARGET
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.replace(target)
+    };
 
-    std::panic::set_hook(Box::new(move |info| {
-        // Supervised/caught panic scopes (e.g. instant-functions handlers)
-        // unwind cleanly without killing the daemon process.
-        if SUPPRESS_PANIC_EXIT.with(|c| c.get() > 0) {
+    PRESENCE_PANIC_HOOK_INSTALLED.call_once(|| {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Supervised/caught panic scopes (e.g. instant-functions handlers)
+            // unwind cleanly without killing the daemon process.
+            if SUPPRESS_PANIC_EXIT.with(|c| c.get() > 0) {
+                prev_hook(info);
+                return;
+            }
+
+            // Guard against recursive panics on the same thread during shutdown.
+            if IN_PANIC_HOOK.with(|c| c.replace(true)) {
+                std::process::exit(PANIC_EXIT_CODE);
+            }
+
             prev_hook(info);
-            return;
-        }
 
-        // Guard against recursive panics on the same thread during shutdown.
-        if IN_PANIC_HOOK.with(|c| c.replace(true)) {
-            std::process::exit(PANIC_EXIT_CODE);
-        }
+            let Some(target) = PRESENCE_PANIC_TARGET
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            else {
+                std::process::exit(PANIC_EXIT_CODE);
+            };
 
-        prev_hook(info);
+            // If another thread already entered the fatal flush path, park briefly
+            // longer than its bounded flush so we don't abort the process before it
+            // delivers `status: "failed"`, then exit as a safety backstop.
+            if PRESENCE_PANIC_ENTERED.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(
+                    target
+                        .flush_timeout
+                        .saturating_add(Duration::from_millis(250)),
+                );
+                std::process::exit(PANIC_EXIT_CODE);
+            }
 
-        // If another thread already entered the fatal flush path, park briefly
-        // longer than its bounded flush so we don't abort the process before it
-        // delivers `status: "failed"`, then exit as a safety backstop.
-        if entered.swap(true, Ordering::SeqCst) {
-            std::thread::sleep(flush_timeout + Duration::from_millis(250));
-            std::process::exit(PANIC_EXIT_CODE);
-        }
+            let payload_msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "panic".to_string()
+            };
+            let reason = match info.location() {
+                Some(loc) => format!("{payload_msg} ({}:{}:{})", loc.file(), loc.line(), loc.column()),
+                None => payload_msg,
+            };
 
-        let payload_msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "panic".to_string()
-        };
-        let reason = match info.location() {
-            Some(loc) => format!("{payload_msg} ({}:{}:{})", loc.file(), loc.line(), loc.column()),
-            None => payload_msg,
-        };
+            let mut fields = target.base_fields.clone();
+            fields.insert("status".to_string(), Value::String("failed".to_string()));
+            fields.insert("reason".to_string(), Value::String(reason));
+            let payload = Value::Object(fields);
 
-        let mut fields = base_fields.clone();
-        fields.insert("status".to_string(), Value::String("failed".to_string()));
-        fields.insert("reason".to_string(), Value::String(reason));
-        let payload = Value::Object(fields);
-
-        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let client = client.clone();
-        let rt_room_type = room_type.clone();
-        let rt_room_id = room_id.clone();
-        let rt = runtime.clone();
-        // Dispatch from a fresh OS thread so `rt.spawn` injects into Tokio's
-        // global queue rather than the panicking worker thread's private,
-        // non-stealable LIFO slot (which is about to block in `recv_timeout`).
-        let _ = std::thread::Builder::new()
-            .name("instant-panic-flush".into())
-            .spawn(move || {
-                rt.spawn(async move {
-                    let _ = client
-                        .publish_presence_confirmed(
-                            &rt_room_type,
-                            &rt_room_id,
-                            &payload,
-                            flush_timeout,
-                        )
-                        .await;
-                    let _ = tx.send(());
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let client = target.client.clone();
+            let rt_room_type = target.room_type.clone();
+            let rt_room_id = target.room_id.clone();
+            let rt = target.runtime.clone();
+            let flush_timeout = target.flush_timeout;
+            // Dispatch from a fresh OS thread so `rt.spawn` injects into Tokio's
+            // global queue rather than the panicking worker thread's private,
+            // non-stealable LIFO slot (which is about to block in `recv_timeout`).
+            let _ = std::thread::Builder::new()
+                .name("instant-panic-flush".into())
+                .spawn(move || {
+                    rt.spawn(async move {
+                        let _ = client
+                            .publish_presence_confirmed(
+                                &rt_room_type,
+                                &rt_room_id,
+                                &payload,
+                                flush_timeout,
+                            )
+                            .await;
+                        let _ = tx.send(());
+                    });
                 });
-            });
-        let _ = rx.recv_timeout(flush_timeout + Duration::from_millis(50));
-        std::process::exit(PANIC_EXIT_CODE);
-    }));
+            let _ = rx.recv_timeout(flush_timeout.saturating_add(Duration::from_millis(50)));
+            std::process::exit(PANIC_EXIT_CODE);
+        }));
+    });
 }
 
 /// Work-loop-driven presence heartbeat.

@@ -234,7 +234,11 @@ impl QuerySub {
 
     /// Record that the server just sent a result for this query.
     fn mark_refreshed(&mut self, processed_tx_id: Option<i64>) {
-        self.processed_tx_id = processed_tx_id;
+        if let Some(ptx) = processed_tx_id {
+            if self.processed_tx_id.is_none_or(|cur| ptx > cur) {
+                self.processed_tx_id = Some(ptx);
+            }
+        }
         self.last_refresh_at = Some(Instant::now());
         self.refreshes += 1;
     }
@@ -2578,14 +2582,20 @@ impl Reactor {
                 // Advance `processed_tx_id` monotonically on unchanged queries
                 // that already have a server store (without touching `refreshes`
                 // or `last_refresh_at`) so confirmed mutations are freed
-                // promptly even when a second query stays quiet.
+                // promptly even when a second query stays quiet. If any pending
+                // mutations exist, include advancing quiet queries in `updated`
+                // so stale optimistic overlays drop even while another query lags.
                 if let Some(ptx) = processed_tx_id {
+                    let has_pending = !s.pending_mutations.is_empty();
                     for (hash, sub) in s.queries.iter_mut() {
                         if missing_result_hashes.contains(hash) || sub.server_store.is_none() {
                             continue;
                         }
                         if sub.processed_tx_id.is_none_or(|cur| ptx > cur) {
                             sub.processed_tx_id = Some(ptx);
+                            if has_pending && !updated.contains(hash) {
+                                updated.push(hash.clone());
+                            }
                         }
                     }
                 }
@@ -2630,14 +2640,30 @@ impl Reactor {
                         .position(|m| &m.client_event_id == id),
                     None => s.pending_mutations.iter().position(|m| m.tx_id.is_none()),
                 };
+                let mut removed_directly = false;
+                let mut affected_hashes: Vec<String> = Vec::new();
                 match position {
                     Some(i) => {
                         let event_id = s.pending_mutations[i].event_id;
-                        if tx_id.is_some() {
-                            s.pending_mutations[i].tx_id = tx_id;
+                        if let Some(tx) = tx_id {
+                            s.pending_mutations[i].tx_id = Some(tx);
+                            // Recompute queries already at or past `tx` (e.g., an
+                            // out-of-order `RefreshOk(102)` before `TransactOk(101)`)
+                            // even if a lagging sibling keeps the mutation in
+                            // `pending_mutations`.
+                            affected_hashes = s
+                                .queries
+                                .iter()
+                                .filter_map(|(h, sub)| {
+                                    sub.processed_tx_id
+                                        .filter(|&p| p >= tx)
+                                        .map(|_| h.clone())
+                                })
+                                .collect();
                         } else {
                             // Confirmed without a tx-id: nothing to wait for.
                             s.pending_mutations.remove(i);
+                            removed_directly = true;
                         }
                         // Resolve this write's caller, if it still waits.
                         if let Some(pending) = s.pending_txs.remove(&event_id) {
@@ -2657,8 +2683,11 @@ impl Reactor {
                 }
 
                 // Clean up mutations that have been processed by all queries.
-                if Self::cleanup_confirmed_mutations(&mut s) {
+                let cleaned = Self::cleanup_confirmed_mutations(&mut s);
+                if removed_directly || cleaned {
                     Self::recompute_queries_with_optimistic(&mut s);
+                } else if !affected_hashes.is_empty() {
+                    Self::recompute_queries(&mut s, &affected_hashes);
                 }
             }
 
@@ -3004,19 +3033,36 @@ fn parse_array_index(seg: &Value) -> Option<usize> {
     }
 }
 
+fn json_value_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 /// Apply Clojure editscript `patch-presence` edits (`+`, `r`, `-`) in-place.
 ///
 /// Returns the number of malformed edits encountered (each is logged via
-/// `tracing::warn!`).
+/// `tracing::warn!` with structural metadata only, never raw presence values).
 fn apply_presence_edits(root: &mut Value, edits: &Value) -> usize {
     let Some(edit_list) = edits.as_array() else {
-        tracing::warn!(edits = %edits, "instant-client: patch-presence edits is not an array");
+        tracing::warn!(
+            edits_kind = json_value_kind(edits),
+            "instant-client: patch-presence edits is not an array"
+        );
         return 1;
     };
     let mut malformed = 0usize;
     for edit in edit_list {
         let Some(parts) = edit.as_array() else {
-            tracing::warn!(edit = %edit, "instant-client: malformed patch-presence edit (expected array)");
+            tracing::warn!(
+                edit_kind = json_value_kind(edit),
+                "instant-client: malformed patch-presence edit (expected array)"
+            );
             malformed += 1;
             continue;
         };
@@ -3024,7 +3070,10 @@ fn apply_presence_edits(root: &mut Value, edits: &Value) -> usize {
             parts.first().and_then(|v| v.as_array()),
             parts.get(1).and_then(|v| v.as_str()),
         ) else {
-            tracing::warn!(edit = %edit, "instant-client: malformed patch-presence edit (missing path or op)");
+            tracing::warn!(
+                parts_len = parts.len(),
+                "instant-client: malformed patch-presence edit (missing path or op)"
+            );
             malformed += 1;
             continue;
         };
@@ -3032,35 +3081,56 @@ fn apply_presence_edits(root: &mut Value, edits: &Value) -> usize {
             "+" => match parts.get(2) {
                 Some(val) => {
                     if !editscript_insert(root, path, val.clone()) {
-                        tracing::warn!(edit = %edit, "instant-client: malformed path in patch-presence `+` edit");
+                        tracing::warn!(
+                            path_len = path.len(),
+                            "instant-client: malformed path in patch-presence `+` edit"
+                        );
                         malformed += 1;
                     }
                 }
                 None => {
-                    tracing::warn!(edit = %edit, "instant-client: patch-presence `+` edit missing value");
+                    tracing::warn!(
+                        path_len = path.len(),
+                        parts_len = parts.len(),
+                        "instant-client: patch-presence `+` edit missing value"
+                    );
                     malformed += 1;
                 }
             },
             "r" => match parts.get(2) {
                 Some(val) => {
                     if !editscript_replace(root, path, val.clone()) {
-                        tracing::warn!(edit = %edit, "instant-client: malformed path in patch-presence `r` edit");
+                        tracing::warn!(
+                            path_len = path.len(),
+                            "instant-client: malformed path in patch-presence `r` edit"
+                        );
                         malformed += 1;
                     }
                 }
                 None => {
-                    tracing::warn!(edit = %edit, "instant-client: patch-presence `r` edit missing value");
+                    tracing::warn!(
+                        path_len = path.len(),
+                        parts_len = parts.len(),
+                        "instant-client: patch-presence `r` edit missing value"
+                    );
                     malformed += 1;
                 }
             },
             "-" => {
                 if !editscript_delete(root, path) {
-                    tracing::warn!(edit = %edit, "instant-client: malformed path in patch-presence `-` edit");
+                    tracing::warn!(
+                        path_len = path.len(),
+                        "instant-client: malformed path in patch-presence `-` edit"
+                    );
                     malformed += 1;
                 }
             }
             other => {
-                tracing::warn!(op = %other, edit = %edit, "instant-client: unknown patch-presence edit op");
+                tracing::warn!(
+                    op = %other,
+                    path_len = path.len(),
+                    "instant-client: unknown patch-presence edit op"
+                );
                 malformed += 1;
             }
         }

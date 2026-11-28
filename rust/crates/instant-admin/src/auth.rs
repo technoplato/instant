@@ -63,9 +63,19 @@ impl std::fmt::Debug for AppUser {
 }
 
 /// Response from magic code generation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` redacts `code` so `{:?}` logs never leak one-time auth codes.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MagicCode {
     pub code: String,
+}
+
+impl std::fmt::Debug for MagicCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MagicCode")
+            .field("code", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Response from magic code verification.

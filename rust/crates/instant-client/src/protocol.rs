@@ -200,7 +200,7 @@ pub enum ClientMessage {
 /// Messages received from the InstantDB server over WebSocket.
 ///
 /// `Debug` redacts `original_event`, `token`, and any credential fields inside
-/// `InitOk::{user, auth}` so `{:?}` logs never leak secrets.
+/// `InitOk::{user, auth}` and `Error::hint` so `{:?}` logs never leak secrets.
 #[derive(Clone, Deserialize)]
 #[serde(tag = "op")]
 pub enum ServerMessage {
@@ -779,7 +779,7 @@ impl std::fmt::Debug for ServerMessage {
             } => f
                 .debug_struct("Error")
                 .field("message", message)
-                .field("hint", hint)
+                .field("hint", &hint.as_ref().map(redact_json_secrets))
                 .field(
                     "original_event",
                     &original_event.as_ref().map(|_| "[REDACTED]"),
