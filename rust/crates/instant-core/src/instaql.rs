@@ -128,13 +128,17 @@ fn id_attr(attrs_store: &mut AttrsStore, ns: &str) -> Result<InstantDBAttr, Attr
 // Default WHERE
 // ---------------------------------------------------------------------------
 
+/// The pattern every query starts from: the row's id triple. Its fourth
+/// place binds the triple's creation time to `?time-<level>`, the variable
+/// `make_find` asks for, so rows with no named order sort by when they were
+/// created (as `eidWhere` does in the TypeScript client).
 fn eid_where(attrs_store: &mut AttrsStore, etype: &str, level: usize) -> Result<Pat, AttrNotFoundError> {
     let id = id_attr(attrs_store, etype)?;
     Ok(vec![
         Value::from(make_var(etype, level)),
         Value::from(id.id.clone()),
         Value::from(make_var(etype, level)),
-        Value::from(wildcard("time")),
+        Value::from(make_var("time", level)),
     ])
 }
 
