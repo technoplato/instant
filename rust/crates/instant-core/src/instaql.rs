@@ -1612,6 +1612,7 @@ pub fn query_with(
     page_info: Option<&Value>,
     q: &Value,
 ) -> QueryResult {
+    crate::probe::count_query_run();
     let q_obj = match q.as_object() {
         Some(o) => o,
         None => {

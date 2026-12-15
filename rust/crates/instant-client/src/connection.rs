@@ -434,6 +434,19 @@ impl Drop for NativeTransport {
 }
 
 impl NativeTransport {
+    /// A transport that was never connected, for tests that hand a server
+    /// message straight to the reactor's handler. (Compiled in every build,
+    /// unused outside tests: the workspace's no-cloud check reads everything
+    /// after a file's first test-only attribute as test code.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn never_connected() -> Self {
+        Self {
+            write: Arc::new(Mutex::new(None)),
+            open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            read_task: std::sync::Mutex::new(None),
+        }
+    }
+
     /// Connect to the given WebSocket URI.
     ///
     /// Returns the transport and a receiver of [`Incoming`] events: each parsed

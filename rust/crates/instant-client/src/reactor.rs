@@ -403,7 +403,7 @@ struct RoomState {
 
 impl ReactorState {
     /// A state with the default options and the system's clock.
-    #[cfg(test)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(config: ConnectionConfig) -> Self {
         Self::with_options(config, &ClientOptions::default(), Clock::system())
     }
@@ -4897,6 +4897,195 @@ mod tests {
             "at the threshold: every write confirmed more than 30 s ago is dropped"
         );
         assert_eq!(state.pending_mutations[0].tx_id, Some(1000));
+    }
+
+    // -----------------------------------------------------------------------
+    // Known gaps, recorded as tests that fail today. Each is ignored with
+    // its reason; none is a statement of intended behavior.
+    // -----------------------------------------------------------------------
+
+    /// Hand one server message to the real handler. On a current-thread
+    /// runtime it runs on the test's own thread, so the thread's counters in
+    /// `instant_core::probe` see what it does.
+    async fn deliver(reactor: &Reactor, message: ServerMessage) {
+        let cx = SessionCtx {
+            state: &reactor.state,
+            status_tx: &reactor.status_tx,
+            auth_tx: &reactor.auth_tx,
+            mutation_error_tx: &reactor.mutation_error_tx,
+            outgoing_tx: &reactor.outgoing_tx,
+            options: &reactor.options,
+            link: &reactor.link,
+        };
+        let transport = NativeTransport::never_connected();
+        let frame = ServerFrame {
+            client_event_id: None,
+            message,
+        };
+        Reactor::handle_server_message(&cx, &transport, true, frame).await;
+    }
+
+    /// A reactor holding the fixture's rows for two queries, `{"users": {}}`
+    /// and `{"bookshelves": {}}`, and one write to a user that the server
+    /// confirmed as tx 101. Returns it with the server's whole result for
+    /// the users query, as a refresh would carry it.
+    async fn reactor_with_two_queries_and_a_confirmed_write() -> (Reactor, Value) {
+        let (mut state, _users_hash, attrs_store) = state_with_users_query();
+        let json_str = include_str!("../../instant-core/tests/fixtures/zeneca/triples.json");
+        let triples: Vec<Value> = serde_json::from_str(json_str).expect("triples should parse");
+        let core_triples: Vec<Vec<instant_core::value::Value>> = triples
+            .iter()
+            .map(|t| {
+                t.as_array()
+                    .expect("triple")
+                    .iter()
+                    .cloned()
+                    .map(json_to_core_value)
+                    .collect()
+            })
+            .collect();
+        let shelves = serde_json::json!({"bookshelves": {}});
+        let (shelves_tx, _shelves_rx) = tokio::sync::watch::channel(QueryState::Loading);
+        state.queries.insert(
+            ReactorState::query_hash(&shelves),
+            QuerySub {
+                processed_tx_id: Some(0),
+                server_store: Some(store::create_store(&attrs_store, &core_triples, None, None)),
+                ..QuerySub::new(shelves, shelves_tx)
+            },
+        );
+        push_pending_update(&mut state, &attrs_store, one_field("handle", "joe2"), Some(101));
+
+        let reactor = dummy_reactor();
+        *reactor.state.write().await = state;
+        (reactor, wrap_triples(triples, vec![]))
+    }
+
+    fn refresh_of_users(result: Value) -> ServerMessage {
+        ServerMessage::RefreshOk {
+            computations: Some(serde_json::json!([{
+                "instaql-query": {"users": {}},
+                "instaql-result": result,
+            }])),
+            attrs: None,
+            processed_tx_id: Some(101),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "known cost: a refresh that follows a confirmed write runs every subscribed query again, because dropping the write's overlay may change any of them; running only the refreshed query needs a rule for which queries a write can change"]
+    async fn a_refresh_after_a_confirmed_write_runs_only_the_query_it_refreshed() {
+        let (reactor, users_result) = reactor_with_two_queries_and_a_confirmed_write().await;
+
+        instant_core::probe::reset();
+        deliver(&reactor, refresh_of_users(users_result)).await;
+
+        assert_eq!(
+            instant_core::probe::query_runs(),
+            1,
+            "the write touched users only, and only the users query was refreshed"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "known cost: a refreshed query is rebuilt and run while the reactor's state lock is held for writing, so subscribe, transact and liveness wait for it; moving it out needs query stores that can be shared without a copy"]
+    async fn the_state_lock_is_free_while_a_refreshed_query_runs() {
+        let (reactor, users_result) = reactor_with_two_queries_and_a_confirmed_write().await;
+
+        let lock_was_free = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lock_was_free.clone();
+        let state = reactor.state.clone();
+        instant_core::probe::set_query_run_hook(Some(Box::new(move || {
+            seen.lock().unwrap().push(state.try_read().is_ok());
+        })));
+        deliver(&reactor, refresh_of_users(users_result)).await;
+        instant_core::probe::set_query_run_hook(None);
+
+        let lock_was_free = lock_was_free.lock().unwrap().clone();
+        assert!(!lock_was_free.is_empty(), "the refresh ran a query");
+        assert!(
+            lock_was_free.iter().all(|free| *free),
+            "a reader could not take the state lock while a query ran: {lock_was_free:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "known gap: the server's page info is not kept, so a query with an `after` or `before` cursor resolves to no rows"]
+    async fn a_query_with_an_after_cursor_returns_the_rows_the_server_sent_for_it() {
+        let attrs = parse_attrs(&serde_json::json!([
+            {"id": "a-notes-id", "value-type": "blob", "cardinality": "one",
+             "forward-identity": ["f-notes-id", "notes", "id"], "unique?": true, "index?": true},
+            {"id": "a-notes-title", "value-type": "blob", "cardinality": "one",
+             "forward-identity": ["f-notes-title", "notes", "title"], "unique?": false, "index?": false},
+        ]))
+        .expect("attrs parse");
+
+        // The page after note n2, two rows long.
+        let q = serde_json::json!({"notes": {"$": {
+            "first": 2,
+            "after": ["n2", "a-notes-id", "n2", 1001],
+        }}});
+        let (result_tx, result_rx) = tokio::sync::watch::channel(QueryState::Loading);
+        let reactor = dummy_reactor();
+        {
+            let mut s = reactor.state.write().await;
+            s.attrs_store = Some(attrs);
+            s.queries
+                .insert(ReactorState::query_hash(&q), QuerySub::new(q.clone(), result_tx));
+        }
+
+        deliver(
+            &reactor,
+            ServerMessage::AddQueryOk {
+                q: q.clone(),
+                result: serde_json::json!([{
+                    "data": {
+                        "datalog-result": {"join-rows": [[
+                            ["n3", "a-notes-id", "n3", 1002],
+                            ["n3", "a-notes-title", "third", 1002],
+                            ["n4", "a-notes-id", "n4", 1003],
+                            ["n4", "a-notes-title", "fourth", 1003],
+                        ]]},
+                        "page-info": {"notes": {
+                            "start-cursor": ["n3", "a-notes-id", "n3", 1002],
+                            "end-cursor": ["n4", "a-notes-id", "n4", 1003],
+                            "has-next-page?": false,
+                            "has-previous-page?": true,
+                        }},
+                    },
+                    "child-nodes": [],
+                }]),
+                processed_tx_id: Some(1),
+                version: None,
+            },
+        )
+        .await;
+
+        let data = result_rx.borrow().clone().into_data().expect("query data");
+        let titles: Vec<&str> = data["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .filter_map(|n| n["title"].as_str())
+            .collect();
+        assert_eq!(titles, vec!["third", "fourth"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "known gap, open design question (takes 30 s of real time): a write the server has not confirmed within 30 s is dropped, connected or not; the TypeScript client keeps a write made while offline and reports it as enqueued"]
+    async fn a_write_made_while_disconnected_is_still_held_after_30_s() {
+        // Never started: there is no connection to confirm the write.
+        let reactor = dummy_reactor();
+
+        let _ = reactor
+            .transact(serde_json::json!([["add-triple", "n1", "a-notes-title", "x"]]))
+            .await;
+
+        assert_eq!(
+            reactor.liveness().await.pending_writes,
+            1,
+            "the write is kept to be sent when a connection opens"
+        );
     }
 
     #[test]
