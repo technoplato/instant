@@ -6,6 +6,14 @@
 //!
 //! Lane: in-process store + InstaQL (no network). Gate RSS via `/usr/bin/time -l`
 //! around this process; this binary also samples `ps` RSS at start/end.
+//!
+//! `--suite live-line` runs the live-line workloads instead (see `live_line`):
+//! the real client against the shared wire fixture, with a state hash.
+
+mod live_line;
+
+#[global_allocator]
+static ALLOCATOR: live_line::meter::CountingAllocator = live_line::meter::CountingAllocator;
 
 use instant_core::attrs::AttrsStore;
 use instant_core::instaml::{self, TransformCtx};
@@ -81,6 +89,10 @@ struct CrossSdkCoreBenchmarkResult {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.windows(2).any(|w| w[0] == "--suite" && w[1] == "live-line") {
+        std::process::exit(live_line::main_from_args());
+    }
     let iterations = integer_arg("--iterations", 5);
     let rss_start = rss_kb();
     let schema_def = benchmark_schema();

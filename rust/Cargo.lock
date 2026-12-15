@@ -360,9 +360,15 @@ dependencies = [
 name = "cross-sdk-core-benchmark"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
+ "instant-client",
  "instant-core",
+ "libc",
  "serde",
  "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
