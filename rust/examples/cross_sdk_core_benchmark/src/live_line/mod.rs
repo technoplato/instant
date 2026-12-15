@@ -421,10 +421,32 @@ async fn run_workload(
     options: &Options,
     outcome: &mut Outcome,
 ) -> Result<(), String> {
-    let manifest = &fixture.manifest;
     let client = connect(player).await?;
+    let result = workload_steps(&client, player, fixture, options, outcome).await;
+    if result.is_err() {
+        // Why a step never arrived is often the socket's story, not the store's.
+        let liveness = client.liveness().await;
+        outcome.failures.push(format!(
+            "the client's socket: status {:?}, {} connections, last error {}",
+            liveness.status,
+            liveness.connections,
+            liveness.last_error.as_deref().unwrap_or("none")
+        ));
+    }
+    client.shutdown().await;
+    result
+}
+
+async fn workload_steps(
+    client: &InstantAsync,
+    player: &Player,
+    fixture: &Fixture,
+    options: &Options,
+    outcome: &mut Outcome,
+) -> Result<(), String> {
+    let manifest = &fixture.manifest;
     let fault_at = |step: usize| if step == manifest.steps { options.fault } else { Fault::None };
-    let result = match options.workload {
+    match options.workload {
         Workload::RefreshApply => {
             let mut results = client.subscribe(&manifest.query).await;
             let mut last = next_result(&mut results, options.timeout, "the first answer").await?;
@@ -463,7 +485,7 @@ async fn run_workload(
                 // follows every accepted transaction, so no write stays pending.
                 player.load(&step_file("refresh-ok", step), fault_at(step)).await?;
                 let _ = player.send_staged()?;
-                wait_for_refreshes(&client, 1 + step as u64, options.timeout).await?;
+                wait_for_refreshes(client, 1 + step as u64, options.timeout).await?;
             }
             let last = client
                 .query(&manifest.query)
@@ -503,9 +525,7 @@ async fn run_workload(
             outcome.correctness.expected_state_sha256 = Some(expected);
             Ok(())
         }
-    };
-    client.shutdown().await;
-    result
+    }
 }
 
 /// The fixture's line as this client's own transaction.
@@ -601,7 +621,11 @@ fn peer_presence_sha256(presence: &Value, peer: &str) -> Result<String, String> 
 /// What the loopback socket alone costs for this workload: the same frames to
 /// a socket that only receives them, or one small round trip for a write.
 async fn transport_floor(player: &Player, fixture: &Fixture, options: &Options) -> Result<u64, String> {
-    let (mut socket, _) = tokio_tungstenite::connect_async(player.url())
+    // No size limit here: the floor is the socket's cost, whatever the frame's size.
+    let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    config.max_frame_size = None;
+    config.max_message_size = None;
+    let (mut socket, _) = tokio_tungstenite::connect_async_with_config(player.url(), Some(config), false)
         .await
         .map_err(|e| format!("the calibration socket did not connect: {e}"))?;
     let steps = fixture.manifest.steps.min(5);
