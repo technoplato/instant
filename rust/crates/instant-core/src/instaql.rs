@@ -2247,4 +2247,101 @@ mod tests {
             .collect();
         assert_eq!(handles, vec!["alice", "bob"]);
     }
+
+    // -----------------------------------------------------------------------
+    // Default order: by creation time, as the TypeScript client orders
+    // -----------------------------------------------------------------------
+
+    /// Seven rows whose ids sort differently from the times they were made.
+    /// Returns the ids in the order they were created.
+    fn setup_notes_with_shuffled_ids() -> (Store, AttrsStore, Vec<&'static str>) {
+        let ids_by_creation = vec![
+            "6b0f6f4e-3a0c-4b0e-9d58-7f1a35a8d003",
+            "e1c2a9a4-93cf-4a5f-8a1e-0d7b7f0c2005",
+            "9d3c58b2-5d0a-4c6b-b7b3-4a6f1c1e9004",
+            "1f7f2b10-7c1b-4f8e-8f4b-2c3d4e5f6001",
+            "3a9e8c77-0b6d-4d2a-a1c9-9e8d7c6b5002",
+            "f4d0c1b2-a3e4-4f56-9789-0a1b2c3d4006",
+            "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2000",
+        ];
+
+        let mut attrs = HashMap::new();
+        attrs.insert("a-note-id".into(), blob_attr("a-note-id", "notes", "id"));
+        attrs.insert("a-note-text".into(), blob_attr("a-note-text", "notes", "text"));
+        let attrs_store = AttrsStore::new(attrs, None);
+
+        let mut triples = Vec::new();
+        for (i, id) in ids_by_creation.iter().enumerate() {
+            let t = 1_700_000_000_000_i64 + i as i64;
+            triples.push(vec![val!(*id), val!("a-note-id"), val!(*id), val!(t)]);
+            triples.push(vec![val!(*id), val!("a-note-text"), val!("text"), val!(t)]);
+        }
+        let store = create_store(&attrs_store, &triples, None, None);
+        (store, attrs_store, ids_by_creation)
+    }
+
+    fn ids_of(result: &QueryResult, etype: &str) -> Vec<String> {
+        result
+            .data
+            .get(etype)
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|row| row.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect()
+    }
+
+    #[test]
+    fn default_order_returns_rows_by_creation_time_not_by_id() {
+        let (store, attrs_store, ids_by_creation) = setup_notes_with_shuffled_ids();
+        let mut ctx = QueryCtx {
+            store,
+            attrs_store,
+            page_info: None,
+        };
+
+        let result = query(&mut ctx, &val!({ "notes": {} }));
+        assert_eq!(ids_of(&result, "notes"), ids_by_creation);
+
+        // Naming the server's creation time gives the same order, and
+        // "desc" reverses it.
+        let asc = query(
+            &mut ctx,
+            &val!({ "notes": { "$": { "order": { "serverCreatedAt": "asc" } } } }),
+        );
+        assert_eq!(ids_of(&asc, "notes"), ids_by_creation);
+
+        let desc = query(
+            &mut ctx,
+            &val!({ "notes": { "$": { "order": { "serverCreatedAt": "desc" } } } }),
+        );
+        let newest_first: Vec<&str> = ids_by_creation.iter().rev().copied().collect();
+        assert_eq!(ids_of(&desc, "notes"), newest_first);
+    }
+
+    /// A row written locally has not been given a time by the server yet. It
+    /// sorts after every row the server sent, wherever its id falls.
+    #[test]
+    fn a_locally_written_row_sorts_after_server_rows_in_default_order() {
+        let (store, mut attrs_store, ids_by_creation) = setup_notes_with_shuffled_ids();
+        // An id that sorts before every server row's id.
+        let local_id = "00000000-0000-4000-8000-000000000000";
+        let steps = vec![
+            vec![val!("add-triple"), val!(local_id), val!("a-note-id"), val!(local_id)],
+            vec![val!("add-triple"), val!(local_id), val!("a-note-text"), val!("new")],
+        ];
+        let after = crate::store::transact(&store, &attrs_store, &steps);
+        attrs_store = after.attrs_store;
+
+        let mut ctx = QueryCtx {
+            store: after.store,
+            attrs_store,
+            page_info: None,
+        };
+        let result = query(&mut ctx, &val!({ "notes": {} }));
+
+        let mut expected: Vec<&str> = ids_by_creation.clone();
+        expected.push(local_id);
+        assert_eq!(ids_of(&result, "notes"), expected);
+    }
 }
