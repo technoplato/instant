@@ -857,11 +857,7 @@ pub fn transact(
 /// As in [`transact`], steps in `create` or `update` mode are kept or
 /// dropped by whether their entity exists before any step of this list is
 /// applied.
-pub fn transact_in_place(
-    store: &mut Store,
-    attrs_store: &mut AttrsStore,
-    tx_steps: &[Vec<Value>],
-) {
+pub fn transact_in_place(store: &mut Store, attrs_store: &mut AttrsStore, tx_steps: &[Vec<Value>]) {
     // Filter tx steps for create/update mode
     let filtered: Vec<&Vec<Value>> = tx_steps
         .iter()
@@ -891,7 +887,9 @@ pub fn transact_in_place(
                         .map(|attr| attr.fwd_etype().to_string());
 
                     let pk_id = fwd_etype.and_then(|et| {
-                        attrs_store.get_primary_key_attr(&et).map(|pk| pk.id.clone())
+                        attrs_store
+                            .get_primary_key_attr(&et)
+                            .map(|pk| pk.id.clone())
                     });
 
                     let exists = pk_id

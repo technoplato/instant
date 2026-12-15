@@ -2192,15 +2192,28 @@ mod tests {
     fn setup_items(n: usize) -> (Store, AttrsStore) {
         let mut attrs = HashMap::new();
         attrs.insert("a-item-id".into(), blob_attr("a-item-id", "items", "id"));
-        attrs.insert("a-item-text".into(), blob_attr("a-item-text", "items", "text"));
+        attrs.insert(
+            "a-item-text".into(),
+            blob_attr("a-item-text", "items", "text"),
+        );
         let attrs_store = AttrsStore::new(attrs, None);
 
         let mut triples = Vec::with_capacity(n * 2);
         for i in 0..n {
             let id = format!("item-{i:06}");
             let t = 1_700_000_000_000_i64 + i as i64;
-            triples.push(vec![val!(id.as_str()), val!("a-item-id"), val!(id.as_str()), val!(t)]);
-            triples.push(vec![val!(id.as_str()), val!("a-item-text"), val!("text"), val!(t)]);
+            triples.push(vec![
+                val!(id.as_str()),
+                val!("a-item-id"),
+                val!(id.as_str()),
+                val!(t),
+            ]);
+            triples.push(vec![
+                val!(id.as_str()),
+                val!("a-item-text"),
+                val!("text"),
+                val!(t),
+            ]);
         }
         let store = create_store(&attrs_store, &triples, None, None);
         (store, attrs_store)
@@ -2284,7 +2297,10 @@ mod tests {
 
         let mut attrs = HashMap::new();
         attrs.insert("a-note-id".into(), blob_attr("a-note-id", "notes", "id"));
-        attrs.insert("a-note-text".into(), blob_attr("a-note-text", "notes", "text"));
+        attrs.insert(
+            "a-note-text".into(),
+            blob_attr("a-note-text", "notes", "text"),
+        );
         let attrs_store = AttrsStore::new(attrs, None);
 
         let mut triples = Vec::new();
@@ -2344,8 +2360,18 @@ mod tests {
         // An id that sorts before every server row's id.
         let local_id = "00000000-0000-4000-8000-000000000000";
         let steps = vec![
-            vec![val!("add-triple"), val!(local_id), val!("a-note-id"), val!(local_id)],
-            vec![val!("add-triple"), val!(local_id), val!("a-note-text"), val!("new")],
+            vec![
+                val!("add-triple"),
+                val!(local_id),
+                val!("a-note-id"),
+                val!(local_id),
+            ],
+            vec![
+                val!("add-triple"),
+                val!(local_id),
+                val!("a-note-text"),
+                val!("new"),
+            ],
         ];
         let after = crate::store::transact(&store, &attrs_store, &steps);
         attrs_store = after.attrs_store;

@@ -947,10 +947,7 @@ impl Reactor {
 
                 let connect = tokio::time::timeout(
                     options.connect_timeout,
-                    NativeTransport::connect_with_limit(
-                        &config.ws_uri,
-                        options.max_message_size,
-                    ),
+                    NativeTransport::connect_with_limit(&config.ws_uri, options.max_message_size),
                 );
                 let end = tokio::select! {
                     connected = connect => match connected {
@@ -2332,9 +2329,11 @@ impl Reactor {
                 instaql::query_with(server_store, attrs_store, None, &core_query)
             } else {
                 let mut optimistic_store = server_store.working_copy();
-                let changes_attrs = pending
-                    .iter()
-                    .any(|m| m.tx_steps.iter().any(|step| store::step_changes_attrs(step)));
+                let changes_attrs = pending.iter().any(|m| {
+                    m.tx_steps
+                        .iter()
+                        .any(|step| store::step_changes_attrs(step))
+                });
                 if changes_attrs {
                     let mut optimistic_attrs = attrs_store.clone();
                     for mutation in &pending {
@@ -4760,7 +4759,11 @@ mod tests {
             1,
             "ten pending writes on one query: one working copy of its store"
         );
-        assert_eq!(published_joe(&state, &hash)["handle"], "joe-9", "the writes apply in order");
+        assert_eq!(
+            published_joe(&state, &hash)["handle"],
+            "joe-9",
+            "the writes apply in order"
+        );
     }
 
     #[test]
@@ -4852,7 +4855,10 @@ mod tests {
     /// A state with one subscribed query whose result stays at tx 1, so no
     /// later write is ever "seen" by it: the case of a client that writes
     /// rows its own queries do not select.
-    fn state_with_a_query_no_refresh_follows(options: &ClientOptions, clock: Clock) -> ReactorState {
+    fn state_with_a_query_no_refresh_follows(
+        options: &ClientOptions,
+        clock: Clock,
+    ) -> ReactorState {
         let mut state = ReactorState::with_options(
             ConnectionConfig {
                 app_id: "test".to_string(),
@@ -4896,14 +4902,18 @@ mod tests {
     #[test]
     fn a_confirmed_write_is_dropped_after_the_keep_time_with_no_refresh() {
         let (clock, now) = hand_clock();
-        let options = ClientOptions::default()
-            .with_confirmed_write_cleanup(Duration::from_secs(30), 0);
+        let options =
+            ClientOptions::default().with_confirmed_write_cleanup(Duration::from_secs(30), 0);
         let mut state = state_with_a_query_no_refresh_follows(&options, clock);
         hold_write(&mut state, Some(100));
 
         advance(&now, Duration::from_secs(29));
         assert!(!Reactor::cleanup_confirmed_mutations(&mut state));
-        assert_eq!(state.pending_mutations.len(), 1, "29 s after confirmation: still held");
+        assert_eq!(
+            state.pending_mutations.len(),
+            1,
+            "29 s after confirmation: still held"
+        );
 
         advance(&now, Duration::from_secs(2));
         assert!(Reactor::cleanup_confirmed_mutations(&mut state));
@@ -4918,8 +4928,8 @@ mod tests {
     #[test]
     fn the_keep_time_never_drops_a_write_the_server_has_not_confirmed() {
         let (clock, now) = hand_clock();
-        let options = ClientOptions::default()
-            .with_confirmed_write_cleanup(Duration::from_secs(30), 0);
+        let options =
+            ClientOptions::default().with_confirmed_write_cleanup(Duration::from_secs(30), 0);
         let mut state = state_with_a_query_no_refresh_follows(&options, clock);
         hold_write(&mut state, Some(100));
         hold_write(&mut state, None);
@@ -4928,7 +4938,10 @@ mod tests {
         Reactor::cleanup_confirmed_mutations(&mut state);
 
         assert_eq!(state.pending_mutations.len(), 1);
-        assert_eq!(state.pending_mutations[0].tx_id, None, "the unconfirmed write stays");
+        assert_eq!(
+            state.pending_mutations[0].tx_id, None,
+            "the unconfirmed write stays"
+        );
     }
 
     /// With the default options the rule applies from 200 held writes, as in
@@ -4943,7 +4956,11 @@ mod tests {
         advance(&now, Duration::from_secs(31));
 
         Reactor::cleanup_confirmed_mutations(&mut state);
-        assert_eq!(state.pending_mutations.len(), 199, "below the threshold: held");
+        assert_eq!(
+            state.pending_mutations.len(),
+            199,
+            "below the threshold: held"
+        );
 
         hold_write(&mut state, Some(1000));
         Reactor::cleanup_confirmed_mutations(&mut state);
@@ -5010,7 +5027,12 @@ mod tests {
                 ..QuerySub::new(shelves, shelves_tx)
             },
         );
-        push_pending_update(&mut state, &attrs_store, one_field("handle", "joe2"), Some(101));
+        push_pending_update(
+            &mut state,
+            &attrs_store,
+            one_field("handle", "joe2"),
+            Some(101),
+        );
 
         let reactor = dummy_reactor();
         *reactor.state.write().await = state;
@@ -5086,8 +5108,10 @@ mod tests {
         {
             let mut s = reactor.state.write().await;
             s.attrs_store = Some(attrs);
-            s.queries
-                .insert(ReactorState::query_hash(&q), QuerySub::new(q.clone(), result_tx));
+            s.queries.insert(
+                ReactorState::query_hash(&q),
+                QuerySub::new(q.clone(), result_tx),
+            );
         }
 
         deliver(
@@ -5134,7 +5158,12 @@ mod tests {
         let reactor = dummy_reactor();
 
         let _ = reactor
-            .transact(serde_json::json!([["add-triple", "n1", "a-notes-title", "x"]]))
+            .transact(serde_json::json!([[
+                "add-triple",
+                "n1",
+                "a-notes-title",
+                "x"
+            ]]))
             .await;
 
         assert_eq!(

@@ -495,9 +495,11 @@ impl NativeTransport {
     ) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
         // The server sends a whole result as one frame, so the frame limit
         // and the message limit are the same number.
-        let mut ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-        ws_config.max_message_size = Some(max_message_size);
-        ws_config.max_frame_size = Some(max_message_size);
+        let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+            max_message_size: Some(max_message_size),
+            max_frame_size: Some(max_message_size),
+            ..Default::default()
+        };
         let (ws_stream, _response) =
             tokio_tungstenite::connect_async_with_config(uri, Some(ws_config), false).await?;
         let (write, read) = ws_stream.split();

@@ -28,7 +28,9 @@ async fn there_is_no_next_page_when_every_row_fits_in_the_first() {
     let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
     let client = InstantAsync::new(cfg).await.expect("connect");
 
-    let mut pages = client.subscribe_infinite_query(&json!({"notes": {}}), 10).await;
+    let mut pages = client
+        .subscribe_infinite_query(&json!({"notes": {}}), 10)
+        .await;
     let first = tokio::time::timeout(Duration::from_secs(5), pages.next_page())
         .await
         .expect("first page in time")

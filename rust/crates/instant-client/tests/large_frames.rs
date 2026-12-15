@@ -46,7 +46,10 @@ async fn a_result_over_16_mib_in_one_frame_reaches_the_subscriber() {
     assert_eq!(title.len(), 17 * MIB);
 
     let live = client.liveness().await;
-    assert_eq!(live.connections, 1, "the socket that asked is the socket that answered");
+    assert_eq!(
+        live.connections, 1,
+        "the socket that asked is the socket that answered"
+    );
     assert_eq!(live.counters.messages_over_limit, 0);
     client.close().await;
 }
@@ -61,14 +64,15 @@ async fn a_message_over_the_limit_is_counted_and_stays_the_last_error_across_rec
         .with_max_message_size(64 * 1024)
         .with_backoff(Duration::from_millis(50), Duration::from_millis(200));
     let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
-    let client = InstantAsync::with_options(cfg, options).await.expect("connect");
+    let client = InstantAsync::with_options(cfg, options)
+        .await
+        .expect("connect");
     let _todos = client.subscribe(&json!({"todos": {}})).await;
 
     // The answer is refused; the client connects again and is refused again.
     let mut live = client.liveness().await;
     for _ in 0..200 {
-        if live.counters.messages_over_limit >= 2
-            && live.status == ConnectionStatus::Authenticated
+        if live.counters.messages_over_limit >= 2 && live.status == ConnectionStatus::Authenticated
         {
             break;
         }
@@ -89,7 +93,9 @@ async fn a_message_over_the_limit_is_counted_and_stays_the_last_error_across_rec
         ConnectionStatus::Authenticated,
         "sampled while a new session is up"
     );
-    let last_error = live.last_error.expect("a new session does not clear this error");
+    let last_error = live
+        .last_error
+        .expect("a new session does not clear this error");
     assert!(
         last_error.contains("65536") && last_error.contains("limit"),
         "the error names the limit: {last_error}"
@@ -109,7 +115,9 @@ async fn after_a_message_over_the_limit_the_client_waits_before_it_asks_again() 
     // does. A healthy session that ends is otherwise reconnected at once.
     options.backoff_reset_after = Duration::ZERO;
     let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
-    let client = InstantAsync::with_options(cfg, options).await.expect("connect");
+    let client = InstantAsync::with_options(cfg, options)
+        .await
+        .expect("connect");
     let _todos = client.subscribe(&json!({"todos": {}})).await;
 
     tokio::time::sleep(Duration::from_millis(1500)).await;

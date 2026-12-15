@@ -18,7 +18,7 @@
 
 mod support;
 
-use instant_client::{Clock, ClientOptions, ConnectionConfig, Reactor};
+use instant_client::{ClientOptions, Clock, ConnectionConfig, Reactor};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,8 +42,7 @@ async fn held_writes_stay_bounded_when_writes_are_confirmed_and_no_refresh_follo
     let clock = Clock::new(move || *read.lock().unwrap());
     // The TypeScript client's 30 s, from the first held write (its tests set
     // the threshold to 0 too).
-    let options =
-        ClientOptions::default().with_confirmed_write_cleanup(Duration::from_secs(30), 0);
+    let options = ClientOptions::default().with_confirmed_write_cleanup(Duration::from_secs(30), 0);
     let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
     let reactor = Reactor::with_clock(cfg, options, clock);
     reactor.start().await.expect("start");
@@ -53,10 +52,13 @@ async fn held_writes_stay_bounded_when_writes_are_confirmed_and_no_refresh_follo
         .expect("attrs");
 
     let mut todos = reactor.subscribe(json!({"todos": {}})).await;
-    tokio::time::timeout(Duration::from_secs(5), todos.wait_for(|s| s.data().is_some()))
-        .await
-        .expect("todos answered in time")
-        .expect("todos channel open");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        todos.wait_for(|s| s.data().is_some()),
+    )
+    .await
+    .expect("todos answered in time")
+    .expect("todos channel open");
 
     // Six confirmed writes to a collection the query does not select.
     for i in 0..6 {
