@@ -355,15 +355,18 @@ pub fn run(options: &Options) -> LiveLineResult {
     let baseline = meter::process();
     let outcome = runtime.block_on(async {
         let mut outcome = Outcome::default();
+        // The calibration's frames are the player's, not the run's.
+        let calibration = player.report().await.unwrap_or_default();
         if let Err(reason) = run_workload(&player, &fixture, options, &mut outcome).await {
             outcome.failures.push(reason);
         }
         if let Ok(report) = player.report().await {
             outcome.correctness.add_queries = report.ops.get("add-query").copied().unwrap_or(0) as u64;
-            result.wire.frames_in = report.frames_out;
-            result.wire.bytes_in = report.bytes_out;
-            result.wire.frames_out = report.frames_in;
-            result.wire.bytes_out = report.bytes_in;
+            // Named from the client's side: `in` is what the client received.
+            result.wire.frames_in = report.frames_out - calibration.frames_out;
+            result.wire.bytes_in = report.bytes_out - calibration.bytes_out;
+            result.wire.frames_out = report.frames_in - calibration.frames_in;
+            result.wire.bytes_out = report.bytes_in - calibration.bytes_in;
         }
         outcome
     });
@@ -418,8 +421,6 @@ async fn run_workload(
     options: &Options,
     outcome: &mut Outcome,
 ) -> Result<(), String> {
-    #[allow(unreachable_code)]
-    return Err("the live-line workloads are not built yet".to_string());
     let manifest = &fixture.manifest;
     let client = connect(player).await?;
     let fault_at = |step: usize| if step == manifest.steps { options.fault } else { Fault::None };
@@ -679,8 +680,6 @@ pub fn conformance(fixture_dir: &std::path::Path, timeout: Duration) -> Result<C
 }
 
 async fn conformance_steps(player: &Player, fixture: &Fixture, timeout: Duration) -> Result<ConformanceReport, String> {
-    #[allow(unreachable_code)]
-    return Err("the conformance run is not built yet".to_string());
     let manifest = &fixture.manifest;
     let client = connect(player).await?;
     let mut checks: Vec<Check> = Vec::new();

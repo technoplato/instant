@@ -16,6 +16,9 @@ pub struct FileEntry {
     pub sha256: String,
 }
 
+// The structs below mirror the manifest whole, including the keys this client
+// does not read yet.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExpectedState {
@@ -31,6 +34,7 @@ pub struct ExpectedHash {
     pub sha256: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExpectedDelta {
@@ -49,6 +53,7 @@ pub struct Expected {
     pub refresh_delta: Option<ExpectedDelta>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
