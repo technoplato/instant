@@ -787,6 +787,10 @@ struct LinkStats {
     last_frame_at: Option<Instant>,
     connections: u64,
     last_error: Option<String>,
+    /// The last error is a message over the size limit. A new session does
+    /// not clear it (the same message is on its way again); a session that
+    /// stays healthy does.
+    last_error_is_size_refusal: bool,
     counters: Counters,
 }
 
@@ -800,6 +804,10 @@ enum SessionEnd {
     Closed { reason: String, stable: bool },
     /// The socket failed, went silent, or the server refused the init.
     Failed { reason: String, stable: bool },
+    /// The server sent a message over the client's size limit. Asking again
+    /// brings the same message, so this end is kept as the last error across
+    /// the sessions that follow.
+    TooLarge { reason: String, stable: bool },
 }
 
 /// What handling one server message means for the connection.
@@ -939,7 +947,10 @@ impl Reactor {
 
                 let connect = tokio::time::timeout(
                     options.connect_timeout,
-                    NativeTransport::connect(&config.ws_uri),
+                    NativeTransport::connect_with_limit(
+                        &config.ws_uri,
+                        options.max_message_size,
+                    ),
                 );
                 let end = tokio::select! {
                     connected = connect => match connected {
@@ -996,6 +1007,7 @@ impl Reactor {
                     SessionEnd::Closed { reason, stable } => {
                         if let Ok(mut l) = link.lock() {
                             l.last_error = Some(reason);
+                            l.last_error_is_size_refusal = false;
                         }
                         if !errored {
                             let _ = status_tx.send(ConnectionStatus::Closed);
@@ -1010,6 +1022,21 @@ impl Reactor {
                     SessionEnd::Failed { reason, stable } => {
                         if let Ok(mut l) = link.lock() {
                             l.last_error = Some(reason.clone());
+                            l.last_error_is_size_refusal = false;
+                        }
+                        errored = true;
+                        let _ = status_tx.send(ConnectionStatus::Errored(reason));
+                        if stable {
+                            backoff.reset();
+                            Duration::ZERO
+                        } else {
+                            backoff.next_delay()
+                        }
+                    }
+                    SessionEnd::TooLarge { reason, stable } => {
+                        if let Ok(mut l) = link.lock() {
+                            l.last_error = Some(reason.clone());
+                            l.last_error_is_size_refusal = true;
                         }
                         errored = true;
                         let _ = status_tx.send(ConnectionStatus::Errored(reason));
@@ -1216,6 +1243,20 @@ impl Reactor {
                             let _ = transport.close().await;
                             let stable = stable(authenticated_at);
                             return match reason {
+                                crate::connection::CloseReason::TooLarge { size, limit } => {
+                                    if let Ok(mut l) = cx.link.lock() {
+                                        l.counters.messages_over_limit += 1;
+                                    }
+                                    tracing::warn!(
+                                        size = size,
+                                        limit = limit,
+                                        "instant-client: the server sent a message over the size limit; the socket ended"
+                                    );
+                                    SessionEnd::TooLarge {
+                                        reason: reason.to_string(),
+                                        stable,
+                                    }
+                                }
                                 crate::connection::CloseReason::Error(_) => SessionEnd::Failed {
                                     reason: reason.to_string(),
                                     stable,
@@ -1353,7 +1394,12 @@ impl Reactor {
                                             authenticated_at = Some(Instant::now());
                                             *errored = false;
                                             if let Ok(mut l) = cx.link.lock() {
-                                                l.last_error = None;
+                                                // A message over the size
+                                                // limit is on its way again:
+                                                // that error stays.
+                                                if !l.last_error_is_size_refusal {
+                                                    l.last_error = None;
+                                                }
                                             }
                                             let _ = cx
                                                 .status_tx
@@ -1422,6 +1468,16 @@ impl Reactor {
                     return SessionEnd::Shutdown;
                 }
                 _ = ping.tick() => {
+                    // A session that has stayed healthy has outlived an
+                    // earlier message over the size limit: the error is old.
+                    if stable(authenticated_at) {
+                        if let Ok(mut l) = cx.link.lock() {
+                            if l.last_error_is_size_refusal {
+                                l.last_error_is_size_refusal = false;
+                                l.last_error = None;
+                            }
+                        }
+                    }
                     // Bound ping sends so a peer with a full TCP receive window
                     // cannot hang the session loop; treat failure/timeout as dead.
                     let ping_timeout = cx.options.silence_timeout.max(Duration::from_millis(1));

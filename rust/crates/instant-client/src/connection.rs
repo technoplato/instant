@@ -397,6 +397,10 @@ pub enum CloseReason {
     Eof,
     /// The socket failed with this error.
     Error(String),
+    /// The server sent a message of `size` bytes, over the `limit` this
+    /// client was given ([`ClientOptions::max_message_size`]). The socket
+    /// cannot go on after it, and asking again would bring the same message.
+    TooLarge { size: usize, limit: usize },
 }
 
 impl std::fmt::Display for CloseReason {
@@ -405,6 +409,10 @@ impl std::fmt::Display for CloseReason {
             CloseReason::CloseFrame => write!(f, "the server closed the socket"),
             CloseReason::Eof => write!(f, "the socket dropped"),
             CloseReason::Error(e) => write!(f, "socket error: {e}"),
+            CloseReason::TooLarge { size, limit } => write!(
+                f,
+                "the server sent a message of {size} bytes, over this client's limit of {limit} bytes (ClientOptions::max_message_size)"
+            ),
         }
     }
 }
@@ -475,7 +483,23 @@ impl NativeTransport {
     /// server message, a sign of life for every other frame, and one final
     /// `Closed` with the reason when the socket ends.
     pub async fn connect(uri: &str) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
-        let (ws_stream, _response) = tokio_tungstenite::connect_async(uri).await?;
+        Self::connect_with_limit(uri, DEFAULT_MAX_MESSAGE_SIZE).await
+    }
+
+    /// Connect, accepting messages (and frames) of up to `max_message_size`
+    /// bytes from the server. A larger one ends the socket with
+    /// [`CloseReason::TooLarge`].
+    pub async fn connect_with_limit(
+        uri: &str,
+        max_message_size: usize,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
+        // The server sends a whole result as one frame, so the frame limit
+        // and the message limit are the same number.
+        let mut ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+        ws_config.max_message_size = Some(max_message_size);
+        ws_config.max_frame_size = Some(max_message_size);
+        let (ws_stream, _response) =
+            tokio_tungstenite::connect_async_with_config(uri, Some(ws_config), false).await?;
         let (write, read) = ws_stream.split();
 
         let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -508,6 +532,17 @@ impl NativeTransport {
                         }
                     }
                     Ok(Message::Close(_)) => break CloseReason::CloseFrame,
+                    Err(tokio_tungstenite::tungstenite::Error::Capacity(
+                        tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong {
+                            size,
+                            max_size,
+                        },
+                    )) => {
+                        break CloseReason::TooLarge {
+                            size,
+                            limit: max_size,
+                        }
+                    }
                     Err(e) => break CloseReason::Error(e.to_string()),
                     Ok(_) => {
                         // Ping (auto-answered with Pong by tungstenite on the
