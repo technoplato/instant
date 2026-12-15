@@ -28,7 +28,7 @@ schema is copied from a real app.
 | `refresh-delta.json` (conformance only) | a `refresh-ok` whose computation is an `instaql-delta` adding one line | server, pushed |
 
 A row has ten fields: `id`, `sessionId`, `position`, `startMs`, `endMs`, `speaker`, `isFinal`, `text`, `wordTimings` (a
-JSON string, about half the row's bytes) and `createdAtMs`. On the wire a row is one join row of ten triples
+JSON string, about two fifths of the row's bytes) and `createdAtMs`. On the wire a row is one join row of ten triples
 `[entity, attribute, value, created-at]`; a row is about 1.7 KB.
 
 ## How a player uses them
