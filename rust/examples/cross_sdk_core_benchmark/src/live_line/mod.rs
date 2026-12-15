@@ -76,6 +76,8 @@ pub struct Options {
     pub fault: Fault,
     /// Measure what the loopback socket alone costs for this workload's frames.
     pub transport_floor: bool,
+    /// Count allocations. Off, a run shows what the counting itself costs in time.
+    pub count_allocations: bool,
 }
 
 impl Options {
@@ -88,6 +90,7 @@ impl Options {
             timeout: Duration::from_secs(60),
             fault: Fault::None,
             transport_floor: true,
+            count_allocations: true,
         }
     }
 }
@@ -351,7 +354,9 @@ pub fn run(options: &Options) -> LiveLineResult {
         }
     }
 
-    meter::enable_counting();
+    if options.count_allocations {
+        meter::enable_counting();
+    }
     let baseline = meter::process();
     let outcome = runtime.block_on(async {
         let mut outcome = Outcome::default();
@@ -870,7 +875,7 @@ fn canonical_text(value: &Value) -> Result<String, String> {
 
 const USAGE: &str = "usage: cross-sdk-core-benchmark --suite live-line --fixture <dir> \
 --workload <refresh-apply|transact-ack|presence-apply> [--pins <pins.json>] [--commit <sha>] \
-[--timeout-ms <n>] [--no-transport-floor]\n       cross-sdk-core-benchmark --suite live-line --conformance <dir>";
+[--timeout-ms <n>] [--no-transport-floor] [--no-allocation-count]\n       cross-sdk-core-benchmark --suite live-line --conformance <dir>";
 
 /// Runs the suite from the process arguments, prints the JSON result, and
 /// returns the exit code: 0 when the run is `ok`, 1 when it is not, 64 for a
@@ -903,6 +908,7 @@ pub fn main_from_args() -> i32 {
         options.timeout = Duration::from_millis(ms);
     }
     options.transport_floor = !args.iter().any(|a| a == "--no-transport-floor");
+    options.count_allocations = !args.iter().any(|a| a == "--no-allocation-count");
     let result = run(&options);
     println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
     if result.ok { 0 } else { 1 }
