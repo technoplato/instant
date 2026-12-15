@@ -404,10 +404,11 @@ pub fn run(options: &Options) -> LiveLineResult {
     };
     result.correctness = outcome.correctness;
     result.failures.extend(outcome.failures);
-    if result.operations != fixture.manifest.steps {
+    let expected_operations = fixture.manifest.operations(options.workload == Workload::PresenceApply);
+    if result.operations != expected_operations {
         result.failures.push(format!(
             "ran {} of the fixture's {} operations",
-            result.operations, fixture.manifest.steps
+            result.operations, expected_operations
         ));
     }
     if result.correctness.add_queries > 1 {
@@ -455,7 +456,8 @@ async fn workload_steps(
     outcome: &mut Outcome,
 ) -> Result<(), String> {
     let manifest = &fixture.manifest;
-    let fault_at = |step: usize| if step == manifest.steps { options.fault } else { Fault::None };
+    let last = manifest.operations(options.workload == Workload::PresenceApply);
+    let fault_at = |step: usize| if step == last { options.fault } else { Fault::None };
     match options.workload {
         Workload::RefreshApply => {
             let mut results = client.subscribe(&manifest.query).await;
@@ -515,7 +517,7 @@ async fn workload_steps(
             let mut presence = client.join_room(&manifest.room_type, &manifest.room_id).await;
             let mut last = Value::Null;
             tokio::time::sleep(SETTLE_BEFORE_PRESENCE).await;
-            for step in 1..=manifest.steps {
+            for step in 1..=manifest.operations(true) {
                 let size = player.load(&step_file("presence", step), fault_at(step)).await?;
                 let before = meter::counters();
                 let sent = player.send_staged()?;
@@ -533,7 +535,7 @@ async fn workload_steps(
             let expected = manifest
                 .expected
                 .presence
-                .get(manifest.steps - 1)
+                .get(manifest.operations(true) - 1)
                 .map(|e| e.sha256.clone())
                 .ok_or("the manifest names no presence hash")?;
             let actual = peer_presence_sha256(&last, &manifest.peer_session_id)?;
@@ -647,7 +649,7 @@ async fn transport_floor(player: &Player, fixture: &Fixture, options: &Options) 
     let (mut socket, _) = tokio_tungstenite::connect_async_with_config(player.url(), Some(config), false)
         .await
         .map_err(|e| format!("the calibration socket did not connect: {e}"))?;
-    let steps = fixture.manifest.steps.min(5);
+    let steps = fixture.manifest.operations(options.workload == Workload::PresenceApply).min(5);
     let mut samples = Vec::new();
     for step in 1..=steps {
         match options.workload {
@@ -774,7 +776,7 @@ async fn conformance_steps(player: &Player, fixture: &Fixture, timeout: Duration
 
     let mut presence = client.join_room(&manifest.room_type, &manifest.room_id).await;
     let mut last = Value::Null;
-    for step in 1..=manifest.steps {
+    for step in 1..=manifest.operations(true) {
         player.load(&step_file("presence", step), Fault::None).await?;
         let _ = player.send_staged()?;
         last = tokio::time::timeout(timeout, presence.next())

@@ -23,7 +23,7 @@ schema is copied from a real app.
 | `transact-KKK.json` | line `lines + K` as plain data (`namespace`, `id`, `fields`): each client writes it with its own API | client, as its own `transact` |
 | `transact-ok-KKK.json` | the acknowledgement of that write, `tx-id` 1000 + K | server, in answer to `transact` |
 | `join-room-ok.json` | the answer to `join-room` | server |
-| `presence-KKK.json` | a `refresh-presence` of the room with two members: this session, and a peer whose data is an interim line | server, pushed |
+| `presence-KKK.json` | a `refresh-presence` of the room with two members: this session, and a peer whose data is an interim line. There are `manifest.presenceSteps` of them: one per step in the conformance fixture, 25 in every benchmark size | server, pushed |
 | `patch-presence.json` (conformance only) | a `patch-presence` that replaces two fields of the peer's data | server, pushed |
 | `refresh-delta.json` (conformance only) | a `refresh-ok` whose computation is an `instaql-delta` adding one line | server, pushed |
 

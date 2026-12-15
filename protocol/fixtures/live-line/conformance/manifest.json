@@ -3,6 +3,7 @@
   "seed": 1,
   "lines": 8,
   "steps": 2,
+  "presenceSteps": 2,
   "namespace": "captions",
   "fields": [
     "id",

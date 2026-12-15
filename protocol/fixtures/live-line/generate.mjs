@@ -4,7 +4,7 @@
 // It writes the frames an Instant server sends while one caption session grows by
 // one final line at a time, as text files every client reads byte for byte:
 //
-//   node generate.mjs --out <dir> --lines 3000 --steps 9      one benchmark size
+//   node generate.mjs --out <dir> --lines 3000 --steps 9      one benchmark size (25 presence frames)
 //   node generate.mjs --conformance                           rewrite ./conformance (8 lines, 2 steps)
 //   node generate.mjs --check                                 the committed files and pins still match the seed
 //   node generate.mjs --pin                                   rewrite ./pins.json for the benchmark sizes
@@ -37,11 +37,15 @@ export const FIELDS = [
   'wordTimings',
   'createdAtMs',
 ];
-/** The sizes the benchmark runs: lines already held, and how many final lines are then added. */
+/**
+ * The sizes the benchmark runs: lines already held, how many final lines are then added, and how many presence
+ * frames. A presence frame is small whatever the size, so every size carries the same 25: enough samples for a
+ * median that repeats.
+ */
 export const BENCHMARK_SIZES = [
-  { lines: 500, steps: 15 },
-  { lines: 3000, steps: 9 },
-  { lines: 10000, steps: 5 },
+  { lines: 500, steps: 15, presenceSteps: 25 },
+  { lines: 3000, steps: 9, presenceSteps: 25 },
+  { lines: 10000, steps: 5, presenceSteps: 25 },
 ];
 const WINDOW = 16;
 const BASE_TIME_MS = 1_700_000_000_000;
@@ -156,7 +160,7 @@ export function stateHashes(rows) {
 // Frames
 // ---------------------------------------------------------------------------
 
-export function buildFixture({ lines, steps, seed = DEFAULT_SEED, conformance = false }) {
+export function buildFixture({ lines, steps, presenceSteps = steps, seed = DEFAULT_SEED, conformance = false }) {
   const sessionId = uuid(seed, 'session', 0);
   const ownSessionId = uuid(seed, 'own-session', 0);
   const peerSessionId = uuid(seed, 'peer-session', 0);
@@ -241,6 +245,8 @@ export function buildFixture({ lines, steps, seed = DEFAULT_SEED, conformance = 
     files[name('transact', k)] = JSON.stringify({ namespace: NAMESPACE, id, fields });
     files[name('transact-ok', k)] = `{"op":"transact-ok","tx-id":${BASE_TX_ID + k}}`;
     expectedState.push({ step: k, lines: lines + k, ...stateHashes(rows.slice(0, lines + k)) });
+  }
+  for (let k = 1; k <= presenceSteps; k++) {
     const data = presenceData(k);
     files[name('presence', k)] = presenceFrame(data);
     expectedPresence.push({ step: k, sha256: sha256(canonical(data)) });
@@ -248,13 +254,13 @@ export function buildFixture({ lines, steps, seed = DEFAULT_SEED, conformance = 
 
   const expected = { state: expectedState, presence: expectedPresence };
   if (conformance) {
-    const last = presenceData(steps);
-    const patched = { ...last, revision: steps + 1, interim: last.interim + ' ' + VOCABULARY[0] };
+    const last = presenceData(presenceSteps);
+    const patched = { ...last, revision: presenceSteps + 1, interim: last.interim + ' ' + VOCABULARY[0] };
     files['patch-presence.json'] =
       `{"op":"patch-presence","room-id":${JSON.stringify(sessionId)},"edits":[` +
       `[[${JSON.stringify(peerSessionId)},"data","interim"],"r",${JSON.stringify(patched.interim)}],` +
       `[[${JSON.stringify(peerSessionId)},"data","revision"],"r",${patched.revision}]]}`;
-    expected.patchPresence = { after: `presence step ${steps}`, sha256: sha256(canonical(patched)) };
+    expected.patchPresence = { after: `presence step ${presenceSteps}`, sha256: sha256(canonical(patched)) };
 
     const delta = rows[lines + steps];
     files['refresh-delta.json'] =
@@ -286,6 +292,7 @@ export function buildFixture({ lines, steps, seed = DEFAULT_SEED, conformance = 
     seed,
     lines,
     steps,
+    presenceSteps,
     namespace: NAMESPACE,
     fields: FIELDS,
     window: WINDOW,
@@ -371,10 +378,15 @@ function main(argv) {
   const lines = Number(value('--lines'));
   const steps = Number(value('--steps'));
   if (!out || !Number.isInteger(lines) || !Number.isInteger(steps) || lines < 1 || steps < 1) {
-    console.error('usage: generate.mjs --out <dir> --lines <n> --steps <k> [--seed <s>] | --conformance | --pin | --check');
+    console.error(
+      'usage: generate.mjs --out <dir> --lines <n> --steps <k> [--presence-steps <p>] [--seed <s>] | --conformance | --pin | --check',
+    );
     return 64;
   }
-  const fixture = buildFixture({ lines, steps, seed });
+  // A pinned benchmark size brings its own number of presence frames.
+  const pinned = BENCHMARK_SIZES.find((size) => size.lines === lines && size.steps === steps);
+  const presenceSteps = Number(value('--presence-steps', pinned?.presenceSteps ?? steps));
+  const fixture = buildFixture({ lines, steps, presenceSteps, seed });
   writeFixture(out, fixture);
   console.log(`${pinKey({ lines, steps })} ${fixture.manifest.sha256} ${out}`);
   return 0;

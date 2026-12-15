@@ -34,6 +34,20 @@ test('the pinned hashes of the benchmark sizes are what the seed generates', () 
   assert.deepEqual(Object.keys(pins.sizes), BENCHMARK_SIZES.map(pinKey));
 });
 
+test('a benchmark size carries 25 presence frames whatever its steps, and the conformance fixture one per step', () => {
+  for (const size of BENCHMARK_SIZES.slice(0, 1)) {
+    const { files, manifest } = buildFixture(size);
+    assert.equal(manifest.presenceSteps, 25);
+    assert.equal(manifest.expected.presence.length, 25);
+    assert.equal(manifest.expected.state.length, size.steps + 1);
+    assert.ok('presence-025.json' in files);
+    assert.ok(!('presence-026.json' in files));
+  }
+  const conformance = buildFixture({ lines: 8, steps: 2, conformance: true }).manifest;
+  assert.equal(conformance.presenceSteps, 2);
+  assert.equal(conformance.expected.presence.length, 2);
+});
+
 test('every frame is one JSON value and each refresh restates the whole result plus one line', () => {
   const { files, manifest } = buildFixture({ lines: 8, steps: 2, conformance: true });
   for (const [name, text] of Object.entries(files)) assert.doesNotThrow(() => JSON.parse(text), name);

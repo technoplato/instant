@@ -61,6 +61,9 @@ pub struct Manifest {
     pub seed: u64,
     pub lines: usize,
     pub steps: usize,
+    /// How many presence frames the fixture holds, when not one per step.
+    #[serde(default)]
+    pub presence_steps: Option<usize>,
     pub namespace: String,
     pub fields: Vec<String>,
     pub window: usize,
@@ -72,6 +75,18 @@ pub struct Manifest {
     pub sha256: String,
     pub files: BTreeMap<String, FileEntry>,
     pub expected: Expected,
+}
+
+impl Manifest {
+    /// How many operations a workload has: a presence frame is small, so a
+    /// benchmark size carries more of them than it has steps.
+    pub fn operations(&self, presence: bool) -> usize {
+        if presence {
+            self.presence_steps.unwrap_or(self.steps)
+        } else {
+            self.steps
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
