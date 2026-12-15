@@ -51,7 +51,7 @@
 //! Key function: [`query`].
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::attrs::{AttrsStore, InstantDBAttr};
@@ -1179,11 +1179,18 @@ fn is_leading(form: &BTreeMap<String, Value>) -> bool {
 /// the sort order of query results (BTreeMap would re-sort by key).
 type OrderedObjects = Vec<(String, Value)>;
 
-fn ordered_objects_contains(objs: &OrderedObjects, key: &str) -> bool {
-    objs.iter().any(|(k, _)| {
+/// The ids a query has already looked at, so that a row which matched more
+/// than once is kept once, in the place of its first match. One hash probe
+/// per row, whatever the size of the result.
+#[derive(Default)]
+struct SeenIds<'a>(HashSet<&'a str>);
+
+impl<'a> SeenIds<'a> {
+    /// Record `id`; `true` if this is the first time it is seen.
+    fn first_time(&mut self, id: &'a str) -> bool {
         crate::probe::count_dedup_probe();
-        k == key
-    })
+        self.0.insert(id)
+    }
 }
 
 fn run_datalog_and_return_objects(
@@ -1282,9 +1289,10 @@ fn run_datalog_and_return_objects(
     // Build objects (preserving sort order via Vec)
     let blob_attrs = object_attrs(attrs_store, etype, fields);
     let mut objects: OrderedObjects = Vec::new();
+    let mut seen = SeenIds::default();
 
     for (id_str, order_val) in &id_vecs {
-        if ordered_objects_contains(&objects, id_str) {
+        if !seen.first_time(id_str) {
             continue;
         }
 
