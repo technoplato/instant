@@ -189,7 +189,6 @@ impl InstantDBAttr {
 ///
 /// Caches are built on first access and invalidated whenever the underlying
 /// attrs map changes (add/delete/update).
-#[derive(Clone)]
 pub struct AttrsStore {
     pub attrs: HashMap<String, InstantDBAttr>,
     pub link_index: Option<LinkIndex>,
@@ -203,6 +202,23 @@ pub struct AttrsStore {
     forward_idents_cache: Option<HashMap<String, HashMap<String, InstantDBAttr>>>,
     // etype -> label -> attr (reverse idents)
     rev_idents_cache: Option<HashMap<String, HashMap<String, InstantDBAttr>>>,
+}
+
+/// A whole copy of the catalog and of the lookup tables built so far. Its
+/// cost grows with the number of attributes, so it is counted for tests
+/// (`probe::catalog_copies`).
+impl Clone for AttrsStore {
+    fn clone(&self) -> Self {
+        crate::probe::count_catalog_copy();
+        AttrsStore {
+            attrs: self.attrs.clone(),
+            link_index: self.link_index.clone(),
+            blob_attrs_cache: self.blob_attrs_cache.clone(),
+            primary_keys_cache: self.primary_keys_cache.clone(),
+            forward_idents_cache: self.forward_idents_cache.clone(),
+            rev_idents_cache: self.rev_idents_cache.clone(),
+        }
+    }
 }
 
 impl AttrsStore {

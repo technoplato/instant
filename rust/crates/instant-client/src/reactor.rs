@@ -244,6 +244,34 @@ impl QuerySub {
     }
 }
 
+/// Where the reactor reads the time from. The system's clock unless a test
+/// puts its own in ([`Reactor::with_clock`]), so that rules about elapsed
+/// time can be tested without waiting.
+#[derive(Clone)]
+pub struct Clock(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+impl Clock {
+    /// The system's monotonic clock.
+    pub fn system() -> Self {
+        Clock(Arc::new(Instant::now))
+    }
+
+    /// A clock that answers with whatever `now` returns.
+    pub fn new(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Clock(Arc::new(now))
+    }
+
+    fn now(&self) -> Instant {
+        (self.0)()
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Clock::system()
+    }
+}
+
 /// State of a pending transaction awaiting server confirmation.
 struct PendingTx {
     result_sender: tokio::sync::oneshot::Sender<Result<Option<i64>>>,
@@ -264,6 +292,9 @@ struct PendingMutation {
     tx_steps_json: Value,
     /// Server-assigned tx-id, set when TransactOk arrives.
     tx_id: Option<i64>,
+    /// When the server confirmed this write, by the reactor's clock. `None`
+    /// until it does.
+    confirmed_at: Option<Instant>,
     /// Ordering key for FIFO replay.
     #[allow(dead_code)]
     order: u64,
@@ -306,6 +337,14 @@ pub struct ReactorState {
     /// The server's words when it refused this client's init (a bad or revoked
     /// token). Cleared by the next init-ok.
     init_refused: Option<String>,
+    /// The time, for rules about how long ago something happened.
+    clock: Clock,
+    /// How long a confirmed write is held for queries that have not shown it
+    /// ([`ClientOptions::confirmed_write_keep`]).
+    confirmed_write_keep: Duration,
+    /// From how many held writes that limit applies
+    /// ([`ClientOptions::confirmed_write_threshold`]).
+    confirmed_write_threshold: usize,
 }
 
 /// A request whose reply the reactor must hand to someone.
@@ -363,7 +402,13 @@ struct RoomState {
 }
 
 impl ReactorState {
+    /// A state with the default options and the system's clock.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(config: ConnectionConfig) -> Self {
+        Self::with_options(config, &ClientOptions::default(), Clock::system())
+    }
+
+    fn with_options(config: ConnectionConfig, options: &ClientOptions, clock: Clock) -> Self {
         Self {
             config,
             session_id: None,
@@ -382,6 +427,9 @@ impl ReactorState {
             stream_subs: HashMap::new(),
             local_ids: HashMap::new(),
             init_refused: None,
+            clock,
+            confirmed_write_keep: options.confirmed_write_keep,
+            confirmed_write_threshold: options.confirmed_write_threshold,
         }
     }
 
@@ -695,6 +743,9 @@ pub struct Liveness {
     pub queries: Vec<QueryLiveness>,
     /// What the client could not use, counted. Each is also a log line.
     pub counters: Counters,
+    /// How many local writes the client still holds: those the server has
+    /// not confirmed, and confirmed ones a query has not shown yet.
+    pub pending_writes: usize,
 }
 
 /// Things the server sent that the client could not hand to anyone. None of
@@ -711,6 +762,9 @@ pub struct Counters {
     /// Refresh computations that carried no whole result (a delta, for
     /// example). The client asks for that query again.
     pub computations_without_result: u64,
+    /// Messages larger than [`ClientOptions::max_message_size`]. Each one
+    /// ended its socket.
+    pub messages_over_limit: u64,
 }
 
 /// One subscribed query's liveness. A socket can answer pings while a query
@@ -733,6 +787,10 @@ struct LinkStats {
     last_frame_at: Option<Instant>,
     connections: u64,
     last_error: Option<String>,
+    /// The last error is a message over the size limit. A new session does
+    /// not clear it (the same message is on its way again); a session that
+    /// stays healthy does.
+    last_error_is_size_refusal: bool,
     counters: Counters,
 }
 
@@ -746,6 +804,10 @@ enum SessionEnd {
     Closed { reason: String, stable: bool },
     /// The socket failed, went silent, or the server refused the init.
     Failed { reason: String, stable: bool },
+    /// The server sent a message over the client's size limit. Asking again
+    /// brings the same message, so this end is kept as the last error across
+    /// the sessions that follow, and the next attempt always waits.
+    TooLarge { reason: String },
 }
 
 /// What handling one server message means for the connection.
@@ -812,13 +874,21 @@ impl Reactor {
 
     /// Create a new Reactor with a caller's own liveness and reconnect timing.
     pub fn with_options(config: ConnectionConfig, options: ClientOptions) -> Self {
+        Self::with_clock(config, options, Clock::system())
+    }
+
+    /// Create a new Reactor that reads the time from `clock`. For tests of
+    /// rules about elapsed time (how long a confirmed write is held).
+    pub fn with_clock(config: ConnectionConfig, options: ClientOptions, clock: Clock) -> Self {
         let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
         let (status_tx, status_rx) = watch::channel(ConnectionStatus::Connecting);
         let (auth_tx, auth_rx) = watch::channel(None);
         let (mutation_error_tx, mutation_error_rx) = mpsc::unbounded_channel();
         let (reconnect_tx, reconnect_rx) = mpsc::unbounded_channel();
         Self {
-            state: Arc::new(RwLock::new(ReactorState::new(config))),
+            state: Arc::new(RwLock::new(ReactorState::with_options(
+                config, &options, clock,
+            ))),
             shutdown_tx: Mutex::new(None),
             outgoing_tx,
             outgoing_rx: Mutex::new(Some(outgoing_rx)),
@@ -877,7 +947,7 @@ impl Reactor {
 
                 let connect = tokio::time::timeout(
                     options.connect_timeout,
-                    NativeTransport::connect(&config.ws_uri),
+                    NativeTransport::connect_with_limit(&config.ws_uri, options.max_message_size),
                 );
                 let end = tokio::select! {
                     connected = connect => match connected {
@@ -934,6 +1004,7 @@ impl Reactor {
                     SessionEnd::Closed { reason, stable } => {
                         if let Ok(mut l) = link.lock() {
                             l.last_error = Some(reason);
+                            l.last_error_is_size_refusal = false;
                         }
                         if !errored {
                             let _ = status_tx.send(ConnectionStatus::Closed);
@@ -948,6 +1019,7 @@ impl Reactor {
                     SessionEnd::Failed { reason, stable } => {
                         if let Ok(mut l) = link.lock() {
                             l.last_error = Some(reason.clone());
+                            l.last_error_is_size_refusal = false;
                         }
                         errored = true;
                         let _ = status_tx.send(ConnectionStatus::Errored(reason));
@@ -957,6 +1029,18 @@ impl Reactor {
                         } else {
                             backoff.next_delay()
                         }
+                    }
+                    SessionEnd::TooLarge { reason, .. } => {
+                        if let Ok(mut l) = link.lock() {
+                            l.last_error = Some(reason.clone());
+                            l.last_error_is_size_refusal = true;
+                        }
+                        errored = true;
+                        let _ = status_tx.send(ConnectionStatus::Errored(reason));
+                        // However healthy the session was, the next one will
+                        // be sent the same message: always wait, and longer
+                        // each time, up to the backoff's cap.
+                        backoff.next_delay()
                     }
                 };
 
@@ -1154,6 +1238,19 @@ impl Reactor {
                             let _ = transport.close().await;
                             let stable = stable(authenticated_at);
                             return match reason {
+                                crate::connection::CloseReason::TooLarge { size, limit } => {
+                                    if let Ok(mut l) = cx.link.lock() {
+                                        l.counters.messages_over_limit += 1;
+                                    }
+                                    tracing::warn!(
+                                        size = size,
+                                        limit = limit,
+                                        "instant-client: the server sent a message over the size limit; the socket ended"
+                                    );
+                                    SessionEnd::TooLarge {
+                                        reason: reason.to_string(),
+                                    }
+                                }
                                 crate::connection::CloseReason::Error(_) => SessionEnd::Failed {
                                     reason: reason.to_string(),
                                     stable,
@@ -1291,7 +1388,12 @@ impl Reactor {
                                             authenticated_at = Some(Instant::now());
                                             *errored = false;
                                             if let Ok(mut l) = cx.link.lock() {
-                                                l.last_error = None;
+                                                // A message over the size
+                                                // limit is on its way again:
+                                                // that error stays.
+                                                if !l.last_error_is_size_refusal {
+                                                    l.last_error = None;
+                                                }
                                             }
                                             let _ = cx
                                                 .status_tx
@@ -1360,6 +1462,16 @@ impl Reactor {
                     return SessionEnd::Shutdown;
                 }
                 _ = ping.tick() => {
+                    // A session that has stayed healthy has outlived an
+                    // earlier message over the size limit: the error is old.
+                    if stable(authenticated_at) {
+                        if let Ok(mut l) = cx.link.lock() {
+                            if l.last_error_is_size_refusal {
+                                l.last_error_is_size_refusal = false;
+                                l.last_error = None;
+                            }
+                        }
+                    }
                     // Bound ping sends so a peer with a full TCP receive window
                     // cannot hang the session loop; treat failure/timeout as dead.
                     let ping_timeout = cx.options.silence_timeout.max(Duration::from_millis(1));
@@ -1666,6 +1778,7 @@ impl Reactor {
                 tx_steps: core_steps,
                 tx_steps_json: tx_steps.clone(),
                 tx_id: None,
+                confirmed_at: None,
                 order: event_id,
             });
 
@@ -2056,6 +2169,7 @@ impl Reactor {
             })
             .collect();
         queries.sort_by_key(|q| q.query.to_string());
+        let pending_writes = s.pending_mutations.len();
         Liveness {
             status: self.connection_status(),
             last_frame_age,
@@ -2063,6 +2177,7 @@ impl Reactor {
             last_error,
             queries,
             counters,
+            pending_writes,
         }
     }
 
@@ -2174,47 +2289,72 @@ impl Reactor {
     /// Re-evaluate the named queries, each against its own store with the
     /// pending mutations applied on top. A server result for one query
     /// recomputes that query and no other.
+    ///
+    /// What this costs follows what is pending, not what is held:
+    /// - a query with no write pending reads the server's store where it is;
+    /// - a query with writes pending gets one working copy of its store,
+    ///   however many writes there are;
+    /// - the attribute catalog is shared, and copied only for a query whose
+    ///   pending writes add or change an attribute.
     fn recompute_queries(s: &mut ReactorState, hashes: &[String]) {
-        let attrs_store = match s.attrs_store {
-            Some(ref a) => a.clone(),
-            None => return,
+        let ReactorState {
+            attrs_store,
+            queries,
+            pending_mutations,
+            ..
+        } = s;
+        let Some(attrs_store) = attrs_store.as_mut() else {
+            return;
         };
         for hash in hashes {
-            let Some(sub) = s.queries.get(hash) else { continue };
+            let Some(sub) = queries.get(hash) else { continue };
             let Some(server_store) = sub.server_store.as_ref() else { continue };
 
-            // Apply each pending mutation on top of this query's store.
-            let mut optimistic_store = store::Store {
-                eav: server_store.eav.clone(),
-                aev: server_store.aev.clone(),
-                vae: server_store.vae.clone(),
-                cardinality_inference: server_store.cardinality_inference,
-                use_date_objects: server_store.use_date_objects,
-            };
-            let mut optimistic_attrs = attrs_store.clone();
-            for mutation in &s.pending_mutations {
-                // Skip mutations already incorporated into this query's server
-                // snapshot (`tx_id <= processed_tx_id`), matching Instant's
-                // Reactor.js so confirmed writes never overwrite newer server data.
-                if matches!(
-                    (mutation.tx_id, sub.processed_tx_id),
-                    (Some(tx), Some(p)) if tx <= p
-                ) {
-                    continue;
-                }
-                let result =
-                    store::transact(&optimistic_store, &optimistic_attrs, &mutation.tx_steps);
-                optimistic_store = result.store;
-                optimistic_attrs = result.attrs_store;
-            }
+            // The writes this query's result does not hold yet. One already
+            // in the server's snapshot (`tx_id <= processed_tx_id`) is
+            // skipped, matching Instant's Reactor.js, so a confirmed write
+            // never overwrites newer server data.
+            let pending: Vec<&PendingMutation> = pending_mutations
+                .iter()
+                .filter(|mutation| {
+                    !matches!(
+                        (mutation.tx_id, sub.processed_tx_id),
+                        (Some(tx), Some(p)) if tx <= p
+                    )
+                })
+                .collect();
 
             let core_query = json_to_core_value(sub.query.clone());
-            let mut ctx = QueryCtx {
-                store: optimistic_store,
-                attrs_store: optimistic_attrs,
-                page_info: None,
+            let result = if pending.is_empty() {
+                instaql::query_with(server_store, attrs_store, None, &core_query)
+            } else {
+                let mut optimistic_store = server_store.working_copy();
+                let changes_attrs = pending.iter().any(|m| {
+                    m.tx_steps
+                        .iter()
+                        .any(|step| store::step_changes_attrs(step))
+                });
+                if changes_attrs {
+                    let mut optimistic_attrs = attrs_store.clone();
+                    for mutation in &pending {
+                        store::transact_in_place(
+                            &mut optimistic_store,
+                            &mut optimistic_attrs,
+                            &mutation.tx_steps,
+                        );
+                    }
+                    instaql::query_with(&optimistic_store, &mut optimistic_attrs, None, &core_query)
+                } else {
+                    for mutation in &pending {
+                        store::transact_in_place(
+                            &mut optimistic_store,
+                            attrs_store,
+                            &mutation.tx_steps,
+                        );
+                    }
+                    instaql::query_with(&optimistic_store, attrs_store, None, &core_query)
+                }
             };
-            let result = instaql::query(&mut ctx, &core_query);
             sub.publish(core_value_to_json(&result.data));
         }
     }
@@ -2295,9 +2435,20 @@ impl Reactor {
         }
     }
 
-    /// Remove pending mutations that have been confirmed by the server and
-    /// processed by all active queries. Returns `true` if any mutation was
-    /// removed.
+    /// Remove confirmed writes the client no longer needs to hold. Returns
+    /// `true` if any was removed.
+    ///
+    /// Two rules, both the TypeScript client's (`Reactor.js`):
+    /// 1. A confirmed write that every query's result has passed is done
+    ///    (`_cleanupPendingMutationsQueries`).
+    /// 2. A write confirmed longer ago than `confirmed_write_keep` is taken
+    ///    not to affect the queries that still have not passed it, once at
+    ///    least `confirmed_write_threshold` writes are held
+    ///    (`_cleanupPendingMutationsTimeout`). Without this, a client whose
+    ///    writes its own queries do not select would hold every write it
+    ///    ever made, since no refresh comes to move those queries on.
+    ///
+    /// A write the server has not confirmed is never removed here.
     fn cleanup_confirmed_mutations(s: &mut ReactorState) -> bool {
         if s.pending_mutations.is_empty() {
             return false;
@@ -2312,7 +2463,7 @@ impl Reactor {
             return s.pending_mutations.len() != before;
         }
 
-        // Find the minimum processedTxId across all queries.
+        // Rule 1: the minimum processedTxId across all queries.
         let min_processed = s
             .queries
             .values()
@@ -2327,6 +2478,16 @@ impl Reactor {
                     Some(tx_id) => tx_id > min_tx_id,
                     None => true, // Unconfirmed — keep.
                 }
+            });
+        }
+
+        // Rule 2: confirmed longer ago than the keep time.
+        if s.pending_mutations.len() >= s.confirmed_write_threshold {
+            let now = s.clock.now();
+            let keep = s.confirmed_write_keep;
+            s.pending_mutations.retain(|m| match m.confirmed_at {
+                Some(at) => now.saturating_duration_since(at) <= keep,
+                None => true, // Unconfirmed — keep.
             });
         }
         s.pending_mutations.len() != before
@@ -2647,6 +2808,7 @@ impl Reactor {
                         let event_id = s.pending_mutations[i].event_id;
                         if let Some(tx) = tx_id {
                             s.pending_mutations[i].tx_id = Some(tx);
+                            s.pending_mutations[i].confirmed_at = Some(s.clock.now());
                             // Recompute queries already at or past `tx` (e.g., an
                             // out-of-order `RefreshOk(102)` before `TransactOk(101)`)
                             // even if a lagging sibling keeps the mutation in
@@ -3905,6 +4067,7 @@ mod tests {
             tx_steps: optimistic_steps.clone(),
             tx_steps_json: Value::Null, // Not used in this test.
             tx_id: None,
+            confirmed_at: None,
             order: 1,
         }];
 
@@ -4010,6 +4173,7 @@ mod tests {
             tx_steps: steps,
             tx_steps_json: Value::Null,
             tx_id: None,
+            confirmed_at: None,
             order: state.next_event_id,
         });
         state.next_event_id += 1;
@@ -4114,6 +4278,7 @@ mod tests {
             tx_steps: vec![],
             tx_steps_json: Value::Null,
             tx_id: Some(100),
+            confirmed_at: None,
             order: 1,
         });
 
@@ -4124,6 +4289,7 @@ mod tests {
             tx_steps: vec![],
             tx_steps_json: Value::Null,
             tx_id: None,
+            confirmed_at: None,
             order: 2,
         });
 
@@ -4465,6 +4631,7 @@ mod tests {
             tx_steps: steps,
             tx_steps_json: Value::Null,
             tx_id: Some(10),
+            confirmed_at: None,
             order: 1,
         });
 
@@ -4479,6 +4646,530 @@ mod tests {
         assert_eq!(
             handle, "server-v2",
             "confirmed mutation with tx_id <= processed_tx_id must not overwrite newer server data"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Cost of a recompute: counted, not timed
+    // -----------------------------------------------------------------------
+
+    const JOE_ID: &str = "ce942051-2d74-404a-9c7d-4aa3f2d54ae4";
+
+    /// A state with the fixture's attribute catalog and one subscribed query,
+    /// `{"users": {}}`, holding the fixture's rows as the server's result.
+    fn state_with_users_query() -> (ReactorState, String, AttrsStore) {
+        let attrs_store = load_zeneca_attrs();
+        let json_str = include_str!("../../instant-core/tests/fixtures/zeneca/triples.json");
+        let triples: Vec<Vec<serde_json::Value>> =
+            serde_json::from_str(json_str).expect("triples should parse");
+        let core_triples: Vec<Vec<instant_core::value::Value>> = triples
+            .into_iter()
+            .map(|t| t.into_iter().map(json_to_core_value).collect())
+            .collect();
+        let server_store = store::create_store(&attrs_store, &core_triples, None, None);
+
+        let mut state = ReactorState::new(ConnectionConfig {
+            app_id: "test".to_string(),
+            ws_uri: "ws://localhost:0".to_string(),
+            refresh_token: None,
+            admin_token: None,
+        });
+        state.attrs_store = Some(attrs_store.clone());
+
+        let q = serde_json::json!({"users": {}});
+        let hash = ReactorState::query_hash(&q);
+        let (result_tx, _result_rx) = tokio::sync::watch::channel(QueryState::Loading);
+        state.queries.insert(
+            hash.clone(),
+            QuerySub {
+                processed_tx_id: Some(0),
+                server_store: Some(server_store),
+                ..QuerySub::new(q, result_tx)
+            },
+        );
+        (state, hash, attrs_store)
+    }
+
+    /// Queue a local write that sets fields on the fixture's user "joe".
+    fn push_pending_update(
+        state: &mut ReactorState,
+        attrs_store: &AttrsStore,
+        fields: instant_core::value::Value,
+        tx_id: Option<i64>,
+    ) {
+        use instant_core::instatx::tx;
+        let steps = instaml::transform(
+            &TransformCtx {
+                attrs_store,
+                schema: None,
+                stores: None,
+            },
+            &[tx("users", JOE_ID).update(fields)],
+        );
+        let event_id = state.next_event_id;
+        state.next_event_id += 1;
+        state.pending_mutations.push(PendingMutation {
+            event_id,
+            client_event_id: format!("e-{event_id}"),
+            tx_steps: steps,
+            tx_steps_json: Value::Null,
+            tx_id,
+            confirmed_at: None,
+            order: event_id,
+        });
+    }
+
+    /// `{name: text}`, the fields of one update.
+    fn one_field(name: &str, text: &str) -> instant_core::value::Value {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(name.to_string(), instant_core::value::Value::from(text));
+        instant_core::value::Value::Object(map)
+    }
+
+    /// The fixture user "joe" as the query's subscribers see him now.
+    fn published_joe(state: &ReactorState, hash: &str) -> Value {
+        let data = state.queries[hash]
+            .result
+            .borrow()
+            .clone()
+            .into_data()
+            .expect("query data");
+        data["users"]
+            .as_array()
+            .expect("users")
+            .iter()
+            .find(|u| u["id"] == JOE_ID)
+            .cloned()
+            .expect("joe is in the result")
+    }
+
+    #[test]
+    fn recompute_copies_the_store_once_however_many_writes_are_pending() {
+        let (mut state, hash, attrs_store) = state_with_users_query();
+        for i in 0..10 {
+            let handle = format!("joe-{i}");
+            push_pending_update(&mut state, &attrs_store, one_field("handle", &handle), None);
+        }
+
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+
+        assert_eq!(
+            instant_core::probe::store_copies(),
+            1,
+            "ten pending writes on one query: one working copy of its store"
+        );
+        assert_eq!(
+            published_joe(&state, &hash)["handle"],
+            "joe-9",
+            "the writes apply in order"
+        );
+    }
+
+    #[test]
+    fn a_recompute_with_nothing_pending_borrows_the_servers_store() {
+        use instant_core::val;
+        let (mut state, hash, attrs_store) = state_with_users_query();
+
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        assert_eq!(
+            instant_core::probe::store_copies(),
+            0,
+            "no pending write: the query reads the server's store where it is"
+        );
+        assert_eq!(published_joe(&state, &hash)["handle"], "joe");
+
+        // A confirmed write the query's result already holds is not pending
+        // for that query.
+        state.queries.get_mut(&hash).expect("query").processed_tx_id = Some(7);
+        push_pending_update(&mut state, &attrs_store, val!({"handle": "stale"}), Some(7));
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        assert_eq!(instant_core::probe::store_copies(), 0);
+        assert_eq!(published_joe(&state, &hash)["handle"], "joe");
+    }
+
+    #[test]
+    fn recompute_copies_the_catalog_only_when_a_pending_write_changes_it() {
+        use instant_core::val;
+        let (mut state, hash, attrs_store) = state_with_users_query();
+
+        // Nothing pending.
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        assert_eq!(instant_core::probe::catalog_copies(), 0, "nothing pending");
+
+        // Ten writes to attributes the catalog already has.
+        for i in 0..10 {
+            let handle = format!("joe-{i}");
+            push_pending_update(&mut state, &attrs_store, one_field("handle", &handle), None);
+        }
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        assert_eq!(
+            instant_core::probe::catalog_copies(),
+            0,
+            "pending writes that add no attribute"
+        );
+
+        // One write that adds an attribute: the query sees it on a copy of
+        // the catalog, and the catalog the client holds is left as it was.
+        push_pending_update(&mut state, &attrs_store, val!({"nickname": "jj"}), None);
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        assert_eq!(
+            instant_core::probe::catalog_copies(),
+            1,
+            "a pending write that adds an attribute"
+        );
+        let joe = published_joe(&state, &hash);
+        assert_eq!(joe["nickname"], "jj");
+        assert_eq!(joe["handle"], "joe-9");
+        assert!(
+            state
+                .attrs_store
+                .as_mut()
+                .expect("catalog")
+                .get_attr_by_fwd_ident("users", "nickname")
+                .is_none(),
+            "the client's catalog does not gain an attribute the server has not confirmed"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Confirmed writes that no refresh follows
+    // -----------------------------------------------------------------------
+
+    /// A clock a test moves by hand, and the hand.
+    fn hand_clock() -> (Clock, Arc<std::sync::Mutex<Instant>>) {
+        let now = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let read = now.clone();
+        (Clock::new(move || *read.lock().unwrap()), now)
+    }
+
+    fn advance(now: &Arc<std::sync::Mutex<Instant>>, by: Duration) {
+        *now.lock().unwrap() += by;
+    }
+
+    /// A state with one subscribed query whose result stays at tx 1, so no
+    /// later write is ever "seen" by it: the case of a client that writes
+    /// rows its own queries do not select.
+    fn state_with_a_query_no_refresh_follows(
+        options: &ClientOptions,
+        clock: Clock,
+    ) -> ReactorState {
+        let mut state = ReactorState::with_options(
+            ConnectionConfig {
+                app_id: "test".to_string(),
+                ws_uri: "ws://localhost:0".to_string(),
+                refresh_token: None,
+                admin_token: None,
+            },
+            options,
+            clock,
+        );
+        let (tx, _rx) = tokio::sync::watch::channel(QueryState::Loading);
+        state.queries.insert(
+            "q1".to_string(),
+            QuerySub {
+                processed_tx_id: Some(1),
+                ..QuerySub::new(serde_json::json!({"users": {}}), tx)
+            },
+        );
+        state
+    }
+
+    /// Hold one write; `confirmed_tx` is the tx-id the server confirmed it
+    /// with just now, or `None` while it is still unconfirmed.
+    fn hold_write(state: &mut ReactorState, confirmed_tx: Option<i64>) {
+        let event_id = state.next_event_id;
+        state.next_event_id += 1;
+        let confirmed_at = confirmed_tx.map(|_| state.clock.now());
+        state.pending_mutations.push(PendingMutation {
+            event_id,
+            client_event_id: format!("e-{event_id}"),
+            tx_steps: vec![],
+            tx_steps_json: Value::Null,
+            tx_id: confirmed_tx,
+            confirmed_at,
+            order: event_id,
+        });
+    }
+
+    /// Ported from JS `_cleanupPendingMutationsTimeout`, with the threshold
+    /// at 0 as the JS tests set it.
+    #[test]
+    fn a_confirmed_write_is_dropped_after_the_keep_time_with_no_refresh() {
+        let (clock, now) = hand_clock();
+        let options =
+            ClientOptions::default().with_confirmed_write_cleanup(Duration::from_secs(30), 0);
+        let mut state = state_with_a_query_no_refresh_follows(&options, clock);
+        hold_write(&mut state, Some(100));
+
+        advance(&now, Duration::from_secs(29));
+        assert!(!Reactor::cleanup_confirmed_mutations(&mut state));
+        assert_eq!(
+            state.pending_mutations.len(),
+            1,
+            "29 s after confirmation: still held"
+        );
+
+        advance(&now, Duration::from_secs(2));
+        assert!(Reactor::cleanup_confirmed_mutations(&mut state));
+        assert!(
+            state.pending_mutations.is_empty(),
+            "31 s after confirmation and no refresh: the query is taken to be unaffected"
+        );
+    }
+
+    /// Ported from JS: "we don't cleanup mutations we're still waiting on",
+    /// for the keep-time rule.
+    #[test]
+    fn the_keep_time_never_drops_a_write_the_server_has_not_confirmed() {
+        let (clock, now) = hand_clock();
+        let options =
+            ClientOptions::default().with_confirmed_write_cleanup(Duration::from_secs(30), 0);
+        let mut state = state_with_a_query_no_refresh_follows(&options, clock);
+        hold_write(&mut state, Some(100));
+        hold_write(&mut state, None);
+
+        advance(&now, Duration::from_secs(3600));
+        Reactor::cleanup_confirmed_mutations(&mut state);
+
+        assert_eq!(state.pending_mutations.len(), 1);
+        assert_eq!(
+            state.pending_mutations[0].tx_id, None,
+            "the unconfirmed write stays"
+        );
+    }
+
+    /// With the default options the rule applies from 200 held writes, as in
+    /// the TypeScript client, so the list cannot grow without limit.
+    #[test]
+    fn the_keep_time_applies_from_the_threshold_of_held_writes() {
+        let (clock, now) = hand_clock();
+        let mut state = state_with_a_query_no_refresh_follows(&ClientOptions::default(), clock);
+        for i in 0..199 {
+            hold_write(&mut state, Some(100 + i));
+        }
+        advance(&now, Duration::from_secs(31));
+
+        Reactor::cleanup_confirmed_mutations(&mut state);
+        assert_eq!(
+            state.pending_mutations.len(),
+            199,
+            "below the threshold: held"
+        );
+
+        hold_write(&mut state, Some(1000));
+        Reactor::cleanup_confirmed_mutations(&mut state);
+        assert_eq!(
+            state.pending_mutations.len(),
+            1,
+            "at the threshold: every write confirmed more than 30 s ago is dropped"
+        );
+        assert_eq!(state.pending_mutations[0].tx_id, Some(1000));
+    }
+
+    // -----------------------------------------------------------------------
+    // Known gaps, recorded as tests that fail today. Each is ignored with
+    // its reason; none is a statement of intended behavior.
+    // -----------------------------------------------------------------------
+
+    /// Hand one server message to the real handler. On a current-thread
+    /// runtime it runs on the test's own thread, so the thread's counters in
+    /// `instant_core::probe` see what it does.
+    async fn deliver(reactor: &Reactor, message: ServerMessage) {
+        let cx = SessionCtx {
+            state: &reactor.state,
+            status_tx: &reactor.status_tx,
+            auth_tx: &reactor.auth_tx,
+            mutation_error_tx: &reactor.mutation_error_tx,
+            outgoing_tx: &reactor.outgoing_tx,
+            options: &reactor.options,
+            link: &reactor.link,
+        };
+        let transport = NativeTransport::never_connected();
+        let frame = ServerFrame {
+            client_event_id: None,
+            message,
+        };
+        Reactor::handle_server_message(&cx, &transport, true, frame).await;
+    }
+
+    /// A reactor holding the fixture's rows for two queries, `{"users": {}}`
+    /// and `{"bookshelves": {}}`, and one write to a user that the server
+    /// confirmed as tx 101. Returns it with the server's whole result for
+    /// the users query, as a refresh would carry it.
+    async fn reactor_with_two_queries_and_a_confirmed_write() -> (Reactor, Value) {
+        let (mut state, _users_hash, attrs_store) = state_with_users_query();
+        let json_str = include_str!("../../instant-core/tests/fixtures/zeneca/triples.json");
+        let triples: Vec<Value> = serde_json::from_str(json_str).expect("triples should parse");
+        let core_triples: Vec<Vec<instant_core::value::Value>> = triples
+            .iter()
+            .map(|t| {
+                t.as_array()
+                    .expect("triple")
+                    .iter()
+                    .cloned()
+                    .map(json_to_core_value)
+                    .collect()
+            })
+            .collect();
+        let shelves = serde_json::json!({"bookshelves": {}});
+        let (shelves_tx, _shelves_rx) = tokio::sync::watch::channel(QueryState::Loading);
+        state.queries.insert(
+            ReactorState::query_hash(&shelves),
+            QuerySub {
+                processed_tx_id: Some(0),
+                server_store: Some(store::create_store(&attrs_store, &core_triples, None, None)),
+                ..QuerySub::new(shelves, shelves_tx)
+            },
+        );
+        push_pending_update(
+            &mut state,
+            &attrs_store,
+            one_field("handle", "joe2"),
+            Some(101),
+        );
+
+        let reactor = dummy_reactor();
+        *reactor.state.write().await = state;
+        (reactor, wrap_triples(triples, vec![]))
+    }
+
+    fn refresh_of_users(result: Value) -> ServerMessage {
+        ServerMessage::RefreshOk {
+            computations: Some(serde_json::json!([{
+                "instaql-query": {"users": {}},
+                "instaql-result": result,
+            }])),
+            attrs: None,
+            processed_tx_id: Some(101),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "known cost: a refresh that follows a confirmed write runs every subscribed query again, because dropping the write's overlay may change any of them; running only the refreshed query needs a rule for which queries a write can change"]
+    async fn a_refresh_after_a_confirmed_write_runs_only_the_query_it_refreshed() {
+        let (reactor, users_result) = reactor_with_two_queries_and_a_confirmed_write().await;
+
+        instant_core::probe::reset();
+        deliver(&reactor, refresh_of_users(users_result)).await;
+
+        assert_eq!(
+            instant_core::probe::query_runs(),
+            1,
+            "the write touched users only, and only the users query was refreshed"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "known cost: a refreshed query is rebuilt and run while the reactor's state lock is held for writing, so subscribe, transact and liveness wait for it; moving it out needs query stores that can be shared without a copy"]
+    async fn the_state_lock_is_free_while_a_refreshed_query_runs() {
+        let (reactor, users_result) = reactor_with_two_queries_and_a_confirmed_write().await;
+
+        let lock_was_free = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lock_was_free.clone();
+        let state = reactor.state.clone();
+        instant_core::probe::set_query_run_hook(Some(Box::new(move || {
+            seen.lock().unwrap().push(state.try_read().is_ok());
+        })));
+        deliver(&reactor, refresh_of_users(users_result)).await;
+        instant_core::probe::set_query_run_hook(None);
+
+        let lock_was_free = lock_was_free.lock().unwrap().clone();
+        assert!(!lock_was_free.is_empty(), "the refresh ran a query");
+        assert!(
+            lock_was_free.iter().all(|free| *free),
+            "a reader could not take the state lock while a query ran: {lock_was_free:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "known gap: the server's page info is not kept, so a query with an `after` or `before` cursor resolves to no rows"]
+    async fn a_query_with_an_after_cursor_returns_the_rows_the_server_sent_for_it() {
+        let attrs = parse_attrs(&serde_json::json!([
+            {"id": "a-notes-id", "value-type": "blob", "cardinality": "one",
+             "forward-identity": ["f-notes-id", "notes", "id"], "unique?": true, "index?": true},
+            {"id": "a-notes-title", "value-type": "blob", "cardinality": "one",
+             "forward-identity": ["f-notes-title", "notes", "title"], "unique?": false, "index?": false},
+        ]))
+        .expect("attrs parse");
+
+        // The page after note n2, two rows long.
+        let q = serde_json::json!({"notes": {"$": {
+            "first": 2,
+            "after": ["n2", "a-notes-id", "n2", 1001],
+        }}});
+        let (result_tx, result_rx) = tokio::sync::watch::channel(QueryState::Loading);
+        let reactor = dummy_reactor();
+        {
+            let mut s = reactor.state.write().await;
+            s.attrs_store = Some(attrs);
+            s.queries.insert(
+                ReactorState::query_hash(&q),
+                QuerySub::new(q.clone(), result_tx),
+            );
+        }
+
+        deliver(
+            &reactor,
+            ServerMessage::AddQueryOk {
+                q: q.clone(),
+                result: serde_json::json!([{
+                    "data": {
+                        "datalog-result": {"join-rows": [[
+                            ["n3", "a-notes-id", "n3", 1002],
+                            ["n3", "a-notes-title", "third", 1002],
+                            ["n4", "a-notes-id", "n4", 1003],
+                            ["n4", "a-notes-title", "fourth", 1003],
+                        ]]},
+                        "page-info": {"notes": {
+                            "start-cursor": ["n3", "a-notes-id", "n3", 1002],
+                            "end-cursor": ["n4", "a-notes-id", "n4", 1003],
+                            "has-next-page?": false,
+                            "has-previous-page?": true,
+                        }},
+                    },
+                    "child-nodes": [],
+                }]),
+                processed_tx_id: Some(1),
+                version: None,
+            },
+        )
+        .await;
+
+        let data = result_rx.borrow().clone().into_data().expect("query data");
+        let titles: Vec<&str> = data["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .filter_map(|n| n["title"].as_str())
+            .collect();
+        assert_eq!(titles, vec!["third", "fourth"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "known gap, open design question (takes 30 s of real time): a write the server has not confirmed within 30 s is dropped, connected or not; the TypeScript client keeps a write made while offline and reports it as enqueued"]
+    async fn a_write_made_while_disconnected_is_still_held_after_30_s() {
+        // Never started: there is no connection to confirm the write.
+        let reactor = dummy_reactor();
+
+        let _ = reactor
+            .transact(serde_json::json!([[
+                "add-triple",
+                "n1",
+                "a-notes-title",
+                "x"
+            ]]))
+            .await;
+
+        assert_eq!(
+            reactor.liveness().await.pending_writes,
+            1,
+            "the write is kept to be sent when a connection opens"
         );
     }
 

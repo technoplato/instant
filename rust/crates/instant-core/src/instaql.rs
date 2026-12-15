@@ -51,7 +51,7 @@
 //! Key function: [`query`].
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::attrs::{AttrsStore, InstantDBAttr};
@@ -128,13 +128,17 @@ fn id_attr(attrs_store: &mut AttrsStore, ns: &str) -> Result<InstantDBAttr, Attr
 // Default WHERE
 // ---------------------------------------------------------------------------
 
+/// The pattern every query starts from: the row's id triple. Its fourth
+/// place binds the triple's creation time to `?time-<level>`, the variable
+/// `make_find` asks for, so rows with no named order sort by when they were
+/// created (as `eidWhere` does in the TypeScript client).
 fn eid_where(attrs_store: &mut AttrsStore, etype: &str, level: usize) -> Result<Pat, AttrNotFoundError> {
     let id = id_attr(attrs_store, etype)?;
     Ok(vec![
         Value::from(make_var(etype, level)),
         Value::from(id.id.clone()),
         Value::from(make_var(etype, level)),
-        Value::from(wildcard("time")),
+        Value::from(make_var("time", level)),
     ])
 }
 
@@ -1179,8 +1183,18 @@ fn is_leading(form: &BTreeMap<String, Value>) -> bool {
 /// the sort order of query results (BTreeMap would re-sort by key).
 type OrderedObjects = Vec<(String, Value)>;
 
-fn ordered_objects_contains(objs: &OrderedObjects, key: &str) -> bool {
-    objs.iter().any(|(k, _)| k == key)
+/// The ids a query has already looked at, so that a row which matched more
+/// than once is kept once, in the place of its first match. One hash probe
+/// per row, whatever the size of the result.
+#[derive(Default)]
+struct SeenIds<'a>(HashSet<&'a str>);
+
+impl<'a> SeenIds<'a> {
+    /// Record `id`; `true` if this is the first time it is seen.
+    fn first_time(&mut self, id: &'a str) -> bool {
+        crate::probe::count_dedup_probe();
+        self.0.insert(id)
+    }
 }
 
 fn run_datalog_and_return_objects(
@@ -1279,9 +1293,10 @@ fn run_datalog_and_return_objects(
     // Build objects (preserving sort order via Vec)
     let blob_attrs = object_attrs(attrs_store, etype, fields);
     let mut objects: OrderedObjects = Vec::new();
+    let mut seen = SeenIds::default();
 
     for (id_str, order_val) in &id_vecs {
-        if ordered_objects_contains(&objects, id_str) {
+        if !seen.first_time(id_str) {
             continue;
         }
 
@@ -1582,6 +1597,22 @@ fn format_page_info(page_info: &Value) -> Value {
 /// }
 /// ```
 pub fn query(ctx: &mut QueryCtx, q: &Value) -> QueryResult {
+    query_with(&ctx.store, &mut ctx.attrs_store, ctx.page_info.as_ref(), q)
+}
+
+/// Execute an InstaQL query against a store the caller keeps.
+///
+/// The same as [`query`], for a caller that holds the store and should not
+/// have to copy it into a [`QueryCtx`] to read it. `attrs_store` is mutable
+/// only so that its lookup tables can be built on first use; a query never
+/// changes the attributes themselves.
+pub fn query_with(
+    store: &Store,
+    attrs_store: &mut AttrsStore,
+    page_info: Option<&Value>,
+    q: &Value,
+) -> QueryResult {
+    crate::probe::count_query_run();
     let q_obj = match q.as_object() {
         Some(o) => o,
         None => {
@@ -1602,10 +1633,7 @@ pub fn query(ctx: &mut QueryCtx, q: &Value) -> QueryResult {
 
         let form = v.as_object().cloned().unwrap_or_default();
 
-        let entity_page_info = ctx
-            .page_info
-            .as_ref()
-            .and_then(|pi| pi.get(k));
+        let entity_page_info = page_info.and_then(|pi| pi.get(k));
 
         let opts = QueryOneOpts {
             etype: k.clone(),
@@ -1615,11 +1643,11 @@ pub fn query(ctx: &mut QueryCtx, q: &Value) -> QueryResult {
             page_info: entity_page_info,
         };
 
-        let result_array = query_one(&ctx.store, &mut ctx.attrs_store, &opts);
+        let result_array = query_one(store, attrs_store, &opts);
         data.insert(k.clone(), Value::Array(result_array));
     }
 
-    let page_info = ctx.page_info.as_ref().map(format_page_info);
+    let page_info = page_info.map(format_page_info);
 
     QueryResult {
         data: Value::Object(data),
@@ -2154,5 +2182,209 @@ mod tests {
         // author is a forward ref from posts, so it links to users
         let author = post.get("author");
         assert!(author.is_some(), "Post should have author association");
+    }
+
+    // -----------------------------------------------------------------------
+    // Cost of the duplicate check
+    // -----------------------------------------------------------------------
+
+    /// A store of `n` rows of one entity type, each with an id and a text.
+    fn setup_items(n: usize) -> (Store, AttrsStore) {
+        let mut attrs = HashMap::new();
+        attrs.insert("a-item-id".into(), blob_attr("a-item-id", "items", "id"));
+        attrs.insert(
+            "a-item-text".into(),
+            blob_attr("a-item-text", "items", "text"),
+        );
+        let attrs_store = AttrsStore::new(attrs, None);
+
+        let mut triples = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let id = format!("item-{i:06}");
+            let t = 1_700_000_000_000_i64 + i as i64;
+            triples.push(vec![
+                val!(id.as_str()),
+                val!("a-item-id"),
+                val!(id.as_str()),
+                val!(t),
+            ]);
+            triples.push(vec![
+                val!(id.as_str()),
+                val!("a-item-text"),
+                val!("text"),
+                val!(t),
+            ]);
+        }
+        let store = create_store(&attrs_store, &triples, None, None);
+        (store, attrs_store)
+    }
+
+    /// How many duplicate checks one run of `{"items": {}}` makes per row.
+    fn dedup_probes_per_row(n: usize) -> f64 {
+        let (store, attrs_store) = setup_items(n);
+        let mut ctx = QueryCtx {
+            store,
+            attrs_store,
+            page_info: None,
+        };
+        crate::probe::reset();
+        let result = query(&mut ctx, &val!({ "items": {} }));
+        let probes = crate::probe::dedup_probes();
+        let rows = result.data.get("items").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(rows.len(), n, "every row comes back once");
+        probes as f64 / n as f64
+    }
+
+    /// Checking a row against the rows already kept must cost the same at
+    /// any size of result. A count, not a time: it reads the same on every
+    /// machine.
+    #[test]
+    fn dedup_cost_per_row_at_10000_rows_is_within_1_5_times_the_cost_at_1000() {
+        let small = dedup_probes_per_row(1_000);
+        let large = dedup_probes_per_row(10_000);
+        assert!(
+            large <= small * 1.5,
+            "duplicate checks per row grew with the result: {small:.1} at 1,000 rows, {large:.1} at 10,000"
+        );
+    }
+
+    /// A row that matches more than once (two of its posts match) is returned
+    /// once, in the place of its first match.
+    #[test]
+    fn duplicate_ids_keep_the_first_row_and_its_position() {
+        let (store, attrs_store) = setup_users_posts();
+        let mut ctx = QueryCtx {
+            store,
+            attrs_store,
+            page_info: None,
+        };
+
+        // Alice wrote post-1 and post-3; Bob wrote post-2.
+        let q = val!({
+            "users": {
+                "$": { "where": { "posts.id": { "$in": ["post-1", "post-2", "post-3"] } } }
+            }
+        });
+        let result = query(&mut ctx, &q);
+
+        let handles: Vec<&str> = result
+            .data
+            .get("users")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(handles, vec!["alice", "bob"]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Default order: by creation time, as the TypeScript client orders
+    // -----------------------------------------------------------------------
+
+    /// Seven rows whose ids sort differently from the times they were made.
+    /// Returns the ids in the order they were created.
+    fn setup_notes_with_shuffled_ids() -> (Store, AttrsStore, Vec<&'static str>) {
+        let ids_by_creation = vec![
+            "6b0f6f4e-3a0c-4b0e-9d58-7f1a35a8d003",
+            "e1c2a9a4-93cf-4a5f-8a1e-0d7b7f0c2005",
+            "9d3c58b2-5d0a-4c6b-b7b3-4a6f1c1e9004",
+            "1f7f2b10-7c1b-4f8e-8f4b-2c3d4e5f6001",
+            "3a9e8c77-0b6d-4d2a-a1c9-9e8d7c6b5002",
+            "f4d0c1b2-a3e4-4f56-9789-0a1b2c3d4006",
+            "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2000",
+        ];
+
+        let mut attrs = HashMap::new();
+        attrs.insert("a-note-id".into(), blob_attr("a-note-id", "notes", "id"));
+        attrs.insert(
+            "a-note-text".into(),
+            blob_attr("a-note-text", "notes", "text"),
+        );
+        let attrs_store = AttrsStore::new(attrs, None);
+
+        let mut triples = Vec::new();
+        for (i, id) in ids_by_creation.iter().enumerate() {
+            let t = 1_700_000_000_000_i64 + i as i64;
+            triples.push(vec![val!(*id), val!("a-note-id"), val!(*id), val!(t)]);
+            triples.push(vec![val!(*id), val!("a-note-text"), val!("text"), val!(t)]);
+        }
+        let store = create_store(&attrs_store, &triples, None, None);
+        (store, attrs_store, ids_by_creation)
+    }
+
+    fn ids_of(result: &QueryResult, etype: &str) -> Vec<String> {
+        result
+            .data
+            .get(etype)
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|row| row.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect()
+    }
+
+    #[test]
+    fn default_order_returns_rows_by_creation_time_not_by_id() {
+        let (store, attrs_store, ids_by_creation) = setup_notes_with_shuffled_ids();
+        let mut ctx = QueryCtx {
+            store,
+            attrs_store,
+            page_info: None,
+        };
+
+        let result = query(&mut ctx, &val!({ "notes": {} }));
+        assert_eq!(ids_of(&result, "notes"), ids_by_creation);
+
+        // Naming the server's creation time gives the same order, and
+        // "desc" reverses it.
+        let asc = query(
+            &mut ctx,
+            &val!({ "notes": { "$": { "order": { "serverCreatedAt": "asc" } } } }),
+        );
+        assert_eq!(ids_of(&asc, "notes"), ids_by_creation);
+
+        let desc = query(
+            &mut ctx,
+            &val!({ "notes": { "$": { "order": { "serverCreatedAt": "desc" } } } }),
+        );
+        let newest_first: Vec<&str> = ids_by_creation.iter().rev().copied().collect();
+        assert_eq!(ids_of(&desc, "notes"), newest_first);
+    }
+
+    /// A row written locally has not been given a time by the server yet. It
+    /// sorts after every row the server sent, wherever its id falls.
+    #[test]
+    fn a_locally_written_row_sorts_after_server_rows_in_default_order() {
+        let (store, mut attrs_store, ids_by_creation) = setup_notes_with_shuffled_ids();
+        // An id that sorts before every server row's id.
+        let local_id = "00000000-0000-4000-8000-000000000000";
+        let steps = vec![
+            vec![
+                val!("add-triple"),
+                val!(local_id),
+                val!("a-note-id"),
+                val!(local_id),
+            ],
+            vec![
+                val!("add-triple"),
+                val!(local_id),
+                val!("a-note-text"),
+                val!("new"),
+            ],
+        ];
+        let after = crate::store::transact(&store, &attrs_store, &steps);
+        attrs_store = after.attrs_store;
+
+        let mut ctx = QueryCtx {
+            store: after.store,
+            attrs_store,
+            page_info: None,
+        };
+        let result = query(&mut ctx, &val!({ "notes": {} }));
+
+        let mut expected: Vec<&str> = ids_by_creation.clone();
+        expected.push(local_id);
+        assert_eq!(ids_of(&result, "notes"), expected);
     }
 }

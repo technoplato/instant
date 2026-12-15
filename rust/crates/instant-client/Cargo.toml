@@ -16,5 +16,7 @@ futures-util = "0.3"
 tracing = "0.1"
 
 [dev-dependencies]
+# Tests read instant-core's counters (store copies per recompute).
+instant-core = { workspace = true, features = ["test-counters"] }
 uuid = { workspace = true }
 url = { workspace = true }

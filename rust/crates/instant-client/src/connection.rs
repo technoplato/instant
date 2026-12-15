@@ -122,6 +122,27 @@ pub const DEFAULT_BACKOFF_RESET_AFTER: std::time::Duration = std::time::Duration
 /// while keeping shutdown strictly bounded if the server is gone.
 pub const DEFAULT_LEAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long a write the server has confirmed is still held for queries whose
+/// results have not shown it yet. The TypeScript client's
+/// `PENDING_TX_CLEANUP_TIMEOUT`: after this long, a query that still has not
+/// been refreshed past the write is taken to be unaffected by it.
+pub const DEFAULT_CONFIRMED_WRITE_KEEP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The rule above applies only while the client holds at least this many
+/// writes. The TypeScript client's `PENDING_MUTATION_CLEANUP_THRESHOLD`.
+pub const DEFAULT_CONFIRMED_WRITE_THRESHOLD: usize = 200;
+
+/// The largest message the client accepts from the server, in bytes: 256 MiB.
+///
+/// The server sends a query's whole result as one text frame, and the browser
+/// client the server was written for sets no limit of its own. The WebSocket
+/// library's defaults (16 MiB a frame, 64 MiB a message) are smaller than a
+/// result of about ten thousand rows of 1 KB each, which ended the socket on
+/// every answer. This is sixteen times the frame default, so a result of that
+/// shape fits with room to spare, and it still bounds what a faulty or
+/// hostile peer can make the client allocate for one message.
+pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 256 << 20;
+
 /// The client's timing: liveness and reconnect. Every value has a named
 /// default above; a caller sets its own with [`ClientOptions`] and
 /// `InstantAsync::with_options` or `Reactor::with_options`.
@@ -144,6 +165,18 @@ pub struct ClientOptions {
     /// Maximum time `leave_room` and `close` wait for `leave-room-ok` before
     /// proceeding ([`DEFAULT_LEAVE_TIMEOUT`]).
     pub leave_timeout: std::time::Duration,
+    /// How long a confirmed write is held for queries that have not shown it
+    /// yet ([`DEFAULT_CONFIRMED_WRITE_KEEP`]).
+    pub confirmed_write_keep: std::time::Duration,
+    /// How many writes must be held before confirmed ones older than
+    /// `confirmed_write_keep` are dropped
+    /// ([`DEFAULT_CONFIRMED_WRITE_THRESHOLD`]). 0 drops them whenever they
+    /// are old enough.
+    pub confirmed_write_threshold: usize,
+    /// The largest message, and the largest frame, accepted from the server,
+    /// in bytes ([`DEFAULT_MAX_MESSAGE_SIZE`]). A larger one ends the socket
+    /// and is reported as the connection's last error.
+    pub max_message_size: usize,
 }
 
 impl Default for ClientOptions {
@@ -156,6 +189,9 @@ impl Default for ClientOptions {
             backoff_max: DEFAULT_BACKOFF_MAX,
             backoff_reset_after: DEFAULT_BACKOFF_RESET_AFTER,
             leave_timeout: DEFAULT_LEAVE_TIMEOUT,
+            confirmed_write_keep: DEFAULT_CONFIRMED_WRITE_KEEP,
+            confirmed_write_threshold: DEFAULT_CONFIRMED_WRITE_THRESHOLD,
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         }
     }
 }
@@ -176,6 +212,24 @@ impl ClientOptions {
     pub fn with_backoff(mut self, base: std::time::Duration, max: std::time::Duration) -> Self {
         self.backoff_base = base;
         self.backoff_max = max;
+        self
+    }
+
+    /// Set how long a confirmed write is held for queries that have not
+    /// shown it, and from how many held writes that limit applies.
+    pub fn with_confirmed_write_cleanup(
+        mut self,
+        keep: std::time::Duration,
+        threshold: usize,
+    ) -> Self {
+        self.confirmed_write_keep = keep;
+        self.confirmed_write_threshold = threshold;
+        self
+    }
+
+    /// Set the largest message accepted from the server, in bytes.
+    pub fn with_max_message_size(mut self, bytes: usize) -> Self {
+        self.max_message_size = bytes;
         self
     }
 
@@ -343,6 +397,10 @@ pub enum CloseReason {
     Eof,
     /// The socket failed with this error.
     Error(String),
+    /// The server sent a message of `size` bytes, over the `limit` this
+    /// client was given ([`ClientOptions::max_message_size`]). The socket
+    /// cannot go on after it, and asking again would bring the same message.
+    TooLarge { size: usize, limit: usize },
 }
 
 impl std::fmt::Display for CloseReason {
@@ -351,6 +409,10 @@ impl std::fmt::Display for CloseReason {
             CloseReason::CloseFrame => write!(f, "the server closed the socket"),
             CloseReason::Eof => write!(f, "the socket dropped"),
             CloseReason::Error(e) => write!(f, "socket error: {e}"),
+            CloseReason::TooLarge { size, limit } => write!(
+                f,
+                "the server sent a message of {size} bytes, over this client's limit of {limit} bytes (ClientOptions::max_message_size)"
+            ),
         }
     }
 }
@@ -402,13 +464,44 @@ impl Drop for NativeTransport {
 }
 
 impl NativeTransport {
+    /// A transport that was never connected, for tests that hand a server
+    /// message straight to the reactor's handler. (Compiled in every build,
+    /// unused outside tests: the workspace's no-cloud check reads everything
+    /// after a file's first test-only attribute as test code.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn never_connected() -> Self {
+        Self {
+            write: Arc::new(Mutex::new(None)),
+            open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            read_task: std::sync::Mutex::new(None),
+        }
+    }
+
     /// Connect to the given WebSocket URI.
     ///
     /// Returns the transport and a receiver of [`Incoming`] events: each parsed
     /// server message, a sign of life for every other frame, and one final
     /// `Closed` with the reason when the socket ends.
     pub async fn connect(uri: &str) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
-        let (ws_stream, _response) = tokio_tungstenite::connect_async(uri).await?;
+        Self::connect_with_limit(uri, DEFAULT_MAX_MESSAGE_SIZE).await
+    }
+
+    /// Connect, accepting messages (and frames) of up to `max_message_size`
+    /// bytes from the server. A larger one ends the socket with
+    /// [`CloseReason::TooLarge`].
+    pub async fn connect_with_limit(
+        uri: &str,
+        max_message_size: usize,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
+        // The server sends a whole result as one frame, so the frame limit
+        // and the message limit are the same number.
+        let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+            max_message_size: Some(max_message_size),
+            max_frame_size: Some(max_message_size),
+            ..Default::default()
+        };
+        let (ws_stream, _response) =
+            tokio_tungstenite::connect_async_with_config(uri, Some(ws_config), false).await?;
         let (write, read) = ws_stream.split();
 
         let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -441,6 +534,17 @@ impl NativeTransport {
                         }
                     }
                     Ok(Message::Close(_)) => break CloseReason::CloseFrame,
+                    Err(tokio_tungstenite::tungstenite::Error::Capacity(
+                        tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong {
+                            size,
+                            max_size,
+                        },
+                    )) => {
+                        break CloseReason::TooLarge {
+                            size,
+                            limit: max_size,
+                        }
+                    }
                     Err(e) => break CloseReason::Error(e.to_string()),
                     Ok(_) => {
                         // Ping (auto-answered with Pong by tungstenite on the

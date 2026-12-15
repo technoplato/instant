@@ -78,6 +78,23 @@ pub struct Store {
     pub use_date_objects: Option<bool>,
 }
 
+impl Store {
+    /// A whole copy of this store, to change without touching the original.
+    ///
+    /// It copies every triple in all three indexes, so its cost grows with
+    /// the store. Callers that only read should borrow the store instead.
+    pub fn working_copy(&self) -> Store {
+        crate::probe::count_store_copy();
+        Store {
+            eav: self.eav.clone(),
+            aev: self.aev.clone(),
+            vae: self.vae.clone(),
+            cardinality_inference: self.cardinality_inference,
+            use_date_objects: self.use_date_objects,
+        }
+    }
+}
+
 /// Result of a transact operation.
 pub struct TransactResult {
     pub store: Store,
@@ -85,17 +102,33 @@ pub struct TransactResult {
 }
 
 // ---------------------------------------------------------------------------
-// Monotonic seed for created_at (mirrors JS `_seed`)
+// created_at for triples the server has not timestamped (mirrors JS `_seed`)
 // ---------------------------------------------------------------------------
 
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
+use std::time::{SystemTime, UNIX_EPOCH};
 static SEED: AtomicI64 = AtomicI64::new(0);
 
+/// The creation time given to a triple that has none yet: one written
+/// locally, before the server has answered.
+///
+/// As in the TypeScript client (`getCreatedAt` in
+/// `client/packages/core/src/store.ts`): `Date.now() * 10 + _seed++`.
+///
+/// 1. The clock, in milliseconds, times ten is greater than any time the
+///    server sends (it sends milliseconds), so a row written locally sorts
+///    after every row the server has sent until the server's own result
+///    replaces it.
+/// 2. The seed keeps two triples made in the same millisecond apart and in
+///    the order they were made.
+///
+/// Because of the factor of ten this is an ordering key, not a real time.
 fn next_created_at() -> i64 {
-    // In JS: Date.now() * 10 + _seed++
-    // We use a simple monotonic counter for determinism in Rust.
-    // In a real client this would incorporate wall-clock time.
-    SEED.fetch_add(1, AtomicOrdering::SeqCst) + 1
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    now_ms * 10 + SEED.fetch_add(1, AtomicOrdering::SeqCst)
 }
 
 /// Reset the seed (useful for tests).
@@ -800,22 +833,31 @@ pub fn apply_tx_step(store: &mut Store, attrs_store: &mut AttrsStore, tx_step: &
 // ---------------------------------------------------------------------------
 
 /// Execute a list of transaction steps, returning a new store + attrs_store.
-/// This clones the store and attrs_store, then applies steps in order.
+/// This copies the store and attrs_store, then applies the steps in order
+/// ([`transact_in_place`]). To apply several lists of steps on top of one
+/// another, make one [`Store::working_copy`] and call `transact_in_place`
+/// for each list: that costs one copy, not one per list.
 pub fn transact(
     store: &Store,
     attrs_store: &AttrsStore,
     tx_steps: &[Vec<Value>],
 ) -> TransactResult {
-    // Clone the store
-    let mut new_store = Store {
-        eav: store.eav.clone(),
-        aev: store.aev.clone(),
-        vae: store.vae.clone(),
-        cardinality_inference: store.cardinality_inference,
-        use_date_objects: store.use_date_objects,
-    };
+    let mut new_store = store.working_copy();
     let mut new_attrs = attrs_store.clone();
+    transact_in_place(&mut new_store, &mut new_attrs, tx_steps);
+    TransactResult {
+        store: new_store,
+        attrs_store: new_attrs,
+    }
+}
 
+/// Execute a list of transaction steps on `store` and `attrs_store`
+/// themselves, with no copy.
+///
+/// As in [`transact`], steps in `create` or `update` mode are kept or
+/// dropped by whether their entity exists before any step of this list is
+/// applied.
+pub fn transact_in_place(store: &mut Store, attrs_store: &mut AttrsStore, tx_steps: &[Vec<Value>]) {
     // Filter tx steps for create/update mode
     let filtered: Vec<&Vec<Value>> = tx_steps
         .iter()
@@ -838,19 +880,21 @@ pub fn transact(
                     let attr_id = &step[2];
 
                     // Break up the borrow chain to avoid simultaneous
-                    // immutable + mutable borrows on new_attrs.
+                    // immutable + mutable borrows on attrs_store.
                     let fwd_etype = attr_id
                         .as_str()
-                        .and_then(|aid| new_attrs.get_attr(aid))
+                        .and_then(|aid| attrs_store.get_attr(aid))
                         .map(|attr| attr.fwd_etype().to_string());
 
                     let pk_id = fwd_etype.and_then(|et| {
-                        new_attrs.get_primary_key_attr(&et).map(|pk| pk.id.clone())
+                        attrs_store
+                            .get_primary_key_attr(&et)
+                            .map(|pk| pk.id.clone())
                     });
 
                     let exists = pk_id
                         .map(|pk_id| {
-                            get_in_2(&new_store.eav, eid, &Value::String(pk_id))
+                            get_in_2(&store.eav, eid, &Value::String(pk_id))
                                 .and_then(|v_map| v_map.get(eid))
                                 .is_some()
                         })
@@ -868,13 +912,17 @@ pub fn transact(
         .collect();
 
     for step in filtered {
-        apply_tx_step(&mut new_store, &mut new_attrs, step);
+        apply_tx_step(store, attrs_store, step);
     }
+}
 
-    TransactResult {
-        store: new_store,
-        attrs_store: new_attrs,
-    }
+/// Whether a transaction step changes the attribute catalog (and so must
+/// not be applied to a catalog that others share).
+pub fn step_changes_attrs(tx_step: &[Value]) -> bool {
+    matches!(
+        tx_step.first().and_then(|v| v.as_str()),
+        Some("add-attr" | "delete-attr" | "update-attr")
+    )
 }
 
 // ---------------------------------------------------------------------------
