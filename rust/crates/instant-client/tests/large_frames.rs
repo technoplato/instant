@@ -96,3 +96,31 @@ async fn a_message_over_the_limit_is_counted_and_stays_the_last_error_across_rec
     );
     client.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_message_over_the_limit_the_client_waits_before_it_asks_again() {
+    let mock = Mock::start(Opts::default()).await;
+    mock.put("todos", "big", json!({"title": "x".repeat(200 * 1024)}));
+
+    let mut options = ClientOptions::default()
+        .with_max_message_size(64 * 1024)
+        .with_backoff(Duration::from_millis(200), Duration::from_millis(400));
+    // Every session counts as healthy, as one that has been up for a while
+    // does. A healthy session that ends is otherwise reconnected at once.
+    options.backoff_reset_after = Duration::ZERO;
+    let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
+    let client = InstantAsync::with_options(cfg, options).await.expect("connect");
+    let _todos = client.subscribe(&json!({"todos": {}})).await;
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let sockets = mock.conn_count();
+    let counted = client.liveness().await.counters.messages_over_limit;
+    println!("MEASURED over-limit reconnects in 1.5 s: sockets={sockets} refusals={counted}");
+    // Waits of 200, 400, 400, 400 ms: about five sockets in 1.5 s.
+    assert!(
+        sockets <= 8,
+        "the client asked for the same over-limit result {sockets} times in 1.5 s"
+    );
+    assert!(counted >= 2, "it does keep trying: {counted}");
+    client.close().await;
+}
