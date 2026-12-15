@@ -244,6 +244,34 @@ impl QuerySub {
     }
 }
 
+/// Where the reactor reads the time from. The system's clock unless a test
+/// puts its own in ([`Reactor::with_clock`]), so that rules about elapsed
+/// time can be tested without waiting.
+#[derive(Clone)]
+pub struct Clock(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+impl Clock {
+    /// The system's monotonic clock.
+    pub fn system() -> Self {
+        Clock(Arc::new(Instant::now))
+    }
+
+    /// A clock that answers with whatever `now` returns.
+    pub fn new(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Clock(Arc::new(now))
+    }
+
+    fn now(&self) -> Instant {
+        (self.0)()
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Clock::system()
+    }
+}
+
 /// State of a pending transaction awaiting server confirmation.
 struct PendingTx {
     result_sender: tokio::sync::oneshot::Sender<Result<Option<i64>>>,
@@ -264,6 +292,9 @@ struct PendingMutation {
     tx_steps_json: Value,
     /// Server-assigned tx-id, set when TransactOk arrives.
     tx_id: Option<i64>,
+    /// When the server confirmed this write, by the reactor's clock. `None`
+    /// until it does.
+    confirmed_at: Option<Instant>,
     /// Ordering key for FIFO replay.
     #[allow(dead_code)]
     order: u64,
@@ -306,6 +337,14 @@ pub struct ReactorState {
     /// The server's words when it refused this client's init (a bad or revoked
     /// token). Cleared by the next init-ok.
     init_refused: Option<String>,
+    /// The time, for rules about how long ago something happened.
+    clock: Clock,
+    /// How long a confirmed write is held for queries that have not shown it
+    /// ([`ClientOptions::confirmed_write_keep`]).
+    confirmed_write_keep: Duration,
+    /// From how many held writes that limit applies
+    /// ([`ClientOptions::confirmed_write_threshold`]).
+    confirmed_write_threshold: usize,
 }
 
 /// A request whose reply the reactor must hand to someone.
@@ -364,6 +403,10 @@ struct RoomState {
 
 impl ReactorState {
     fn new(config: ConnectionConfig) -> Self {
+        Self::with_options(config, &ClientOptions::default(), Clock::system())
+    }
+
+    fn with_options(config: ConnectionConfig, options: &ClientOptions, clock: Clock) -> Self {
         Self {
             config,
             session_id: None,
@@ -382,6 +425,9 @@ impl ReactorState {
             stream_subs: HashMap::new(),
             local_ids: HashMap::new(),
             init_refused: None,
+            clock,
+            confirmed_write_keep: options.confirmed_write_keep,
+            confirmed_write_threshold: options.confirmed_write_threshold,
         }
     }
 
@@ -695,6 +741,9 @@ pub struct Liveness {
     pub queries: Vec<QueryLiveness>,
     /// What the client could not use, counted. Each is also a log line.
     pub counters: Counters,
+    /// How many local writes the client still holds: those the server has
+    /// not confirmed, and confirmed ones a query has not shown yet.
+    pub pending_writes: usize,
 }
 
 /// Things the server sent that the client could not hand to anyone. None of
@@ -812,13 +861,21 @@ impl Reactor {
 
     /// Create a new Reactor with a caller's own liveness and reconnect timing.
     pub fn with_options(config: ConnectionConfig, options: ClientOptions) -> Self {
+        Self::with_clock(config, options, Clock::system())
+    }
+
+    /// Create a new Reactor that reads the time from `clock`. For tests of
+    /// rules about elapsed time (how long a confirmed write is held).
+    pub fn with_clock(config: ConnectionConfig, options: ClientOptions, clock: Clock) -> Self {
         let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
         let (status_tx, status_rx) = watch::channel(ConnectionStatus::Connecting);
         let (auth_tx, auth_rx) = watch::channel(None);
         let (mutation_error_tx, mutation_error_rx) = mpsc::unbounded_channel();
         let (reconnect_tx, reconnect_rx) = mpsc::unbounded_channel();
         Self {
-            state: Arc::new(RwLock::new(ReactorState::new(config))),
+            state: Arc::new(RwLock::new(ReactorState::with_options(
+                config, &options, clock,
+            ))),
             shutdown_tx: Mutex::new(None),
             outgoing_tx,
             outgoing_rx: Mutex::new(Some(outgoing_rx)),
@@ -1666,6 +1723,7 @@ impl Reactor {
                 tx_steps: core_steps,
                 tx_steps_json: tx_steps.clone(),
                 tx_id: None,
+                confirmed_at: None,
                 order: event_id,
             });
 
@@ -2056,6 +2114,7 @@ impl Reactor {
             })
             .collect();
         queries.sort_by_key(|q| q.query.to_string());
+        let pending_writes = s.pending_mutations.len();
         Liveness {
             status: self.connection_status(),
             last_frame_age,
@@ -2063,6 +2122,7 @@ impl Reactor {
             last_error,
             queries,
             counters,
+            pending_writes,
         }
     }
 
@@ -2670,6 +2730,7 @@ impl Reactor {
                         let event_id = s.pending_mutations[i].event_id;
                         if let Some(tx) = tx_id {
                             s.pending_mutations[i].tx_id = Some(tx);
+                            s.pending_mutations[i].confirmed_at = Some(s.clock.now());
                             // Recompute queries already at or past `tx` (e.g., an
                             // out-of-order `RefreshOk(102)` before `TransactOk(101)`)
                             // even if a lagging sibling keeps the mutation in
@@ -3928,6 +3989,7 @@ mod tests {
             tx_steps: optimistic_steps.clone(),
             tx_steps_json: Value::Null, // Not used in this test.
             tx_id: None,
+            confirmed_at: None,
             order: 1,
         }];
 
@@ -4033,6 +4095,7 @@ mod tests {
             tx_steps: steps,
             tx_steps_json: Value::Null,
             tx_id: None,
+            confirmed_at: None,
             order: state.next_event_id,
         });
         state.next_event_id += 1;
@@ -4137,6 +4200,7 @@ mod tests {
             tx_steps: vec![],
             tx_steps_json: Value::Null,
             tx_id: Some(100),
+            confirmed_at: None,
             order: 1,
         });
 
@@ -4147,6 +4211,7 @@ mod tests {
             tx_steps: vec![],
             tx_steps_json: Value::Null,
             tx_id: None,
+            confirmed_at: None,
             order: 2,
         });
 
@@ -4488,6 +4553,7 @@ mod tests {
             tx_steps: steps,
             tx_steps_json: Value::Null,
             tx_id: Some(10),
+            confirmed_at: None,
             order: 1,
         });
 
@@ -4570,6 +4636,7 @@ mod tests {
             tx_steps: steps,
             tx_steps_json: Value::Null,
             tx_id,
+            confirmed_at: None,
             order: event_id,
         });
     }
@@ -4686,6 +4753,127 @@ mod tests {
                 .is_none(),
             "the client's catalog does not gain an attribute the server has not confirmed"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Confirmed writes that no refresh follows
+    // -----------------------------------------------------------------------
+
+    /// A clock a test moves by hand, and the hand.
+    fn hand_clock() -> (Clock, Arc<std::sync::Mutex<Instant>>) {
+        let now = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let read = now.clone();
+        (Clock::new(move || *read.lock().unwrap()), now)
+    }
+
+    fn advance(now: &Arc<std::sync::Mutex<Instant>>, by: Duration) {
+        *now.lock().unwrap() += by;
+    }
+
+    /// A state with one subscribed query whose result stays at tx 1, so no
+    /// later write is ever "seen" by it: the case of a client that writes
+    /// rows its own queries do not select.
+    fn state_with_a_query_no_refresh_follows(options: &ClientOptions, clock: Clock) -> ReactorState {
+        let mut state = ReactorState::with_options(
+            ConnectionConfig {
+                app_id: "test".to_string(),
+                ws_uri: "ws://localhost:0".to_string(),
+                refresh_token: None,
+                admin_token: None,
+            },
+            options,
+            clock,
+        );
+        let (tx, _rx) = tokio::sync::watch::channel(QueryState::Loading);
+        state.queries.insert(
+            "q1".to_string(),
+            QuerySub {
+                processed_tx_id: Some(1),
+                ..QuerySub::new(serde_json::json!({"users": {}}), tx)
+            },
+        );
+        state
+    }
+
+    /// Hold one write; `confirmed_tx` is the tx-id the server confirmed it
+    /// with just now, or `None` while it is still unconfirmed.
+    fn hold_write(state: &mut ReactorState, confirmed_tx: Option<i64>) {
+        let event_id = state.next_event_id;
+        state.next_event_id += 1;
+        let confirmed_at = confirmed_tx.map(|_| state.clock.now());
+        state.pending_mutations.push(PendingMutation {
+            event_id,
+            client_event_id: format!("e-{event_id}"),
+            tx_steps: vec![],
+            tx_steps_json: Value::Null,
+            tx_id: confirmed_tx,
+            confirmed_at,
+            order: event_id,
+        });
+    }
+
+    /// Ported from JS `_cleanupPendingMutationsTimeout`, with the threshold
+    /// at 0 as the JS tests set it.
+    #[test]
+    fn a_confirmed_write_is_dropped_after_the_keep_time_with_no_refresh() {
+        let (clock, now) = hand_clock();
+        let options = ClientOptions::default()
+            .with_confirmed_write_cleanup(Duration::from_secs(30), 0);
+        let mut state = state_with_a_query_no_refresh_follows(&options, clock);
+        hold_write(&mut state, Some(100));
+
+        advance(&now, Duration::from_secs(29));
+        assert!(!Reactor::cleanup_confirmed_mutations(&mut state));
+        assert_eq!(state.pending_mutations.len(), 1, "29 s after confirmation: still held");
+
+        advance(&now, Duration::from_secs(2));
+        assert!(Reactor::cleanup_confirmed_mutations(&mut state));
+        assert!(
+            state.pending_mutations.is_empty(),
+            "31 s after confirmation and no refresh: the query is taken to be unaffected"
+        );
+    }
+
+    /// Ported from JS: "we don't cleanup mutations we're still waiting on",
+    /// for the keep-time rule.
+    #[test]
+    fn the_keep_time_never_drops_a_write_the_server_has_not_confirmed() {
+        let (clock, now) = hand_clock();
+        let options = ClientOptions::default()
+            .with_confirmed_write_cleanup(Duration::from_secs(30), 0);
+        let mut state = state_with_a_query_no_refresh_follows(&options, clock);
+        hold_write(&mut state, Some(100));
+        hold_write(&mut state, None);
+
+        advance(&now, Duration::from_secs(3600));
+        Reactor::cleanup_confirmed_mutations(&mut state);
+
+        assert_eq!(state.pending_mutations.len(), 1);
+        assert_eq!(state.pending_mutations[0].tx_id, None, "the unconfirmed write stays");
+    }
+
+    /// With the default options the rule applies from 200 held writes, as in
+    /// the TypeScript client, so the list cannot grow without limit.
+    #[test]
+    fn the_keep_time_applies_from_the_threshold_of_held_writes() {
+        let (clock, now) = hand_clock();
+        let mut state = state_with_a_query_no_refresh_follows(&ClientOptions::default(), clock);
+        for i in 0..199 {
+            hold_write(&mut state, Some(100 + i));
+        }
+        advance(&now, Duration::from_secs(31));
+
+        Reactor::cleanup_confirmed_mutations(&mut state);
+        assert_eq!(state.pending_mutations.len(), 199, "below the threshold: held");
+
+        hold_write(&mut state, Some(1000));
+        Reactor::cleanup_confirmed_mutations(&mut state);
+        assert_eq!(
+            state.pending_mutations.len(),
+            1,
+            "at the threshold: every write confirmed more than 30 s ago is dropped"
+        );
+        assert_eq!(state.pending_mutations[0].tx_id, Some(1000));
     }
 
     #[test]

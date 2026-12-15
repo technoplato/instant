@@ -122,6 +122,16 @@ pub const DEFAULT_BACKOFF_RESET_AFTER: std::time::Duration = std::time::Duration
 /// while keeping shutdown strictly bounded if the server is gone.
 pub const DEFAULT_LEAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long a write the server has confirmed is still held for queries whose
+/// results have not shown it yet. The TypeScript client's
+/// `PENDING_TX_CLEANUP_TIMEOUT`: after this long, a query that still has not
+/// been refreshed past the write is taken to be unaffected by it.
+pub const DEFAULT_CONFIRMED_WRITE_KEEP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The rule above applies only while the client holds at least this many
+/// writes. The TypeScript client's `PENDING_MUTATION_CLEANUP_THRESHOLD`.
+pub const DEFAULT_CONFIRMED_WRITE_THRESHOLD: usize = 200;
+
 /// The client's timing: liveness and reconnect. Every value has a named
 /// default above; a caller sets its own with [`ClientOptions`] and
 /// `InstantAsync::with_options` or `Reactor::with_options`.
@@ -144,6 +154,14 @@ pub struct ClientOptions {
     /// Maximum time `leave_room` and `close` wait for `leave-room-ok` before
     /// proceeding ([`DEFAULT_LEAVE_TIMEOUT`]).
     pub leave_timeout: std::time::Duration,
+    /// How long a confirmed write is held for queries that have not shown it
+    /// yet ([`DEFAULT_CONFIRMED_WRITE_KEEP`]).
+    pub confirmed_write_keep: std::time::Duration,
+    /// How many writes must be held before confirmed ones older than
+    /// `confirmed_write_keep` are dropped
+    /// ([`DEFAULT_CONFIRMED_WRITE_THRESHOLD`]). 0 drops them whenever they
+    /// are old enough.
+    pub confirmed_write_threshold: usize,
 }
 
 impl Default for ClientOptions {
@@ -156,6 +174,8 @@ impl Default for ClientOptions {
             backoff_max: DEFAULT_BACKOFF_MAX,
             backoff_reset_after: DEFAULT_BACKOFF_RESET_AFTER,
             leave_timeout: DEFAULT_LEAVE_TIMEOUT,
+            confirmed_write_keep: DEFAULT_CONFIRMED_WRITE_KEEP,
+            confirmed_write_threshold: DEFAULT_CONFIRMED_WRITE_THRESHOLD,
         }
     }
 }
@@ -176,6 +196,18 @@ impl ClientOptions {
     pub fn with_backoff(mut self, base: std::time::Duration, max: std::time::Duration) -> Self {
         self.backoff_base = base;
         self.backoff_max = max;
+        self
+    }
+
+    /// Set how long a confirmed write is held for queries that have not
+    /// shown it, and from how many held writes that limit applies.
+    pub fn with_confirmed_write_cleanup(
+        mut self,
+        keep: std::time::Duration,
+        threshold: usize,
+    ) -> Self {
+        self.confirmed_write_keep = keep;
+        self.confirmed_write_threshold = threshold;
         self
     }
 

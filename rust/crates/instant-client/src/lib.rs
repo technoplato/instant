@@ -65,6 +65,8 @@ pub use presence::{
     DEFAULT_PRESENCE_FLUSH_TIMEOUT, PANIC_EXIT_CODE,
 };
 pub use protocol::{ClientMessage, ServerMessage};
-pub use reactor::{ConnectionStatus, Counters, Liveness, QueryLiveness, QueryState, Reactor};
+pub use reactor::{
+    Clock, ConnectionStatus, Counters, Liveness, QueryLiveness, QueryState, Reactor,
+};
 pub use rooms::Room;
 pub use sync_api::InstantSync;
