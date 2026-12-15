@@ -1180,7 +1180,10 @@ fn is_leading(form: &BTreeMap<String, Value>) -> bool {
 type OrderedObjects = Vec<(String, Value)>;
 
 fn ordered_objects_contains(objs: &OrderedObjects, key: &str) -> bool {
-    objs.iter().any(|(k, _)| k == key)
+    objs.iter().any(|(k, _)| {
+        crate::probe::count_dedup_probe();
+        k == key
+    })
 }
 
 fn run_datalog_and_return_objects(
@@ -2154,5 +2157,86 @@ mod tests {
         // author is a forward ref from posts, so it links to users
         let author = post.get("author");
         assert!(author.is_some(), "Post should have author association");
+    }
+
+    // -----------------------------------------------------------------------
+    // Cost of the duplicate check
+    // -----------------------------------------------------------------------
+
+    /// A store of `n` rows of one entity type, each with an id and a text.
+    fn setup_items(n: usize) -> (Store, AttrsStore) {
+        let mut attrs = HashMap::new();
+        attrs.insert("a-item-id".into(), blob_attr("a-item-id", "items", "id"));
+        attrs.insert("a-item-text".into(), blob_attr("a-item-text", "items", "text"));
+        let attrs_store = AttrsStore::new(attrs, None);
+
+        let mut triples = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let id = format!("item-{i:06}");
+            let t = 1_700_000_000_000_i64 + i as i64;
+            triples.push(vec![val!(id.as_str()), val!("a-item-id"), val!(id.as_str()), val!(t)]);
+            triples.push(vec![val!(id.as_str()), val!("a-item-text"), val!("text"), val!(t)]);
+        }
+        let store = create_store(&attrs_store, &triples, None, None);
+        (store, attrs_store)
+    }
+
+    /// How many duplicate checks one run of `{"items": {}}` makes per row.
+    fn dedup_probes_per_row(n: usize) -> f64 {
+        let (store, attrs_store) = setup_items(n);
+        let mut ctx = QueryCtx {
+            store,
+            attrs_store,
+            page_info: None,
+        };
+        crate::probe::reset();
+        let result = query(&mut ctx, &val!({ "items": {} }));
+        let probes = crate::probe::dedup_probes();
+        let rows = result.data.get("items").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(rows.len(), n, "every row comes back once");
+        probes as f64 / n as f64
+    }
+
+    /// Checking a row against the rows already kept must cost the same at
+    /// any size of result. A count, not a time: it reads the same on every
+    /// machine.
+    #[test]
+    fn dedup_cost_per_row_at_10000_rows_is_within_1_5_times_the_cost_at_1000() {
+        let small = dedup_probes_per_row(1_000);
+        let large = dedup_probes_per_row(10_000);
+        assert!(
+            large <= small * 1.5,
+            "duplicate checks per row grew with the result: {small:.1} at 1,000 rows, {large:.1} at 10,000"
+        );
+    }
+
+    /// A row that matches more than once (two of its posts match) is returned
+    /// once, in the place of its first match.
+    #[test]
+    fn duplicate_ids_keep_the_first_row_and_its_position() {
+        let (store, attrs_store) = setup_users_posts();
+        let mut ctx = QueryCtx {
+            store,
+            attrs_store,
+            page_info: None,
+        };
+
+        // Alice wrote post-1 and post-3; Bob wrote post-2.
+        let q = val!({
+            "users": {
+                "$": { "where": { "posts.id": { "$in": ["post-1", "post-2", "post-3"] } } }
+            }
+        });
+        let result = query(&mut ctx, &q);
+
+        let handles: Vec<&str> = result
+            .data
+            .get("users")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|u| u.get("handle").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(handles, vec!["alice", "bob"]);
     }
 }

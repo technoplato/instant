@@ -58,6 +58,7 @@ pub mod datalog;
 pub mod instatx;
 pub mod instaml;
 pub mod instaql;
+pub mod probe;
 pub mod query_validation;
 pub mod tx_validation;
 pub mod typed;

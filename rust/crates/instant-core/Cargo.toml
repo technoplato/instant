@@ -7,3 +7,8 @@ edition = "2021"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.2"
+
+[features]
+# Compiles the counters in `probe` (store copies, duplicate checks) so that
+# another crate's tests can read them. Off in every normal build.
+test-counters = []
