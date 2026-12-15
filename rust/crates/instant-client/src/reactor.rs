@@ -2174,41 +2174,70 @@ impl Reactor {
     /// Re-evaluate the named queries, each against its own store with the
     /// pending mutations applied on top. A server result for one query
     /// recomputes that query and no other.
+    ///
+    /// What this costs follows what is pending, not what is held:
+    /// - a query with no write pending reads the server's store where it is;
+    /// - a query with writes pending gets one working copy of its store,
+    ///   however many writes there are;
+    /// - the attribute catalog is shared, and copied only for a query whose
+    ///   pending writes add or change an attribute.
     fn recompute_queries(s: &mut ReactorState, hashes: &[String]) {
-        let attrs_store = match s.attrs_store {
-            Some(ref a) => a.clone(),
-            None => return,
+        let ReactorState {
+            attrs_store,
+            queries,
+            pending_mutations,
+            ..
+        } = s;
+        let Some(attrs_store) = attrs_store.as_mut() else {
+            return;
         };
         for hash in hashes {
-            let Some(sub) = s.queries.get(hash) else { continue };
+            let Some(sub) = queries.get(hash) else { continue };
             let Some(server_store) = sub.server_store.as_ref() else { continue };
 
-            // Apply each pending mutation on top of this query's store.
-            let mut optimistic_store = server_store.working_copy();
-            let mut optimistic_attrs = attrs_store.clone();
-            for mutation in &s.pending_mutations {
-                // Skip mutations already incorporated into this query's server
-                // snapshot (`tx_id <= processed_tx_id`), matching Instant's
-                // Reactor.js so confirmed writes never overwrite newer server data.
-                if matches!(
-                    (mutation.tx_id, sub.processed_tx_id),
-                    (Some(tx), Some(p)) if tx <= p
-                ) {
-                    continue;
-                }
-                let result =
-                    store::transact(&optimistic_store, &optimistic_attrs, &mutation.tx_steps);
-                optimistic_store = result.store;
-                optimistic_attrs = result.attrs_store;
-            }
+            // The writes this query's result does not hold yet. One already
+            // in the server's snapshot (`tx_id <= processed_tx_id`) is
+            // skipped, matching Instant's Reactor.js, so a confirmed write
+            // never overwrites newer server data.
+            let pending: Vec<&PendingMutation> = pending_mutations
+                .iter()
+                .filter(|mutation| {
+                    !matches!(
+                        (mutation.tx_id, sub.processed_tx_id),
+                        (Some(tx), Some(p)) if tx <= p
+                    )
+                })
+                .collect();
 
             let core_query = json_to_core_value(sub.query.clone());
-            let mut ctx = QueryCtx {
-                store: optimistic_store,
-                attrs_store: optimistic_attrs,
-                page_info: None,
+            let result = if pending.is_empty() {
+                instaql::query_with(server_store, attrs_store, None, &core_query)
+            } else {
+                let mut optimistic_store = server_store.working_copy();
+                let changes_attrs = pending
+                    .iter()
+                    .any(|m| m.tx_steps.iter().any(|step| store::step_changes_attrs(step)));
+                if changes_attrs {
+                    let mut optimistic_attrs = attrs_store.clone();
+                    for mutation in &pending {
+                        store::transact_in_place(
+                            &mut optimistic_store,
+                            &mut optimistic_attrs,
+                            &mutation.tx_steps,
+                        );
+                    }
+                    instaql::query_with(&optimistic_store, &mut optimistic_attrs, None, &core_query)
+                } else {
+                    for mutation in &pending {
+                        store::transact_in_place(
+                            &mut optimistic_store,
+                            attrs_store,
+                            &mutation.tx_steps,
+                        );
+                    }
+                    instaql::query_with(&optimistic_store, attrs_store, None, &core_query)
+                }
             };
-            let result = instaql::query(&mut ctx, &core_query);
             sub.publish(core_value_to_json(&result.data));
         }
     }

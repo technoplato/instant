@@ -833,7 +833,10 @@ pub fn apply_tx_step(store: &mut Store, attrs_store: &mut AttrsStore, tx_step: &
 // ---------------------------------------------------------------------------
 
 /// Execute a list of transaction steps, returning a new store + attrs_store.
-/// This clones the store and attrs_store, then applies steps in order.
+/// This copies the store and attrs_store, then applies the steps in order
+/// ([`transact_in_place`]). To apply several lists of steps on top of one
+/// another, make one [`Store::working_copy`] and call `transact_in_place`
+/// for each list: that costs one copy, not one per list.
 pub fn transact(
     store: &Store,
     attrs_store: &AttrsStore,
@@ -841,7 +844,24 @@ pub fn transact(
 ) -> TransactResult {
     let mut new_store = store.working_copy();
     let mut new_attrs = attrs_store.clone();
+    transact_in_place(&mut new_store, &mut new_attrs, tx_steps);
+    TransactResult {
+        store: new_store,
+        attrs_store: new_attrs,
+    }
+}
 
+/// Execute a list of transaction steps on `store` and `attrs_store`
+/// themselves, with no copy.
+///
+/// As in [`transact`], steps in `create` or `update` mode are kept or
+/// dropped by whether their entity exists before any step of this list is
+/// applied.
+pub fn transact_in_place(
+    store: &mut Store,
+    attrs_store: &mut AttrsStore,
+    tx_steps: &[Vec<Value>],
+) {
     // Filter tx steps for create/update mode
     let filtered: Vec<&Vec<Value>> = tx_steps
         .iter()
@@ -864,19 +884,19 @@ pub fn transact(
                     let attr_id = &step[2];
 
                     // Break up the borrow chain to avoid simultaneous
-                    // immutable + mutable borrows on new_attrs.
+                    // immutable + mutable borrows on attrs_store.
                     let fwd_etype = attr_id
                         .as_str()
-                        .and_then(|aid| new_attrs.get_attr(aid))
+                        .and_then(|aid| attrs_store.get_attr(aid))
                         .map(|attr| attr.fwd_etype().to_string());
 
                     let pk_id = fwd_etype.and_then(|et| {
-                        new_attrs.get_primary_key_attr(&et).map(|pk| pk.id.clone())
+                        attrs_store.get_primary_key_attr(&et).map(|pk| pk.id.clone())
                     });
 
                     let exists = pk_id
                         .map(|pk_id| {
-                            get_in_2(&new_store.eav, eid, &Value::String(pk_id))
+                            get_in_2(&store.eav, eid, &Value::String(pk_id))
                                 .and_then(|v_map| v_map.get(eid))
                                 .is_some()
                         })
@@ -894,13 +914,17 @@ pub fn transact(
         .collect();
 
     for step in filtered {
-        apply_tx_step(&mut new_store, &mut new_attrs, step);
+        apply_tx_step(store, attrs_store, step);
     }
+}
 
-    TransactResult {
-        store: new_store,
-        attrs_store: new_attrs,
-    }
+/// Whether a transaction step changes the attribute catalog (and so must
+/// not be applied to a catalog that others share).
+pub fn step_changes_attrs(tx_step: &[Value]) -> bool {
+    matches!(
+        tx_step.first().and_then(|v| v.as_str()),
+        Some("add-attr" | "delete-attr" | "update-attr")
+    )
 }
 
 // ---------------------------------------------------------------------------

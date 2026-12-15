@@ -1597,6 +1597,21 @@ fn format_page_info(page_info: &Value) -> Value {
 /// }
 /// ```
 pub fn query(ctx: &mut QueryCtx, q: &Value) -> QueryResult {
+    query_with(&ctx.store, &mut ctx.attrs_store, ctx.page_info.as_ref(), q)
+}
+
+/// Execute an InstaQL query against a store the caller keeps.
+///
+/// The same as [`query`], for a caller that holds the store and should not
+/// have to copy it into a [`QueryCtx`] to read it. `attrs_store` is mutable
+/// only so that its lookup tables can be built on first use; a query never
+/// changes the attributes themselves.
+pub fn query_with(
+    store: &Store,
+    attrs_store: &mut AttrsStore,
+    page_info: Option<&Value>,
+    q: &Value,
+) -> QueryResult {
     let q_obj = match q.as_object() {
         Some(o) => o,
         None => {
@@ -1617,10 +1632,7 @@ pub fn query(ctx: &mut QueryCtx, q: &Value) -> QueryResult {
 
         let form = v.as_object().cloned().unwrap_or_default();
 
-        let entity_page_info = ctx
-            .page_info
-            .as_ref()
-            .and_then(|pi| pi.get(k));
+        let entity_page_info = page_info.and_then(|pi| pi.get(k));
 
         let opts = QueryOneOpts {
             etype: k.clone(),
@@ -1630,11 +1642,11 @@ pub fn query(ctx: &mut QueryCtx, q: &Value) -> QueryResult {
             page_info: entity_page_info,
         };
 
-        let result_array = query_one(&ctx.store, &mut ctx.attrs_store, &opts);
+        let result_array = query_one(store, attrs_store, &opts);
         data.insert(k.clone(), Value::Array(result_array));
     }
 
-    let page_info = ctx.page_info.as_ref().map(format_page_info);
+    let page_info = page_info.map(format_page_info);
 
     QueryResult {
         data: Value::Object(data),
