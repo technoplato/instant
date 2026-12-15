@@ -5,7 +5,8 @@
 //!
 //!   refresh-apply   one `refresh-ok` restating the whole result plus one new
 //!                   line, into a result that already holds N lines
-//!   transact-ack    one final line transacted, until its `transact-ok`
+//!   transact-ack    one final line transacted, until its `transact-ok` has
+//!                   arrived and a subscriber holds the line
 //!   presence-apply  one interim `refresh-presence` frame of the session's room
 //!
 //! A run ends `ok: false` when the client's final state does not hash to the
@@ -40,6 +41,10 @@ pub const CONTRACT_VERSION: u32 = 1;
 const APP_ID: &str = "00000000-0000-4000-8000-000000000000";
 /// Client worker threads. Two is enough for one client and keeps runs alike.
 const CLIENT_WORKERS: usize = 2;
+/// A presence frame costs about 0.2 M instructions and a whole run of them
+/// ends within a millisecond, so anything a client still does after connecting
+/// would be most of the count. Every client waits this long first.
+const SETTLE_BEFORE_PRESENCE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Workload {
@@ -481,6 +486,14 @@ async fn workload_steps(
                     .transact_chunks(std::slice::from_ref(&chunk))
                     .await
                     .map_err(|e| format!("transact {step} was not acknowledged: {e}"))?;
+                // The operation ends when the write is acknowledged and a
+                // subscriber holds the line, as it does for every client.
+                loop {
+                    let shown = next_result(&mut results, options.timeout, "a written line").await?;
+                    if rows(&shown, &manifest.namespace).len() >= manifest.lines + step {
+                        break;
+                    }
+                }
                 let acknowledged = Instant::now();
                 let after = meter::counters();
                 outcome.samples.push(acknowledged.saturating_duration_since(called).as_nanos() as u64);
@@ -501,6 +514,7 @@ async fn workload_steps(
         Workload::PresenceApply => {
             let mut presence = client.join_room(&manifest.room_type, &manifest.room_id).await;
             let mut last = Value::Null;
+            tokio::time::sleep(SETTLE_BEFORE_PRESENCE).await;
             for step in 1..=manifest.steps {
                 let size = player.load(&step_file("presence", step), fault_at(step)).await?;
                 let before = meter::counters();

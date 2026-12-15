@@ -92,7 +92,7 @@ Every client prints one JSON object per run (one workload at one size), with the
 | `client` | `sdk`, `version`, `commit`, `build`, `persistence` (`none` or `sqlite`), `lane` (`memory` or `sqlite`) |
 | `machine` | `model`, `cores`, `os`, `load1m` |
 | `fixture` | `schema`, `seed`, `lines`, `steps`, `sha256`, `pinned` |
-| `workload` | `refresh-apply`, `transact-ack` or `presence-apply` |
+| `workload` | `refresh-apply` (a pushed `refresh-ok`, until an observer holds the new result), `transact-ack` (one line written, until its `transact-ok` has arrived and an observer holds the line) or `presence-apply` (a pushed presence frame, until an observer of the room holds it) |
 | `ok`, `failures` | false with the reasons when a hash differs, a step timed out or the fixture is not the pinned one |
 | `correctness` | the client's hashes beside the expected ones, `rows`, `orderMatches`, `addQueries` |
 | `time` | nanoseconds per operation: `samples`, `minNanoseconds`, `p50Nanoseconds`, `maxNanoseconds` |
