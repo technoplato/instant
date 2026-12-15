@@ -78,6 +78,23 @@ pub struct Store {
     pub use_date_objects: Option<bool>,
 }
 
+impl Store {
+    /// A whole copy of this store, to change without touching the original.
+    ///
+    /// It copies every triple in all three indexes, so its cost grows with
+    /// the store. Callers that only read should borrow the store instead.
+    pub fn working_copy(&self) -> Store {
+        crate::probe::count_store_copy();
+        Store {
+            eav: self.eav.clone(),
+            aev: self.aev.clone(),
+            vae: self.vae.clone(),
+            cardinality_inference: self.cardinality_inference,
+            use_date_objects: self.use_date_objects,
+        }
+    }
+}
+
 /// Result of a transact operation.
 pub struct TransactResult {
     pub store: Store,
@@ -822,14 +839,7 @@ pub fn transact(
     attrs_store: &AttrsStore,
     tx_steps: &[Vec<Value>],
 ) -> TransactResult {
-    // Clone the store
-    let mut new_store = Store {
-        eav: store.eav.clone(),
-        aev: store.aev.clone(),
-        vae: store.vae.clone(),
-        cardinality_inference: store.cardinality_inference,
-        use_date_objects: store.use_date_objects,
-    };
+    let mut new_store = store.working_copy();
     let mut new_attrs = attrs_store.clone();
 
     // Filter tx steps for create/update mode

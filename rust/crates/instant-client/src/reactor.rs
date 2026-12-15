@@ -2184,13 +2184,7 @@ impl Reactor {
             let Some(server_store) = sub.server_store.as_ref() else { continue };
 
             // Apply each pending mutation on top of this query's store.
-            let mut optimistic_store = store::Store {
-                eav: server_store.eav.clone(),
-                aev: server_store.aev.clone(),
-                vae: server_store.vae.clone(),
-                cardinality_inference: server_store.cardinality_inference,
-                use_date_objects: server_store.use_date_objects,
-            };
+            let mut optimistic_store = server_store.working_copy();
             let mut optimistic_attrs = attrs_store.clone();
             for mutation in &s.pending_mutations {
                 // Skip mutations already incorporated into this query's server
@@ -4479,6 +4473,189 @@ mod tests {
         assert_eq!(
             handle, "server-v2",
             "confirmed mutation with tx_id <= processed_tx_id must not overwrite newer server data"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Cost of a recompute: counted, not timed
+    // -----------------------------------------------------------------------
+
+    const JOE_ID: &str = "ce942051-2d74-404a-9c7d-4aa3f2d54ae4";
+
+    /// A state with the fixture's attribute catalog and one subscribed query,
+    /// `{"users": {}}`, holding the fixture's rows as the server's result.
+    fn state_with_users_query() -> (ReactorState, String, AttrsStore) {
+        let attrs_store = load_zeneca_attrs();
+        let json_str = include_str!("../../instant-core/tests/fixtures/zeneca/triples.json");
+        let triples: Vec<Vec<serde_json::Value>> =
+            serde_json::from_str(json_str).expect("triples should parse");
+        let core_triples: Vec<Vec<instant_core::value::Value>> = triples
+            .into_iter()
+            .map(|t| t.into_iter().map(json_to_core_value).collect())
+            .collect();
+        let server_store = store::create_store(&attrs_store, &core_triples, None, None);
+
+        let mut state = ReactorState::new(ConnectionConfig {
+            app_id: "test".to_string(),
+            ws_uri: "ws://localhost:0".to_string(),
+            refresh_token: None,
+            admin_token: None,
+        });
+        state.attrs_store = Some(attrs_store.clone());
+
+        let q = serde_json::json!({"users": {}});
+        let hash = ReactorState::query_hash(&q);
+        let (result_tx, _result_rx) = tokio::sync::watch::channel(QueryState::Loading);
+        state.queries.insert(
+            hash.clone(),
+            QuerySub {
+                processed_tx_id: Some(0),
+                server_store: Some(server_store),
+                ..QuerySub::new(q, result_tx)
+            },
+        );
+        (state, hash, attrs_store)
+    }
+
+    /// Queue a local write that sets fields on the fixture's user "joe".
+    fn push_pending_update(
+        state: &mut ReactorState,
+        attrs_store: &AttrsStore,
+        fields: instant_core::value::Value,
+        tx_id: Option<i64>,
+    ) {
+        use instant_core::instatx::tx;
+        let steps = instaml::transform(
+            &TransformCtx {
+                attrs_store,
+                schema: None,
+                stores: None,
+            },
+            &[tx("users", JOE_ID).update(fields)],
+        );
+        let event_id = state.next_event_id;
+        state.next_event_id += 1;
+        state.pending_mutations.push(PendingMutation {
+            event_id,
+            client_event_id: format!("e-{event_id}"),
+            tx_steps: steps,
+            tx_steps_json: Value::Null,
+            tx_id,
+            order: event_id,
+        });
+    }
+
+    /// `{name: text}`, the fields of one update.
+    fn one_field(name: &str, text: &str) -> instant_core::value::Value {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(name.to_string(), instant_core::value::Value::from(text));
+        instant_core::value::Value::Object(map)
+    }
+
+    /// The fixture user "joe" as the query's subscribers see him now.
+    fn published_joe(state: &ReactorState, hash: &str) -> Value {
+        let data = state.queries[hash]
+            .result
+            .borrow()
+            .clone()
+            .into_data()
+            .expect("query data");
+        data["users"]
+            .as_array()
+            .expect("users")
+            .iter()
+            .find(|u| u["id"] == JOE_ID)
+            .cloned()
+            .expect("joe is in the result")
+    }
+
+    #[test]
+    fn recompute_copies_the_store_once_however_many_writes_are_pending() {
+        let (mut state, hash, attrs_store) = state_with_users_query();
+        for i in 0..10 {
+            let handle = format!("joe-{i}");
+            push_pending_update(&mut state, &attrs_store, one_field("handle", &handle), None);
+        }
+
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+
+        assert_eq!(
+            instant_core::probe::store_copies(),
+            1,
+            "ten pending writes on one query: one working copy of its store"
+        );
+        assert_eq!(published_joe(&state, &hash)["handle"], "joe-9", "the writes apply in order");
+    }
+
+    #[test]
+    fn a_recompute_with_nothing_pending_borrows_the_servers_store() {
+        use instant_core::val;
+        let (mut state, hash, attrs_store) = state_with_users_query();
+
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        assert_eq!(
+            instant_core::probe::store_copies(),
+            0,
+            "no pending write: the query reads the server's store where it is"
+        );
+        assert_eq!(published_joe(&state, &hash)["handle"], "joe");
+
+        // A confirmed write the query's result already holds is not pending
+        // for that query.
+        state.queries.get_mut(&hash).expect("query").processed_tx_id = Some(7);
+        push_pending_update(&mut state, &attrs_store, val!({"handle": "stale"}), Some(7));
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        assert_eq!(instant_core::probe::store_copies(), 0);
+        assert_eq!(published_joe(&state, &hash)["handle"], "joe");
+    }
+
+    #[test]
+    fn recompute_copies_the_catalog_only_when_a_pending_write_changes_it() {
+        use instant_core::val;
+        let (mut state, hash, attrs_store) = state_with_users_query();
+
+        // Nothing pending.
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        assert_eq!(instant_core::probe::catalog_copies(), 0, "nothing pending");
+
+        // Ten writes to attributes the catalog already has.
+        for i in 0..10 {
+            let handle = format!("joe-{i}");
+            push_pending_update(&mut state, &attrs_store, one_field("handle", &handle), None);
+        }
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        assert_eq!(
+            instant_core::probe::catalog_copies(),
+            0,
+            "pending writes that add no attribute"
+        );
+
+        // One write that adds an attribute: the query sees it on a copy of
+        // the catalog, and the catalog the client holds is left as it was.
+        push_pending_update(&mut state, &attrs_store, val!({"nickname": "jj"}), None);
+        instant_core::probe::reset();
+        Reactor::recompute_queries_with_optimistic(&mut state);
+        assert_eq!(
+            instant_core::probe::catalog_copies(),
+            1,
+            "a pending write that adds an attribute"
+        );
+        let joe = published_joe(&state, &hash);
+        assert_eq!(joe["nickname"], "jj");
+        assert_eq!(joe["handle"], "joe-9");
+        assert!(
+            state
+                .attrs_store
+                .as_mut()
+                .expect("catalog")
+                .get_attr_by_fwd_ident("users", "nickname")
+                .is_none(),
+            "the client's catalog does not gain an attribute the server has not confirmed"
         );
     }
 
