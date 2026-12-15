@@ -402,6 +402,8 @@ struct RoomState {
 }
 
 impl ReactorState {
+    /// A state with the default options and the system's clock.
+    #[cfg(test)]
     fn new(config: ConnectionConfig) -> Self {
         Self::with_options(config, &ClientOptions::default(), Clock::system())
     }
@@ -2378,9 +2380,20 @@ impl Reactor {
         }
     }
 
-    /// Remove pending mutations that have been confirmed by the server and
-    /// processed by all active queries. Returns `true` if any mutation was
-    /// removed.
+    /// Remove confirmed writes the client no longer needs to hold. Returns
+    /// `true` if any was removed.
+    ///
+    /// Two rules, both the TypeScript client's (`Reactor.js`):
+    /// 1. A confirmed write that every query's result has passed is done
+    ///    (`_cleanupPendingMutationsQueries`).
+    /// 2. A write confirmed longer ago than `confirmed_write_keep` is taken
+    ///    not to affect the queries that still have not passed it, once at
+    ///    least `confirmed_write_threshold` writes are held
+    ///    (`_cleanupPendingMutationsTimeout`). Without this, a client whose
+    ///    writes its own queries do not select would hold every write it
+    ///    ever made, since no refresh comes to move those queries on.
+    ///
+    /// A write the server has not confirmed is never removed here.
     fn cleanup_confirmed_mutations(s: &mut ReactorState) -> bool {
         if s.pending_mutations.is_empty() {
             return false;
@@ -2395,7 +2408,7 @@ impl Reactor {
             return s.pending_mutations.len() != before;
         }
 
-        // Find the minimum processedTxId across all queries.
+        // Rule 1: the minimum processedTxId across all queries.
         let min_processed = s
             .queries
             .values()
@@ -2410,6 +2423,16 @@ impl Reactor {
                     Some(tx_id) => tx_id > min_tx_id,
                     None => true, // Unconfirmed — keep.
                 }
+            });
+        }
+
+        // Rule 2: confirmed longer ago than the keep time.
+        if s.pending_mutations.len() >= s.confirmed_write_threshold {
+            let now = s.clock.now();
+            let keep = s.confirmed_write_keep;
+            s.pending_mutations.retain(|m| match m.confirmed_at {
+                Some(at) => now.saturating_duration_since(at) <= keep,
+                None => true, // Unconfirmed — keep.
             });
         }
         s.pending_mutations.len() != before
