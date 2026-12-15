@@ -806,8 +806,8 @@ enum SessionEnd {
     Failed { reason: String, stable: bool },
     /// The server sent a message over the client's size limit. Asking again
     /// brings the same message, so this end is kept as the last error across
-    /// the sessions that follow.
-    TooLarge { reason: String, stable: bool },
+    /// the sessions that follow, and the next attempt always waits.
+    TooLarge { reason: String },
 }
 
 /// What handling one server message means for the connection.
@@ -1033,19 +1033,17 @@ impl Reactor {
                             backoff.next_delay()
                         }
                     }
-                    SessionEnd::TooLarge { reason, stable } => {
+                    SessionEnd::TooLarge { reason, .. } => {
                         if let Ok(mut l) = link.lock() {
                             l.last_error = Some(reason.clone());
                             l.last_error_is_size_refusal = true;
                         }
                         errored = true;
                         let _ = status_tx.send(ConnectionStatus::Errored(reason));
-                        if stable {
-                            backoff.reset();
-                            Duration::ZERO
-                        } else {
-                            backoff.next_delay()
-                        }
+                        // However healthy the session was, the next one will
+                        // be sent the same message: always wait, and longer
+                        // each time, up to the backoff's cap.
+                        backoff.next_delay()
                     }
                 };
 
@@ -1254,7 +1252,6 @@ impl Reactor {
                                     );
                                     SessionEnd::TooLarge {
                                         reason: reason.to_string(),
-                                        stable,
                                     }
                                 }
                                 crate::connection::CloseReason::Error(_) => SessionEnd::Failed {

@@ -58,6 +58,7 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🔷 Left out on purpose (
 | Heartbeat/keep-alive | implicit in WebSocket | ✅ | connection.rs Ping/Pong handler, reactor.rs | Answers the server's pings; also pings every 5 s on its own timer and reconnects after 15 s with no frame (ClientOptions) |
 | Liveness report and counters | — | ✅ | reactor.rs liveness(), Counters | Status, last frame, sockets opened, per-query refreshes, held writes; frames the client could not use are counted. Not in upstream |
 | Replies routed by `client-event-id` | Reactor.js | ✅ | reactor.rs requests | — |
+| A whole result in one frame | browser WebSocket (no limit) | ✅ | connection.rs connect_with_limit | Accepts a message of up to 256 MiB (ClientOptions::max_message_size). A larger one is counted, kept as the last error, and asked for again only after a growing wait |
 | Array-batched frames | Reactor.js | ⚠️ | connection.rs | Parsed; the client declares core `v0.22.75`, which keeps the server from sending them |
 | `app-status-changed` | Reactor.js | ⚠️ | reactor.rs | Parsed and ignored; writes are not refused locally for a read-only app |
 | Refresh deltas (`refresh-delta`, this fork's server) | Reactor.js, store.ts | 🔷 | — | Not asked for and not applied. A computation without a whole result is counted and the query is asked for again (at most 5 times, with backoff) |
@@ -249,7 +250,7 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🔷 Left out on purpose (
 | Category | Total | ✅ | ⚠️ | ❌ | 🔷 | 🚫 |
 |----------|-------|----|----|----|----|----|
 | Query Engine | 28 | 23 | 4 | 1 | 0 | 0 |
-| Connection & Lifecycle | 15 | 9 | 2 | 0 | 3 | 1 |
+| Connection & Lifecycle | 16 | 10 | 2 | 0 | 3 | 1 |
 | Client Queries | 9 | 5 | 2 | 2 | 0 | 0 |
 | Client Transactions | 12 | 7 | 4 | 0 | 1 | 0 |
 | Client Auth | 14 | 12 | 1 | 0 | 1 | 0 |
@@ -260,9 +261,9 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🔷 Left out on purpose (
 | Admin API | 30 | 27 | 1 | 2 | 0 | 0 |
 | Protocol (client→server) | 15 | 15 | 0 | 0 | 0 | 0 |
 | Protocol (server→client) | 21 | 21 | 0 | 0 | 0 | 0 |
-| **TOTAL** | **171** | **138** | **17** | **5** | **8** | **3** |
+| **TOTAL** | **172** | **139** | **17** | **5** | **8** | **3** |
 
-**Complete: 138 of 168 applicable rows = 82.1%.** Partial 17, missing 5, left out on purpose 8.
+**Complete: 139 of 169 applicable rows = 82.2%.** Partial 17, missing 5, left out on purpose 8.
 
 A row is a capability, not a weight: the 13 rows that are missing or left out include the durable store, the outbox and paging. The 36 protocol rows say only that a message has a type: the four sync-table messages from the server are parsed and then ignored.
 
