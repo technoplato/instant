@@ -36,7 +36,7 @@ The README's note at the top carries the measured numbers.
 | `client/` | Upstream's pnpm workspace. Packages keep their `@instantdb/*` names | here |
 | `swift/instant-data-swift/` | The Swift package, with its history | planned |
 | `rust/` | The Rust crates, as one Cargo workspace with unchanged crate names | planned |
-| `protocol/fixtures/` | Wire fixtures that every client's tests read | planned |
+| `protocol/fixtures/` | Wire fixtures that every client's tests read | here: `live-line` (see its README) |
 
 Until a planned folder exists here, that library still lives in its own repository.
 
