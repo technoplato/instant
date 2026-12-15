@@ -762,6 +762,9 @@ pub struct Counters {
     /// Refresh computations that carried no whole result (a delta, for
     /// example). The client asks for that query again.
     pub computations_without_result: u64,
+    /// Messages larger than [`ClientOptions::max_message_size`]. Each one
+    /// ended its socket.
+    pub messages_over_limit: u64,
 }
 
 /// One subscribed query's liveness. A socket can answer pings while a query

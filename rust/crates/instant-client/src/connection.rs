@@ -132,6 +132,17 @@ pub const DEFAULT_CONFIRMED_WRITE_KEEP: std::time::Duration = std::time::Duratio
 /// writes. The TypeScript client's `PENDING_MUTATION_CLEANUP_THRESHOLD`.
 pub const DEFAULT_CONFIRMED_WRITE_THRESHOLD: usize = 200;
 
+/// The largest message the client accepts from the server, in bytes: 256 MiB.
+///
+/// The server sends a query's whole result as one text frame, and the browser
+/// client the server was written for sets no limit of its own. The WebSocket
+/// library's defaults (16 MiB a frame, 64 MiB a message) are smaller than a
+/// result of about ten thousand rows of 1 KB each, which ended the socket on
+/// every answer. This is sixteen times the frame default, so a result of that
+/// shape fits with room to spare, and it still bounds what a faulty or
+/// hostile peer can make the client allocate for one message.
+pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 256 << 20;
+
 /// The client's timing: liveness and reconnect. Every value has a named
 /// default above; a caller sets its own with [`ClientOptions`] and
 /// `InstantAsync::with_options` or `Reactor::with_options`.
@@ -162,6 +173,10 @@ pub struct ClientOptions {
     /// ([`DEFAULT_CONFIRMED_WRITE_THRESHOLD`]). 0 drops them whenever they
     /// are old enough.
     pub confirmed_write_threshold: usize,
+    /// The largest message, and the largest frame, accepted from the server,
+    /// in bytes ([`DEFAULT_MAX_MESSAGE_SIZE`]). A larger one ends the socket
+    /// and is reported as the connection's last error.
+    pub max_message_size: usize,
 }
 
 impl Default for ClientOptions {
@@ -176,6 +191,7 @@ impl Default for ClientOptions {
             leave_timeout: DEFAULT_LEAVE_TIMEOUT,
             confirmed_write_keep: DEFAULT_CONFIRMED_WRITE_KEEP,
             confirmed_write_threshold: DEFAULT_CONFIRMED_WRITE_THRESHOLD,
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         }
     }
 }
@@ -208,6 +224,12 @@ impl ClientOptions {
     ) -> Self {
         self.confirmed_write_keep = keep;
         self.confirmed_write_threshold = threshold;
+        self
+    }
+
+    /// Set the largest message accepted from the server, in bytes.
+    pub fn with_max_message_size(mut self, bytes: usize) -> Self {
+        self.max_message_size = bytes;
         self
     }
 
