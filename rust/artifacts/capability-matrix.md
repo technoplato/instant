@@ -1,10 +1,11 @@
 # Capability Matrix: InstantDB JS SDK → Rust Port
 
 **Generated:** 2026-03-24
+**Corrected against the code:** 2026-12-15 (each changed row names the file to read; the counts at the end are recounted from the rows)
 **Upstream:** `@instantdb/core` + `@instantdb/admin` (reference/client/packages/)
 **Port:** crates/instant-client + crates/instant-admin + crates/instant-core
 
-Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specific)
+Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🔷 Left out on purpose (see "Deliberate differences from a phone client") | 🚫 N/A (platform-specific)
 
 ---
 
@@ -19,20 +20,25 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 | Transaction builder (tx) | core/src/instatx.ts | ✅ | instant-core/src/instatx.rs | — |
 | Lookup references | core/src/instatx.ts | ✅ | instant-core/src/instatx.rs | — |
 | Schema definition (entities, links) | core/src/schemaTypes.ts | ✅ | instant-core/src/schema.rs | — |
-| Schema validation (query) | core/src/queryValidation.ts | ✅ | instant-core/src/query_validation.rs | — |
-| Schema validation (tx) | core/src/txValidation.ts | ✅ | instant-core/src/tx_validation.rs | — |
+| Schema validation (query) | core/src/queryValidation.ts | ✅ | instant-core/src/query_validation.rs | The module; the client does not call it (section 3) |
+| Schema validation (tx) | core/src/txValidation.ts | ✅ | instant-core/src/tx_validation.rs | The module; the client does not call it (section 4) |
 | Attribute catalog (AttrsStore) | core/src/instaql.ts | ✅ | instant-core/src/attrs.rs | — |
 | Store JSON serialization (toJSON/fromJSON) | core/src/store.ts | ✅ | instant-core/src/store.rs | — |
 | Ordering with nulls | core/src/instaql.ts | ✅ | instant-core/src/instaql.rs | — |
+| Default order by creation time | core/src/instaql.ts eidWhere | ✅ | instant-core/src/instaql.rs eid_where | Rows with no named order, or ordered by `serverCreatedAt`, sort by creation time; a row written locally sorts last until the server answers (store.rs next_created_at) |
+| String ordering as JS orders | core/src/instaql.ts | ⚠️ | instant-core/src/instaql.rs | Strings sort by bytes, not by JS collation (`arbitrary_ordering_with_strings` is ignored) |
 | Pagination (limit, first, last) | core/src/instaql.ts | ✅ | instant-core/src/instaql.rs | — |
-| Cursor pagination (before/after) | core/src/instaql.ts | ⚠️ | instant-core/src/instaql.rs | offset+cursor interaction differs from JS |
+| Pagination (offset) | core/src/instaql.ts | ⚠️ | instant-core/src/instaql.rs | Skips `offset` rows on the client and does not wait for the server's page info (two upstream tests are ignored in tests/instaql_test.rs) |
+| Cursor pagination (before/after) | core/src/instaql.ts | ⚠️ | instant-core/src/instaql.rs | The engine filters by cursors when it is given page info; offset+cursor differs from JS. Through the client a cursor query returns no rows (section 3) |
 | Page info (start-cursor/end-cursor) | core/src/instaql.ts | ✅ | instant-core/src/instaql.rs | — |
 | Field projection ($fields) | core/src/instaql.ts | ✅ | instant-core/src/instaql.rs | — |
+| Aggregates | core/src/instaql.ts | ❌ | — | The engine returns no aggregate |
 | Cardinality inference | core/src/instaql.ts | ✅ | instant-core/src/instaql.rs | — |
 | Permission rules (CEL evaluator) | core/src/rulesTypes.ts | ✅ | instant-core/src/rules/ | — |
 | Date object handling | core/src/utils/date.ts | ✅ | instant-core/src/utils/dates.rs | — |
 | Object utilities | core/src/utils/object.ts | ✅ | instant-core/src/utils/object.rs | — |
-| Local store transact | core/src/store.ts transact() | ✅ | instant-core/src/store.rs transact() | — |
+| Local store transact | core/src/store.ts transact() | ✅ | instant-core/src/store.rs transact(), transact_in_place() | — |
+| Create-only and update-only modes | core/src/instaml.ts | ⚠️ | instant-core/src/instaml.rs | Implemented; the client passes no stores to the transform, so an update does not become update-only by itself as upstream's does |
 | Deep merge triples | core/src/store.ts | ✅ | instant-core/src/store.rs | — |
 | Cascade delete (forward/reverse) | core/src/store.ts | ✅ | instant-core/src/store.rs | — |
 
@@ -43,13 +49,18 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 | WebSocket connection | core/src/Connection.ts WSConnection | ✅ | instant-client/src/connection.rs NativeTransport | — |
 | SSE connection (fallback) | core/src/Connection.ts SSEConnection | 🚫 | — | Browser workaround; Rust uses WebSocket directly. Transport trait supports it if needed. |
 | Init handshake (app-id, tokens) | Reactor.js _handleReceive init-ok | ✅ | reactor.rs handle_server_message InitOk | — |
-| Exponential backoff reconnection | Reactor.js _startSocket | ✅ | reactor.rs start() loop + Backoff | — |
+| Reconnection with backoff | Reactor.js _startSocket | 🔷 | reactor.rs start() loop, connection.rs Backoff | Its own rules: 0.5 s doubling to 30 s, starting over after 5 s of a healthy session. Upstream waits 0, then 1 s more per attempt up to 10 s |
 | Connection status subscription | Reactor.js subscribeConnectionStatus | ✅ | reactor.rs subscribe_connection_status(), async_api.rs subscribe_connection_status() | — |
 | Graceful shutdown | Reactor.js shutdown() | ✅ | reactor.rs stop() | — |
 | Query re-subscription on reconnect | Reactor.js _flushPendingMessages | ✅ | reactor.rs start() re-subscribe loop | — |
 | Room rejoin on reconnect | Reactor.js _flushPendingMessages | ✅ | reactor.rs start() re-join loop | — |
-| Network online/offline detection | WindowNetworkListener.js | 🚫 | — | Browser-specific; Rust apps detect via connection failure |
-| Heartbeat/keep-alive | implicit in WebSocket | ✅ | connection.rs Ping/Pong handler | Responds to server Pings with Pongs |
+| Network online/offline detection | WindowNetworkListener.js | 🔷 | — | None: it retries on its timer whatever the network's state. Upstream waits for the network and reconnects at once when it returns |
+| Heartbeat/keep-alive | implicit in WebSocket | ✅ | connection.rs Ping/Pong handler, reactor.rs | Answers the server's pings; also pings every 5 s on its own timer and reconnects after 15 s with no frame (ClientOptions) |
+| Liveness report and counters | — | ✅ | reactor.rs liveness(), Counters | Status, last frame, sockets opened, per-query refreshes, held writes; frames the client could not use are counted. Not in upstream |
+| Replies routed by `client-event-id` | Reactor.js | ✅ | reactor.rs requests | — |
+| Array-batched frames | Reactor.js | ⚠️ | connection.rs | Parsed; the client declares core `v0.22.75`, which keeps the server from sending them |
+| `app-status-changed` | Reactor.js | ⚠️ | reactor.rs | Parsed and ignored; writes are not refused locally for a read-only app |
+| Refresh deltas (`refresh-delta`, this fork's server) | Reactor.js, store.ts | 🔷 | — | Not asked for and not applied. A computation without a whole result is counted and the query is asked for again (at most 5 times, with backoff) |
 
 ## 3. Client API — Queries
 
@@ -57,7 +68,11 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 |-----------|----------|-------------|---------------|-----|
 | subscribeQuery (real-time) | InstantCoreDatabase.subscribeQuery | ✅ | InstantAsync::subscribe → QueryStream | — |
 | queryOnce (one-shot) | InstantCoreDatabase.queryOnce | ✅ | InstantAsync::query | — |
-| subscribeInfiniteQuery (pagination) | InstantCoreDatabase.subscribeInfiniteQuery | ✅ | async_api.rs InfiniteQueryStream (load_next_page, can_load_next_page) | — |
+| subscribeInfiniteQuery (pagination) | InstantCoreDatabase.subscribeInfiniteQuery | ❌ | async_api.rs InfiniteQueryStream | A first page only: `load_next_page` adds one to a counter and `can_load_next_page` always answers true (ignored test in tests/paging.rs) |
+| Cursor queries (`after`/`before`) through the client | Reactor.js | ❌ | reactor.rs | The server's page info is not kept, so the query resolves to no rows (ignored test in reactor.rs) |
+| Query validation before sending | Reactor.js | ⚠️ | instant-core/src/query_validation.rs | The validator exists and is tested; the client does not call it |
+| One store per query, reference-counted subscriptions | Reactor.js querySubs | ✅ | reactor.rs QuerySub | A result for one query never touches another's rows |
+| An unchanged result wakes nobody | Reactor.js | ✅ | reactor.rs publish() | — |
 | _syncTableExperimental | Reactor.js subscribeTable | ⚠️ | protocol.rs StartSync/RemoveSync/ResyncTable messages | Protocol messages exist but no high-level API wired |
 | Callback-based subscribe (sync) | — | ✅ | InstantSync::subscribe(q, cb) | — |
 
@@ -67,14 +82,16 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 |-----------|----------|-------------|---------------|-----|
 | transact (raw tx steps) | InstantCoreDatabase.transact | ✅ | InstantAsync::transact | — |
 | transact (high-level chunks) | InstantCoreDatabase.transact | ✅ | InstantAsync::transact_chunks | — |
-| Optimistic local updates | Reactor.js _applyOptimisticUpdates | ✅ | reactor.rs recompute_queries_with_optimistic() | Applies mutations to local store before server confirm |
-| Pending mutation queue | Reactor.js pendingMutations (IndexedDB) | ✅ | reactor.rs pending_mutations Vec<PendingMutation> | In-memory queue; re-flushed on reconnect |
+| Optimistic local updates | Reactor.js _applyOptimisticUpdates | ✅ | reactor.rs recompute_queries() | One working copy of a query's store per recompute however many writes are pending; none when nothing is pending |
+| Pending mutation queue | Reactor.js pendingMutations (IndexedDB) | ⚠️ | reactor.rs pending_mutations Vec<PendingMutation> | In memory only; re-sent on reconnect while still held (see the timeout row and section 9) |
 | Mutation rewriting (attr ID mapping) | Reactor.js _rewriteMutations | ✅ | reactor.rs rewrite_pending_mutations() | Remaps attr IDs, removes add-attr for existing attrs |
-| Mutation timeout (per inflight) | Reactor.js _sendMutation | ✅ | reactor.rs transact() tokio::time::timeout(30s) | Fixed 30s timeout (JS uses 6s per inflight) |
+| Mutation timeout (per inflight) | Reactor.js _sendMutation | ⚠️ | reactor.rs transact() tokio::time::timeout(30s) | A fixed 30 s whether connected or not, then the write is dropped. Upstream times out only a write sent while online (6 s per in-flight write) and keeps one made offline |
 | Mutation error subscription | Reactor.js __subscribeMutationErrors | ✅ | reactor.rs subscribe_mutation_errors() → MutationError | — |
 | Mutation cleanup (by processedTxId) | Reactor.js _cleanupPendingMutationsQueries | ✅ | reactor.rs cleanup_confirmed_mutations() | Retains only unconfirmed or above min processedTxId |
+| Mutation cleanup (30 s after confirmation) | Reactor.js _cleanupPendingMutationsTimeout | ✅ | reactor.rs cleanup_confirmed_mutations() | Upstream's numbers: from 200 held writes, one confirmed over 30 s ago is dropped (ClientOptions) |
+| Transaction validation before sending | Reactor.js | ⚠️ | instant-core/src/tx_validation.rs | The validator exists; the client does not call it |
 | Transaction result status | transact → {status: 'synced'|'enqueued'} | ⚠️ | transact → Option<i64> (tx_id only) | No synced/enqueued status enum |
-| getLocalId (device-persistent) | Reactor.js getLocalId | ✅ | reactor.rs get_local_id(), async_api.rs get_local_id() | Session-scoped (not disk-persistent yet) |
+| getLocalId (device-persistent) | Reactor.js getLocalId | 🔷 | reactor.rs get_local_id(), async_api.rs get_local_id() | Lasts for the process only: nothing is kept on disk |
 
 ## 5. Client API — Authentication
 
@@ -92,7 +109,8 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 | OAuth: exchangeOAuthCode | Auth.exchangeOAuthCode | ✅ | auth.rs Auth::exchange_oauth_code() | — |
 | OAuth: issuerURI | Auth.issuerURI | ✅ | auth.rs Auth::issuer_uri() | — |
 | Token invalidation on signOut | Auth.signOut({invalidateToken}) | ✅ | auth.rs Auth::sign_out() sends refresh-token to server | — |
-| Auth state persistence | Reactor.js currentUser (IndexedDB) | ⚠️ | persistence.rs PersistenceStore trait + FileStore | Trait + backends exist, not yet wired to reactor startup/shutdown |
+| Auth state persistence | Reactor.js currentUser (IndexedDB) | 🔷 | — | The signed-in user is held in memory only |
+| Extra fields at sign-in | authAPI.ts | ⚠️ | auth.rs | Magic code, OAuth and ID token; not guest sign-in |
 
 ## 6. Client API — Rooms & Presence
 
@@ -134,12 +152,12 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 
 | Capability | Upstream | Port Status | Port Location | Gap |
 |-----------|----------|-------------|---------------|-----|
-| Persistence layer (KV store) | Reactor.js this.kv | ⚠️ | persistence.rs PersistenceStore trait + InMemoryStore + FileStore | Trait + backends exist, not yet wired to reactor |
-| Pending mutations survive restart | Reactor.js kvFromStorage/kvToStorage | ❌ | — | Pending mutations are in-memory only |
+| Persistence layer (KV store) | Reactor.js this.kv | 🔷 | persistence.rs | A key-value trait with a memory and a file back end; nothing calls it |
+| Pending mutations survive restart | Reactor.js kvFromStorage/kvToStorage | 🔷 | — | Pending writes are in memory only and are not replayed after a restart |
 | Multi-tab mutation merge | Reactor.js _onMergeKv | 🚫 | — | N/A for CLI/server (relevant for WASM) |
-| Query cache persistence | Reactor.js querySubs in kv | ❌ | — | No query cache persistence |
-| Offline mutation queueing | Reactor.js pushTx (when offline) | ✅ | reactor.rs pending_mutations + re-flush on reconnect | Mutations queued and re-sent on reconnect |
-| Re-flush mutations on reconnect | Reactor.js _flushPendingMessages | ✅ | reactor.rs start() re-flushes unconfirmed mutations | — |
+| Query cache persistence | Reactor.js querySubs in kv | 🔷 | — | Each query's store is in memory only |
+| Offline mutation queueing | Reactor.js pushTx (when offline) | ⚠️ | reactor.rs pending_mutations | A write made while disconnected is sent if the connection returns within 30 s; after that it is dropped and the caller gets a timeout. Upstream keeps it and answers `enqueued` (ignored test in reactor.rs) |
+| Re-flush mutations on reconnect | Reactor.js _flushPendingMessages | ✅ | reactor.rs run_session re-sends unconfirmed writes | Each with the `client-event-id` it was first sent with |
 
 ## 10. Admin API
 
@@ -149,7 +167,7 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 | query with impersonation | admin asUser().query() | ✅ | AdminClient::query_as | — |
 | transact (raw steps) | admin transact() | ✅ | AdminClient::transact | — |
 | transact (chunks) | admin transact() | ✅ | AdminClient::transact_chunks | — |
-| subscribeQuery (SSE live query) | admin subscribeQuery() | ✅ | subscribe.rs AdminClient::subscribe_query() → AdminSubscription | SSE stream parsing |
+| subscribeQuery (SSE live query) | admin subscribeQuery() | ⚠️ | subscribe.rs AdminClient::subscribe_query() → AdminSubscription | Reads only lines that start with `data: ` (a space after the colon); the event-stream format also allows none |
 | debugQuery | admin debugQuery() | ✅ | debug.rs AdminClient::debug_query() | — |
 | debugTransact | admin debugTransact() | ✅ | debug.rs AdminClient::debug_transact() | — |
 | asUser (impersonation context) | admin asUser() | ✅ | impersonate.rs AdminClient::as_user() → ImpersonatedClient | Chainable context with query/debug methods |
@@ -226,63 +244,81 @@ Legend: ✅ Complete | ⚠️ Partial | ❌ Missing | 🚫 N/A (platform-specifi
 
 ---
 
-## Summary Counts (Updated 2026-03-24)
+## Summary Counts (recounted from the rows above, 2026-12-15)
 
-| Category | Total | ✅ | ⚠️ | ❌ | 🚫 |
-|----------|-------|----|----|----|----|
-| Query Engine | 23 | 22 | 1 | 0 | 0 |
-| Connection & Lifecycle | 10 | 8 | 0 | 0 | 2 |
-| Client Queries | 5 | 4 | 1 | 0 | 0 |
-| Client Transactions | 10 | 9 | 1 | 0 | 0 |
-| Client Auth | 13 | 12 | 1 | 0 | 0 |
-| Client Rooms | 11 | 9 | 1 | 0 | 1 |
-| Client Storage | 4 | 3 | 1 | 0 | 0 |
-| Client Streams | 6 | 6 | 0 | 0 | 0 |
-| Client Offline | 6 | 2 | 1 | 2 | 1 |
-| Admin API | 29 | 27 | 0 | 2 | 0 |
-| Protocol (client→server) | 15 | 15 | 0 | 0 | 0 |
-| Protocol (server→client) | 21 | 21 | 0 | 0 | 0 |
-| **TOTAL** | **153** | **138** | **7** | **4** | **4** |
+| Category | Total | ✅ | ⚠️ | ❌ | 🔷 | 🚫 |
+|----------|-------|----|----|----|----|----|
+| Query Engine | 28 | 23 | 4 | 1 | 0 | 0 |
+| Connection & Lifecycle | 15 | 9 | 2 | 0 | 3 | 1 |
+| Client Queries | 9 | 5 | 2 | 2 | 0 | 0 |
+| Client Transactions | 12 | 7 | 4 | 0 | 1 | 0 |
+| Client Auth | 14 | 12 | 1 | 0 | 1 | 0 |
+| Client Rooms | 11 | 9 | 1 | 0 | 0 | 1 |
+| Client Storage | 4 | 3 | 1 | 0 | 0 | 0 |
+| Client Streams | 6 | 6 | 0 | 0 | 0 | 0 |
+| Client Offline | 6 | 1 | 1 | 0 | 3 | 1 |
+| Admin API | 30 | 27 | 1 | 2 | 0 | 0 |
+| Protocol (client→server) | 15 | 15 | 0 | 0 | 0 | 0 |
+| Protocol (server→client) | 21 | 21 | 0 | 0 | 0 | 0 |
+| **TOTAL** | **171** | **138** | **17** | **5** | **8** | **3** |
 
-**Feature completion: 138/149 applicable = 92.6%**
-**With partials counted: 145/149 = 97.3%**
+**Complete: 138 of 168 applicable rows = 82.1%.** Partial 17, missing 5, left out on purpose 8.
 
-### Remaining ⚠️ Partial (7)
-- **Cursor pagination** — offset+cursor interaction differs slightly from JS
-- **_syncTableExperimental** — protocol messages exist (StartSync, RemoveSync, ResyncTable) but no high-level API
-- **Transaction result status** — returns tx_id, not synced/enqueued enum
-- **Auth state persistence** — PersistenceStore trait + FileStore exist, not yet wired to reactor startup/shutdown
+A row is a capability, not a weight: the 13 rows that are missing or left out include the durable store, the outbox and paging. The 36 protocol rows say only that a message has a type: the four sync-table messages from the server are parsed and then ignored.
+
+The table of 2026-03-24 counted 138 of 149 (92.6%). It marked as complete three things the code does not do (paging through an infinite query, keeping a write made offline, upstream's reconnect timing), listed cursor paging as differing "slightly" where a cursor query returns no rows through the client, and had no row for refresh deltas, `app-status-changed`, aggregates or validation by the client.
+
+### ⚠️ Partial (17)
+- **String ordering** — by bytes, not JS collation
+- **Pagination (offset)** — applied on the client without the server's page info
+- **Cursor pagination (engine)** — filters by cursors when given page info; offset+cursor differs from JS
+- **Create-only and update-only modes** — the client passes no stores to the transform
+- **Array-batched frames** — parsed, but the declared core version keeps them off
+- **`app-status-changed`** — parsed and ignored
+- **_syncTableExperimental** — protocol messages exist (StartSync, RemoveSync, ResyncTable), no high-level API; the server's sync messages are parsed and ignored
+- **Query validation before sending**, **transaction validation before sending** — the validators exist in instant-core; the client does not call them
+- **Pending mutation queue**, **mutation timeout**, **offline mutation queueing** — in memory, and a write not confirmed within 30 s is dropped whether connected or not
+- **Transaction result status** — returns tx_id, not synced/enqueued
+- **Extra fields at sign-in** — not for guest sign-in
 - **Room peer filtering** — presence returned in full, no client-side key/peer filter
 - **getDownloadUrl** — download URL available via upload result, no standalone method
-- **Persistence layer** — trait + backends exist (InMemoryStore, FileStore), not yet wired to reactor
+- **Admin subscribeQuery** — reads only `data: ` lines with a space after the colon
 
-### Remaining ❌ Missing (4)
-- **Pending mutations survive restart** — mutations are in-memory only, not persisted to disk
-- **Query cache persistence** — no query cache saved/restored across restarts
-- **Admin streams: createWriteStream** — admin-level stream API not ported (client streams work)
-- **Admin streams: createReadStream** — admin-level stream API not ported (client streams work)
+### ❌ Missing (5)
+- **Aggregates** — the engine returns none
+- **subscribeInfiniteQuery** — a first page only; `load_next_page` is a counter
+- **Cursor queries through the client** — the server's page info is not kept; the query resolves to no rows
+- **Admin streams: createWriteStream**, **createReadStream** — not ported (client streams work)
 
-### 🚫 N/A (4)
+### 🚫 N/A (3)
 - SSE fallback transport (browser workaround; Rust uses WebSocket directly)
-- Network online/offline detection (browser API)
 - Typing indicator (framework-specific React hook)
 - Multi-tab mutation merge (browser IndexedDB)
 
 ---
 
-## Priority Gaps (ordered by impact)
+## Deliberate differences from a phone client
 
-### P0 — Blocks real-world usage
-*All P0 items resolved.* Client auth, optimistic updates, publish presence/topic, and server message variants are all implemented.
+This client is built for admin tools and services on desktop and server machines (macOS, Windows, Linux). It is not built to run inside a phone app, and four things a phone client needs are left out on purpose. They are marked 🔷 above. Each is a decision, not an oversight, and each would have to be built before this client is put where the network comes and goes or the process is stopped at any moment.
 
-### P1 — Required for feature parity
-1. **Persistence wiring** (2 items) — PersistenceStore trait and FileStore exist but aren't wired to reactor startup/shutdown. Pending mutations and query cache don't survive restarts.
-2. **Admin streams** (2 items) — createWriteStream/createReadStream for admin API not ported. Client-side streams work.
+1. **No durable store and no outbox.** Query results, pending writes, the signed-in user and local ids live in memory. Nothing is written to disk. (Rows: persistence layer, query cache persistence, auth state persistence, getLocalId.)
+2. **Writes are not replayed after a restart.** A write that the server has not confirmed when the process ends is gone. (Row: pending mutations survive restart.)
+3. **Reconnect by timer, not by the network's state.** The client retries with its own backoff (0.5 s doubling to 30 s) and pings every 5 s. It has no reachability signal, so it neither waits while the network is down nor reconnects the moment it returns. (Rows: reconnection with backoff, network online/offline detection.)
+4. **No refresh deltas.** The client does not ask this fork's server for `refresh-delta` and cannot apply one: every refresh carries the query's whole result, and the query's store is rebuilt from it. (Row: refresh deltas.)
 
-### P2 — Nice to have / polish
-3. **Transaction result status** — return synced/enqueued enum instead of raw tx_id
-4. **Room peer filtering** — client-side presence filtering by keys/peers
-5. **getDownloadUrl standalone** — separate method (currently only via upload result)
-6. **_syncTableExperimental high-level API** — protocol messages exist, needs API wrapper
-7. **Auth state persistence** — wire FileStore to reactor for cross-restart auth
-8. **Cursor pagination edge cases** — offset+cursor interaction alignment with JS
+`crates/instant-client/src/persistence.rs` stays in the tree with no callers. It is where a durable store would start if this client's purpose changes.
+
+Not deliberate, and open: a write that is not confirmed within 30 s is dropped whether the client is connected or not, and paging (cursor queries, infinite queries) does not work through the client. Both are recorded as ignored tests and wait on a decision about what this client is for.
+
+---
+
+## Known gaps (ordered by impact)
+
+1. **Paging through the client** — keep the server's page info; real `load_next_page` and `can_load_next_page`; upstream's offset rule.
+2. **Writes while disconnected** — keep the write and answer `enqueued` as upstream does, instead of dropping it after 30 s.
+3. **Cost of a refresh** — a refresh rebuilds the query's store from the whole result and runs the query under the reactor's write lock; a refresh after a confirmed write runs every subscribed query again. (Two ignored tests in reactor.rs state both.)
+4. **Validation by the client** — call `query_validation` and `tx_validation` before sending.
+5. **Admin streams** — createWriteStream/createReadStream for the admin API.
+6. **Admin subscribeQuery** — accept `data:` with or without a space.
+7. **`app-status-changed`** — refuse writes locally while the app is read-only.
+8. **Smaller**: transaction result status, room peer filtering, standalone getDownloadUrl, string collation, guest extra fields, aggregates, a high-level sync-table API.

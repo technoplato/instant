@@ -15,6 +15,10 @@ This project provides a complete Rust implementation of the InstantDB client and
 | [`instant-test`](crates/instant-test) | Ephemeral database pool for integration tests |
 | [`instant-test-macros`](crates/instant-test-macros) | `#[instant_test]` attribute macro for test setup |
 
+## What this client is for
+
+Admin tools and services on desktop and server machines (macOS, Windows, Linux). It is not built to run inside a phone app: it keeps nothing on disk, does not replay writes after a restart, reconnects by timer instead of by the network's state, and does not apply refresh deltas. [`artifacts/capability-matrix.md`](artifacts/capability-matrix.md) lists every capability against the TypeScript client, what is partial or missing, and these deliberate differences.
+
 ## InstantDB Credentials
 
 Do not put Instant App IDs or Admin Tokens in this file or any other tracked source.
