@@ -85,17 +85,33 @@ pub struct TransactResult {
 }
 
 // ---------------------------------------------------------------------------
-// Monotonic seed for created_at (mirrors JS `_seed`)
+// created_at for triples the server has not timestamped (mirrors JS `_seed`)
 // ---------------------------------------------------------------------------
 
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
+use std::time::{SystemTime, UNIX_EPOCH};
 static SEED: AtomicI64 = AtomicI64::new(0);
 
+/// The creation time given to a triple that has none yet: one written
+/// locally, before the server has answered.
+///
+/// As in the TypeScript client (`getCreatedAt` in
+/// `client/packages/core/src/store.ts`): `Date.now() * 10 + _seed++`.
+///
+/// 1. The clock, in milliseconds, times ten is greater than any time the
+///    server sends (it sends milliseconds), so a row written locally sorts
+///    after every row the server has sent until the server's own result
+///    replaces it.
+/// 2. The seed keeps two triples made in the same millisecond apart and in
+///    the order they were made.
+///
+/// Because of the factor of ten this is an ordering key, not a real time.
 fn next_created_at() -> i64 {
-    // In JS: Date.now() * 10 + _seed++
-    // We use a simple monotonic counter for determinism in Rust.
-    // In a real client this would incorporate wall-clock time.
-    SEED.fetch_add(1, AtomicOrdering::SeqCst) + 1
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    now_ms * 10 + SEED.fetch_add(1, AtomicOrdering::SeqCst)
 }
 
 /// Reset the seed (useful for tests).
