@@ -468,6 +468,62 @@
         5701))
     5701))
 
+(def default-fast-session-ping-interval-ms 2000)
+(def default-fast-session-idle-timeout-ms 7000)
+(def default-orphan-session-sweep-interval-ms 60000)
+
+(defn- parse-bounded-ms [var-name raw default-ms min-ms max-ms]
+  (let [trimmed (some-> raw string/trim not-empty)]
+    (if-not trimmed
+      default-ms
+      (let [parsed (parse-long trimmed)]
+        (if (and parsed (<= min-ms parsed max-ms))
+          parsed
+          (do
+            (log/warnf "Invalid %s=%s; expected integer in [%d, %d], using default %d"
+                       var-name raw min-ms max-ms default-ms)
+            default-ms))))))
+
+(defn get-fast-session-ws-opts
+  "Returns validated WebSocket ping/idle timeouts for the fast presence session route."
+  ([]
+   (get-fast-session-ws-opts
+    (System/getenv "FAST_SESSION_PING_INTERVAL_MS")
+    (System/getenv "FAST_SESSION_IDLE_TIMEOUT_MS")))
+  ([ping-raw idle-raw]
+   (let [ping-ms (parse-bounded-ms "FAST_SESSION_PING_INTERVAL_MS"
+                                   ping-raw
+                                   default-fast-session-ping-interval-ms
+                                   500
+                                   60000)
+         idle-ms (parse-bounded-ms "FAST_SESSION_IDLE_TIMEOUT_MS"
+                                   idle-raw
+                                   default-fast-session-idle-timeout-ms
+                                   1000
+                                   300000)]
+     (if (< idle-ms ping-ms)
+       (do
+         (log/warnf "Invalid fast session websocket timeouts: idle-timeout-ms (%d) < ping-interval-ms (%d); using defaults (%d / %d)"
+                    idle-ms ping-ms
+                    default-fast-session-ping-interval-ms
+                    default-fast-session-idle-timeout-ms)
+         {:ping-interval-ms default-fast-session-ping-interval-ms
+          :idle-timeout-ms default-fast-session-idle-timeout-ms})
+       {:ping-interval-ms ping-ms
+        :idle-timeout-ms idle-ms}))))
+
+(defn get-orphan-session-sweep-interval-ms
+  "Returns validated cadence in ms for the ephemeral orphan-session sweep."
+  ([]
+   (get-orphan-session-sweep-interval-ms
+    (System/getenv "EPHEMERAL_ORPHAN_SWEEP_INTERVAL_MS")))
+  ([raw]
+   (parse-bounded-ms "EPHEMERAL_ORPHAN_SWEEP_INTERVAL_MS"
+                     raw
+                     default-orphan-session-sweep-interval-ms
+                     1000
+                     300000)))
+
 (def grpc-port-offset 100)
 
 (defn get-grpc-server-port []
@@ -501,5 +557,20 @@
   (let [config @config-map]
     (get-google-oauth-client)
     config))
+
+(def ^:dynamic *allow-client-permission-diagnostics*
+  nil)
+
+(defn allow-client-permission-diagnostics?
+  "Returns true only when the server explicitly opts in to returning hidden-row
+   `:permission-warnings` to non-admin runtime clients (via
+   ALLOW_CLIENT_PERMISSION_DIAGNOSTICS=true). Defaults to false so untrusted
+   clients cannot use hidden-row warnings as an existence oracle."
+  []
+  (if (some? *allow-client-permission-diagnostics*)
+    (boolean *allow-client-permission-diagnostics*)
+    (= "true" (some-> (System/getenv "ALLOW_CLIENT_PERMISSION_DIAGNOSTICS")
+                      string/trim
+                      string/lower-case))))
 
 (defonce fewer-vfutures? true)

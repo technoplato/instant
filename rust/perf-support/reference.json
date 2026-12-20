@@ -1,0 +1,294 @@
+{
+  "schema": "perf-reference/1",
+  "entries": {
+    "rust-before": {
+      "recorded": "2026-12-16T16:42:52.927Z",
+      "commit": "3e1721ad9",
+      "load1m": 101.74,
+      "rounds": 3,
+      "cells": {
+        "500.refresh-apply": {
+          "instructions": 162625399,
+          "allocations": 216359,
+          "allocatedBytes": 24056114,
+          "p50Ns": 13923041,
+          "minNs": 11030209,
+          "footprintPeakBytes": 41108104,
+          "heapPeakBytes": 21295198,
+          "heapHeldBytes": 9617980,
+          "stateSha256": "f310a2cbbb81c72501bcfcdf7d4650c075ab7fe27097e1e65531d0824355661a"
+        },
+        "3000.refresh-apply": {
+          "instructions": 953844785,
+          "allocations": 1277631,
+          "allocatedBytes": 139338612,
+          "p50Ns": 87928834,
+          "minNs": 72762583,
+          "footprintPeakBytes": 151405288,
+          "heapPeakBytes": 123326612,
+          "heapHeldBytes": 56679018,
+          "stateSha256": "fbb3e334e81e5ecb92bf6034b47d9287f90ea2a2f4abe58a2dcf6f9d887d40c5"
+        },
+        "10000.refresh-apply": {
+          "instructions": 3280272173,
+          "allocations": 4251821,
+          "allocatedBytes": 474399114,
+          "p50Ns": 294362208,
+          "minNs": 241640708,
+          "footprintPeakBytes": 516572240,
+          "heapPeakBytes": 423786914,
+          "heapHeldBytes": 197503088,
+          "stateSha256": "62b4b4ed7ce850bd86f0837465b203c008a54e829a7f40228292d80920e21620"
+        },
+        "500.transact-ack": {
+          "instructions": 86629694,
+          "allocations": 144445,
+          "allocatedBytes": 14372625,
+          "p50Ns": 8475041,
+          "minNs": 5834041,
+          "footprintPeakBytes": 40911496,
+          "heapPeakBytes": 22394661,
+          "heapHeldBytes": 11413574,
+          "stateSha256": "f310a2cbbb81c72501bcfcdf7d4650c075ab7fe27097e1e65531d0824355661a"
+        },
+        "3000.transact-ack": {
+          "instructions": 509141038,
+          "allocations": 848617,
+          "allocatedBytes": 83805174,
+          "p50Ns": 52764583,
+          "minNs": 42626958,
+          "footprintPeakBytes": 129319608,
+          "heapPeakBytes": 129736476,
+          "heapHeldBytes": 67271232,
+          "stateSha256": "fbb3e334e81e5ecb92bf6034b47d9287f90ea2a2f4abe58a2dcf6f9d887d40c5"
+        },
+        "10000.transact-ack": {
+          "instructions": 1701601684,
+          "allocations": 2822064,
+          "allocatedBytes": 284367590,
+          "p50Ns": 188610417,
+          "minNs": 169007583,
+          "footprintPeakBytes": 363987928,
+          "heapPeakBytes": 445323931,
+          "heapHeldBytes": 233192580,
+          "stateSha256": "62b4b4ed7ce850bd86f0837465b203c008a54e829a7f40228292d80920e21620"
+        },
+        "500.presence-apply": {
+          "instructions": 239370,
+          "allocations": 129,
+          "allocatedBytes": 30591,
+          "p50Ns": 50917,
+          "minNs": 25292,
+          "footprintPeakBytes": 5079640,
+          "heapPeakBytes": 98151,
+          "heapHeldBytes": 82437,
+          "stateSha256": "cdd3972afcdd4e9dc9a218fe0135c6e5c47a74c5ca24fc4b8bd5f1346925cb2a"
+        },
+        "3000.presence-apply": {
+          "instructions": 241143,
+          "allocations": 129,
+          "allocatedBytes": 30621,
+          "p50Ns": 45333,
+          "minNs": 22208,
+          "footprintPeakBytes": 14615104,
+          "heapPeakBytes": 98164,
+          "heapHeldBytes": 82443,
+          "stateSha256": "2370150ae95286286165a32f0c99fb2c3ab7c5b48a0697fff70078fd99f3db8f"
+        },
+        "10000.presence-apply": {
+          "instructions": 237622,
+          "allocations": 129,
+          "allocatedBytes": 31027,
+          "p50Ns": 55959,
+          "minNs": 37084,
+          "footprintPeakBytes": 21889600,
+          "heapPeakBytes": 100445,
+          "heapHeldBytes": 84505,
+          "stateSha256": "be252024537c1835247023738effa4256657adecf48a9255035525b943f1b1f8"
+        }
+      },
+      "label": "Rust client before the compact store (fork local main 3e1721ad9, plus the heap meter)"
+    },
+    "swift-memory": {
+      "recorded": "2026-12-16T16:42:52.933Z",
+      "commit": "be05ce1c (v1.9.91)",
+      "load1m": 102.42,
+      "rounds": 3,
+      "cells": {
+        "500.refresh-apply": {
+          "instructions": 294559058,
+          "allocations": 21690,
+          "allocatedBytes": 11095507,
+          "p50Ns": 16992792,
+          "minNs": 13634834,
+          "footprintPeakBytes": 28132000,
+          "stateSha256": "f310a2cbbb81c72501bcfcdf7d4650c075ab7fe27097e1e65531d0824355661a"
+        },
+        "3000.refresh-apply": {
+          "instructions": 1746850140,
+          "allocations": 126602,
+          "allocatedBytes": 64679959,
+          "p50Ns": 100320541,
+          "minNs": 82284041,
+          "footprintPeakBytes": 94667496,
+          "stateSha256": "fbb3e334e81e5ecb92bf6034b47d9287f90ea2a2f4abe58a2dcf6f9d887d40c5"
+        },
+        "10000.refresh-apply": {
+          "instructions": 6187428225,
+          "allocations": 430569,
+          "allocatedBytes": 231617069,
+          "p50Ns": 369547291,
+          "minNs": 303231083,
+          "footprintPeakBytes": 208175944,
+          "stateSha256": "62b4b4ed7ce850bd86f0837465b203c008a54e829a7f40228292d80920e21620"
+        },
+        "500.transact-ack": {
+          "instructions": 75614037,
+          "allocations": 917,
+          "allocatedBytes": 755613,
+          "p50Ns": 3777291,
+          "minNs": 2453125,
+          "footprintPeakBytes": 19776160,
+          "stateSha256": "f310a2cbbb81c72501bcfcdf7d4650c075ab7fe27097e1e65531d0824355661a"
+        },
+        "3000.transact-ack": {
+          "instructions": 422635395,
+          "allocations": 3418,
+          "allocatedBytes": 4005829,
+          "p50Ns": 22084333,
+          "minNs": 16925916,
+          "footprintPeakBytes": 93389544,
+          "stateSha256": "fbb3e334e81e5ecb92bf6034b47d9287f90ea2a2f4abe58a2dcf6f9d887d40c5"
+        },
+        "10000.transact-ack": {
+          "instructions": 1411375890,
+          "allocations": 10424,
+          "allocatedBytes": 13284235,
+          "p50Ns": 80040292,
+          "minNs": 72664292,
+          "footprintPeakBytes": 219759384,
+          "stateSha256": "62b4b4ed7ce850bd86f0837465b203c008a54e829a7f40228292d80920e21620"
+        },
+        "500.presence-apply": {
+          "instructions": 191085,
+          "allocations": 59,
+          "allocatedBytes": 9594,
+          "p50Ns": 11041,
+          "minNs": 9000,
+          "footprintPeakBytes": 7553696,
+          "stateSha256": "cdd3972afcdd4e9dc9a218fe0135c6e5c47a74c5ca24fc4b8bd5f1346925cb2a"
+        },
+        "3000.presence-apply": {
+          "instructions": 190666,
+          "allocations": 59,
+          "allocatedBytes": 9594,
+          "p50Ns": 10333,
+          "minNs": 8625,
+          "footprintPeakBytes": 25051808,
+          "stateSha256": "2370150ae95286286165a32f0c99fb2c3ab7c5b48a0697fff70078fd99f3db8f"
+        },
+        "10000.presence-apply": {
+          "instructions": 194028,
+          "allocations": 59,
+          "allocatedBytes": 9658,
+          "p50Ns": 11333,
+          "minNs": 9208,
+          "footprintPeakBytes": 39568008,
+          "stateSha256": "be252024537c1835247023738effa4256657adecf48a9255035525b943f1b1f8"
+        }
+      },
+      "label": "instant-data-swift v1.9.91 (be05ce1c), in-memory lane"
+    },
+    "swift-sqlite": {
+      "recorded": "2026-12-16T16:42:52.933Z",
+      "commit": "be05ce1c (v1.9.91)",
+      "load1m": 101.74,
+      "rounds": 3,
+      "cells": {
+        "500.refresh-apply": {
+          "instructions": 557369325,
+          "allocations": 23881,
+          "allocatedBytes": 19602117,
+          "p50Ns": 33144000,
+          "minNs": 27062792,
+          "footprintPeakBytes": 31621816,
+          "stateSha256": "f310a2cbbb81c72501bcfcdf7d4650c075ab7fe27097e1e65531d0824355661a"
+        },
+        "3000.refresh-apply": {
+          "instructions": 3589473492,
+          "allocations": 134076,
+          "allocatedBytes": 117336829,
+          "p50Ns": 219583791,
+          "minNs": 173050875,
+          "footprintPeakBytes": 121979672,
+          "stateSha256": "fbb3e334e81e5ecb92bf6034b47d9287f90ea2a2f4abe58a2dcf6f9d887d40c5"
+        },
+        "10000.refresh-apply": {
+          "instructions": 12234761312,
+          "allocations": 461250,
+          "allocatedBytes": 399020800,
+          "p50Ns": 791730041,
+          "minNs": 688001125,
+          "footprintPeakBytes": 316621784,
+          "stateSha256": "62b4b4ed7ce850bd86f0837465b203c008a54e829a7f40228292d80920e21620"
+        },
+        "500.transact-ack": {
+          "instructions": 125703016,
+          "allocations": 8002,
+          "allocatedBytes": 4389865,
+          "p50Ns": 7399959,
+          "minNs": 5360041,
+          "footprintPeakBytes": 34095824,
+          "stateSha256": "f310a2cbbb81c72501bcfcdf7d4650c075ab7fe27097e1e65531d0824355661a"
+        },
+        "3000.transact-ack": {
+          "instructions": 681629489,
+          "allocations": 28075,
+          "allocatedBytes": 21233773,
+          "p50Ns": 40587000,
+          "minNs": 30250042,
+          "footprintPeakBytes": 122422016,
+          "stateSha256": "fbb3e334e81e5ecb92bf6034b47d9287f90ea2a2f4abe58a2dcf6f9d887d40c5"
+        },
+        "10000.transact-ack": {
+          "instructions": 2540317919,
+          "allocations": 92698,
+          "allocatedBytes": 60900946,
+          "p50Ns": 160584208,
+          "minNs": 140147917,
+          "footprintPeakBytes": 314508224,
+          "stateSha256": "62b4b4ed7ce850bd86f0837465b203c008a54e829a7f40228292d80920e21620"
+        },
+        "500.presence-apply": {
+          "instructions": 252647,
+          "allocations": 62,
+          "allocatedBytes": 9682,
+          "p50Ns": 15959,
+          "minNs": 12334,
+          "footprintPeakBytes": 8929904,
+          "stateSha256": "cdd3972afcdd4e9dc9a218fe0135c6e5c47a74c5ca24fc4b8bd5f1346925cb2a"
+        },
+        "3000.presence-apply": {
+          "instructions": 271830,
+          "allocations": 62,
+          "allocatedBytes": 9682,
+          "p50Ns": 23041,
+          "minNs": 11750,
+          "footprintPeakBytes": 27935392,
+          "stateSha256": "2370150ae95286286165a32f0c99fb2c3ab7c5b48a0697fff70078fd99f3db8f"
+        },
+        "10000.presence-apply": {
+          "instructions": 278078,
+          "allocations": 62,
+          "allocatedBytes": 9746,
+          "p50Ns": 14708,
+          "minNs": 11000,
+          "footprintPeakBytes": 42566376,
+          "stateSha256": "be252024537c1835247023738effa4256657adecf48a9255035525b943f1b1f8"
+        }
+      },
+      "label": "instant-data-swift v1.9.91 (be05ce1c), SQLite lane as the phone configures it"
+    }
+  },
+  "about": "Recorded yardsticks for rust/perf. Each entry holds per-operation medians of three alternated rounds on the same Mac (Mac17,16, M5 Pro, 18 cores) with the pinned live-line fixtures. Re-record with: rust/perf full --swift <binary> --save-reference <name>."
+}

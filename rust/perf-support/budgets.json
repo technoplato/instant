@@ -1,0 +1,82 @@
+{
+  "schema": "perf-budgets/1",
+  "about": "Ceilings for rust/perf: a run fails when a lane goes over one. Each is the larger figure of two runs made on 2026-12-16 at the commit that keeps a query’s answer in step by the entities that changed, plus 15% (and 50 allocations, so a small lane is not held to a handful). Allocations repeat exactly from run to run, and instructions within about 1.5% where an operation is tens of millions of them, so a 15% rise there is a change in the code, not the weather. An operation of under 5 M instructions is given 35%: the figure is the whole process’s, and the runtime’s own idle work (a worker spinning before it parks, the fixture player’s send) is then up to a tenth of it; two runs of the same binary differed by 12% at 1.2 M. Milliseconds and heap are not budgeted: both move with the Mac’s load and with the socket library’s buffers. Lower a ceiling when the code gets cheaper; raise one only with the reason written beside it in the commit.",
+  "lanes": {
+    "rust": {
+      "500.refresh-apply": {
+        "maxAllocations": 9490,
+        "maxInstructions": 38044915
+      },
+      "3000.refresh-apply": {
+        "maxAllocations": 55438,
+        "maxInstructions": 226163874
+      },
+      "10000.refresh-apply": {
+        "maxAllocations": 184202,
+        "maxInstructions": 776917320
+      },
+      "500.refresh-delta": {
+        "maxAllocations": 9569,
+        "maxInstructions": 7791413
+      },
+      "3000.refresh-delta": {
+        "maxAllocations": 55515,
+        "maxInstructions": 44332442
+      },
+      "10000.refresh-delta": {
+        "maxAllocations": 184277,
+        "maxInstructions": 147412602
+      },
+      "500.transact-ack": {
+        "maxAllocations": 9914,
+        "maxInstructions": 8205661
+      },
+      "3000.transact-ack": {
+        "maxAllocations": 55860,
+        "maxInstructions": 44710779
+      },
+      "10000.transact-ack": {
+        "maxAllocations": 184622,
+        "maxInstructions": 147363842
+      }
+    },
+    "rust-rows": {
+      "500.refresh-apply": {
+        "maxAllocations": 138,
+        "maxInstructions": 30628745
+      },
+      "3000.refresh-apply": {
+        "maxAllocations": 141,
+        "maxInstructions": 183111536
+      },
+      "10000.refresh-apply": {
+        "maxAllocations": 142,
+        "maxInstructions": 620745516
+      },
+      "500.refresh-delta": {
+        "maxAllocations": 217,
+        "maxInstructions": 430150
+      },
+      "3000.refresh-delta": {
+        "maxAllocations": 218,
+        "maxInstructions": 728809
+      },
+      "10000.refresh-delta": {
+        "maxAllocations": 217,
+        "maxInstructions": 1759535
+      },
+      "500.transact-ack": {
+        "maxAllocations": 563,
+        "maxInstructions": 880410
+      },
+      "3000.transact-ack": {
+        "maxAllocations": 563,
+        "maxInstructions": 1101067
+      },
+      "10000.transact-ack": {
+        "maxAllocations": 563,
+        "maxInstructions": 1728126
+      }
+    }
+  }
+}

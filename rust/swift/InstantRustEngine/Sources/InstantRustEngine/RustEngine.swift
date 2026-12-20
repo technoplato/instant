@@ -1,0 +1,161 @@
+import Foundation
+
+/// The Instant Rust client, opened over a store on disk, for a Swift host.
+///
+/// It owns the `FfiStore`, hears its signals, and, when the host owns the socket, carries it on URLSession. What a
+/// signal means is the host's business: each is handed to a closure that must return at once (it runs on one of the
+/// client's own threads) and do its work elsewhere.
+public final class RustEngine: @unchecked Sendable {
+  public enum Transport: Sendable, Hashable {
+    /// The client opens its own socket, and asks the server to compress each message (`Options.socketCompression`).
+    /// A message of megabytes is read into one block and inflated once.
+    ///
+    /// Not on a Watch: a Watch app may not open a socket of its own, and the Watch build of the client carries
+    /// none. Code that names this case does not compile for watchOS.
+    @available(watchOS, unavailable, message: "A Watch app may not open its own socket: use .hostURLSession")
+    case rustSocket
+    /// Swift carries the socket on `URLSessionWebSocketTask`.
+    case hostURLSession
+
+    /// The transport a host gets when it names none: the client's own socket wherever a process may open one,
+    /// and the host's on a Watch.
+    public static var platformDefault: Transport {
+      #if os(watchOS)
+        .hostURLSession
+      #else
+        .rustSocket
+      #endif
+    }
+  }
+
+  public struct Options: Sendable {
+    public var appID: String
+    public var websocketURI: URL
+    public var sqlitePath: String
+    public var transport: Transport
+    public var refreshDelta: Bool
+    /// Restate every row on every pull, as a binding without patches would: for measuring patches against.
+    public var emitWholeResult: Bool
+    public var refreshToken: String?
+    /// The client's own socket asks the server to compress each message (RFC 7692, permessage-deflate). Off for
+    /// measuring against. It says nothing about a socket the host carries: URLSession asks by itself.
+    public var socketCompression: Bool
+    /// Show a query the server has not answered, and the store holds no result of, from the writes this device
+    /// holds: those writes over nothing, in a patch that says its rows are not the server's, until the server
+    /// answers. Off, such a query has nothing to pull until then.
+    public var localAnswers: Bool
+    /// The attributes the host declares, as JSON: an array, each as the server states one (`id`,
+    /// `forward-identity`, `value-type`, `cardinality`…). A store that never had a session holds no catalog; with
+    /// these and `localAnswers` it shows a write that names its attributes (`namespace/name`). They are used for
+    /// nothing else, and not at all once the store holds the server's catalog.
+    public var declaredAttributes: String?
+    /// Let go of each refused write once later accepted writes of this device have set everything it set. Those
+    /// already covered go when the store opens, each later one as it is covered. A refusal nothing covers is the
+    /// only copy of what was written and always stays. Off, every refusal stays until the host discards it.
+    public var retiresSupersededRefusals: Bool
+
+    public init(
+      appID: String, websocketURI: URL, sqlitePath: String, transport: Transport = .platformDefault,
+      refreshDelta: Bool = true, emitWholeResult: Bool = false, refreshToken: String? = nil,
+      socketCompression: Bool = true, localAnswers: Bool = false, declaredAttributes: String? = nil,
+      retiresSupersededRefusals: Bool = false
+    ) {
+      self.appID = appID
+      self.websocketURI = websocketURI
+      self.sqlitePath = sqlitePath
+      self.transport = transport
+      self.refreshDelta = refreshDelta
+      self.emitWholeResult = emitWholeResult
+      self.refreshToken = refreshToken
+      self.socketCompression = socketCompression
+      self.localAnswers = localAnswers
+      self.declaredAttributes = declaredAttributes
+      self.retiresSupersededRefusals = retiresSupersededRefusals
+    }
+  }
+
+  /// What the host hears. Each closure runs on one of the client's threads and must return at once.
+  public struct Events: Sendable {
+    public var queryChanged: @Sendable (_ subscription: UInt64) -> Void
+    public var connectionChanged: @Sendable () -> Void
+    public var outboxChanged: @Sendable (_ unanswered: UInt64) -> Void
+    public var mutationChanged: @Sendable (_ mutationID: String, _ state: FfiMutationState) -> Void
+
+    public init(
+      queryChanged: @escaping @Sendable (UInt64) -> Void,
+      connectionChanged: @escaping @Sendable () -> Void,
+      outboxChanged: @escaping @Sendable (UInt64) -> Void,
+      mutationChanged: @escaping @Sendable (String, FfiMutationState) -> Void
+    ) {
+      self.queryChanged = queryChanged
+      self.connectionChanged = connectionChanged
+      self.outboxChanged = outboxChanged
+      self.mutationChanged = mutationChanged
+    }
+  }
+
+  public let store: FfiStore
+  public let options: Options
+  private let socket: URLSessionHostSocket?
+
+  public init(options: Options, events: Events) throws {
+    self.options = options
+    let socket = options.transport == .hostURLSession ? URLSessionHostSocket() : nil
+    self.socket = socket
+    store = try FfiStore.open(
+      options: FfiOpenOptions(
+        appId: options.appID,
+        wsUri: options.websocketURI.absoluteString,
+        sqlitePath: options.sqlitePath,
+        durability: .normal,
+        transport: options.transport == .hostURLSession ? .hostTransport : .rustSocket,
+        refreshDelta: options.refreshDelta,
+        emitWholeResult: options.emitWholeResult,
+        refreshToken: options.refreshToken,
+        runtimeThreads: 0,
+        reconnectBaseMs: 0,
+        reconnectMaxMs: 0,
+        socketCompression: options.socketCompression,
+        localAnswers: options.localAnswers,
+        declaredAttrs: options.declaredAttributes,
+        retireSupersededRefusals: options.retiresSupersededRefusals
+      ),
+      signals: Signals(events: events, socket: socket)
+    )
+    socket?.attach(store)
+  }
+
+  /// What the client's own socket has carried since the store was opened: bytes on the wire and bytes of text,
+  /// each way, and whether the server compresses. All zero when the host carries the socket.
+  public var socketTotals: FfiSocketTotals { store.socketTotals() }
+
+  /// Stops the client and lets go of the store's file. Every later call on `store` fails.
+  public func close() {
+    store.close()
+    socket?.invalidate()
+  }
+
+  deinit {
+    socket?.invalidate()
+  }
+}
+
+private final class Signals: FfiSignals, @unchecked Sendable {
+  // SAFETY: immutable after init.
+  private let events: RustEngine.Events
+  private let socket: URLSessionHostSocket?
+
+  init(events: RustEngine.Events, socket: URLSessionHostSocket?) {
+    self.events = events
+    self.socket = socket
+  }
+
+  func queryChanged(subscription: UInt64) { events.queryChanged(subscription) }
+  func connectionChanged() { events.connectionChanged() }
+  func outboxChanged(unanswered: UInt64) { events.outboxChanged(unanswered) }
+  func mutationChanged(mutationId: String, state: FfiMutationState) { events.mutationChanged(mutationId, state) }
+  func hostOpen(connection: UInt64, uri: String, maxMessageSize: UInt64) {
+    socket?.open(connection: connection, uri: uri, maxMessageSize: maxMessageSize)
+  }
+  func hostWake() { socket?.wake() }
+}

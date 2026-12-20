@@ -168,8 +168,10 @@
   "Returns the result of an instaql query while producing book-keeping side
   effects in the store. Refreshes with :skip-unchanged-result? can omit unchanged
   payloads and metadata for an explicitly enabled app/query cohort. Callers that
-  need the monotonic query version pass :include-version? true."
-  [store {:keys [session-id app-id attrs skip-unchanged-result? include-version?] :as base-ctx} instaql-query return-type inference?]
+  need the monotonic query version pass :include-version? true. Callers that
+  opt in to hidden-row permission diagnostics pass
+  :include-permission-diagnostics? true."
+  [store {:keys [session-id app-id attrs skip-unchanged-result? include-version? include-permission-diagnostics?] :as base-ctx} instaql-query return-type inference?]
   (tracer/with-span! {:name "instaql-query-reactive!"
                       :attributes {:session-id session-id
                                    :app-id app-id
@@ -194,8 +196,12 @@
                                   :record-datalog-query-finish! (partial rs/record-datalog-query-finish! store ctx))))))
 
             instaql-result (iq/permissioned-query ctx instaql-query)
-            result-hash (hash {:instaql-result instaql-result
-                               :attrs (attr-model/unwrap attrs)})
+            permission-warnings (when include-permission-diagnostics?
+                                  (vec (or (::iq/permission-warnings (meta instaql-result)) [])))
+            result-hash (hash (cond-> {:instaql-result instaql-result
+                                       :attrs (attr-model/unwrap attrs)}
+                                include-permission-diagnostics?
+                                (assoc :permission-warnings permission-warnings)))
             {:keys [result-changed?]} (rs/add-instaql-query! store ctx result-hash)
             materialize? (or result-changed?
                              (not skip-unchanged-result?)
@@ -211,7 +217,8 @@
                                 (instaql-nodes->object-meta instaql-result))
                  :result-changed? result-changed?
                  :instaql-topic? (boolean iq-topic)}
-          include-version? (assoc :version v)))
+          include-version? (assoc :version v)
+          include-permission-diagnostics? (assoc :permission-warnings permission-warnings)))
       (catch Throwable e
         (rs/remove-query! store app-id session-id instaql-query)
         (throw e)))))

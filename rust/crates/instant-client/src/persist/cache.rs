@@ -1,0 +1,715 @@
+//! What lets a client show data and carry on with no network: the attribute
+//! catalog, each query's last result, the device's local ids, the signed-in
+//! user and the write streams still being sent.
+//!
+//! A query's result is kept one row per entity (`query_entities`, an
+//! ordinary table keyed by query and entity: a row of a few kilobytes lies
+//! whole in its page). The rows here are bytes: an id and that entity's
+//! triples, as [`super::codec`] writes them, in the order of their keys.
+//! This file knows which rows to write; the codec knows what is in them.
+
+use super::{EntityRows, Error, Result, Tx};
+use rusqlite::params;
+
+/// What the server said about a query's result, beside its entities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryMeta {
+    /// The query, as the text the client subscribed with.
+    pub query: String,
+    /// The version the server gave this result. A refresh delta names the
+    /// version it applies to, so a result without one takes no delta.
+    pub version: Option<i64>,
+    pub processed_tx_id: Option<i64>,
+    pub page_info: Option<String>,
+    pub aggregate: Option<String>,
+}
+
+/// A write stream the client is still sending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamWriter {
+    /// The id the client chose for the stream.
+    pub client_id: String,
+    /// What proves to the server that a later connection is the same writer.
+    pub reconnect_token: String,
+    /// The id the server gave it, once it has.
+    pub stream_id: Option<String>,
+    pub done: bool,
+    pub abort_reason: Option<String>,
+}
+
+/// The key of a fence in `meta`. The other keys there (`owner`, `user`) hold
+/// no slash, so a fence of any name is never one of them.
+fn fence_key(name: &str) -> String {
+    format!("fence/{name}")
+}
+
+/// A column's bytes where SQLite holds them.
+fn blob<'r>(row: &'r rusqlite::Row<'_>, column: usize) -> rusqlite::Result<&'r [u8]> {
+    row.get_ref(column)?.as_blob().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Blob, Box::new(e))
+    })
+}
+
+impl Tx<'_> {
+    // ----- the attribute catalog -------------------------------------------
+
+    /// Replace the catalog with these attributes, each `(id, json)`.
+    pub fn save_attrs(&mut self, attrs: &[(&str, &str)]) -> Result<()> {
+        self.exec("DELETE FROM attrs", ())?;
+        let mut insert = self
+            .tx
+            .prepare_cached("INSERT OR REPLACE INTO attrs (id, json) VALUES (?1, ?2)")?;
+        for (id, json) in attrs {
+            insert.execute(params![id, json])?;
+        }
+        Ok(())
+    }
+
+    /// Every attribute's JSON.
+    pub fn load_attrs(&self) -> Result<Vec<String>> {
+        let mut select = self.tx.prepare_cached("SELECT json FROM attrs")?;
+        let rows = select
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // ----- query results ---------------------------------------------------
+
+    /// Store a query's whole result, each entity as `(e, data)`, replacing
+    /// what was held for it. Returns `true` when nothing was held for this
+    /// query before: one more result is stored, so there may be one to evict
+    /// ([`Tx::evict_queries`]).
+    pub fn save_query<'r>(
+        &mut self,
+        hash: &str,
+        meta: &QueryMeta,
+        entities: impl IntoIterator<Item = (&'r [u8], &'r [u8])>,
+    ) -> Result<bool> {
+        let held: Option<i64> = self.row(
+            "UPDATE queries
+                SET query = ?2, version = ?3, processed_tx_id = ?4, page_info = ?5,
+                    aggregate = ?6, updated_at_ms = ?7, used_at_ms = ?7
+              WHERE hash = ?1
+              RETURNING q_id",
+            params![
+                hash,
+                meta.query,
+                meta.version,
+                meta.processed_tx_id,
+                meta.page_info,
+                meta.aggregate,
+                self.now
+            ],
+            |r| r.get(0),
+        )?;
+        let (q_id, new) = match held {
+            Some(q_id) => {
+                let gone = self.exec("DELETE FROM query_entities WHERE q_id = ?1", [q_id])?;
+                self.counts.entity_deletes += gone as u64;
+                // A peer's frames lay over the rows that just went.
+                self.drop_peer_segments_of(q_id)?;
+                (q_id, false)
+            }
+            None => {
+                self.exec(
+                    "INSERT INTO queries
+                       (hash, query, version, processed_tx_id, page_info, aggregate,
+                        updated_at_ms, used_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                    params![
+                        hash,
+                        meta.query,
+                        meta.version,
+                        meta.processed_tx_id,
+                        meta.page_info,
+                        meta.aggregate,
+                        self.now
+                    ],
+                )?;
+                self.known.queries += 1;
+                (self.tx.last_insert_rowid(), true)
+            }
+        };
+        // How many entities the result holds: known here, where every one
+        // of them is written, and kept so that nobody has to count them.
+        let rows = self.put_entities(q_id, entities)?;
+        self.exec(
+            "UPDATE queries SET entity_count = ?2 WHERE q_id = ?1",
+            params![q_id, rows as i64],
+        )?;
+        Ok(new)
+    }
+
+    /// Returns how many entities were given.
+    fn put_entities<'r>(
+        &mut self,
+        q_id: i64,
+        entities: impl IntoIterator<Item = (&'r [u8], &'r [u8])>,
+    ) -> Result<u64> {
+        // An entity already held is rewritten where it lies: it keeps its
+        // place among the rows (they lie in the order of their keys, which
+        // is the order they are read back in) and the key's index is not
+        // touched. Replacing it would move it to the end of the table.
+        let mut put = self.tx.prepare_cached(
+            "INSERT INTO query_entities (q_id, e, data) VALUES (?1, ?2, ?3)
+             ON CONFLICT (q_id, e) DO UPDATE SET data = excluded.data",
+        )?;
+        let mut rows = 0u64;
+        for (e, data) in entities {
+            put.execute(params![q_id, e, data])?;
+            self.counts.entity_upserts += 1;
+            self.counts.blob_bytes_written += (e.len() + data.len()) as u64;
+            rows += 1;
+        }
+        Ok(rows)
+    }
+
+    /// Change a stored result where the result changed: the entities in
+    /// `removed` go, and each in `upserted` is written with all its triples.
+    /// No other row of the result is read or written, so the cost follows
+    /// the change, whatever the size of the result.
+    ///
+    /// Fails, storing nothing, when no result is held for the query: a
+    /// change with no base would leave part of a result on disk.
+    pub fn patch_query<'r>(
+        &mut self,
+        hash: &str,
+        version: Option<i64>,
+        processed_tx_id: Option<i64>,
+        removed: impl IntoIterator<Item = &'r [u8]>,
+        upserted: impl IntoIterator<Item = (&'r [u8], &'r [u8])>,
+    ) -> Result<()> {
+        // An entity written here may be new or may replace one: the count
+        // is no longer known, and is counted when someone asks.
+        let held: Option<i64> = self.row(
+            "UPDATE queries
+                SET version = ?2, processed_tx_id = ?3, updated_at_ms = ?4, used_at_ms = ?4,
+                    entity_count = NULL
+              WHERE hash = ?1
+              RETURNING q_id",
+            params![hash, version, processed_tx_id, self.now],
+            |r| r.get(0),
+        )?;
+        let Some(q_id) = held else {
+            return Err(Error::Invariant(format!(
+                "no result is stored for query {hash}: a change needs the result it changes"
+            )));
+        };
+        // What the server says is newer than any frame a peer gave: the
+        // frames go into the rows first, and the change lands over them.
+        // A frame that was lost changes nothing here: the server's change
+        // was made on the server's own rows, and brings its own version.
+        if self.known.peer_segments > 0 {
+            self.fold_peer_segments_of(q_id)?;
+        }
+        {
+            let mut delete = self
+                .tx
+                .prepare_cached("DELETE FROM query_entities WHERE q_id = ?1 AND e = ?2")?;
+            for e in removed {
+                self.counts.entity_deletes += delete.execute(params![q_id, e])? as u64;
+            }
+        }
+        self.put_entities(q_id, upserted).map(|_| ())
+    }
+
+    /// Replace what is kept beside a stored result's rows: its page info and
+    /// its aggregate, each as JSON text or nothing. A change of them alone
+    /// (a delta that moved a page's cursors) writes this one row.
+    ///
+    /// Storing them for a query no result is held for stores nothing.
+    pub fn set_query_beside(
+        &mut self,
+        hash: &str,
+        page_info: Option<&str>,
+        aggregate: Option<&str>,
+    ) -> Result<()> {
+        self.exec(
+            "UPDATE queries SET page_info = ?2, aggregate = ?3 WHERE hash = ?1",
+            params![hash, page_info, aggregate],
+        )?;
+        Ok(())
+    }
+
+    /// A stored result, or `None`.
+    pub fn load_query(&self, hash: &str) -> Result<Option<(QueryMeta, EntityRows)>> {
+        let held: Option<(i64, QueryMeta)> = self.row(
+            "SELECT q_id, query, version, processed_tx_id, page_info, aggregate
+               FROM queries WHERE hash = ?1",
+            [hash],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    QueryMeta {
+                        query: r.get(1)?,
+                        version: r.get(2)?,
+                        processed_tx_id: r.get(3)?,
+                        page_info: r.get(4)?,
+                        aggregate: r.get(5)?,
+                    },
+                ))
+            },
+        )?;
+        let Some((q_id, mut meta)) = held else { return Ok(None) };
+        // A peer's frames over the result, oldest first: none, but for a
+        // result a trusted peer has added to since it was last folded.
+        let pieces = self.peer_segments_of(q_id)?;
+        // Without a frame that was lost, the result is at the version it
+        // had before that frame: whoever reads it goes on from there.
+        if let Some(lost) = &pieces.lost {
+            meta.version = Some(lost.base_version);
+        }
+        let segments = pieces.segments;
+        let mut select = self
+            .tx
+            .prepare_cached("SELECT e, data FROM query_entities WHERE q_id = ?1")?;
+        let mut found = select.query([q_id])?;
+        let mut rows = EntityRows::new();
+        while let Some(row) = found.next()? {
+            let e = blob(row, 0)?;
+            // A frame that names the entity speaks for it, below.
+            if segments.iter().any(|segment| segment.find(e).is_some()) {
+                continue;
+            }
+            // Borrowed from SQLite's page and copied once, into the one buffer.
+            rows.push(e, blob(row, 1)?);
+        }
+        for (at, segment) in segments.iter().enumerate() {
+            for i in 0..segment.len() {
+                let (e, data) = (segment.id(i), segment.data(i));
+                let newer_names_it = segments[at + 1..].iter().any(|newer| newer.find(e).is_some());
+                if !newer_names_it && !data.is_empty() {
+                    rows.push(e, data);
+                }
+            }
+        }
+        Ok(Some((meta, rows)))
+    }
+
+    /// The hash of every query a result is stored for.
+    pub fn query_hashes(&self) -> Result<Vec<String>> {
+        let mut select = self
+            .tx
+            .prepare_cached("SELECT hash FROM queries ORDER BY used_at_ms DESC, hash")?;
+        let rows = select
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Note that a stored result was just used, so it is evicted last.
+    pub fn touch_query(&mut self, hash: &str) -> Result<()> {
+        self.exec(
+            "UPDATE queries SET used_at_ms = ?2 WHERE hash = ?1",
+            params![hash, self.now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_query(&mut self, hash: &str) -> Result<()> {
+        // A peer's frames go with the result, and the files of the large
+        // ones are not rows: they are named here to be removed.
+        if self.known.peer_segments > 0 {
+            let q_id: Option<i64> =
+                self.row("SELECT q_id FROM queries WHERE hash = ?1", [hash], |r| r.get(0))?;
+            if let Some(q_id) = q_id {
+                self.drop_peer_segments_of(q_id)?;
+            }
+        }
+        let gone = self.exec("DELETE FROM queries WHERE hash = ?1", [hash])?;
+        self.known.queries = self.known.queries.saturating_sub(gone as u64);
+        Ok(())
+    }
+
+    /// Keep the `keep` most recently used results and every one named in
+    /// `except` (the queries subscribed right now); remove the rest. Returns
+    /// how many went.
+    ///
+    /// While no more than `keep` results are stored there is none to remove,
+    /// and nothing is read to learn that: the store knows how many it holds.
+    pub fn evict_queries(&mut self, keep: usize, except: &[&str]) -> Result<usize> {
+        if self.known.queries <= keep as u64 {
+            return Ok(0);
+        }
+        let hashes = self.query_hashes()?;
+        let mut kept = 0usize;
+        let mut evicted = 0usize;
+        for hash in hashes {
+            if except.contains(&hash.as_str()) {
+                continue;
+            }
+            if kept < keep {
+                kept += 1;
+                continue;
+            }
+            self.remove_query(&hash)?;
+            evicted += 1;
+        }
+        Ok(evicted)
+    }
+
+    // ----- local ids and the user -------------------------------------------
+
+    /// The device's id for `name`. The first call stores `fresh` and returns
+    /// it; every later call, on any launch, returns that same id.
+    pub fn local_id(&mut self, name: &str, fresh: &str) -> Result<String> {
+        self.exec(
+            "INSERT OR IGNORE INTO local_ids (name, id) VALUES (?1, ?2)",
+            params![name, fresh],
+        )?;
+        Ok(self
+            .tx
+            .prepare_cached("SELECT id FROM local_ids WHERE name = ?1")?
+            .query_row([name], |r| r.get(0))?)
+    }
+
+    /// Store the signed-in user, or remove it with `None`.
+    pub fn save_user(&mut self, user: Option<&str>) -> Result<()> {
+        match user {
+            Some(json) => self.exec(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('user', ?1)",
+                [json],
+            )?,
+            None => self.exec("DELETE FROM meta WHERE key = 'user'", ())?,
+        };
+        Ok(())
+    }
+
+    pub fn load_user(&self) -> Result<Option<String>> {
+        self.row("SELECT value FROM meta WHERE key = 'user'", (), |r| r.get(0))
+    }
+
+    // ----- catch-up fences -------------------------------------------------
+
+    /// Keep where a catch-up read has got to, under `name`, as text the
+    /// caller wrote (`crate::paging::SettledFence`). It lands with everything
+    /// else this transaction does or not at all: a caller that applies a page
+    /// of rows and saves the fence in one transaction can never find the
+    /// fence ahead of the rows after a crash.
+    pub fn save_fence(&mut self, name: &str, fence: &str) -> Result<()> {
+        self.exec(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![fence_key(name), fence],
+        )?;
+        Ok(())
+    }
+
+    /// The fence kept under `name`, or `None`.
+    pub fn load_fence(&self, name: &str) -> Result<Option<String>> {
+        self.row("SELECT value FROM meta WHERE key = ?1", [fence_key(name)], |r| r.get(0))
+    }
+
+    /// Forget the fence kept under `name`: the next catch-up reads from the
+    /// beginning.
+    pub fn remove_fence(&mut self, name: &str) -> Result<()> {
+        self.exec("DELETE FROM meta WHERE key = ?1", [fence_key(name)])?;
+        Ok(())
+    }
+
+    // ----- write streams ---------------------------------------------------
+
+    pub fn save_stream_writer(&mut self, writer: &StreamWriter) -> Result<()> {
+        self.exec(
+            "INSERT INTO stream_writers (client_id, reconnect_token, stream_id, done, abort_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (client_id) DO UPDATE SET
+               reconnect_token = excluded.reconnect_token, stream_id = excluded.stream_id,
+               done = excluded.done, abort_reason = excluded.abort_reason",
+            params![
+                writer.client_id,
+                writer.reconnect_token,
+                writer.stream_id,
+                writer.done as i64,
+                writer.abort_reason
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_stream_writers(&self) -> Result<Vec<StreamWriter>> {
+        let mut select = self.tx.prepare_cached(
+            "SELECT client_id, reconnect_token, stream_id, done, abort_reason
+               FROM stream_writers ORDER BY client_id",
+        )?;
+        let rows = select
+            .query_map([], |r| {
+                Ok(StreamWriter {
+                    client_id: r.get(0)?,
+                    reconnect_token: r.get(1)?,
+                    stream_id: r.get(2)?,
+                    done: r.get::<_, i64>(3)? != 0,
+                    abort_reason: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Keep a chunk a write stream was given, at its byte offset.
+    pub fn append_stream_chunk(&mut self, client_id: &str, byte_offset: u64, chunk: &str) -> Result<()> {
+        self.exec(
+            "INSERT OR REPLACE INTO stream_chunks (client_id, byte_offset, byte_len, chunk)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![client_id, byte_offset as i64, chunk.len() as i64, chunk],
+        )?;
+        Ok(())
+    }
+
+    /// The server has everything before `byte_offset` on disk: the chunks
+    /// that end at or before it are no longer needed.
+    pub fn mark_stream_flushed(&mut self, client_id: &str, byte_offset: u64) -> Result<()> {
+        self.exec(
+            "DELETE FROM stream_chunks WHERE client_id = ?1 AND byte_offset + byte_len <= ?2",
+            params![client_id, byte_offset as i64],
+        )?;
+        Ok(())
+    }
+
+    /// A stream's kept chunks, each with its byte offset, in order.
+    pub fn load_stream_chunks(&self, client_id: &str) -> Result<Vec<(u64, String)>> {
+        let mut select = self.tx.prepare_cached(
+            "SELECT byte_offset, chunk FROM stream_chunks WHERE client_id = ?1 ORDER BY byte_offset",
+        )?;
+        let rows = select
+            .query_map([client_id], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn remove_stream_writer(&mut self, client_id: &str) -> Result<()> {
+        self.exec("DELETE FROM stream_writers WHERE client_id = ?1", [client_id])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Store;
+    use super::*;
+
+    fn meta() -> QueryMeta {
+        QueryMeta {
+            query: "{}".into(),
+            version: Some(1),
+            processed_tx_id: None,
+            page_info: None,
+            aggregate: None,
+        }
+    }
+
+    /// How many entity rows the file holds, for every query together.
+    fn entity_rows(store: &mut Store) -> i64 {
+        store
+            .read(|tx| Ok(tx.tx.query_row("SELECT COUNT(*) FROM query_entities", (), |r| r.get(0))?))
+            .unwrap()
+    }
+
+    fn ids(store: &mut Store, hash: &str) -> Vec<Vec<u8>> {
+        let (_, rows) = store.read(|tx| tx.load_query(hash)).unwrap().unwrap();
+        let mut ids: Vec<Vec<u8>> = rows.ids().map(<[u8]>::to_vec).collect();
+        ids.sort();
+        ids
+    }
+
+    const TWO: [(&[u8], &[u8]); 2] = [(b"e1", b"one"), (b"e2", b"two")];
+
+    #[test]
+    fn a_query_that_is_removed_or_evicted_takes_its_entities_with_it() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .write(|tx| {
+                tx.save_query("a", &meta(), TWO)?;
+                tx.save_query("b", &meta(), TWO)
+            })
+            .unwrap();
+        assert_eq!(entity_rows(&mut store), 4);
+
+        store.write(|tx| tx.remove_query("a")).unwrap();
+        assert_eq!(entity_rows(&mut store), 2);
+        assert_eq!(store.write(|tx| tx.evict_queries(0, &[])).unwrap(), 1);
+        assert_eq!(entity_rows(&mut store), 0, "no entity is left without its query");
+    }
+
+    #[test]
+    fn a_query_stored_again_after_it_was_removed_starts_from_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.write(|tx| tx.save_query("a", &meta(), TWO)).unwrap();
+        store.write(|tx| tx.remove_query("a")).unwrap();
+        let new = store
+            .write(|tx| tx.save_query("a", &meta(), [(&b"e9"[..], &b"nine"[..])]))
+            .unwrap();
+        assert!(new);
+        assert_eq!(ids(&mut store, "a"), vec![b"e9".to_vec()]);
+    }
+
+    #[test]
+    fn page_info_and_aggregate_are_kept_with_a_result_and_changed_alone() {
+        let mut store = Store::open_in_memory().unwrap();
+        let paged = QueryMeta {
+            page_info: Some(r#"{"todos":{"has-next-page?":true}}"#.to_string()),
+            aggregate: Some(r#"{"todos":{"count":2}}"#.to_string()),
+            ..meta()
+        };
+        store.write(|tx| tx.save_query("a", &paged, TWO)).unwrap();
+        let (held, _) = store.read(|tx| tx.load_query("a")).unwrap().unwrap();
+        assert_eq!(held, paged);
+
+        // A change of the rows leaves them as they are.
+        store
+            .write(|tx| tx.patch_query("a", Some(2), None, [&b"e1"[..]], std::iter::empty()))
+            .unwrap();
+        let (held, _) = store.read(|tx| tx.load_query("a")).unwrap().unwrap();
+        assert_eq!((held.page_info, held.aggregate), (paged.page_info.clone(), paged.aggregate.clone()));
+
+        // A change of them alone writes no entity.
+        let before = store.metrics();
+        store
+            .write(|tx| tx.set_query_beside("a", Some(r#"{"todos":{"has-next-page?":false}}"#), None))
+            .unwrap();
+        let wrote = store.metrics().since(&before);
+        assert_eq!((wrote.commits, wrote.entity_upserts, wrote.entity_deletes), (1, 0, 0));
+        let (held, rows) = store.read(|tx| tx.load_query("a")).unwrap().unwrap();
+        assert_eq!(held.page_info.as_deref(), Some(r#"{"todos":{"has-next-page?":false}}"#));
+        assert_eq!(held.aggregate, None);
+        assert_eq!(rows.iter().count(), 1, "the rows are as the patch left them");
+
+        // For a query no result is held for, nothing is stored.
+        store.write(|tx| tx.set_query_beside("never", Some("{}"), None)).unwrap();
+        assert!(store.read(|tx| tx.load_query("never")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_fence_is_kept_by_name_and_lands_with_its_transaction_or_not_at_all() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.bind("app", "https://example.test").unwrap();
+        assert_eq!(store.read(|tx| tx.load_fence("lines")).unwrap(), None);
+
+        store
+            .write(|tx| {
+                tx.save_query("a", &meta(), TWO)?;
+                tx.save_fence("lines", "first")
+            })
+            .unwrap();
+        assert_eq!(store.read(|tx| tx.load_fence("lines")).unwrap().as_deref(), Some("first"));
+
+        // A transaction that fails after saving the fence leaves the fence
+        // where it was: the rows it was saved with are not there either.
+        let failed: Result<()> = store.write(|tx| {
+            tx.save_fence("lines", "second")?;
+            tx.patch_query("no such query", None, None, std::iter::empty(), std::iter::empty())
+        });
+        assert!(failed.is_err());
+        assert_eq!(store.read(|tx| tx.load_fence("lines")).unwrap().as_deref(), Some("first"));
+
+        // Another name is another fence, and the file's owner is untouched.
+        store.write(|tx| tx.save_fence("notes", "n")).unwrap();
+        store.write(|tx| tx.remove_fence("lines")).unwrap();
+        assert_eq!(store.read(|tx| tx.load_fence("lines")).unwrap(), None);
+        assert_eq!(store.read(|tx| tx.load_fence("notes")).unwrap().as_deref(), Some("n"));
+        assert!(store.bind("app", "https://example.test").is_ok());
+    }
+
+    /// How many pages the database holds.
+    fn pages(store: &mut Store) -> i64 {
+        store
+            .read(|tx| Ok(tx.tx.query_row("PRAGMA page_count", (), |r| r.get(0))?))
+            .unwrap()
+    }
+
+    /// How many pages SQLite has written out of its cache, to the log or to
+    /// the database, since the connection opened
+    /// (`SQLITE_DBSTATUS_CACHE_WRITE`).
+    fn pages_written(store: &Store) -> i64 {
+        let (mut now, mut high) = (0, 0);
+        // SAFETY: the connection is open for as long as `store` is borrowed,
+        // and SQLite writes two integers through the two pointers.
+        let status = unsafe {
+            rusqlite::ffi::sqlite3_db_status(
+                store.conn.handle(),
+                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE,
+                &mut now,
+                &mut high,
+                0,
+            )
+        };
+        assert_eq!(status, rusqlite::ffi::SQLITE_OK);
+        i64::from(now)
+    }
+
+    /// A result of wide rows (a line of text with its word timings is over a
+    /// thousand bytes) takes about its own size on disk, and each page of it
+    /// is written once.
+    ///
+    /// Both failed before. In a table that is its own index a row of more
+    /// than a quarter of a page is given a page of its own, so these rows
+    /// took well over twice their size. And rows written in a hash map's
+    /// order landed on pages all over that index, more pages than the 2 MB
+    /// cache holds, so each was read back, changed and written out again.
+    /// The rows here are in key order, as [`crate::persist::EncodedDiff`]
+    /// gives them.
+    #[test]
+    fn wide_rows_take_their_own_size_on_disk_and_each_page_is_written_once() {
+        const ROWS: u32 = 4_000;
+        const ROW_BYTES: usize = 1_300;
+        let mut keys: Vec<Vec<u8>> = (0..ROWS)
+            .map(|n| {
+                // 17 bytes, as a uuid's key is.
+                let mut key = vec![1u8];
+                key.extend_from_slice(&u128::from(n).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835).to_be_bytes());
+                key
+            })
+            .collect();
+        keys.sort();
+        let data = vec![7u8; ROW_BYTES];
+
+        let dir = std::env::temp_dir().join(format!("instant-client-wide-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(dir.join("store.sqlite"), Default::default()).unwrap();
+        let (written_before, pages_before) = (pages_written(&store), pages(&mut store));
+        store
+            .write(|tx| tx.save_query("a", &meta(), keys.iter().map(|k| (&k[..], &data[..]))))
+            .unwrap();
+        assert_eq!(entity_rows(&mut store), i64::from(ROWS));
+        let written = pages_written(&store) - written_before;
+        let took = pages(&mut store) - pages_before;
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let row_bytes = i64::from(ROWS) * (ROW_BYTES as i64 + 17);
+        assert!(
+            took * 4096 < row_bytes * 5 / 4,
+            "{took} pages for {row_bytes} bytes of rows: more than a quarter over their own size"
+        );
+        assert!(
+            written < took * 5 / 4,
+            "{written} pages written for the {took} the rows took: each should be written once"
+        );
+    }
+
+    #[test]
+    fn the_same_entity_in_two_queries_is_a_row_in_each() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .write(|tx| {
+                tx.save_query("a", &meta(), TWO)?;
+                tx.save_query("b", &meta(), TWO)
+            })
+            .unwrap();
+        // One query loses the entity, and has another rewritten.
+        store
+            .write(|tx| tx.patch_query("a", Some(2), None, [&b"e1"[..]], [(&b"e2"[..], &b"two, again"[..])]))
+            .unwrap();
+        assert_eq!(ids(&mut store, "a"), vec![b"e2".to_vec()]);
+        assert_eq!(ids(&mut store, "b"), vec![b"e1".to_vec(), b"e2".to_vec()]);
+        let (_, rows) = store.read(|tx| tx.load_query("a")).unwrap().unwrap();
+        assert_eq!(rows.iter().collect::<Vec<_>>(), vec![(&b"e2"[..], &b"two, again"[..])]);
+        // Removing an entity that is not there removes nothing.
+        let before = store.metrics();
+        store
+            .write(|tx| tx.patch_query("a", Some(3), None, [&b"never"[..]], std::iter::empty()))
+            .unwrap();
+        assert_eq!(store.metrics().since(&before).entity_deletes, 0);
+    }
+}

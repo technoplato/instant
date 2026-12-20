@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# One command for the Rust client's speed, memory and full-path tests.
+#
+#   rust/perf                 build, run every workload once at 500, 3,000 and 10,000 lines, in memory and on
+#                             SQLite, print the table, and fail if a counter is over its budget (a few minutes
+#                             once built)
+#   rust/perf quick           the same at 500 and 3,000 lines only
+#   rust/perf full            three alternated rounds, with the Swift client beside it when its binary is named
+#   rust/perf test            every test of the store, the client and the benchmark: the compact store held
+#                             against the reference store, the client against its scripted servers over a real
+#                             loopback socket (sync, offline and recovery, refusals, large frames), and the
+#                             benchmark's allocation ceilings
+#   rust/perf all             test, then the default run
+#
+#   --swift <binary>          a built instant-swift-data-benchmarks to run beside Rust (or $INSTANT_SWIFT_BENCH)
+#   --entrant "<label>=<cmd>" any other client lane, as validation/run-live-line-benchmark.sh takes them
+#   --rounds <n>              rounds (default 1; `full` uses 3)
+#   --sizes "500 3000"        line counts (each must be pinned in protocol/fixtures/live-line/pins.json)
+#   --workloads "refresh-apply refresh-delta transact-ack presence-apply"
+#   --durability normal|full  how the SQLite lanes push a commit to the disk (default normal: `synchronous =
+#                             NORMAL`, synced at checkpoints; full syncs on every commit and is this client's
+#                             own default)
+#   --sqlite-only             run only the SQLite lanes
+#   --memory-only             run only the in-memory lanes
+#   --out <dir>               where results go (default target/perf/runs/<time>)
+#   --save-reference <name>   also store this run's medians in perf-support/reference.json under <name>
+#   --no-check                print the table and skip the budget check
+#   --no-build                use the binary already in target/release
+#
+# What it measures, per operation, through the real client (InstantAsync) on a loopback socket:
+#   wall time, instructions retired (whole process), heap allocations and bytes (the client's threads),
+#   the process's peak footprint, and the heap the process held (peak, at the end, and what a bare socket
+#   alone holds for the same frames).
+# Every run ends at the fixture's state hash or it is FAILED and not ranked.
+#
+# Four Rust lanes run. In memory: `rust` (a subscriber that takes each result as its own JSON value) and
+# `rust-rows` (a subscriber that takes the store's own rows). On SQLite, the full stack, a real file under the
+# real client: `rust-sqlite` and `rust-sqlite-rows`, the same two subscribers. Same client, same frames, same
+# final state. A SQLite lane's operation ends when the subscriber holds the result and the store has committed
+# everything it was sent, and the rows the file holds at the end are read back with no socket and must hash to
+# the fixture's state too.
+#
+# `refresh-delta` plays the same lines as a server that sends deltas: a numbered first answer, then each line as
+# what the result gained. Only the Rust lanes run it; no other client here takes deltas.
+#
+# The table sets each cell beside recorded references (perf-support/reference.json), taken on the same Mac with
+# these fixtures: this client before the compact store (3e1721ad9), and Swift at v1.9.91 on SQLite and in memory.
+# The in-memory ratios are against this client before. The SQLite lanes are set beside Swift on SQLite: both
+# keep rows in a SQLite file and replay the same frames from a scripted server in their own process. That is
+# closer than memory against disk, and still not the end-to-end comparison (a real server over a real socket).
+#
+# Nothing here reaches off this machine. Builds go through the build queue (m5q) when it is installed.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/.." && pwd)"
+fixtures="$repo/protocol/fixtures/live-line"
+support="$here/perf-support"
+
+mode="default"
+rounds=""
+sizes=""
+workloads="refresh-apply refresh-delta transact-ack presence-apply"
+durability="normal"
+lanes="both"
+out=""
+swift="${INSTANT_SWIFT_BENCH:-}"
+save_reference=""
+check=1
+build=1
+labels=()
+commands=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    quick|full|test|all) mode="$1"; shift ;;
+    --swift) swift="$2"; shift 2 ;;
+    --entrant) labels+=("${2%%=*}"); commands+=("${2#*=}"); shift 2 ;;
+    --rounds) rounds="$2"; shift 2 ;;
+    --sizes) sizes="$2"; shift 2 ;;
+    --workloads) workloads="$2"; shift 2 ;;
+    --durability) durability="$2"; shift 2 ;;
+    --sqlite-only) lanes="sqlite"; shift ;;
+    --memory-only) lanes="memory"; shift ;;
+    --out) out="$2"; shift 2 ;;
+    --save-reference) save_reference="$2"; shift 2 ;;
+    --no-check) check=0; shift ;;
+    --no-build) build=0; shift ;;
+    -h|--help) sed -n '2,52p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "perf: unknown argument $1 (see rust/perf --help)" >&2; exit 64 ;;
+  esac
+done
+
+case "$durability" in
+  normal|full) ;;
+  *) echo "perf: --durability is normal or full, not $durability" >&2; exit 64 ;;
+esac
+
+# Builds and tests wait their turn in the Mac's build queue when there is one.
+queue=()
+if command -v m5q >/dev/null 2>&1 && [[ -z "${PERF_NO_QUEUE:-}" ]]; then
+  queue=(m5q run --class medium --)
+fi
+
+run_tests() {
+  cd "$here"
+  # The store held against the reference store, the client against its scripted servers (sync, offline and
+  # recovery, refusals, large frames, each over a real loopback socket), and the benchmark against the committed
+  # conformance frames, with its allocation ceilings.
+  "${queue[@]+"${queue[@]}"}" cargo test -p instant-core -p instant-client -p cross-sdk-core-benchmark
+}
+
+if [[ "$mode" == "test" ]]; then
+  run_tests
+  exit 0
+fi
+if [[ "$mode" == "all" ]]; then
+  run_tests
+fi
+
+case "$mode" in
+  quick) sizes="${sizes:-500 3000}"; rounds="${rounds:-1}" ;;
+  full) sizes="${sizes:-500 3000 10000}"; rounds="${rounds:-3}" ;;
+  *) sizes="${sizes:-500 3000 10000}"; rounds="${rounds:-1}" ;;
+esac
+
+cd "$here"
+bin="$here/target/release/cross-sdk-core-benchmark"
+if (( build )); then
+  "${queue[@]+"${queue[@]}"}" cargo build --release -p cross-sdk-core-benchmark 2>&1 | grep -E "^(error|warning: unused)|Finished|Compiling instant" || true
+fi
+if [[ ! -x "$bin" ]]; then
+  echo "perf: $bin is not built" >&2
+  exit 66
+fi
+
+commit="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+if [[ -n "$(git -C "$repo" status --porcelain -- rust 2>/dev/null)" ]]; then
+  commit="$commit+dirty"
+fi
+# Two subscribers of the same client: `rust` takes each result as its own JSON value, as the client has always
+# handed results over; `rust-rows` takes the store's own rows (QueryStream::next_rows), nothing copied. Each in
+# memory, and each on a real SQLite file (`--persistence`).
+rust_labels=()
+rust_commands=()
+if [[ "$lanes" != sqlite ]]; then
+  rust_labels+=(rust rust-rows)
+  rust_commands+=("$bin --suite live-line --commit $commit" "$bin --suite live-line --commit $commit --observer rows")
+fi
+if [[ "$lanes" != memory ]]; then
+  rust_labels+=(rust-sqlite rust-sqlite-rows)
+  rust_commands+=(
+    "$bin --suite live-line --commit $commit --persistence sqlite-$durability"
+    "$bin --suite live-line --commit $commit --persistence sqlite-$durability --observer rows"
+  )
+fi
+labels=("${rust_labels[@]}" ${labels[@]+"${labels[@]}"})
+commands=("${rust_commands[@]}" ${commands[@]+"${commands[@]}"})
+if [[ -n "$swift" ]]; then
+  if [[ ! -x "$swift" ]]; then
+    echo "perf: --swift $swift is not an executable" >&2
+    exit 66
+  fi
+  labels+=(swift-memory swift-sqlite)
+  commands+=("$swift --suite live-line --lane memory" "$swift --suite live-line --lane sqlite")
+fi
+
+# Fixtures: generated once per size and kept; a kept one whose hash is not the pinned one is made again.
+fixture_root="$here/target/perf/fixtures"
+# shellcheck source=perf-support/fixtures.sh
+source "$support/fixtures.sh"
+# shellcheck disable=SC2086  # the sizes are words by design
+ensure_fixtures "$fixtures" "$fixture_root" $sizes
+
+out="${out:-$here/target/perf/runs/$(date +%Y%m%d-%H%M%S)}"
+mkdir -p "$out/raw"
+printf '%s\n' "${labels[@]}" > "$out/entrants.txt"
+
+failed=0
+for round in $(seq 1 "$rounds"); do
+  for lines in $sizes; do
+    for workload in $workloads; do
+      order=("${!labels[@]}")
+      if (( round % 2 == 0 )); then
+        reversed=()
+        for (( i=${#order[@]}-1; i>=0; i-- )); do reversed+=("${order[$i]}"); done
+        order=("${reversed[@]}")
+      fi
+      for index in "${order[@]}"; do
+        label="${labels[$index]}"
+        # Only this client takes refresh deltas: another entrant has no such workload to run.
+        if [[ "$workload" == refresh-delta && "$label" != rust && "$label" != rust-* ]]; then
+          continue
+        fi
+        # shellcheck disable=SC2206  # an entrant's command is words by design
+        command=(${commands[$index]})
+        for pass in time allocations; do
+          extra=()
+          [[ "$pass" == time ]] && extra=(--no-allocation-count)
+          file="$out/raw/$label.$lines.$workload.r$round.$pass.json"
+          if ! "${command[@]}" --fixture "$fixture_root/$lines" --workload "$workload" \
+              --pins "$fixtures/pins.json" --timeout-ms 120000 ${extra[@]+"${extra[@]}"} > "$file" 2> "$file.stderr"; then
+            failed=$((failed + 1))
+          fi
+          [[ -s "$file.stderr" ]] || rm -f "$file.stderr"
+        done
+      done
+    done
+  done
+done
+
+args=("$out" --reference "$support/reference.json")
+(( check )) && args+=(--budgets "$support/budgets.json")
+[[ -n "$save_reference" ]] && args+=(--save-reference "$save_reference")
+node "$support/table.mjs" "${args[@]}"
+status=$?
+echo "results: $out (table.md, summary.json, raw/); $failed run(s) ended not ok" >&2
+(( failed == 0 )) || exit 1
+exit $status

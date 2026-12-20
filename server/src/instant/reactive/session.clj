@@ -126,11 +126,23 @@
 (defn supports-refresh-delta? [features]
   (contains? features :refresh-delta))
 
+(defn supports-permission-diagnostics? [features]
+  (contains? features :permission-diagnostics))
+
 (defn- requested-features
-  "Features a client asks for by name at init, beyond what its version implies."
-  [event]
-  (cond-> #{}
-    (some #{"refresh-delta"} (:features event)) (conj :refresh-delta)))
+  "Features a client asks for by name at init, beyond what its version implies.
+   `:permission-diagnostics` is granted only when `allow-permission-diagnostics?`
+   is true (verified admin session or explicit server configuration)."
+  ([event]
+   (requested-features event false))
+  ([event allow-permission-diagnostics?]
+   (cond-> #{}
+     (some #{"refresh-delta"} (:features event))
+     (conj :refresh-delta)
+
+     (and allow-permission-diagnostics?
+          (some #{"permission-diagnostics"} (:features event)))
+     (conj :permission-diagnostics))))
 
 (defn auth-and-creator-attrs [auth creator versions]
   (cond-> {:app-id (-> auth :app :id)
@@ -180,7 +192,10 @@
         auth        {:app    app
                      :user   user
                      :admin? admin?}
-        features (into (get-supported-features versions) (requested-features event))]
+        allow-permission-diagnostics? (or (boolean admin?)
+                                          (config/allow-client-permission-diagnostics?))
+        features (into (get-supported-features versions)
+                       (requested-features event allow-permission-diagnostics?))]
     (tracer/add-data! {:attributes (auth-and-creator-attrs auth creator versions)})
     (apply rs/assoc-session! store sess-id
            :session/auth auth
@@ -225,13 +240,17 @@
         auth {:app app
               :user user
               :admin? admin?}
-        creator (:creator ctx)]
+        creator (:creator ctx)
+        allow-permission-diagnostics? (if (contains? ctx :admin-authenticated?)
+                                        (or (boolean (:admin-authenticated? ctx))
+                                            (config/allow-client-permission-diagnostics?))
+                                        true)]
     (apply rs/assoc-session! store sess-id
            :session/auth auth
            :session/creator creator
            :session/inference? (:inference? ctx)
            :session/features (into (get-supported-features (:versions ctx))
-                                   (requested-features ctx))
+                                   (requested-features ctx allow-permission-diagnostics?))
            (concat (when-let [versions (:versions ctx)]
                      [:session/versions versions])
                    [:session/attrs-hash (hash attrs)]))))
@@ -317,6 +336,7 @@
             attrs (attr-model/get-by-app-id app-id)
             {:keys [session/inference? session/features]} (rs/session store sess-id)
             refresh-delta? (supports-refresh-delta? features)
+            permission-diagnostics? (supports-permission-diagnostics? features)
             ctx (cond-> {:db {:conn-pool (aurora/conn-pool (db-read-level app-id))}
                          :datalog-loader (rs/upsert-datalog-loader! store sess-id d/make-loader)
                          :session-id     sess-id
@@ -325,8 +345,11 @@
                          :table-info     table-info
                          :admin?         admin?
                          :current-user   user}
-                  refresh-delta? (assoc :include-version? true))
-            {:keys [instaql-result result-meta version]} (rq/instaql-query-reactive! store ctx q return-type inference?)
+                  refresh-delta? (assoc :include-version? true)
+                  permission-diagnostics? (assoc :include-permission-diagnostics? true
+                                                 :use-rule-wheres? false))
+            {:keys [instaql-result result-meta version permission-warnings]}
+            (rq/instaql-query-reactive! store ctx q return-type inference?)
             delta-triples (when refresh-delta?
                             (join-rows-triples instaql-result))]
         (when delta-triples
@@ -338,7 +361,8 @@
                                                       :processed-tx-id processed-tx-id
                                                       :processed-isn processed-isn
                                                       :client-event-id client-event-id}
-                                               delta-triples (assoc :version version)))))))
+                                               delta-triples (assoc :version version)
+                                               permission-diagnostics? (assoc :permission-warnings permission-warnings)))))))
 
 (defn- handle-start-sync! [store sess-id {:keys [q client-event-id op] :as _event}]
   (let [{:keys [app user admin?]} (get-auth! store sess-id)
@@ -516,6 +540,7 @@
            instaql-query/forms-hash]}]
   (let [{:keys [session/inference? session/features]} (rs/session store sess-id)
         refresh-delta? (supports-refresh-delta? features)
+        permission-diagnostics? (supports-permission-diagnostics? features)
         ctx (cond-> {:db {:conn-pool (aurora/conn-pool (db-read-level app-id))}
                      :skip-unchanged-result? true
                      :session-id sess-id
@@ -525,9 +550,11 @@
                      :table-info table-info
                      :current-user current-user
                      :admin? admin?}
-              refresh-delta? (assoc :include-version? true))
+              refresh-delta? (assoc :include-version? true)
+              permission-diagnostics? (assoc :include-permission-diagnostics? true
+                                             :use-rule-wheres? false))
         start-ms (System/currentTimeMillis)
-        {:keys [instaql-result result-meta result-changed? instaql-topic? version]}
+        {:keys [instaql-result result-meta result-changed? instaql-topic? version permission-warnings]}
         (rq/instaql-query-reactive! store ctx query return-type inference?)
         end-ms (System/currentTimeMillis)]
     (cond-> {:instaql-query query
@@ -537,7 +564,8 @@
              :result-changed? result-changed?
              :duration-ms (- end-ms start-ms)
              :instaql-topic? instaql-topic?}
-      refresh-delta? (assoc :version version))))
+      refresh-delta? (assoc :version version)
+      permission-diagnostics? (assoc :permission-warnings permission-warnings))))
 
 (defn- handle-refresh! [store sess-id event debug-info]
   (e2e-tracer/invalidator-tracking-step! {:tx-id (:tx-id event)
@@ -724,20 +752,21 @@
         _ (app-model/assert-read-allowed! app-id)
         current-user (-> auth :user)
         room-id (validate-room-id event)]
-    (eph/join-room! store app-id sess-id current-user room-id data)
-    (join-room-logger/log-join-room! app-id)
-    (rs/send-event! store app-id sess-id {:op :join-room-ok
-                                          :room-id room-id
-                                          :client-event-id client-event-id})))
+    (when (eph/join-room! store app-id sess-id current-user room-id data)
+      (join-room-logger/log-join-room! app-id)
+      (rs/send-event! store app-id sess-id {:op :join-room-ok
+                                            :room-id room-id
+                                            :client-event-id client-event-id}))))
 
 (defn- handle-leave-room! [store sess-id {:keys [client-event-id] :as event}]
   (let [auth (get-auth! store sess-id)
         app-id (-> auth :app :id)
         room-id (validate-room-id event)]
     (eph/leave-room! store app-id sess-id room-id)
-    (rs/send-event! store app-id sess-id {:op :leave-room-ok
-                                          :room-id room-id
-                                          :client-event-id client-event-id})))
+    (when (rs/session store sess-id)
+      (rs/send-event! store app-id sess-id {:op :leave-room-ok
+                                            :room-id room-id
+                                            :client-event-id client-event-id}))))
 
 (defn assert-in-room! [app-id room-id sess-id]
   (when-not (eph/in-room? app-id room-id sess-id)
@@ -1353,13 +1382,17 @@
                     silence-exceptions
                     in-progress-stmts]} (vals @pending-handlers)
             :let [in-progress-count (count @(:stmts in-progress-stmts))]]
-      (tracer/with-span! {:name "cancel-pending-handler"
-                          :attributes {:op op
-                                       :in-progress-query-count in-progress-count}}
-        (when before-cancel (before-cancel))
+      (if (= :leave-room op)
+        ;; Let in-flight leave-room handlers finish removing presence instead
+        ;; of interrupting them mid-leave.
         (silence-exceptions true)
-        (sql/cancel-in-progress in-progress-stmts (flags/statement-cancel-wait-ms))
-        (future-cancel future)))
+        (tracer/with-span! {:name "cancel-pending-handler"
+                            :attributes {:op op
+                                         :in-progress-query-count in-progress-count}}
+          (when before-cancel (before-cancel))
+          (silence-exceptions true)
+          (sql/cancel-in-progress in-progress-stmts (flags/statement-cancel-wait-ms))
+          (future-cancel future))))
 
     (let [app-id (-> (rs/session store id)
                      :session/auth
@@ -1373,33 +1406,35 @@
       (when close (close)))))
 
 (defn undertow-config
-  [store receive-q {:keys [id]}]
+  [store receive-q {:keys [id ping-interval-ms idle-timeout-ms]}]
   (let [pending-handlers (create-pending-handlers)
         atomic-ping-latency-nanos (AtomicLong. 0)]
     {:undertow/websocket
-     {:set-ping-latency-nanos (fn [^Long v]
-                                (.set atomic-ping-latency-nanos v))
-      :on-open (fn [req]
-                 (let [socket {:id id
-                               :http-req (:exchange req)
-                               :ws-conn (:channel req)
-                               :receive-q receive-q
-                               :pending-handlers pending-handlers
-                               :get-ping-latency-ms (fn []
-                                                      (double (/ (.get atomic-ping-latency-nanos)
-                                                                 1000000.0)))}]
-                   (on-open store socket)))
-      :on-message (fn [{:keys [data]}]
-                    (on-message {:id id
-                                 :data data
-                                 :receive-q receive-q}))
-      :on-error (fn [{:keys [error]}]
-                  (on-error {:id id
-                             :error error}))
-      :on-close (fn [_]
-                  (on-close store
-                            {:id id
-                             :pending-handlers pending-handlers}))}}))
+     (cond-> {:set-ping-latency-nanos (fn [^Long v]
+                                        (.set atomic-ping-latency-nanos v))
+              :on-open (fn [req]
+                         (let [socket {:id id
+                                       :http-req (:exchange req)
+                                       :ws-conn (:channel req)
+                                       :receive-q receive-q
+                                       :pending-handlers pending-handlers
+                                       :get-ping-latency-ms (fn []
+                                                              (double (/ (.get atomic-ping-latency-nanos)
+                                                                         1000000.0)))}]
+                           (on-open store socket)))
+              :on-message (fn [{:keys [data]}]
+                            (on-message {:id id
+                                         :data data
+                                         :receive-q receive-q}))
+              :on-error (fn [{:keys [error]}]
+                          (on-error {:id id
+                                     :error error}))
+              :on-close (fn [_]
+                          (on-close store
+                                    {:id id
+                                     :pending-handlers pending-handlers}))}
+       ping-interval-ms (assoc :ping-interval-ms ping-interval-ms)
+       idle-timeout-ms (assoc :idle-timeout-ms idle-timeout-ms))}))
 
 (defn undertow-sse-config
   [store receive-q {:keys [id app-id]}]

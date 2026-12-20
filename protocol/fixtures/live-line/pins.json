@@ -1,0 +1,9 @@
+{
+  "schema": "live-line-fixture/1",
+  "seed": 1,
+  "sizes": {
+    "500x15": "6eb8b1b4631b96611e528d7ad0dbb367747103ebdfb16d13a57b8e32705d183e",
+    "3000x9": "23e22c8f2a372bd1f578cf4dbd033ab9ce3d3c6b0d2e8e6064c626c8a68001e8",
+    "10000x5": "64dd77c63a6027b1b706aa2fc5217e6cfb2575183b06b6f72478031facae310b"
+  }
+}

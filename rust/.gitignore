@@ -1,0 +1,5 @@
+/target
+.instant-test-pool.json
+.trinity/state.json
+.env
+rust-instantdb-tui-app.json

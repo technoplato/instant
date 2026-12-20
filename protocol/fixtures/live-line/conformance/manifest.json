@@ -1,0 +1,139 @@
+{
+  "schema": "live-line-fixture/1",
+  "seed": 1,
+  "lines": 8,
+  "steps": 2,
+  "presenceSteps": 2,
+  "namespace": "captions",
+  "fields": [
+    "id",
+    "sessionId",
+    "position",
+    "startMs",
+    "endMs",
+    "speaker",
+    "isFinal",
+    "text",
+    "wordTimings",
+    "createdAtMs"
+  ],
+  "window": 16,
+  "query": {
+    "captions": {
+      "$": {
+        "where": {
+          "sessionId": "64b8e540-1185-4cd8-ab5c-db3c1ecd9691"
+        }
+      }
+    }
+  },
+  "roomType": "session",
+  "roomId": "64b8e540-1185-4cd8-ab5c-db3c1ecd9691",
+  "ownSessionId": "1f59c738-ccb6-4631-aa62-01ae2b1aba36",
+  "peerSessionId": "07733479-6908-478c-b132-4c3785cbd890",
+  "sha256": "326ec01b533b6f7c27e6769f163b0ec6983fa683b239a8d34dd66c687b9a36b0",
+  "files": {
+    "add-query-ok.json": {
+      "bytes": 13688,
+      "sha256": "ec2b28d85071daad45d8672eda4335972171d2cb08c5fbbf4092b283cb88e688"
+    },
+    "init-ok.json": {
+      "bytes": 2655,
+      "sha256": "7e0724538ebc335116aeba54b2c49d03fd7ad33885ff0dc141ca66223c71fb8e"
+    },
+    "join-room-ok.json": {
+      "bytes": 70,
+      "sha256": "c96cc1cea0aa4c7a6ebaa53ef939fe1ab0bc9ee3cf10dc4aa5af257f3347f892"
+    },
+    "patch-presence.json": {
+      "bytes": 415,
+      "sha256": "22006aeefd3bc0cc8a6f441c29f8e4e70c18efe523c9a8a6a69073d3a978502b"
+    },
+    "presence-001.json": {
+      "bytes": 1812,
+      "sha256": "a63b1c3ffc91a94b480ec71bcabf0eb049d7db05bbe24f1cd9d0887cd0387cdd"
+    },
+    "presence-002.json": {
+      "bytes": 1831,
+      "sha256": "be2ad179549cec3a45f3f5f8191c126279c20ffb90e6bb9784fab8ece1110d59"
+    },
+    "query.json": {
+      "bytes": 81,
+      "sha256": "e87a660a02fd744e6b555ae3fba661f243548738f5078e30f1d000c38dcfaf87"
+    },
+    "refresh-delta.json": {
+      "bytes": 1957,
+      "sha256": "dce7fc604eb60e828092d0859c9201ecc1968cc2859a90a31b8474c76e952b8d"
+    },
+    "refresh-ok-001.json": {
+      "bytes": 15288,
+      "sha256": "4f5c72a46dea4aabcb453cfae2b822b1d57432b7f52d3507f2f3987e65106a91"
+    },
+    "refresh-ok-002.json": {
+      "bytes": 17191,
+      "sha256": "86f7387afe01a1726b2b98b8180a6cde288a22a01efcce3a2007507d0e9a7f35"
+    },
+    "transact-001.json": {
+      "bytes": 757,
+      "sha256": "306b62baa488c46e1dcdb9f28117732f85fb3e1639e314f42a2e88d7f571f615"
+    },
+    "transact-002.json": {
+      "bytes": 1097,
+      "sha256": "8c46828e0eff847636318b92827319f3b241525cd8752384728d90049caff50c"
+    },
+    "transact-ok-001.json": {
+      "bytes": 33,
+      "sha256": "154e9324d3f2e175938a256105bc6dbd9da4272c3435a5fb4105b99e78e0030a"
+    },
+    "transact-ok-002.json": {
+      "bytes": 33,
+      "sha256": "5be7a20b0c331fb20c9ca17c2c4e28cff8dfcb1de541c2677005b6db78d052bc"
+    }
+  },
+  "expected": {
+    "state": [
+      {
+        "step": 0,
+        "lines": 8,
+        "stateSha256": "79fdfb15ed2c9c5caf92b6d19e0a142d769fc89ed4fe944d60fbd0a656caec8e",
+        "windowSha256": "1895c2b36e14ec079b7b2f8918d0b83bd7ff8b6954f1bdcc8815aa4f3297d099",
+        "orderSha256": "70dc2767fe4ef1fc3d967a83be33beeae7e52c109c16b7a482e2989e3ea5a6be"
+      },
+      {
+        "step": 1,
+        "lines": 9,
+        "stateSha256": "90cf019f5e73f6565a50f499cd99b554b60dc49ebf93fd979ac69733bbf4ae89",
+        "windowSha256": "b154cd2ce20df0be43f51904d91dbeb0405036e22a1b5dca31a5b077deaea990",
+        "orderSha256": "2e6fb372fc297e666cf71aa101e58b074e5acf6e972e5050ade31ce2bc70cfaa"
+      },
+      {
+        "step": 2,
+        "lines": 10,
+        "stateSha256": "ee9afafd8afe9734b4fabf18d0e12f46184dddb8c19821ad7c1383a91ab38b06",
+        "windowSha256": "a189bbc185533bd998aa8de828f155e6061d6e906eb4400762ed48b9a8ebd612",
+        "orderSha256": "1349837091e963d43feb72d6ac45783e8fdea06a7783b5e67ae90f114982926e"
+      }
+    ],
+    "presence": [
+      {
+        "step": 1,
+        "sha256": "4b604cab0def043198ba792732abd57a9d2fa715d9fb241a9b9da978031e31aa"
+      },
+      {
+        "step": 2,
+        "sha256": "ac32e79a8467dbbeffd98841f5ec024df2737395f32f55a4e81788852342151e"
+      }
+    ],
+    "patchPresence": {
+      "after": "presence step 2",
+      "sha256": "3c0b8326b7a14df010d5ba067d7dd87c80b11bf3612f7f5f8a8250d938541d96"
+    },
+    "refreshDelta": {
+      "status": "expected-to-fail",
+      "reason": "No client applies an instaql-delta yet. A client that does must end at appliedStateSha256; until then it must keep the state of the last step and may ask for the query again.",
+      "after": "state step 2",
+      "lines": 11,
+      "appliedStateSha256": "d1cd0184283d1982d9e1725ef396b98245b2092409b2ec94693cf0d08cc9dad2"
+    }
+  }
+}

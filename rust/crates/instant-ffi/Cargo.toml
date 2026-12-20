@@ -1,0 +1,46 @@
+[package]
+name = "instant-ffi"
+version.workspace = true
+edition.workspace = true
+description = "The Instant Rust client behind a C ABI: a UniFFI control plane and a flat byte-buffer data plane, for Swift, Kotlin and C++ hosts"
+
+[lib]
+# staticlib: what InstantRustFFI.xcframework carries. cdylib: what
+# uniffi-bindgen reads the interface from, and what Android loads. rlib: the
+# crate's own tests, and a Rust host that wants the wire format.
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["rust-socket", "bundled-sqlite"]
+# The client's own WebSocket (instant-client's `src/ws` over rustls, which
+# links ring, with messages compressed by the system's zlib). Off for a host
+# that owns the socket: an Apple Watch may not open a BSD socket, and ring
+# does not build for arm64_32. Without it the store opens only in
+# host-transport mode.
+rust-socket = ["instant-client/native-socket"]
+# SQLite compiled in. Off in the Apple slices, which link Apple's own
+# `libsqlite3`: a Swift host opens the same file with it (a read-only probe,
+# the app's own reader), and a process must hold one SQLite, not two. See
+# instant-client's feature of the same name.
+bundled-sqlite = ["instant-client/bundled-sqlite"]
+
+[dependencies]
+instant-client = { path = "../instant-client", default-features = false }
+instant-core = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uniffi = "0.33"
+
+[dev-dependencies]
+# The fake Instant server of instant-client's tests, included by path, and
+# the socket a test host carries frames over.
+futures-util = "0.3"
+tokio-tungstenite = { workspace = true }
+# The relay of instant-client's compressed-message tests, included by path,
+# compresses with this: another DEFLATE implementation than the client's.
+miniz_oxide = "0.8"
+uuid = { workspace = true }
+# A second, read-only connection to the store, as a host's own probe opens:
+# the same SQLite the client links.
+rusqlite = { version = "0.32", features = ["bundled"] }

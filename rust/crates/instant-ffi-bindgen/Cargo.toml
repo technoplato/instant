@@ -1,0 +1,12 @@
+[package]
+name = "instant-ffi-bindgen"
+version.workspace = true
+edition.workspace = true
+description = "Writes the Swift and Kotlin bindings of instant-ffi from its built library"
+publish = false
+
+# A crate of its own so that the generator's command line (clap and the
+# rest of uniffi's `cli` feature) is never a dependency of instant-ffi, and
+# building it compiles nothing of the client.
+[dependencies]
+uniffi = { version = "0.33", features = ["cli"] }

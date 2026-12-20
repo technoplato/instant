@@ -1,0 +1,2283 @@
+//! The write path: a write from the moment it is made to the moment the
+//! server has passed it, or refused it, with the disk under each step.
+//!
+//! ```text
+//!   enqueue ─▶ on disk ─▶ shown at once ─▶ sent ─▶ transact-ok ─▶ held until every
+//!                │        (over each          │                    query passed it
+//!                │         query's rows)      │
+//!                │                            ├─ refused ─▶ a refusal: out of the
+//!                │                            │             line, kept to look at,
+//!                │                            │             send again or discard
+//!                │                            └─ failing ─▶ sent again, a set
+//!                │                                          number of times
+//!                └─ read back by the next process, sent under the same id
+//! ```
+//!
+//! Sent means one frame at a time, with as many of the waiting writes in it
+//! as may share one: see "Sending" below.
+//!
+//! This file is a child of the reactor's module, so it reaches the reactor's
+//! state. It holds everything about writes and about the client's store: the
+//! reactor calls into it from a handful of one-line seams.
+//!
+//! Two layers, kept apart. What the server has confirmed for a query is that
+//! query's store. The writes the server has not passed are a list, applied
+//! over each query's store whenever either changes. Nothing here folds a
+//! local write into a server result, so a refresh, a delta or a row read back
+//! from disk is never mistaken for one.
+
+use super::{
+    canonical_json, json_to_core_value, new_event_id, MutationError, Outgoing, PendingMutation,
+    PendingTx, Reactor, ReactorState, SessionCtx,
+};
+use crate::connection::{ClientOptions, ConnectionConfig};
+use crate::named_attrs;
+use crate::durable::{Durable, PageLimit, RefusalKind, RefusedCounts, RefusedSummary};
+use crate::error::{ClientError, Result};
+use crate::protocol::ClientMessage;
+use crate::reactor::{Clock, ConnectionStatus};
+use instant_core::attrs::{AttrsStore, InstantDBAttr};
+use instant_core::compact::{CompactDiff, CompactStore};
+use crate::persist::{EncodedDiff, EntityRows, NewWrite, QueryMeta, Refusal, Slot, WriteState};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, RwLock};
+
+/// The longest wait between two attempts to deliver a write.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+// ---------------------------------------------------------------------------
+// Why a write failed
+// ---------------------------------------------------------------------------
+
+/// What the server's answer to a write means for the write.
+///
+/// The first three are final: the same write sent again gets the same
+/// answer, so the client stops sending it. Only `Transient` is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteFailure {
+    /// A permission rule refused it.
+    PermissionDenied,
+    /// The write itself is not valid: a value of the wrong type, an attribute
+    /// the schema lacks, a row that breaks a uniqueness or a check rule.
+    Invalid,
+    /// Refused for another reason that trying again will not change.
+    Refused,
+    /// The server could not take it right now: a rate limit, a timeout, a
+    /// failure on its side.
+    Transient,
+}
+
+impl WriteFailure {
+    /// Read the server's error. The `type` decides before the status does:
+    /// the server sends a rate limit over the socket with status 400.
+    pub fn classify(status: Option<i64>, server_type: Option<&str>) -> WriteFailure {
+        match server_type {
+            Some("permission-denied" | "permission-evaluation-failed") => {
+                return WriteFailure::PermissionDenied
+            }
+            Some("rate-limited" | "timeout" | "operation-timed-out" | "app-read-only") => {
+                return WriteFailure::Transient
+            }
+            Some(
+                "validation-failed"
+                | "record-not-unique"
+                | "record-not-found"
+                | "record-expired"
+                | "record-foreign-key-invalid"
+                | "record-check-violation"
+                | "sql-raise"
+                | "param-missing"
+                | "param-malformed",
+            ) => return WriteFailure::Invalid,
+            _ => {}
+        }
+        match status {
+            Some(408 | 425 | 429) => WriteFailure::Transient,
+            Some(500..=599) => WriteFailure::Transient,
+            _ => WriteFailure::Refused,
+        }
+    }
+
+    fn refusal_kind(self) -> RefusalKind {
+        match self {
+            WriteFailure::PermissionDenied => RefusalKind::PermissionDenied,
+            WriteFailure::Invalid => RefusalKind::Invalid,
+            WriteFailure::Refused | WriteFailure::Transient => RefusalKind::Refused,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+/// What the reactor keeps about its writes beside the list of them.
+#[derive(Default)]
+pub(super) struct Writes {
+    /// The store on disk, when the client has one.
+    pub(super) durable: Option<Durable>,
+    /// The event ids the disk holds as outbox rows.
+    held: HashSet<String>,
+    /// Failed attempts to deliver each write that is still being tried.
+    attempts: HashMap<String, u32>,
+    /// A fingerprint of the catalog last written (or read back at launch),
+    /// so that a session with the same catalog writes nothing.
+    saved_attrs: Option<u64>,
+    /// What is on the wire, and what the server's answers have taught about
+    /// the writes still waiting ("Sending", below).
+    line: Line,
+    /// The signed-in user last written (or read back at launch), by the same
+    /// rule as the catalog's. `None` until either.
+    saved_user: Option<Option<String>>,
+    /// The order writes built from chunks enter the line.
+    turns: Arc<Turns>,
+    /// How many held writes the server has not answered, for whoever waits
+    /// on that number ([`Reactor::subscribe_unanswered_writes`]).
+    unanswered: Unanswered,
+}
+
+/// The count of unanswered writes, published each time it changes.
+struct Unanswered(tokio::sync::watch::Sender<usize>);
+
+impl Default for Unanswered {
+    fn default() -> Self {
+        Unanswered(tokio::sync::watch::channel(0).0)
+    }
+}
+
+/// Publish how many held writes the server has not answered, when the
+/// number has changed. Called wherever a write enters the line, is answered
+/// or leaves it unanswered.
+fn count_unanswered(s: &ReactorState) {
+    let now = s.pending_mutations.iter().filter(|m| m.confirmed_at.is_none()).count();
+    s.writes.unanswered.0.send_if_modified(|held| {
+        let changed = *held != now;
+        *held = now;
+        changed
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The order of writes built from the catalog
+// ---------------------------------------------------------------------------
+
+/// Writes built from chunks enter the line in the order their steps were
+/// built, whatever order their tasks come back from the disk in.
+///
+/// The first write of a new field declares the field's attribute; a write
+/// built after it names that attribute and declares nothing. If the second
+/// reached the server first, the server would refuse it for naming an
+/// attribute it has not heard of. So each such write takes a turn while its
+/// steps are built (under the state lock, which fixes the order), and enters
+/// the line when every turn before its own has entered or given up.
+///
+/// Waiting for the disk is not done in turn: every write's row is sent to
+/// the store at once and they share its commits.
+pub(super) struct Turns {
+    order: std::sync::Mutex<TurnOrder>,
+    /// The turn whose write may enter the line now.
+    serving: tokio::sync::watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct TurnOrder {
+    next: u64,
+    serving: u64,
+    /// Turns that ended before their time came.
+    ended_early: std::collections::BTreeSet<u64>,
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        Turns {
+            order: std::sync::Mutex::new(TurnOrder::default()),
+            serving: tokio::sync::watch::channel(0).0,
+        }
+    }
+}
+
+impl Turns {
+    fn take(self: &Arc<Self>) -> Turn {
+        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let number = order.next;
+        order.next += 1;
+        Turn {
+            turns: self.clone(),
+            number,
+        }
+    }
+}
+
+/// One write's place in the order. Dropping it, at any point, lets the
+/// writes behind it go: a write whose caller gave up holds nobody back.
+pub(super) struct Turn {
+    turns: Arc<Turns>,
+    number: u64,
+}
+
+/// How long a write waits for the writes built before it. One of those
+/// whose caller has stopped driving it (a future kept and never polled
+/// again) is given up on after this long, once, by the first write behind
+/// it: no write waits on it again.
+const TURN_WAIT: Duration = Duration::from_secs(5);
+
+impl Turn {
+    /// Wait until every turn taken before this one has ended.
+    async fn arrive(&self) {
+        let mut serving = self.turns.serving.subscribe();
+        let in_turn = tokio::time::timeout(TURN_WAIT, serving.wait_for(|now| *now >= self.number)).await;
+        if in_turn.is_err() {
+            let mut order = self.turns.order.lock().unwrap_or_else(|e| e.into_inner());
+            if order.serving < self.number {
+                order.serving = self.number;
+                order.ended_early = order.ended_early.split_off(&self.number);
+                self.turns.serving.send_replace(order.serving);
+            }
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut order = self.turns.order.lock().unwrap_or_else(|e| e.into_inner());
+        let order = &mut *order;
+        // A turn that was given up on has been passed already.
+        if self.number >= order.serving {
+            order.ended_early.insert(self.number);
+        }
+        while order.ended_early.remove(&order.serving) {
+            order.serving += 1;
+        }
+        self.turns.serving.send_replace(order.serving);
+    }
+}
+
+/// A write the client holds: shown, on disk when there is a disk, and sent
+/// as soon as there is a connection.
+pub struct QueuedWrite {
+    client_event_id: String,
+    pub(super) event_id: u64,
+    result: oneshot::Receiver<Result<Option<i64>>>,
+}
+
+impl QueuedWrite {
+    /// The id this write carries on every send, in this process and the next.
+    pub fn event_id(&self) -> &str {
+        &self.client_event_id
+    }
+
+    /// Wait for the server's answer: the transaction id, or why it will not
+    /// take the write. There is no time limit here; the write is sent again
+    /// on every connection until it is answered.
+    pub async fn confirmed(self) -> Result<Option<i64>> {
+        self.result.await.map_err(|_| ClientError::ConnectionClosed)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a write sets
+// ---------------------------------------------------------------------------
+
+fn entity_key(value: &Value) -> String {
+    match value.as_str() {
+        Some(id) => id.to_string(),
+        // A lookup, `[attribute, value]`: its text names it.
+        None => canonical_json(value),
+    }
+}
+
+/// The slots a write sets, for telling later whether an accepted write
+/// covers a refused one. A single-valued attribute is one slot per entity;
+/// each value of a many-valued attribute is its own.
+///
+/// A slot names its attribute by what it is called, `namespace/label`, the
+/// forward name, however the step names it:
+///
+/// ```text
+///   ["add-triple", "t1", "8f0c…", "x"]        this client, by the server's id ─┐
+///   ["add-triple", "t1", "todos/title", "x"]  an older store's rows, by name  ─┴▶ (t1, todos/title)
+/// ```
+///
+/// A refusal an older store's rows brought across names the attribute as
+/// that store kept it, by name. By id, no later write of this client set its
+/// slot, and such a refusal was never superseded. The name is also what
+/// stays the same when the server's ids are not known yet (a write made
+/// before any session) and once they are.
+fn slots_of(steps: &Value, attrs: Option<&AttrsStore>) -> Vec<Slot> {
+    slots_by_step(steps, attrs).into_iter().map(|(_, slot)| slot).collect()
+}
+
+/// [`slots_of`], each slot with the place of the step that sets it.
+///
+/// A slot also carries what the step said, when the step is a plain insert
+/// on an entity named by its id: the value, which the server's own rows can
+/// then be held against ([`note_shown`]).
+fn slots_by_step(steps: &Value, attrs: Option<&AttrsStore>) -> Vec<(usize, Slot)> {
+    let steps = steps.as_array().map(Vec::as_slice).unwrap_or_default();
+    // An attribute the write itself declares is not in the catalog yet: what
+    // it is called is in the step that declares it.
+    let declared: HashMap<&str, String> = steps
+        .iter()
+        .filter_map(|step| {
+            let parts = step.as_array()?;
+            if parts.first()?.as_str()? != "add-attr" {
+                return None;
+            }
+            let attr = parts.get(1)?;
+            let name = attr.get("forward-identity")?.as_array()?;
+            Some((
+                attr.get("id")?.as_str()?,
+                format!("{}/{}", name.get(1)?.as_str()?, name.get(2)?.as_str()?),
+            ))
+        })
+        .collect();
+    let mut slots = Vec::new();
+    for (place, step) in steps.iter().enumerate() {
+        let Some(parts) = step.as_array() else { continue };
+        match parts.first().and_then(Value::as_str) {
+            Some(action @ ("add-triple" | "deep-merge-triple" | "retract-triple")) if parts.len() >= 3 => {
+                let Some(written) = parts[2].as_str() else { continue };
+                let known = attrs.and_then(|a| a.get_attr(written));
+                let many = known.is_some_and(|attr| !attr.has_ea());
+                let attribute = match known {
+                    Some(attr) => format!("{}/{}", attr.fwd_etype(), attr.fwd_label()),
+                    None => declared.get(written).cloned().unwrap_or_else(|| written.to_string()),
+                };
+                let facet = match (many, parts.get(3)) {
+                    (true, Some(value)) => format!("{attribute}\u{1f}{}", canonical_json(value)),
+                    _ => attribute,
+                };
+                let said = match parts.get(3) {
+                    Some(value) if action == "add-triple" && parts[1].is_string() => Some(canonical_json(value)),
+                    _ => None,
+                };
+                slots.push((place, Slot::new(entity_key(&parts[1]), facet).saying(said)));
+            }
+            Some("delete-entity") if parts.len() >= 2 => {
+                slots.push((place, Slot::whole_entity(entity_key(&parts[1]))));
+            }
+            _ => {}
+        }
+    }
+    slots
+}
+
+pub(super) fn core_steps(steps: &Value) -> Vec<Vec<instant_core::value::Value>> {
+    steps
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|step| {
+                    step.as_array()
+                        .map(|s| s.iter().map(|v| json_to_core_value(v.clone())).collect())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Making a write
+// ---------------------------------------------------------------------------
+
+impl Reactor {
+    /// A reactor that keeps its writes, its query results, the attribute
+    /// catalog, its local ids and the signed-in user in `durable`.
+    ///
+    /// What the store holds is read back before this returns: the writes the
+    /// last process did not see answered are in the line again, to be sent
+    /// under the ids they were made with, and the catalog is there for
+    /// queries and typed writes before any server answers.
+    ///
+    /// Fails when the store was made for another app or another server: its
+    /// writes must not be sent to this one.
+    pub async fn open(
+        config: ConnectionConfig,
+        options: ClientOptions,
+        durable: Durable,
+    ) -> Result<Reactor> {
+        Self::open_with_clock(config, options, Clock::system(), durable).await
+    }
+
+    /// [`Reactor::open`] with a test's clock.
+    pub async fn open_with_clock(
+        mut config: ConnectionConfig,
+        options: ClientOptions,
+        clock: Clock,
+        durable: Durable,
+    ) -> Result<Reactor> {
+        let (app_id, origin) = (config.app_id.clone(), config.api_uri());
+        // A store that is already this app's is opened by reading it: no
+        // write lock, nothing appended to the log, no commit. Only a new
+        // file is written to, once, to say whose it is.
+        let held = {
+            let (app_id, origin) = (app_id.clone(), origin.clone());
+            durable
+                .read(move |tx| {
+                    if !tx.is_bound_to(&app_id, &origin)? {
+                        return Ok(None);
+                    }
+                    Ok(Some((tx.load_outbox()?, tx.load_attrs()?, tx.load_user()?)))
+                })
+                .await?
+        };
+        let (outbox, attrs, user) = match held {
+            Some(held) => held,
+            None => {
+                durable
+                    .run(move |tx| {
+                        tx.bind(&app_id, &origin)?;
+                        Ok((tx.load_outbox()?, tx.load_attrs()?, tx.load_user()?))
+                    })
+                    .await?
+            }
+        };
+
+        // A client given no token signs in as the user it last was.
+        if config.refresh_token.is_none() && config.admin_token.is_none() {
+            config.refresh_token = user
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<Value>(json).ok())
+                .and_then(|user| user.get("refresh_token")?.as_str().map(String::from));
+        }
+
+        let reactor = Reactor::with_clock(config, options, clock);
+        {
+            let mut s = reactor.state.write().await;
+            let s = &mut *s;
+            let catalog: HashMap<String, InstantDBAttr> = attrs
+                .iter()
+                .filter_map(|json| serde_json::from_str::<InstantDBAttr>(json).ok())
+                .map(|attr| (attr.id.clone(), attr))
+                .collect();
+            // What the store holds is what was last written to it: a
+            // session that finds the same catalog and the same user writes
+            // neither again.
+            let whole = catalog.len() == attrs.len();
+            if !catalog.is_empty() {
+                let catalog = AttrsStore::new(catalog, None);
+                if whole {
+                    s.writes.saved_attrs = Some(catalog_rows(&catalog).1);
+                }
+                s.attrs_store = Some(catalog);
+            }
+            s.writes.saved_user = Some(user.clone());
+            for row in outbox {
+                let Some(steps) = crate::persist::read_steps(&row.steps) else {
+                    tracing::warn!(
+                        event_id = %row.event_id,
+                        "instant-client: a stored write's steps are not JSON; it is left on disk and not sent"
+                    );
+                    continue;
+                };
+                let event_id = s.next_event_id;
+                s.next_event_id += 1;
+                let confirmed = row.state == WriteState::Confirmed;
+                s.writes.held.insert(row.event_id.clone());
+                s.pending_mutations.push(PendingMutation {
+                    event_id,
+                    client_event_id: row.event_id,
+                    tx_steps: core_steps(&steps),
+                    tx_steps_json: steps,
+                    tx_id: if confirmed { row.tx_id } else { None },
+                    confirmed_at: confirmed.then(|| s.clock.now()),
+                    order: event_id,
+                    attr_flag: Default::default(),
+                    shown: Vec::new(),
+                });
+            }
+            // A write accepted with no transaction id has nothing left to
+            // wait for.
+            s.pending_mutations
+                .retain(|m| m.confirmed_at.is_none() || m.tx_id.is_some());
+            s.writes.durable = Some(durable);
+            reconcile(s);
+            count_unanswered(s);
+        }
+        Ok(reactor)
+    }
+
+    /// Hold a write and return at once: it is on disk (when the client has a
+    /// store), shown over every query's rows, and sent now or when a
+    /// connection opens. It is sent again on every connection until the
+    /// server answers it, in this process or the next.
+    pub async fn enqueue_write(&self, tx_steps: Value) -> Result<QueuedWrite> {
+        let client_event_id = new_event_id();
+
+        // On disk first. A write that is shown or sent before it is kept
+        // could be lost by a crash after its caller was told it was taken.
+        let (durable, slots) = {
+            let s = self.state.read().await;
+            (
+                s.writes.durable.clone(),
+                slots_of(&tx_steps, s.attrs_store.as_ref()),
+            )
+        };
+        if let Some(durable) = &durable {
+            let (id, steps) = (client_event_id.clone(), tx_steps.to_string());
+            durable
+                .run(move |tx| {
+                    tx.enqueue(&NewWrite {
+                        event_id: &id,
+                        steps: &steps,
+                        slots: &slots,
+                    })
+                })
+                .await?;
+        }
+        Ok(self.hold(client_event_id, tx_steps, durable.is_some()).await)
+    }
+
+    /// [`Reactor::enqueue_write`] for a write given as chunks (`update`,
+    /// `create`, `delete`, `link`, `unlink`): the steps are built from the
+    /// catalog, any attribute they declare is added to it, and the write's
+    /// place in the store and in the line is fixed, all in one hold of the
+    /// state lock.
+    ///
+    /// Two first writes of a new field cannot both declare it: the second is
+    /// built from the catalog the first has just added the field to, names
+    /// the same attribute, and enters the line behind the first.
+    ///
+    /// Fails with [`ClientError::AttrsNotReady`] when the client holds no
+    /// catalog yet.
+    pub async fn enqueue_chunks(
+        &self,
+        chunks: &[instant_core::instatx::TransactionChunk],
+    ) -> Result<QueuedWrite> {
+        self.enqueue_chunks_as(new_event_id(), chunks).await
+    }
+
+    /// [`Reactor::enqueue_chunks`] under an id the caller made: the write
+    /// carries `event_id` on every send and in the store, so a caller that
+    /// already names its writes (a binding whose host made the id) finds
+    /// this one by that name in the outbox and among the refusals, in this
+    /// process and the next. The id must be new: a second write under the id
+    /// of one still in the line is refused here, before anything is kept,
+    /// and one under the id of a refused write is refused by the store.
+    pub async fn enqueue_chunks_as(
+        &self,
+        event_id: String,
+        chunks: &[instant_core::instatx::TransactionChunk],
+    ) -> Result<QueuedWrite> {
+        let client_event_id = event_id;
+        let (tx_steps, turn, on_disk) = {
+            let mut s = self.state.write().await;
+            let s = &mut *s;
+            // The store takes a second insert under one id as the first
+            // again. The line would not: it would show and send the write
+            // twice. A held write is found in a set; without a store the
+            // line is short enough to read.
+            let in_line = match s.writes.durable {
+                Some(_) => s.writes.held.contains(&client_event_id),
+                None => s.pending_mutations.iter().any(|m| m.client_event_id == client_event_id),
+            };
+            if in_line {
+                return Err(ClientError::Persistence(format!(
+                    "write {client_event_id} is already in the line; a second write needs an id of its own"
+                )));
+            }
+            let attrs = s.attrs_store.as_mut().ok_or(ClientError::AttrsNotReady)?;
+            let steps = instant_core::instaml::transform(
+                &instant_core::instaml::TransformCtx {
+                    attrs_store: attrs,
+                    schema: None,
+                    stores: None,
+                },
+                chunks,
+            );
+            // Auto-schema mints an attribute for a field's first write. It
+            // is in the catalog before the lock is let go, so the next
+            // write is built from it and mints no second one.
+            super::absorb_add_attr_steps(attrs, &steps);
+            let tx_steps = Value::Array(
+                steps
+                    .into_iter()
+                    .map(|step| Value::Array(step.iter().map(super::core_value_to_json).collect()))
+                    .collect(),
+            );
+            let turn = s.writes.turns.take();
+            // On disk first, as every write is. The row is sent to the
+            // store here, so the order on disk is the order of the turns;
+            // its commit is waited for below, with the lock let go.
+            let on_disk = s.writes.durable.as_ref().map(|durable| {
+                let slots = slots_of(&tx_steps, s.attrs_store.as_ref());
+                let (id, steps) = (client_event_id.clone(), tx_steps.to_string());
+                durable.begin(move |tx| {
+                    tx.enqueue(&NewWrite {
+                        event_id: &id,
+                        steps: &steps,
+                        slots: &slots,
+                    })
+                })
+            });
+            (tx_steps, turn, on_disk)
+        };
+        let kept = on_disk.is_some();
+        if let Some(on_disk) = on_disk {
+            on_disk.await?;
+        }
+        turn.arrive().await;
+        let queued = self.hold(client_event_id, tx_steps, kept).await;
+        drop(turn);
+        Ok(queued)
+    }
+
+    /// [`Reactor::enqueue_write`] for a write whose steps may name an
+    /// attribute by what it is called (`todos/title`), as the Swift client's
+    /// do ([`crate::persist::swift_operations_steps`]), under an id the
+    /// caller made. `host_body`, when given, is kept beside the write until
+    /// it is done with: the text its host made it from
+    /// ([`Reactor::held_write`]).
+    ///
+    /// It needs no catalog. With one, each name becomes the server's id here,
+    /// in the same hold of the state lock that fixes the write's place in the
+    /// line. With none, or with a name the catalog held does not have (it may
+    /// be older than the server's), the write waits as written and is named
+    /// when a session opens ([`name_writes`]): one the server's catalog still
+    /// has no attribute for becomes a refusal there, and is never sent in
+    /// part.
+    pub async fn enqueue_named_as(
+        &self,
+        event_id: String,
+        steps: Value,
+        host_body: Option<String>,
+    ) -> Result<QueuedWrite> {
+        let client_event_id = event_id;
+        let (tx_steps, turn, on_disk) = {
+            let mut s = self.state.write().await;
+            let s = &mut *s;
+            let in_line = match s.writes.durable {
+                Some(_) => s.writes.held.contains(&client_event_id),
+                None => s
+                    .pending_mutations
+                    .iter()
+                    .any(|m| m.client_event_id == client_event_id),
+            };
+            if in_line {
+                return Err(ClientError::Persistence(format!(
+                    "write {client_event_id} is already in the line; a second write needs an id of its own"
+                )));
+            }
+            let tx_steps = match &s.attrs_store {
+                Some(attrs) if named_attrs::may_be_named(&steps) => {
+                    match named_attrs::resolve(&steps, attrs) {
+                        Ok(Some(named)) => named,
+                        Ok(None) | Err(_) => steps,
+                    }
+                }
+                _ => steps,
+            };
+            let turn = s.writes.turns.take();
+            let on_disk = s.writes.durable.as_ref().map(|durable| {
+                let slots = slots_of(&tx_steps, s.attrs_store.as_ref());
+                let (id, text) = (client_event_id.clone(), tx_steps.to_string());
+                durable.begin(move |tx| {
+                    let seq = tx.enqueue(&NewWrite {
+                        event_id: &id,
+                        steps: &text,
+                        slots: &slots,
+                    })?;
+                    if let Some(body) = &host_body {
+                        tx.keep_host_body(&id, body)?;
+                    }
+                    Ok(seq)
+                })
+            });
+            (tx_steps, turn, on_disk)
+        };
+        let kept = on_disk.is_some();
+        if let Some(on_disk) = on_disk {
+            on_disk.await?;
+        }
+        turn.arrive().await;
+        let queued = self.hold(client_event_id, tx_steps, kept).await;
+        drop(turn);
+        Ok(queued)
+    }
+
+    /// A write the store holds, waiting or refused, read back: its steps with
+    /// each attribute the catalog has named by what it is called, and the
+    /// text its host made it from when the store has one. `None` for a write
+    /// the store does not hold so.
+    pub async fn held_write(&self, event_id: &str) -> Result<Option<crate::persist::HeldWrite>> {
+        let attrs = self.state.read().await.attrs_store.clone();
+        let event_id = event_id.to_owned();
+        let held = self
+            .store()
+            .await?
+            .run(move |tx| tx.held_write(&event_id))
+            .await?;
+        Ok(held.map(|mut held| {
+            if let (Some(attrs), Some(steps)) = (&attrs, crate::persist::read_steps(&held.steps)) {
+                held.steps = named_attrs::name_steps(&steps, attrs).to_string();
+            }
+            held
+        }))
+    }
+
+    /// The writes waiting in the line, oldest first: the id and the time made
+    /// of at most `limit` of them, as the store has them.
+    pub async fn pending_page(&self, limit: PageLimit) -> Result<Vec<(String, i64)>> {
+        self.store()
+            .await?
+            .run(move |tx| tx.pending_page(limit))
+            .await
+    }
+
+    /// The user the store keeps: the one the last session opened as, or the
+    /// one [`Reactor::set_stored_user`] was given since. JSON text.
+    pub async fn stored_user(&self) -> Result<Option<String>> {
+        self.store().await?.read(|tx| tx.load_user()).await
+    }
+
+    /// Become `user` (JSON text with the user's `refresh_token`), or nobody
+    /// with `None`: kept in the store before this returns, so that the next
+    /// process is that user with no connection at all.
+    ///
+    /// With `reopen`, the session is then opened again as them
+    /// ([`Reactor::change_current_user`]). Without, for a client that has
+    /// not been started, the first session it opens is theirs and no second
+    /// one is asked for.
+    pub async fn set_stored_user(&self, user: Option<Value>, reopen: bool) -> Result<()> {
+        let text = user.as_ref().map(Value::to_string);
+        let store = self.store().await?;
+        let kept = text.clone();
+        store.run(move |tx| tx.save_user(kept.as_deref())).await?;
+        let token = user
+            .as_ref()
+            .and_then(|user| user.get("refresh_token")?.as_str().map(String::from));
+        {
+            let mut s = self.state.write().await;
+            s.writes.saved_user = Some(text);
+            if !reopen {
+                s.config.refresh_token = token.clone();
+                if s.config.refresh_token.is_some() {
+                    s.config.admin_token = None;
+                }
+                s.user = None;
+            }
+        }
+        if reopen {
+            self.change_current_user(token).await;
+        }
+        Ok(())
+    }
+
+    /// Put a write in the line, show it and send it.
+    async fn hold(&self, client_event_id: String, tx_steps: Value, on_disk: bool) -> QueuedWrite {
+        let (result_tx, result) = oneshot::channel();
+        let mut s = self.state.write().await;
+        let event_id = s.next_event_id;
+        s.next_event_id += 1;
+        if on_disk {
+            s.writes.held.insert(client_event_id.clone());
+        }
+        s.pending_mutations.push(PendingMutation {
+            event_id,
+            client_event_id: client_event_id.clone(),
+            tx_steps: core_steps(&tx_steps),
+            tx_steps_json: tx_steps,
+            tx_id: None,
+            confirmed_at: None,
+            order: event_id,
+            attr_flag: Default::default(),
+            shown: Vec::new(),
+        });
+        s.pending_txs.insert(
+            event_id,
+            PendingTx {
+                result_sender: result_tx,
+            },
+        );
+        count_unanswered(&s);
+        if let Some(held) = s.pending_mutations.last() {
+            super::device_rt::wrote(&s, &held.tx_steps);
+        }
+        Self::recompute_queries_with_optimistic(&mut s);
+        // The order on the wire is the order of the line. The write takes a
+        // place in the queue of messages to send (under the state lock, so
+        // in the order writes are made): with nothing on the wire it goes
+        // when that place is reached, after whatever was queued before it;
+        // with no connection it waits where it is.
+        s.writes.line.wake();
+        QueuedWrite {
+            client_event_id,
+            event_id,
+            result,
+        }
+    }
+
+    /// How many held writes the server has not answered yet: made in this
+    /// process or read back from the store, sent or waiting for a
+    /// connection. The receiver is woken each time the number changes, so a
+    /// caller waits for an empty outbox without asking again and again. A
+    /// write the server took and a query has not shown yet is not counted.
+    pub async fn subscribe_unanswered_writes(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.state.read().await.writes.unanswered.0.subscribe()
+    }
+
+    /// How many refused writes the store holds, and how many of them a later
+    /// accepted write has made moot. Two stored numbers.
+    pub async fn refused_counts(&self) -> Result<RefusedCounts> {
+        self.store()
+            .await?
+            .run(|tx| tx.refused_counts())
+            .await
+    }
+
+    /// One page of refused writes, newest first, without their bodies.
+    /// `before` is the id of the last row of the page before it.
+    pub async fn refused_page(
+        &self,
+        before: Option<i64>,
+        limit: PageLimit,
+    ) -> Result<Vec<RefusedSummary>> {
+        self.store()
+            .await?
+            .run(move |tx| tx.refused_page(before, limit))
+            .await
+    }
+
+    /// One page of refused writes, oldest first, without their bodies.
+    /// `after` is the id of the last row of the page before it.
+    pub async fn refused_page_oldest(
+        &self,
+        after: Option<i64>,
+        limit: PageLimit,
+    ) -> Result<Vec<RefusedSummary>> {
+        self.store()
+            .await?
+            .run(move |tx| tx.refused_page_oldest(after, limit))
+            .await
+    }
+
+    /// The refusal kept for the write made under `event_id`, by the id
+    /// [`Reactor::send_again`] and [`Reactor::discard_refused`] take.
+    /// `None` when the store holds no refusal of that write.
+    pub async fn refused_id(&self, event_id: &str) -> Result<Option<i64>> {
+        let event_id = event_id.to_owned();
+        self.store()
+            .await?
+            .run(move |tx| tx.refused_id(&event_id))
+            .await
+    }
+
+    /// One refused write's steps, as the JSON text that was sent.
+    pub async fn refused_body(&self, id: i64) -> Result<Option<String>> {
+        self.store().await?.run(move |tx| tx.refused_body(id)).await
+    }
+
+    /// Remove a refused write for good. `false` when there was none.
+    pub async fn discard_refused(&self, id: i64) -> Result<bool> {
+        self.store()
+            .await?
+            .run(move |tx| tx.discard_refused(id))
+            .await
+    }
+
+    /// Put a refused write back in the line, as it was, to be sent again.
+    /// `None` when there is no such refusal.
+    ///
+    /// A refusal brought across from a store the Swift client wrote names
+    /// its attributes by what they are called. With a catalog it goes back
+    /// in the line under the server's ids for them; when the catalog has no
+    /// attribute for a name, this fails and the refusal stays as it was. With
+    /// no catalog yet it goes back as written, and is named when a session
+    /// opens ([`name_writes`]).
+    pub async fn send_again(&self, id: i64) -> Result<Option<QueuedWrite>> {
+        let store = self.store().await?;
+        let attrs = self.state.read().await.attrs_store.clone();
+        let resent = store
+            .run(move |tx| {
+                let Some(body) = tx.refused_body(id)? else {
+                    return Ok(Ok(None));
+                };
+                let written = crate::persist::read_steps(&body).ok_or_else(|| {
+                    crate::persist::Error::Invariant(format!(
+                        "refusal {id}'s steps are not JSON; it is left refused"
+                    ))
+                })?;
+                let named = match &attrs {
+                    Some(attrs) if named_attrs::may_be_named(&written) => {
+                        match named_attrs::resolve(&written, attrs) {
+                            Ok(named) => named,
+                            Err(unknown) => return Ok(Err(unknown)),
+                        }
+                    }
+                    _ => None,
+                };
+                let Some(resent) = tx.send_again(id)? else {
+                    return Ok(Ok(None));
+                };
+                let steps = match named {
+                    Some(steps) => {
+                        let slots = slots_of(&steps, attrs.as_ref());
+                        tx.replace_steps(&resent.event_id, &steps.to_string(), &slots)?;
+                        steps
+                    }
+                    None => written,
+                };
+                Ok(Ok(Some((resent.event_id, steps))))
+            })
+            .await?;
+        match resent {
+            Ok(None) => Ok(None),
+            Ok(Some((event_id, steps))) => Ok(Some(self.hold(event_id, steps, true).await)),
+            Err(unknown) => Err(ClientError::Other(unknown)),
+        }
+    }
+
+    async fn store(&self) -> Result<Durable> {
+        self.state.read().await.writes.durable.clone().ok_or_else(|| {
+            ClientError::Persistence(
+                "this client was made without a store; open it with Reactor::open".into(),
+            )
+        })
+    }
+}
+
+/// The body of [`Reactor::transact`]: hold the write, then wait for the
+/// server's answer for as long as the options allow.
+pub(super) async fn transact(reactor: &Reactor, tx_steps: Value) -> Result<Option<i64>> {
+    wait_for_answer(reactor, reactor.enqueue_write(tx_steps).await?).await
+}
+
+/// The body of [`Reactor::transact_chunks`]: the same, for a write given as
+/// chunks.
+pub(super) async fn transact_chunks(
+    reactor: &Reactor,
+    chunks: &[instant_core::instatx::TransactionChunk],
+) -> Result<Option<i64>> {
+    wait_for_answer(reactor, reactor.enqueue_chunks(chunks).await?).await
+}
+
+/// Wait for the server's answer to a held write for as long as the options
+/// allow.
+async fn wait_for_answer(reactor: &Reactor, queued: QueuedWrite) -> Result<Option<i64>> {
+    /// A caller that stops waiting (its future is dropped) takes back a
+    /// write the server has not answered.
+    struct Withdraw {
+        state: Arc<RwLock<ReactorState>>,
+        handle: Option<tokio::runtime::Handle>,
+        event_id: u64,
+        active: bool,
+    }
+
+    impl Drop for Withdraw {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            if let Ok(mut s) = self.state.try_write() {
+                withdraw(&mut s, self.event_id);
+            } else if let Some(handle) = self
+                .handle
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok())
+            {
+                let (state, event_id) = (self.state.clone(), self.event_id);
+                handle.spawn(async move {
+                    withdraw(&mut *state.write().await, event_id);
+                });
+            }
+        }
+    }
+
+    let event_id = queued.event_id;
+    let mut guard = Withdraw {
+        state: reactor.state.clone(),
+        handle: tokio::runtime::Handle::try_current().ok(),
+        event_id,
+        active: true,
+    };
+    let limit = reactor.options.transact_timeout;
+    match tokio::time::timeout(limit, queued.result).await {
+        Ok(Ok(result)) => {
+            guard.active = false;
+            result
+        }
+        Ok(Err(_)) => {
+            guard.active = false;
+            withdraw(&mut *reactor.state.write().await, event_id);
+            Err(ClientError::ConnectionClosed)
+        }
+        Err(_) => {
+            guard.active = false;
+            if reactor.connection_status() == ConnectionStatus::Authenticated {
+                // Connected, and the server never answered. As the
+                // TypeScript client does, the write is dropped: its caller is
+                // told it timed out, so no later connection may send it.
+                withdraw(&mut *reactor.state.write().await, event_id);
+                Err(ClientError::Timeout(format!(
+                    "transaction timed out after {limit:?}"
+                )))
+            } else {
+                // No connection: nothing has refused the write. It stays in
+                // the line and is sent when a connection opens.
+                Err(ClientError::Timeout(format!(
+                    "no connection for {limit:?}; the write is held and will be sent when one opens"
+                )))
+            }
+        }
+    }
+}
+
+/// Take back a write the server has not answered: out of the line, off the
+/// screen, off the disk.
+fn withdraw(s: &mut ReactorState, event_id: u64) {
+    s.pending_txs.remove(&event_id);
+    let Some(index) = s
+        .pending_mutations
+        .iter()
+        .position(|m| m.event_id == event_id && m.tx_id.is_none())
+    else {
+        return;
+    };
+    let gone = s.pending_mutations.remove(index);
+    super::device_rt::unwrote(s, &gone.tx_steps);
+    s.writes.line.forget(&gone.client_event_id, &s.pending_mutations);
+    Reactor::recompute_queries_with_optimistic(s);
+    reconcile(s);
+    count_unanswered(s);
+}
+
+// ---------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------
+//
+// The server runs one session's writes one after another, so two frames on
+// the wire at once are no faster than one. What is faster is more writes in
+// a frame: a frame is one transaction there, so one round trip and one
+// commit carry all of them.
+//
+//   the line: unconfirmed writes, oldest first
+//     w1 w2 w3 w4 w5 w6 w7 ...
+//     └─────┬─────┘
+//       one frame ──▶ transact-ok   every write in it is accepted
+//                 └─▶ error         none of it was applied
+//
+// One frame is on the wire at a time. A write made while none is goes at
+// once, alone, under its own id. Writes made while one is out wait, and go
+// together in the next: up to `max_batch_writes` of them and
+// `max_batch_steps` steps.
+//
+// Only writes that give the server the same rows together as one by one
+// share a frame (`Packing`). The rest go alone, as they always did.
+//
+// A frame is all or nothing, so a refused frame of several writes says only
+// that at least one of them is refused as written. No write becomes a
+// refusal on that. The frame's writes are suspects, and the next frame is
+// the first half of them:
+//
+//   [w1 .. w8] refused          suspects: w1..w8
+//   [w1 .. w4] accepted         suspects: w5..w8, so one of these it is
+//   [w5 w6]    refused          suspects: w5 w6
+//   [w5]       accepted         suspects: w6
+//   [w6]       refused, alone   a refusal, with the server's words for it
+//   [w7 w8 ..] the line goes on, in full frames again
+//
+// A write is refused only by an answer to a frame that held it alone.
+//
+// When most writes are refused (a rule that turns away a whole session's
+// work), halving sends every half before it reaches a write. So after two
+// refusals in a row with nothing accepted between them, writes go one at a
+// time until one is accepted. A thousand refused writes cost a thousand
+// frames and two, not two thousand.
+
+/// A frame the server has not answered.
+struct Flight {
+    /// The frame's `client-event-id`: its write's own id when it holds one
+    /// write, so that a write sent alone carries the same id on every send,
+    /// in this process and the next.
+    id: String,
+    /// The writes in it, by their ids, oldest first.
+    members: Vec<String>,
+    /// Which send this is, so that a timer set for one frame leaves the next
+    /// alone.
+    turn: u64,
+    /// The timer that stops this frame holding the line.
+    deadline: Option<tokio::task::AbortHandle>,
+}
+
+impl Flight {
+    fn answered(mut self) -> Vec<String> {
+        if let Some(deadline) = self.deadline.take() {
+            deadline.abort();
+        }
+        self.members
+    }
+}
+
+/// What is on the wire, and what the server's answers have taught about the
+/// writes still waiting.
+#[derive(Default)]
+struct Line {
+    /// The connection's queue of messages to send. A place in it is how the
+    /// connection is told there may be a frame of writes to send
+    /// ([`Line::wake`]). `None` in a state no connection will ever serve.
+    outgoing: Option<mpsc::UnboundedSender<Outgoing>>,
+    /// The frame that holds the line: nothing else is sent until the server
+    /// answers it, or has not for `write_answer_timeout`.
+    in_flight: Option<Flight>,
+    /// Frames the server did not answer in time. They hold nothing up any
+    /// more, and their writes are not sent again on this connection (the
+    /// server may yet apply them); an answer that still comes is taken.
+    late: Vec<Flight>,
+    /// Writes of which at least one is refused as written: the last frame of
+    /// several the server refused, less what it has answered since.
+    suspect: Vec<String>,
+    /// Refusals in a row, with no frame accepted between them.
+    refused_in_a_row: u32,
+    /// The server failed a frame for now: one write at a time until it takes
+    /// one, so that a failure is counted against the write it is about.
+    careful: bool,
+    /// The wait before the next frame after such a failure, by its turn.
+    waiting: Option<u64>,
+    turn: u64,
+}
+
+impl Line {
+    /// Take a place in the connection's queue of messages to send. When the
+    /// connection reaches it, it sends the next frame of writes, if there is
+    /// one to send then ([`next_frame`]).
+    ///
+    /// The place is a `transact` with nothing in it, which is never sent as
+    /// it is. It keeps writes in turn with everything else the client sends:
+    /// a write made after a presence was set goes out after it.
+    fn wake(&self) {
+        if let Some(outgoing) = &self.outgoing {
+            let _ = outgoing.send(Outgoing {
+                id: String::new(),
+                msg: ClientMessage::Transact { tx_steps: Value::Null },
+            });
+        }
+    }
+
+    fn one_at_a_time(&self) -> bool {
+        self.careful || self.refused_in_a_row >= 2
+    }
+
+    /// Whether a frame the server has not answered holds this write.
+    fn is_out(&self, id: &str) -> bool {
+        self.in_flight
+            .iter()
+            .chain(&self.late)
+            .any(|flight| flight.members.iter().any(|member| member == id))
+    }
+
+    /// The writes of the frame sent with this id, which the server has now
+    /// answered.
+    fn take(&mut self, frame: &str) -> Option<Vec<String>> {
+        if self.in_flight.as_ref().is_some_and(|flight| flight.id == frame) {
+            return self.in_flight.take().map(Flight::answered);
+        }
+        let late = self.late.iter().position(|flight| flight.id == frame)?;
+        Some(self.late.remove(late).answered())
+    }
+
+    /// A write left the line without an answer (its caller took it back).
+    /// A frame that holds no write any more holds nothing up.
+    fn forget(&mut self, id: &str, still_held: &[PendingMutation]) {
+        self.suspect.retain(|suspect| suspect != id);
+        let empty = self.in_flight.as_ref().is_some_and(|flight| {
+            !flight
+                .members
+                .iter()
+                .any(|member| still_held.iter().any(|m| &m.client_event_id == member))
+        });
+        if empty {
+            self.stop_waiting_for_the_frame();
+        }
+    }
+
+    /// The frame on the wire stops holding the line. It stays known, so an
+    /// answer that comes late still reaches its writes.
+    fn stop_waiting_for_the_frame(&mut self) {
+        if let Some(mut flight) = self.in_flight.take() {
+            if let Some(deadline) = flight.deadline.take() {
+                deadline.abort();
+            }
+            self.late.push(flight);
+            self.wake();
+        }
+    }
+}
+
+impl Writes {
+    /// Give the write path the connection's queue of messages to send, in
+    /// which it takes a place whenever there may be a frame to send.
+    pub(super) fn connect(&mut self, outgoing: mpsc::UnboundedSender<Outgoing>) {
+        self.line.outgoing = Some(outgoing);
+    }
+}
+
+/// A connection is authenticated. Nothing sent on an earlier one will be
+/// answered, so every unconfirmed write is in the line again, and the first
+/// frame goes now. What the answers taught about the writes still holds.
+pub(super) fn connection_ready(s: &mut ReactorState) {
+    let line = &mut s.writes.line;
+    if let Some(flight) = line.in_flight.take() {
+        flight.answered();
+    }
+    line.late.clear();
+    line.waiting = None;
+    line.wake();
+}
+
+/// How a step may be used on an entity, as the write says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// `mode: create`: the entity must not exist yet.
+    Create,
+    /// `mode: update`: the entity must exist already.
+    Update,
+    /// Neither: the entity is made if it is not there.
+    Either,
+}
+
+/// What one write's steps are, for deciding whether it may share a frame.
+struct Shape<'a> {
+    steps: usize,
+    /// Every step sets or merges a value of an entity named by its id.
+    plain: bool,
+    /// Each step's kind, its entity and its mode.
+    parts: Vec<(&'a str, &'a str, Mode)>,
+}
+
+fn shape_of<'a>(steps: &'a Value, attrs: Option<&AttrsStore>) -> Shape<'a> {
+    let list = steps.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut shape = Shape {
+        steps: list.len(),
+        plain: steps.is_array(),
+        parts: Vec::with_capacity(list.len()),
+    };
+    for step in list {
+        let step = step.as_array().map(Vec::as_slice).unwrap_or_default();
+        let named = (
+            step.first().and_then(Value::as_str),
+            step.get(1).and_then(Value::as_str),
+            step.get(2).and_then(Value::as_str),
+        );
+        let (Some(kind @ ("add-triple" | "deep-merge-triple")), Some(entity), Some(attribute)) =
+            named
+        else {
+            // Anything else (a delete, an unlink, a change to the catalog, an
+            // entity named by a lookup) is read by the server against the
+            // rows as they are before the frame: beside other writes it
+            // would not see what they did.
+            shape.plain = false;
+            continue;
+        };
+        // A list as a value can name another entity by a lookup, which the
+        // server also resolves before the frame's own rows exist. Only a
+        // value of an attribute known not to be a link is surely data.
+        let value_is_data = !step.get(3).is_some_and(Value::is_array)
+            || attrs
+                .and_then(|a| a.get_attr(attribute))
+                .is_some_and(|attr| !attr.is_ref());
+        let mode = match step.get(4) {
+            None => Some(Mode::Either),
+            Some(Value::Object(opts)) => match opts.get("mode").and_then(Value::as_str) {
+                None if !opts.contains_key("mode") => Some(Mode::Either),
+                Some("create") => Some(Mode::Create),
+                Some("update") => Some(Mode::Update),
+                _ => None,
+            },
+            Some(_) => None,
+        };
+        match (mode, value_is_data, step.len()) {
+            (Some(mode), true, 4 | 5) => shape.parts.push((kind, entity, mode)),
+            _ => shape.plain = false,
+        }
+    }
+    shape
+}
+
+/// A frame being filled, and what a write must not do to join it.
+///
+/// The frame is one transaction on the server, and the server does three
+/// things to a transaction that it does not do to writes sent one by one:
+///
+/// - It runs the steps kind by kind, each kind in the place it first
+///   appeared, not step by step. So a write joins only when its steps come
+///   no earlier in that order than the frame's last: then the order run is
+///   the order written.
+/// - It checks `mode: create` and `mode: update` against the rows as they
+///   are before the frame. So a write that creates an entity the frame has
+///   touched waits for the next frame (alone it would be refused, and here
+///   it would pass), and so does one that updates an entity the frame may
+///   be the one to make (alone it would pass, and here it would be refused).
+/// - It reads deletes, unlinks, lookups and catalog changes against those
+///   same rows. A write with any of them goes alone.
+///
+/// What is left shares a frame: values set on entities named by id. For
+/// those, one transaction leaves the rows the writes leave one by one: the
+/// last value of a single-valued attribute wins, and every value of a
+/// many-valued one is kept.
+struct Packing<'a> {
+    max_writes: usize,
+    max_steps: usize,
+    writes: Vec<&'a PendingMutation>,
+    steps: usize,
+    /// Whether the first write may have company.
+    shareable: bool,
+    /// The kinds of step in the frame, in the order each first appeared.
+    kinds: Vec<&'a str>,
+    /// The furthest place in `kinds` any step has reached.
+    reached: usize,
+    /// Every entity a step in the frame names.
+    touched: HashSet<&'a str>,
+    /// Entities the frame may be the one to make: named by a step that does
+    /// not say `mode: update`.
+    may_make: HashSet<&'a str>,
+}
+
+impl<'a> Packing<'a> {
+    fn new(max_writes: usize, max_steps: usize) -> Self {
+        Packing {
+            max_writes: max_writes.max(1),
+            max_steps: max_steps.max(1),
+            writes: Vec::new(),
+            steps: 0,
+            shareable: false,
+            kinds: Vec::new(),
+            reached: 0,
+            touched: HashSet::new(),
+            may_make: HashSet::new(),
+        }
+    }
+
+    /// Put `write` in the frame if it may go there. The first always may:
+    /// a write is never cut, however many steps it has.
+    fn admit(&mut self, write: &'a PendingMutation, attrs: Option<&AttrsStore>) -> bool {
+        let shape = shape_of(&write.tx_steps_json, attrs);
+        let first = self.writes.is_empty();
+        if first {
+            self.shareable = shape.plain;
+        } else {
+            if !self.shareable
+                || !shape.plain
+                || self.writes.len() >= self.max_writes
+                || self.steps + shape.steps > self.max_steps
+            {
+                return false;
+            }
+            let mut kinds = self.kinds.clone();
+            let mut reached = self.reached;
+            for &(kind, entity, mode) in &shape.parts {
+                let place = place_of(&mut kinds, kind);
+                let refused_alone = mode == Mode::Create && self.touched.contains(entity);
+                let refused_here = mode == Mode::Update && self.may_make.contains(entity);
+                if place < reached || refused_alone || refused_here {
+                    return false;
+                }
+                reached = place;
+            }
+        }
+        if shape.plain {
+            for &(kind, entity, mode) in &shape.parts {
+                self.reached = self.reached.max(place_of(&mut self.kinds, kind));
+                self.touched.insert(entity);
+                if mode != Mode::Update {
+                    self.may_make.insert(entity);
+                }
+            }
+        }
+        self.steps += shape.steps;
+        self.writes.push(write);
+        true
+    }
+}
+
+/// Where `kind` stands in the order the server will run the kinds, adding it
+/// at the end when it is new.
+fn place_of<'a>(kinds: &mut Vec<&'a str>, kind: &'a str) -> usize {
+    match kinds.iter().position(|known| *known == kind) {
+        Some(place) => place,
+        None => {
+            kinds.push(kind);
+            kinds.len() - 1
+        }
+    }
+}
+
+/// An id for a frame of several writes, made from their ids: the same writes
+/// sent together again carry the same id. In the form of a UUID (version 8,
+/// the one for ids made by a rule of one's own), as every other id is.
+fn frame_id(members: &[String]) -> String {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let (mut high, mut low) = (0xcbf2_9ce4_8422_2325_u64, 0x8422_2325_cbf2_9ce4_u64);
+    for byte in members
+        .iter()
+        .flat_map(|id| id.bytes().chain(std::iter::once(0x1f)))
+    {
+        high = (high ^ u64::from(byte)).wrapping_mul(PRIME);
+        low = (low.rotate_left(7) ^ u64::from(byte)).wrapping_mul(PRIME);
+    }
+    let high = (high & 0xffff_ffff_ffff_0fff) | 0x8000;
+    let low = (low & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        high >> 32,
+        (high >> 16) & 0xffff,
+        high & 0xffff,
+        low >> 48,
+        low & 0xffff_ffff_ffff
+    )
+}
+
+/// The next frame of writes to send, if there is one to send now: nothing
+/// is on the wire, no wait is running, and a write is waiting.
+///
+/// Called by the connection when it reaches a place the write path took in
+/// its queue ([`Line::wake`]). The frame it returns holds the line from here
+/// until the server answers it.
+pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Outgoing> {
+    let ReactorState {
+        pending_mutations,
+        attrs_store,
+        writes,
+        ..
+    } = s;
+    let line = &mut writes.line;
+    if line.in_flight.is_some() || line.waiting.is_some() {
+        return None;
+    }
+
+    let mut waiting = pending_mutations
+        .iter()
+        .filter(|m| m.tx_id.is_none() && !line.is_out(&m.client_event_id))
+        .peekable();
+    let head = waiting.peek()?;
+    // A frame is all suspects or none, so that an answer to it says
+    // something about the suspects and nothing else.
+    let of_suspects = line.suspect.contains(&head.client_event_id);
+    let most = if line.one_at_a_time() {
+        1
+    } else if of_suspects {
+        // Half of the suspects still waiting, so that the answer halves
+        // where the refused write can be.
+        let left = line.suspect.iter().filter(|id| !line.is_out(id)).count();
+        (left / 2).max(1)
+    } else {
+        cx.options.max_batch_writes
+    };
+    let mut packing = Packing::new(most, cx.options.max_batch_steps);
+    for write in waiting {
+        if line.suspect.contains(&write.client_event_id) != of_suspects
+            || !packing.admit(write, attrs_store.as_ref())
+        {
+            break;
+        }
+    }
+
+    let members: Vec<String> = packing
+        .writes
+        .iter()
+        .map(|m| m.client_event_id.clone())
+        .collect();
+    let (id, tx_steps) = match packing.writes.as_slice() {
+        [one] => (one.client_event_id.clone(), one.tx_steps_json.clone()),
+        several => (
+            frame_id(&members),
+            Value::Array(
+                several
+                    .iter()
+                    .flat_map(|m| m.tx_steps_json.as_array().into_iter().flatten().cloned())
+                    .collect(),
+            ),
+        ),
+    };
+
+    line.turn += 1;
+    let turn = line.turn;
+    // A frame the server never answers must not hold every later write for
+    // ever. After the wait it stops holding the line.
+    let (state, wait) = (cx.state.clone(), cx.options.write_answer_timeout);
+    let deadline = tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        let mut s = state.write().await;
+        let line = &mut s.writes.line;
+        if line.in_flight.as_ref().is_some_and(|flight| flight.turn == turn) {
+            tracing::warn!(
+                "instant-client: the server has not answered a frame of writes for {wait:?}; the writes behind it are sent"
+            );
+            line.stop_waiting_for_the_frame();
+        }
+    });
+    line.in_flight = Some(Flight {
+        id: id.clone(),
+        members,
+        turn,
+        deadline: Some(deadline.abort_handle()),
+    });
+    Some(Outgoing {
+        id,
+        msg: ClientMessage::Transact { tx_steps },
+    })
+}
+
+/// Send nothing for `delay`, then the next frame.
+fn wait_before_sending(cx: &SessionCtx<'_>, s: &mut ReactorState, delay: Duration) {
+    let line = &mut s.writes.line;
+    line.turn += 1;
+    let turn = line.turn;
+    line.waiting = Some(turn);
+    let state = cx.state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let mut s = state.write().await;
+        let line = &mut s.writes.line;
+        if line.waiting == Some(turn) {
+            line.waiting = None;
+            line.wake();
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The server's answers
+// ---------------------------------------------------------------------------
+
+/// The writes an answer is for: those of the frame sent with the id it
+/// carries. An id that is no frame of this connection's may still be a
+/// write's own (a write is sent alone under it), and then it is that write.
+fn answered(s: &mut ReactorState, frame: &str) -> Option<Vec<String>> {
+    if let Some(members) = s.writes.line.take(frame) {
+        return Some(members);
+    }
+    s.pending_mutations
+        .iter()
+        .any(|m| m.client_event_id == frame)
+        .then(|| vec![frame.to_string()])
+}
+
+/// `transact-ok`: the server accepted every write of the frame sent with
+/// this id, as one transaction.
+///
+/// All of them are marked accepted on disk in one commit, each caller that
+/// waits is told, and the queries are brought up to date once for the frame,
+/// not once a write.
+pub(super) fn transact_ok(
+    cx: &SessionCtx<'_>,
+    s: &mut ReactorState,
+    frame: Option<&str>,
+    tx_id: Option<i64>,
+) {
+    // A frame without an id (not what the server sends) is taken as the
+    // answer to the frame on the wire, or else to the oldest unconfirmed
+    // write, never the newest.
+    let members = match frame {
+        Some(id) => answered(s, id),
+        None => match s.writes.line.in_flight.as_ref().map(|flight| flight.id.clone()) {
+            Some(on_the_wire) => answered(s, &on_the_wire),
+            None => s
+                .pending_mutations
+                .iter()
+                .find(|m| m.tx_id.is_none())
+                .map(|m| vec![m.client_event_id.clone()]),
+        },
+    };
+
+    let mut removed_directly = false;
+    let mut affected_hashes: Vec<String> = Vec::new();
+    match members {
+        Some(members) => {
+            // What the server took goes into the device's one copy of every
+            // entity, read from the line while the writes are still in it.
+            super::device_rt::took(s, &members);
+            let now = s.clock.now();
+            let mut on_disk: Vec<String> = Vec::new();
+            for id in &members {
+                // A write its caller took back while the frame was out is
+                // not in the line any more.
+                let Some(i) = s
+                    .pending_mutations
+                    .iter()
+                    .position(|m| &m.client_event_id == id)
+                else {
+                    continue;
+                };
+                let event_id = s.pending_mutations[i].event_id;
+                s.writes.attempts.remove(id);
+                if s.writes.held.contains(id) {
+                    on_disk.push(id.clone());
+                }
+                match tx_id {
+                    Some(tx) => {
+                        s.pending_mutations[i].tx_id = Some(tx);
+                        s.pending_mutations[i].confirmed_at = Some(now);
+                    }
+                    None => {
+                        // Confirmed without a tx-id: nothing to wait for.
+                        s.pending_mutations.remove(i);
+                        removed_directly = true;
+                    }
+                }
+                // Resolve this write's caller, if it still waits.
+                if let Some(pending) = s.pending_txs.remove(&event_id) {
+                    let _ = pending.result_sender.send(Ok(tx_id));
+                }
+            }
+            count_unanswered(s);
+            if let (Some(durable), false) = (&s.writes.durable, on_disk.is_empty()) {
+                durable.submit("mark writes accepted", move |tx| {
+                    let ids: Vec<&str> = on_disk.iter().map(String::as_str).collect();
+                    tx.mark_confirmed_batch(&ids, tx_id).map(|_| ())
+                });
+            }
+            if let Some(tx) = tx_id {
+                // Recompute queries already at or past `tx` (an out-of-order
+                // `RefreshOk(102)` before `TransactOk(101)`) even if a
+                // lagging sibling keeps the writes in the line.
+                affected_hashes = s
+                    .queries
+                    .iter()
+                    .filter_map(|(h, sub)| sub.processed_tx_id.filter(|&p| p >= tx).map(|_| h.clone()))
+                    .collect();
+            }
+            // The server takes writes: whatever was suspected of the ones it
+            // just took is cleared, and frames are full again.
+            let line = &mut s.writes.line;
+            line.suspect.retain(|id| !members.contains(id));
+            line.refused_in_a_row = 0;
+            line.careful = false;
+            line.wake();
+        }
+        None => {
+            // A second answer to a write already answered, or to one that
+            // timed out. It belongs to nobody.
+            Reactor::unrouted(
+                cx.link,
+                &format!(
+                    "transact-ok (tx-id {tx_id:?}) for client-event-id {frame:?}, which is not a pending write"
+                ),
+            );
+        }
+    }
+
+    // Clean up mutations that have been processed by all queries.
+    let cleaned = Reactor::cleanup_confirmed_mutations(s);
+    if removed_directly {
+        reconcile(s);
+    }
+    if removed_directly || cleaned {
+        Reactor::recompute_queries_with_optimistic(s);
+    } else if !affected_hashes.is_empty() {
+        Reactor::recompute_queries(s, &affected_hashes);
+    }
+}
+
+/// The server answered the frame sent with this id with an error. Returns
+/// `false`, having done nothing, when the id is no write's.
+///
+/// What the error means depends on what the frame held:
+///
+/// - **One write, a final answer.** The write is a refusal: it leaves the
+///   line (the writes behind it are not held up, and no reconnect sends it
+///   again), it is kept for its owner to look at, send again or discard, and
+///   whoever waits for it is told.
+/// - **Several writes, a final answer.** Nothing was applied, and at least
+///   one of them is refused as written. None becomes a refusal on that: they
+///   are suspects, and are sent again in halves until the refused one is
+///   alone ("Sending", above).
+/// - **A passing failure.** The frame is sent again after a wait, one write
+///   at a time until the server takes one. A write sent alone that fails
+///   [`ClientOptions::max_write_attempts`] times in all is a refusal too. No
+///   write is tried for ever, and none is dropped unseen.
+pub(super) fn failed(
+    cx: &SessionCtx<'_>,
+    s: &mut ReactorState,
+    frame: &str,
+    status: Option<i64>,
+    server_type: Option<&str>,
+    message: &str,
+) -> bool {
+    let Some(members) = answered(s, frame) else {
+        return false;
+    };
+    // Whether the answer is about one write: only then does it say anything
+    // of that write. (A frame of several, all but one since taken back by
+    // their callers, was still judged by the server as several.)
+    let alone = members.len() == 1;
+    // A write its caller took back while the frame was out is gone.
+    let live: Vec<String> = members
+        .into_iter()
+        .filter(|id| s.pending_mutations.iter().any(|m| &m.client_event_id == id))
+        .collect();
+    let failure = WriteFailure::classify(status, server_type);
+
+    match (failure, alone, live.as_slice()) {
+        (_, _, []) => {}
+        (WriteFailure::Transient, true, [id]) => {
+            let attempts = {
+                let n = s.writes.attempts.entry(id.clone()).or_insert(0);
+                *n += 1;
+                *n
+            };
+            if let (Some(durable), true) = (&s.writes.durable, s.writes.held.contains(id)) {
+                let (event, why) = (id.clone(), message.to_string());
+                durable.submit("count a failed attempt", move |tx| {
+                    tx.record_attempt(&event, &why).map(|_| ())
+                });
+            }
+            s.writes.line.careful = true;
+            if attempts < cx.options.max_write_attempts.max(1) {
+                let delay = cx
+                    .options
+                    .write_retry_base
+                    .saturating_mul(1u32.checked_shl(attempts - 1).unwrap_or(u32::MAX))
+                    .min(MAX_RETRY_DELAY);
+                tracing::warn!(
+                    attempt = attempts,
+                    "instant-client: the server could not take a write ({message}); sending it again in {delay:?}"
+                );
+                wait_before_sending(cx, s, delay);
+            } else {
+                let message = format!("gave up after {attempts} attempts: {message}");
+                refuse(cx, s, id, failure, status, server_type, message);
+            }
+        }
+        (WriteFailure::Transient, _, several) => {
+            // The failure is the frame's, not any one write's: none is
+            // counted against. The writes go one at a time next, and a
+            // failure then is counted against the write it is about.
+            let delay = cx.options.write_retry_base.min(MAX_RETRY_DELAY);
+            tracing::warn!(
+                writes = several.len(),
+                "instant-client: the server could not take a frame of writes ({message}); sending them one at a time in {delay:?}"
+            );
+            s.writes.line.careful = true;
+            wait_before_sending(cx, s, delay);
+        }
+        (_, true, [id]) => {
+            let line = &mut s.writes.line;
+            line.refused_in_a_row += 1;
+            // The refused write of the suspects is found: what the frame's
+            // refusal said about the others is used up.
+            if line.suspect.contains(id) {
+                line.suspect.clear();
+            }
+            refuse(cx, s, id, failure, status, server_type, message.to_string());
+        }
+        (_, _, several) => {
+            tracing::debug!(
+                writes = several.len(),
+                "instant-client: the server refused a frame of writes ({message}); sending them again in halves to find which"
+            );
+            let line = &mut s.writes.line;
+            line.refused_in_a_row += 1;
+            line.suspect = several.to_vec();
+        }
+    }
+    // The line moves on (unless a wait was just set, which sends when it ends).
+    s.writes.line.wake();
+    true
+}
+
+/// Make the write with this id a refusal: out of the line, kept on disk with
+/// the server's answer, and its caller told.
+fn refuse(
+    cx: &SessionCtx<'_>,
+    s: &mut ReactorState,
+    id: &str,
+    failure: WriteFailure,
+    status: Option<i64>,
+    server_type: Option<&str>,
+    message: String,
+) {
+    let Some(index) = s.pending_mutations.iter().position(|m| m.client_event_id == id) else {
+        return;
+    };
+    let removed = s.pending_mutations.remove(index);
+    super::device_rt::unwrote(s, &removed.tx_steps);
+    count_unanswered(s);
+    s.writes.attempts.remove(id);
+    s.writes.line.suspect.retain(|suspect| suspect != id);
+    if let (Some(durable), true) = (&s.writes.durable, s.writes.held.remove(id)) {
+        let (event, why, kind) = (id.to_string(), message.clone(), server_type.map(String::from));
+        let status = status.and_then(|s| u16::try_from(s).ok());
+        // What the server itself stated of this write while it waited.
+        let shown: Vec<Slot> = if removed.shown.is_empty() {
+            Vec::new()
+        } else {
+            slots_by_step(&removed.tx_steps_json, s.attrs_store.as_ref())
+                .into_iter()
+                .filter(|(place, slot)| slot.said.is_some() && removed.shown.contains(place))
+                .map(|(_, slot)| slot)
+                .collect()
+        };
+        durable.submit("keep a refused write", move |tx| {
+            tx.refuse_shown(
+                &event,
+                &Refusal {
+                    kind: failure.refusal_kind(),
+                    status,
+                    server_type: kind.as_deref(),
+                    message: &why,
+                },
+                &shown,
+            )
+            .map(|_| ())
+        });
+    }
+    let _ = cx.mutation_error_tx.send(MutationError {
+        event_id: removed.event_id,
+        client_event_id: id.to_string(),
+        failure,
+        status,
+        server_type: server_type.map(String::from),
+        message: message.clone(),
+    });
+    // Every query without the refused write.
+    Reactor::recompute_queries_with_optimistic(s);
+    if let Some(pending) = s.pending_txs.remove(&removed.event_id) {
+        let _ = pending
+            .result_sender
+            .send(Err(ClientError::ServerError(message)));
+    }
+}
+
+/// Bring the disk's outbox in line with the reactor's: a write that has left
+/// the line (accepted and passed by every query, or withdrawn) leaves the
+/// disk. Called wherever the line shrinks.
+pub(super) fn reconcile(s: &mut ReactorState) {
+    let Some(durable) = &s.writes.durable else { return };
+    if s.writes.held.len() == s.pending_mutations.len()
+        && s.pending_mutations
+            .iter()
+            .all(|m| s.writes.held.contains(&m.client_event_id))
+    {
+        return;
+    }
+    let live: HashSet<&str> = s
+        .pending_mutations
+        .iter()
+        .map(|m| m.client_event_id.as_str())
+        .collect();
+    let gone: Vec<String> = s
+        .writes
+        .held
+        .iter()
+        .filter(|id| !live.contains(id.as_str()))
+        .cloned()
+        .collect();
+    if gone.is_empty() {
+        return;
+    }
+    for id in &gone {
+        s.writes.held.remove(id);
+        s.writes.attempts.remove(id);
+    }
+    durable.submit("remove writes that are done", move |tx| {
+        let ids: Vec<&str> = gone.iter().map(String::as_str).collect();
+        tx.remove_writes(&ids).map(|_| ())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Writes that name their attributes
+// ---------------------------------------------------------------------------
+
+/// The server's catalog is here. Every waiting write that names an
+/// attribute by what it is called (one brought across from a store the Swift
+/// client wrote: see [`crate::named_attrs`]) is given the server's ids, in
+/// the line and on disk, before anything is sent on this connection.
+///
+/// One that names what the server lacks becomes a refusal, in the Swift
+/// client's words: it is not sent, and no attribute is made for it. It is
+/// kept as it was written, to be sent again when the server has the
+/// attribute.
+pub(super) fn name_writes(cx: &SessionCtx<'_>, s: &mut ReactorState) {
+    let Some(attrs) = s.attrs_store.clone() else { return };
+    let mut unknown: Vec<(String, String)> = Vec::new();
+    for write in s.pending_mutations.iter_mut().filter(|m| m.tx_id.is_none()) {
+        if !named_attrs::may_be_named(&write.tx_steps_json) {
+            continue;
+        }
+        match named_attrs::resolve(&write.tx_steps_json, &attrs) {
+            Ok(None) => {}
+            Ok(Some(steps)) => {
+                if let (Some(durable), true) = (
+                    &s.writes.durable,
+                    s.writes.held.contains(&write.client_event_id),
+                ) {
+                    let slots = slots_of(&steps, Some(&attrs));
+                    let (id, text) = (write.client_event_id.clone(), steps.to_string());
+                    durable.submit("name a write's attributes by the server's ids", move |tx| {
+                        tx.replace_steps(&id, &text, &slots).map(|_| ())
+                    });
+                }
+                write.tx_steps = core_steps(&steps);
+                write.tx_steps_json = steps;
+                write.shown.clear();
+                write.attr_flag = Default::default();
+            }
+            Err(why) => unknown.push((write.client_event_id.clone(), why)),
+        }
+    }
+    for (id, why) in unknown {
+        tracing::warn!(
+            event_id = %id,
+            "instant-client: a stored write names an attribute the server does not have ({why}); it is kept as a refusal and not sent"
+        );
+        refuse(
+            cx,
+            s,
+            &id,
+            WriteFailure::Invalid,
+            None,
+            Some("validation-failed"),
+            why,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The catalog, the user, local ids
+// ---------------------------------------------------------------------------
+
+/// A session opened: keep the catalog the server sent and the user it named.
+pub(super) fn session_opened(s: &mut ReactorState) {
+    save_attrs(s);
+    let Some(durable) = &s.writes.durable else { return };
+    // An admin session has no user of its own to come back as.
+    if s.config.admin_token.is_none() {
+        let user = s.user.as_ref().filter(|u| !u.is_null()).map(Value::to_string);
+        // The user the store already holds is not written again.
+        if s.writes.saved_user.as_ref() == Some(&user) {
+            return;
+        }
+        s.writes.saved_user = Some(user.clone());
+        durable.submit("keep the signed-in user", move |tx| tx.save_user(user.as_deref()));
+    }
+}
+
+/// The catalog as the store keeps it, each attribute `(id, json)` in the
+/// order of the ids, and a fingerprint of all of it.
+fn catalog_rows(attrs: &AttrsStore) -> (Vec<(String, String)>, u64) {
+    let mut rows: Vec<(String, String)> = attrs
+        .attrs
+        .values()
+        .filter_map(|attr| Some((attr.id.clone(), serde_json::to_string(attr).ok()?)))
+        .collect();
+    rows.sort();
+    let mut fingerprint: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in rows.iter().flat_map(|(_, json)| json.as_bytes()) {
+        fingerprint = (fingerprint ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (rows, fingerprint)
+}
+
+/// Keep the attribute catalog, unless it is the one already kept.
+pub(super) fn save_attrs(s: &mut ReactorState) {
+    let (Some(durable), Some(attrs)) = (&s.writes.durable, &s.attrs_store) else {
+        return;
+    };
+    let (rows, fingerprint) = catalog_rows(attrs);
+    if s.writes.saved_attrs == Some(fingerprint) {
+        return;
+    }
+    s.writes.saved_attrs = Some(fingerprint);
+    durable.submit("keep the attribute catalog", move |tx| {
+        let pairs: Vec<(&str, &str)> = rows.iter().map(|(id, json)| (id.as_str(), json.as_str())).collect();
+        tx.save_attrs(&pairs)
+    });
+}
+
+/// The device's id for `name`, from the store when there is one: the same on
+/// every launch.
+pub(super) async fn local_id(state: &Arc<RwLock<ReactorState>>, name: &str) -> String {
+    let durable = {
+        let s = state.read().await;
+        if let Some(id) = s.local_ids.get(name) {
+            return id.clone();
+        }
+        s.writes.durable.clone()
+    };
+    let fresh = instant_core::utils::id::uuid_v4();
+    let id = match durable {
+        Some(durable) => {
+            let (key, candidate) = (name.to_string(), fresh.clone());
+            durable
+                .run(move |tx| tx.local_id(&key, &candidate))
+                .await
+                .unwrap_or(fresh)
+        }
+        None => fresh,
+    };
+    state
+        .write()
+        .await
+        .local_ids
+        .entry(name.to_string())
+        .or_insert(id)
+        .clone()
+}
+
+/// Wait until everything sent to the store so far is on disk.
+pub(super) async fn flush(state: &Arc<RwLock<ReactorState>>) {
+    let durable = state.read().await.writes.durable.clone();
+    if let Some(durable) = durable {
+        let _ = durable.flush().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Query results on disk
+// ---------------------------------------------------------------------------
+//
+// The disk holds a copy of each query's confirmed base, one row per entity.
+// It is kept equal to the base the way the base itself is kept: by the
+// entities a change touched. A result of 3,000 entities in which one changed
+// writes one row, whether the server sent a delta or restated the whole
+// result; a result restated unchanged writes no entity at all.
+//
+//   the server speaks ─▶ base changes ─▶ CompactDiff ─▶ job ─▶ rows written
+//                                        (shared slices)      (encoded on the
+//                                                              store's thread)
+
+/// What the store on disk holds of one query's result, as the reactor knows.
+#[derive(Default)]
+pub(super) struct OnDisk {
+    /// Whether the rows on disk are this query's confirmed base, so that the
+    /// next change can be written as the entities it touched. Not so until
+    /// the rows were read from disk into the base, or written whole; and not
+    /// so again after a write of them failed (the store's thread says so).
+    in_step: Arc<AtomicBool>,
+    /// The version and the processed tx id last sent to the disk, so that a
+    /// result restated with nothing new sends nothing.
+    sent: Option<(Option<i64>, Option<i64>)>,
+}
+
+impl OnDisk {
+    /// Whether the rows on disk are the query's confirmed base, so that a
+    /// change of the base is worth gathering as the entities it touched.
+    /// While they are not, the next change is written whole.
+    pub(super) fn is_in_step(&self) -> bool {
+        self.in_step.load(Ordering::Acquire)
+    }
+}
+
+impl Writes {
+    /// Whether this client keeps query results on disk, and so wants each
+    /// change of a base as the entities it touched.
+    pub(super) fn keeps_results(&self) -> bool {
+        self.durable.is_some()
+    }
+}
+
+/// Note which waiting writes' inserts the server itself now states.
+///
+/// `hash`'s base just changed by the server's word and holds no write of this
+/// client's yet. A write that still waits for its answer, and one of whose
+/// plain inserts set the very value the server states, lost nothing there
+/// should the server refuse it: the server holds what was written.
+///
+/// ```text
+///   write (waiting)   ["add-triple", "t1", title, "one"]
+///   the server's row  t1 title = "one"        ──▶ step 0 is shown
+///   refused later     slot (t1, todos/title)  ──▶ covered_by = '$server'
+/// ```
+///
+/// With no write waiting, the usual state, this reads nothing. With a diff,
+/// only the entities the change touched are looked at.
+fn note_shown(s: &mut ReactorState, hash: &str, diff: Option<&CompactDiff>) {
+    if s.pending_mutations.is_empty() {
+        return;
+    }
+    let ReactorState {
+        queries,
+        pending_mutations,
+        ..
+    } = s;
+    let Some(sub) = queries.get(hash) else { return };
+    if sub.local_only {
+        return;
+    }
+    let Some(store) = sub.server_store.as_ref() else { return };
+    let touched: Option<HashSet<&instant_core::compact::Eid>> =
+        diff.map(|diff| diff.upserted.iter().map(|(id, _)| id).collect());
+    if touched.as_ref().is_some_and(HashSet::is_empty) {
+        return;
+    }
+    for write in pending_mutations.iter_mut() {
+        for (place, step) in write.tx_steps.iter().enumerate() {
+            if step.len() < 4 || step[0].as_str() != Some("add-triple") || step[1].as_str().is_none() {
+                continue;
+            }
+            if write.shown.contains(&place) {
+                continue;
+            }
+            if let Some(touched) = &touched {
+                if !touched.contains(&instant_core::compact::Eid::from_value(&step[1])) {
+                    continue;
+                }
+            }
+            if store.has_triple(&step[1], &step[2], &step[3]) {
+                write.shown.push(place);
+            }
+        }
+    }
+}
+
+/// A query's confirmed base just changed (a whole result, or a delta): bring
+/// the disk in step.
+///
+/// `diff` is what the change did to the base, when the caller gathered it.
+/// It is written as it is when the disk is known to hold the base it applies
+/// to. Otherwise the whole base is written, once, and later changes are
+/// written as diffs again.
+///
+/// Called before the writes the server has not passed are put back on the
+/// store: what goes to disk is the server's result and never a local write.
+pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>) {
+    if s.writes.durable.is_none() {
+        return;
+    }
+    note_shown(s, hash, diff.as_ref());
+    // The device's one copy of every entity takes the same change, in the
+    // same transaction as the query's own rows.
+    let device = super::device_rt::gather(s, hash, diff.as_ref().map_or(&[], |diff| &diff.removed[..]));
+    let Some(durable) = &s.writes.durable else { return };
+    let Some(sub) = s.queries.get_mut(hash) else { return };
+    let Some(store) = sub.server_store.as_ref() else { return };
+    let (version, processed_tx_id) = (sub.version, sub.processed_tx_id);
+    let in_step = sub.on_disk.in_step.clone();
+    let lost = {
+        let in_step = in_step.clone();
+        move || in_step.store(false, Ordering::Release)
+    };
+    let key = hash.to_string();
+
+    if let (Some(diff), true) = (diff, in_step.load(Ordering::Acquire)) {
+        if diff.is_empty()
+            && sub.on_disk.sent == Some((version, processed_tx_id))
+            && !sub.beside_is_unsaved()
+        {
+            return;
+        }
+        sub.on_disk.sent = Some((version, processed_tx_id));
+        // The page info and aggregate, when they changed with the rows.
+        let beside = sub.beside_to_save();
+        durable.submit_or(
+            "keep a query's changed rows",
+            move |tx| {
+                let rows = EncodedDiff::of(&diff);
+                tx.patch_query(&key, version, processed_tx_id, rows.removed(), rows.upserted())?;
+                if let Some(device) = &device {
+                    device.take(tx, &diff)?;
+                }
+                match &beside {
+                    Some((page_info, aggregate)) => {
+                        tx.set_query_beside(&key, page_info.as_deref(), aggregate.as_deref())
+                    }
+                    None => Ok(()),
+                }
+            },
+            lost,
+        );
+        return;
+    }
+
+    // The disk does not hold this base: write all of it.
+    let whole = store.whole();
+    let (page_info, aggregate) = sub.beside_text();
+    sub.beside_saved();
+    let meta = QueryMeta {
+        query: sub.query.to_string(),
+        version,
+        processed_tx_id,
+        page_info,
+        aggregate,
+    };
+    sub.on_disk.sent = Some((version, processed_tx_id));
+    in_step.store(true, Ordering::Release);
+    let subscribed: Vec<String> = s.queries.keys().cloned().collect();
+    let keep = durable.query_cache_limit();
+    durable.submit_or(
+        "keep a query's result",
+        move |tx| {
+            let rows = EncodedDiff::of(&whole);
+            // Only a query stored for the first time can push the number of
+            // stored results over the limit.
+            if tx.save_query(&key, &meta, rows.upserted())? {
+                let subscribed: Vec<&str> = subscribed.iter().map(String::as_str).collect();
+                tx.evict_queries(keep, &subscribed)?;
+            }
+            if let Some(device) = &device {
+                device.take(tx, &whole)?;
+            }
+            Ok(())
+        },
+        lost,
+    );
+}
+
+/// What the store holds for one query: what the server said about its
+/// result, and the result's entities as stored.
+pub(super) type Stored = (QueryMeta, EntityRows);
+
+/// The result the store holds for a query, if it holds one.
+///
+/// Read before the query is registered and the server asked for it, so that
+/// the server's answer finds the rows the disk holds already in the query's
+/// base. That answer is then compared with them as any result is with the
+/// base, and what the disk already holds is not written again.
+pub(super) async fn read_stored(state: &Arc<RwLock<ReactorState>>, hash: &str) -> Option<Stored> {
+    let durable = state.read().await.writes.durable.clone()?;
+    let key = hash.to_string();
+    // Read, and nothing else: showing what the disk holds writes nothing.
+    let (stored, held) = durable
+        .read(move |tx| Ok((tx.load_query(&key)?, tx.stored_queries())))
+        .await
+        .ok()?;
+    // When a result was last used decides which is evicted, and nothing is
+    // evicted while no more are stored than are kept. So the use is written
+    // down only from the moment the next result stored could push one out.
+    if stored.is_some() && held >= durable.query_cache_limit() as u64 {
+        let key = hash.to_string();
+        durable.submit("note that a stored result was used", move |tx| tx.touch_query(&key));
+    }
+    stored
+}
+
+/// Make what the store held for a query that query's confirmed base, and
+/// show it, until the server's own result arrives.
+///
+/// The entities carry no version, so no delta is applied to them.
+pub(super) fn show_stored(s: &mut ReactorState, hash: &str, stored: Stored) {
+    let (meta, rows) = stored;
+    let (Some(attrs), Some(sub)) = (s.attrs_store.as_ref(), s.queries.get_mut(hash)) else {
+        return;
+    };
+    if sub.server_store.is_some() {
+        return;
+    }
+    // Straight from the stored bytes into the store's own values.
+    let mut store = CompactStore::new();
+    let loaded = rows.load_into(&mut store, attrs);
+    sub.server_store = Some(store);
+    // And where the stored page starts and ends, as the server said then.
+    sub.restore_beside(meta.page_info.as_deref(), meta.aggregate.as_deref());
+    // Rows read from disk are not a result the server just sent: no version,
+    // no refresh counted. They do say how far the server had got.
+    if let Some(ptx) = meta.processed_tx_id {
+        if sub.processed_tx_id.is_none_or(|current| ptx > current) {
+            sub.processed_tx_id = Some(ptx);
+        }
+    }
+    // The base is the disk's rows, unless some could not be taken as they
+    // are: then the next result is written whole.
+    sub.on_disk.in_step.store(loaded.whole(), Ordering::Release);
+    // And the disk holds the version and the transaction it was last told:
+    // a first answer that restates the rows at the same two writes nothing.
+    if loaded.whole() {
+        sub.on_disk.sent = Some((meta.version, meta.processed_tx_id));
+    }
+    Reactor::recompute_queries(s, &[hash.to_string()]);
+}

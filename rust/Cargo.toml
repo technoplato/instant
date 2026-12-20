@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/instant-core",
+    "crates/instant-schema",
+    "crates/instant-admin",
+    "crates/instant-client",
+    "crates/instant-test",
+    "crates/instant-test-macros",
+    "examples/hello_world",
+    "examples/basic_crud",
+    "examples/typed_schema",
+    "examples/realtime_subscriptions",
+    "examples/rooms_presence",
+    "examples/auth_flow",
+    "examples/roundtrip_benchmark",
+    "examples/cross_sdk_core_benchmark",
+    "examples/tui_common",
+    "examples/tui_crud",
+    "examples/tui_auth",
+    "examples/tui_typed_schema",
+    "examples/tui_realtime",
+    "examples/tui_rooms",
+    "crates/instant-functions",
+    "crates/trinity",
+    "crates/instant-ffi",
+    "crates/instant-ffi-bindgen",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+# Internal crates
+instant-core = { path = "crates/instant-core" }
+instant-schema = { path = "crates/instant-schema" }
+instant-admin = { path = "crates/instant-admin" }
+instant-client = { path = "crates/instant-client" }
+instant-test = { path = "crates/instant-test" }
+instant-test-macros = { path = "crates/instant-test-macros" }
+tui-common = { path = "examples/tui_common" }
+
+# Shared external dependencies
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots", "charset", "http2", "macos-system-configuration"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+futures-util = "0.3"
+url = "2"
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }
+
+# The size check of crates/instant-ffi (scripts/build_instant_xcframework.sh
+# --profile ffi-size): the same code optimised for size. Cargo's own release
+# profile is what the arena links, as its Rust entrant does.
+[profile.ffi-size]
+inherits = "release"
+opt-level = "z"
+codegen-units = 1

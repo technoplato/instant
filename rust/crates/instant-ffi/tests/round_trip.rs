@@ -1,0 +1,3474 @@
+//! The store as a host sees it: every call a host makes, against the
+//! in-process fake Instant server over a loopback socket, with the client's
+//! store in a SQLite file.
+//!
+//! ```text
+//!   this test (the host)            FfiStore                 fake server
+//!   ────────────────────            ────────                 ───────────
+//!   subscribe ────────────────────▶ add-query ─────────────▶
+//!   queryChanged ◀───────────────── rows ◀────────────────── add-query-ok
+//!   pullPatch(since) ─────────────▶ bytes: only what changed
+//!   transact(id, bytes) ──────────▶ outbox on disk, then ──▶ transact
+//!   mutationChanged(id) ◀────────── ◀─────────────────────── transact-ok / error
+//! ```
+//!
+//! The tests read patches with the crate's own reader (`wire::decode_patch`)
+//! into a mirror, as a host's reader does with its own row type.
+
+// A build without its own socket runs two of these tests; the rest of the
+// helpers are then unused, and are not faults.
+#![cfg_attr(not(feature = "rust-socket"), allow(dead_code, unused_imports))]
+
+#[path = "../../instant-client/tests/support/deflate_relay.rs"]
+mod deflate_relay;
+#[path = "../../instant-client/tests/support/fake_server.rs"]
+#[allow(dead_code)]
+mod fake_server;
+#[path = "../../instant-client/tests/support/swift_store.rs"]
+#[allow(dead_code)]
+mod swift_store;
+
+use deflate_relay::{Relay, Wire};
+use fake_server::{Ctl, Mock, Opts};
+use futures_util::{SinkExt, StreamExt};
+use instant_client::HostCommand;
+use instant_core::value::Value;
+use instant_ffi::wire::{self, DecodedChange, DecodedPatch, DecodedRow, WriteBuffer};
+use instant_ffi::{
+    FfiConnectionState, FfiDurability, FfiError, FfiHeldFrame, FfiMutationState, FfiOpenOptions,
+    FfiPageOrder, FfiSignals, FfiSocketTotals, FfiStore, FfiTransportMode,
+};
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+use tokio_tungstenite::tungstenite::Message;
+
+// ---------------------------------------------------------------------------
+// The host's side
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Signal {
+    Query(u64),
+    Connection,
+    Outbox(u64),
+    Mutation(String, FfiMutationState),
+    HostOpen(u64, String),
+    HostWake,
+    /// What `flush` answered when called from inside a signal: was it
+    /// refused as unavailable.
+    FlushInsideASignal {
+        refused: bool,
+    },
+    /// What `pull_patch` returned when called from inside a signal.
+    PullInsideASignal(i64),
+}
+
+/// The signals a store sent, in order, and a way to wait for one.
+#[derive(Default)]
+struct Recorder {
+    seen: Mutex<Vec<Signal>>,
+    more: Condvar,
+    store: OnceLock<Weak<FfiStore>>,
+    /// A host that owns the socket, when the test plays one.
+    host: OnceLock<Arc<Host>>,
+    /// Call back into the store from inside `query_changed`.
+    call_back_inside: AtomicBool,
+}
+
+impl Recorder {
+    fn note(&self, signal: Signal) {
+        self.seen.lock().unwrap().push(signal);
+        self.more.notify_all();
+    }
+
+    fn seen(&self) -> Vec<Signal> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    /// Wait until `ready` answers, 10 seconds at the most. It is asked
+    /// after every signal, and every 20 ms for what no signal announces.
+    fn until<T>(&self, what: &str, mut ready: impl FnMut(&[Signal]) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = self.seen.lock().unwrap();
+        loop {
+            if let Some(found) = ready(&seen) {
+                return found;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("never within 10 s: {what}; the signals were {:?}", &*seen);
+            };
+            seen = self
+                .more
+                .wait_timeout(seen, left.min(Duration::from_millis(20)))
+                .unwrap()
+                .0;
+        }
+    }
+
+    fn until_true(&self, what: &str, mut check: impl FnMut() -> bool) {
+        self.until(what, |_| check().then_some(()));
+    }
+}
+
+impl FfiSignals for Recorder {
+    fn query_changed(&self, subscription: u64) {
+        if self.call_back_inside.swap(false, Ordering::SeqCst) {
+            if let Some(store) = self.store.get().and_then(Weak::upgrade) {
+                let refused = matches!(store.flush(), Err(FfiError::Unavailable { .. }));
+                self.note(Signal::FlushInsideASignal { refused });
+                self.note(Signal::PullInsideASignal(store.pull_patch(
+                    subscription,
+                    0,
+                    0,
+                    &mut [],
+                )));
+            }
+        }
+        self.note(Signal::Query(subscription));
+    }
+
+    fn connection_changed(&self) {
+        self.note(Signal::Connection);
+    }
+
+    fn outbox_changed(&self, unanswered: u64) {
+        self.note(Signal::Outbox(unanswered));
+    }
+
+    fn mutation_changed(&self, mutation_id: String, state: FfiMutationState) {
+        self.note(Signal::Mutation(mutation_id, state));
+    }
+
+    fn host_open(&self, connection: u64, uri: String, _max_message_size: u64) {
+        self.note(Signal::HostOpen(connection, uri.clone()));
+        if let Some(host) = self.host.get() {
+            host.open(connection, uri);
+        }
+    }
+
+    fn host_wake(&self) {
+        self.note(Signal::HostWake);
+        if let Some(host) = self.host.get() {
+            host.wake.notify_one();
+        }
+    }
+}
+
+/// A host that owns the socket: what Swift does with URLSessionWebSocketTask,
+/// done here with a tokio-tungstenite client. It opens a socket when asked,
+/// feeds each frame it receives into the store, and sends what the store
+/// hands it, in order, from one task.
+struct Host {
+    runtime: tokio::runtime::Handle,
+    store: OnceLock<Weak<FfiStore>>,
+    wake: tokio::sync::Notify,
+    sockets: Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<Message>>>,
+    /// Set: every frame is held for the store and not lent to it, and
+    /// these count the frames held and the frames let go.
+    holds: OnceLock<Arc<Holds>>,
+}
+
+/// How many frames a host held for the store, and how many of them the
+/// store has let go.
+#[derive(Default)]
+struct Holds {
+    held: AtomicUsize,
+    let_go: AtomicUsize,
+}
+
+impl Holds {
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.held.load(Ordering::SeqCst),
+            self.let_go.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Hand `bytes` to the store as a frame the host holds: the store reads
+    /// them where they are, and says when it reads them no longer.
+    fn feed(self: &Arc<Self>, store: &FfiStore, connection: u64, bytes: &[u8]) -> bool {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        let frame = Arc::new(HeldFrame {
+            bytes: bytes.to_vec(),
+            holds: self.clone(),
+        });
+        let (address, length) = (frame.bytes.as_ptr() as u64, frame.bytes.len() as u64);
+        store.host_feed_held(connection, address, length, frame)
+    }
+}
+
+/// A frame's bytes in the host's own memory. Dropped when the store lets
+/// go of it, and never before.
+struct HeldFrame {
+    bytes: Vec<u8>,
+    holds: Arc<Holds>,
+}
+
+impl FfiHeldFrame for HeldFrame {}
+
+impl Drop for HeldFrame {
+    fn drop(&mut self) {
+        // The bytes are wiped first: a reader that still had them would
+        // read nonsense and fail its test.
+        self.bytes.fill(0xff);
+        self.holds.let_go.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Host {
+    fn new(runtime: &tokio::runtime::Runtime) -> Arc<Host> {
+        Arc::new(Host {
+            runtime: runtime.handle().clone(),
+            store: OnceLock::new(),
+            wake: tokio::sync::Notify::new(),
+            sockets: Mutex::new(HashMap::new()),
+            holds: OnceLock::new(),
+        })
+    }
+
+    fn store(&self) -> Option<Arc<FfiStore>> {
+        self.store.get().and_then(Weak::upgrade)
+    }
+
+    fn open(self: &Arc<Self>, connection: u64, uri: String) {
+        let host = self.clone();
+        self.runtime.spawn(async move {
+            let Some(store) = host.store() else { return };
+            let socket = match tokio_tungstenite::connect_async(uri.as_str()).await {
+                Ok((socket, _)) => socket,
+                Err(e) => return store.host_closed(connection, Some(e.to_string())),
+            };
+            let (mut write, mut read) = socket.split();
+            let (outgoing, mut to_send) = tokio::sync::mpsc::unbounded_channel();
+            host.sockets.lock().unwrap().insert(connection, outgoing);
+            store.host_opened(connection);
+            loop {
+                tokio::select! {
+                    frame = read.next() => match frame {
+                        Some(Ok(Message::Text(text))) => match host.holds.get() {
+                            Some(holds) => {
+                                holds.feed(&store, connection, text.as_str().as_bytes());
+                            }
+                            None => {
+                                store.host_feed_frame(connection, text.as_str().as_bytes());
+                            }
+                        },
+                        Some(Ok(Message::Pong(_))) => store.host_alive(connection),
+                        Some(Ok(Message::Close(_))) | None => {
+                            store.host_closed(connection, None);
+                            break;
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => {
+                            store.host_closed(connection, Some(e.to_string()));
+                            break;
+                        }
+                    },
+                    message = to_send.recv() => match message {
+                        // The client asked for the close: nothing to report.
+                        Some(Message::Close(_)) | None => {
+                            let _ = write.close().await;
+                            break;
+                        }
+                        Some(message) => {
+                            if let Err(e) = write.send(message).await {
+                                store.host_closed(connection, Some(e.to_string()));
+                                break;
+                            }
+                        }
+                    },
+                }
+            }
+            host.sockets.lock().unwrap().remove(&connection);
+        });
+    }
+
+    /// The one task that drains the store after each wake. Its buffer
+    /// starts too small for any frame, so the "this much is needed" answer
+    /// is taken on every run.
+    fn pump(self: &Arc<Self>) {
+        let host = self.clone();
+        self.runtime.spawn(async move {
+            let mut buffer = vec![0u8; 16];
+            loop {
+                host.wake.notified().await;
+                let Some(store) = host.store() else { return };
+                loop {
+                    let written = store.host_drain(&mut buffer);
+                    if written == 0 {
+                        break;
+                    }
+                    if written < 0 {
+                        buffer.resize(written.unsigned_abs() as usize, 0);
+                        continue;
+                    }
+                    let commands = wire::decode_host_commands(&buffer[..written as usize])
+                        .expect("host commands");
+                    for command in commands {
+                        let message = match &command {
+                            HostCommand::Text { text, .. } => Message::text(text.clone()),
+                            HostCommand::Ping { .. } => Message::Ping(Default::default()),
+                            HostCommand::Close { .. } => Message::Close(None),
+                        };
+                        if let Some(socket) =
+                            host.sockets.lock().unwrap().get(&command.connection())
+                        {
+                            let _ = socket.send(message);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// What a host keeps of one subscription: its rows and the version they
+/// are at, brought up to date by patches alone.
+#[derive(Default)]
+struct Mirror {
+    epoch: u64,
+    version: u64,
+    rows: Vec<DecodedRow>,
+    failure: Option<String>,
+    patches: Vec<DecodedPatch>,
+    buffer: Vec<u8>,
+}
+
+impl Mirror {
+    /// Pull until the store has nothing newer, applying each patch.
+    fn pull(&mut self, store: &FfiStore, subscription: u64) {
+        loop {
+            let written =
+                store.pull_patch(subscription, self.epoch, self.version, &mut self.buffer);
+            if written == 0 {
+                return;
+            }
+            if written < 0 {
+                self.buffer.resize(written.unsigned_abs() as usize, 0);
+                continue;
+            }
+            let patch = wire::decode_patch(&self.buffer[..written as usize])
+                .expect("a patch the reader takes");
+            assert!(
+                (patch.epoch, patch.version) != (self.epoch, self.version),
+                "a pull brought the version the host already holds"
+            );
+            (self.epoch, self.version) = (patch.epoch, patch.version);
+            match &patch.failure {
+                Some(why) => {
+                    self.failure = Some(why.clone());
+                    self.rows.clear();
+                }
+                None => {
+                    self.failure = None;
+                    let collection = &patch.collections[0];
+                    assert!(
+                        collection.change.apply(&mut self.rows, collection.rows),
+                        "a patch did not fit the rows it was made for: {patch:?}"
+                    );
+                }
+            }
+            self.patches.push(patch);
+        }
+    }
+
+    fn titles(&self) -> Vec<(String, String)> {
+        let mut titles: Vec<(String, String)> = self
+            .rows
+            .iter()
+            .map(|row| (row.id.clone(), text_of(row, "title")))
+            .collect();
+        titles.sort();
+        titles
+    }
+}
+
+fn field<'a>(row: &'a DecodedRow, name: &str) -> Option<&'a Value> {
+    row.fields
+        .iter()
+        .find(|(held, _)| held == name)
+        .map(|(_, value)| value)
+}
+
+fn text_of(row: &DecodedRow, name: &str) -> String {
+    match field(row, name) {
+        Some(Value::String(text)) => text.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(id, title)| (id.to_string(), title.to_string()))
+        .collect()
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("the test's runtime")
+}
+
+fn temp_store(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("instant-ffi-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("store.sqlite")
+}
+
+fn options(path: &Path, url: &str, transport: FfiTransportMode) -> FfiOpenOptions {
+    FfiOpenOptions {
+        app_id: "app".to_owned(),
+        ws_uri: url.to_owned(),
+        sqlite_path: path.to_str().unwrap().to_owned(),
+        durability: FfiDurability::Normal,
+        transport,
+        refresh_delta: false,
+        emit_whole_result: false,
+        refresh_token: None,
+        runtime_threads: 0,
+        // Quick reconnects, so a test that cuts the socket does not wait.
+        reconnect_base_ms: 20,
+        reconnect_max_ms: 60,
+        socket_compression: true,
+        local_answers: false,
+        declared_attrs: None,
+        retire_superseded_refusals: false,
+    }
+}
+
+fn open(options: FfiOpenOptions) -> (Arc<FfiStore>, Arc<Recorder>) {
+    let signals = Arc::new(Recorder::default());
+    let store = FfiStore::open(options, signals.clone()).expect("open the store");
+    let _ = signals.store.set(Arc::downgrade(&store));
+    (store, signals)
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn wait_for_state(store: &FfiStore, signals: &Recorder, state: FfiConnectionState) {
+    signals.until_true(&format!("the connection is {state:?}"), || {
+        store.connection_health().state == state
+    });
+}
+
+/// A second, read-only connection to the store's file, as a host's own
+/// probe opens beside the client's.
+fn read_only(path: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("a second connection")
+}
+
+fn outbox_on_disk(path: &Path) -> Vec<(String, String)> {
+    let db = read_only(path);
+    let mut rows = db
+        .prepare("SELECT event_id, state FROM outbox ORDER BY seq")
+        .unwrap();
+    let read = rows
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    read.map(Result::unwrap).collect()
+}
+
+fn transacts_seen(mock: &Mock) -> Vec<String> {
+    mock.frames_with_op("transact")
+        .into_iter()
+        .map(|(_, frame)| {
+            frame["client-event-id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The device's own copy of every entity
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct DeviceHeard(AtomicUsize);
+
+impl instant_ffi::FfiDeviceListener for DeviceHeard {
+    fn device_changed(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn device_titles(bytes: &[u8]) -> Vec<(String, String)> {
+    let rows = wire::decode_device_rows(bytes).expect("device rows");
+    let mut titles: Vec<(String, String)> = rows
+        .entities
+        .iter()
+        .map(|(id, facts)| {
+            let title = facts
+                .iter()
+                .find(|(name, _, _)| name == "todos/title")
+                .and_then(|(_, value, _)| value.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            (id.clone(), title)
+        })
+        .collect();
+    titles.sort();
+    titles
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn what_the_device_holds_is_read_with_no_query_open_and_its_changes_are_named() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one", "status": "open"}));
+    mock.put("todos", "t2", json!({"title": "two", "status": "done"}));
+    let path = temp_store("device");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let heard = Arc::new(DeviceHeard::default());
+    store.watch_device(heard.clone()).unwrap();
+    store.connect().unwrap();
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+
+    // The query's rows reach the device's copy, and the listener hears it.
+    let all = json!({"ns": "todos"}).to_string();
+    signals.until_true("the device holds both rows", || {
+        device_titles(&store.device_read(all.clone()).unwrap()) == pairs(&[("t1", "one"), ("t2", "two")])
+    });
+    assert!(heard.0.load(Ordering::SeqCst) > 0, "the listener heard the rows arrive");
+    let changed = store.device_changes().unwrap();
+    assert!(!changed.all);
+    let mut named = changed.ids.clone();
+    named.sort();
+    named.dedup();
+    assert_eq!(named, ["t1", "t2"]);
+
+    // With the query closed, the rows are still read: by a value, by ids.
+    store.unsubscribe(subscription);
+    let done = json!({"ns": "todos", "where": ["todos/status", "done"], "follow": []}).to_string();
+    assert_eq!(device_titles(&store.device_read(done).unwrap()), pairs(&[("t2", "two")]));
+    let by_ids = wire::decode_device_rows(&store.device_entities(vec!["t1".into(), "t9".into()]).unwrap()).unwrap();
+    assert_eq!(by_ids.entities.len(), 1);
+    assert_eq!(by_ids.gone, ["t9"]);
+
+    // A scope that is not one is refused, not read as everything.
+    assert!(matches!(store.device_read("[]".to_owned()), Err(FfiError::BadInput { .. })));
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn rows_kept_of_an_earlier_answer_are_not_said_to_be_only_this_devices() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let path = temp_store("kept-not-device-only");
+    let local = || FfiOpenOptions {
+        local_answers: true,
+        ..options(&path, &mock.url(), FfiTransportMode::RustSocket)
+    };
+    {
+        let (store, signals) = open(local());
+        store.connect().unwrap();
+        let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+        let mut mirror = Mirror::default();
+        signals.until_true("the server's row", || {
+            mirror.pull(&store, subscription);
+            mirror.titles() == pairs(&[("t1", "one")])
+        });
+        assert!(from_server(&mirror) && !device_only(&mirror));
+        store.flush().unwrap();
+        store.close();
+    }
+    // The next process never connects: the rows are the ones kept.
+    let (store, signals) = open(local());
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the kept row", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "one")])
+    });
+    assert!(!from_server(&mirror), "no server said them in this process");
+    assert!(!device_only(&mirror), "a server said them in an earlier one");
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_large_swift_stores_rows_are_brought_behind_an_open_store() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("older-rows");
+    let swift = path.parent().unwrap().join("large-swift.sqlite");
+    // 16,700 notes of three facts: more than a launch brings.
+    const NOTES: usize = 16_700;
+    {
+        let mut db = rusqlite::Connection::open(&swift).expect("a new file");
+        db.execute_batch(swift_store::SWIFT_SCHEMA).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO instant_attributes VALUES
+                 ('notes/id', '{"cardinality":"one","id":"notes/id","name":"id","namespace":"notes","valueType":"string"}'),
+                 ('notes/title', '{"cardinality":"one","id":"notes/title","name":"title","namespace":"notes","valueType":"string"}'),
+                 ('notes/n', '{"cardinality":"one","id":"notes/n","name":"n","namespace":"notes","valueType":"number"}');"#,
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        {
+            let mut insert = tx.prepare("INSERT INTO instant_triples VALUES (?1, ?2, ?3, '1', 1)").unwrap();
+            for n in 0..NOTES {
+                let id = format!("00000000-0000-4000-8000-{n:012}");
+                insert.execute((&id, "notes/id", format!(r#"{{"string":{{"_0":"{id}"}}}}"#))).unwrap();
+                insert.execute((&id, "notes/title", format!(r#"{{"string":{{"_0":"note {n}"}}}}"#))).unwrap();
+                insert.execute((&id, "notes/n", format!(r#"{{"number":{{"_0":{n}}}}}"#))).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    let as_it_was = std::fs::read(&swift).unwrap();
+
+    let done = instant_ffi::migrate_from_swift_sqlite(
+        swift.to_str().unwrap().to_owned(),
+        path.to_str().unwrap().to_owned(),
+        "app".to_owned(),
+        mock.url(),
+    )
+    .expect("the migration");
+    assert_eq!((done.attributes, done.older_entities), (3, 0));
+    assert!(done.older_rows_waiting, "50,100 facts are more than a launch brings");
+
+    // The store opens with none of them, brings them behind, and says so.
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let heard = Arc::new(DeviceHeard::default());
+    store.watch_device(heard.clone()).unwrap();
+    signals.until_true("every older row brought", || !store.older_rows_waiting().unwrap());
+    let all = json!({"ns": "notes"}).to_string();
+    let rows = wire::decode_device_rows(&store.device_read(all.clone()).unwrap()).expect("device rows");
+    assert_eq!(rows.entities.len(), NOTES);
+    signals.until_true("the listener hears the rows are in", || heard.0.load(Ordering::SeqCst) > 0);
+    assert!(store.device_changes().unwrap().all, "any entity may have changed");
+    store.close();
+
+    // The next launch has nothing to bring, and the Swift file is as it was.
+    let (store, _signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    assert!(!store.older_rows_waiting().unwrap());
+    let rows = wire::decode_device_rows(&store.device_read(all).unwrap()).expect("device rows");
+    assert_eq!(rows.entities.len(), NOTES);
+    store.close();
+    assert_eq!(std::fs::read(&swift).unwrap(), as_it_was, "the Swift file was written");
+}
+
+// ---------------------------------------------------------------------------
+// Queries: every row once, then only what changed
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_subscription_pulls_every_row_once_and_then_only_what_changed() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one", "n": 1}));
+    mock.put("todos", "t2", json!({"title": "two", "n": 2.5}));
+    // A text where the others hold a number: it crosses as the text it is.
+    mock.put("todos", "t3", json!({"title": "three", "n": "three"}));
+    let path = temp_store("deltas");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    assert_eq!(store.connection_health().state, FfiConnectionState::Idle);
+    assert!(
+        !store.connection_health().is_open,
+        "nothing is open before connect"
+    );
+
+    store.connect().unwrap();
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+
+    // The first pull into a buffer too small says how big a buffer it
+    // wants, and the same patch is handed over on the retry.
+    let needed = signals.until("a first result", |_| {
+        let answer = store.pull_patch(subscription, 0, 0, &mut [0u8; 8]);
+        (answer != 0).then_some(answer)
+    });
+    assert!(
+        needed < 0,
+        "8 bytes hold no patch, and the store said {needed}"
+    );
+    let mut mirror = Mirror::default();
+    mirror.buffer = vec![0; needed.unsigned_abs() as usize];
+    mirror.pull(&store, subscription);
+    let first = &mirror.patches[0];
+    assert_eq!((first.kind, first.base_version), (wire::PATCH_WHOLE, 0));
+    let after_first = store.telemetry();
+    assert_eq!(
+        after_first.patches_whole, 1,
+        "the retry is the same patch, not a second one"
+    );
+    assert_eq!(after_first.bytes_out, needed.unsigned_abs());
+
+    signals.until_true("the three rows", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "one"), ("t2", "two"), ("t3", "three")])
+    });
+    let by_id = |mirror: &Mirror, id: &str| {
+        mirror
+            .rows
+            .iter()
+            .find(|row| row.id == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(field(&by_id(&mirror, "t1"), "n"), Some(&Value::Int(1)));
+    assert_eq!(
+        field(&by_id(&mirror, "t2"), "n"),
+        Some(&Value::Float(instant_core::value::OrderedFloat(2.5)))
+    );
+    assert_eq!(
+        field(&by_id(&mirror, "t3"), "n"),
+        Some(&Value::from("three"))
+    );
+    assert_eq!(
+        store.pull_patch(subscription, mirror.epoch, mirror.version, &mut [0u8; 8]),
+        0,
+        "nothing newer"
+    );
+
+    // One row more at the server: one row crosses.
+    let (before, patches_before) = (store.telemetry(), mirror.patches.len());
+    mock.put("todos", "t4", json!({"title": "four", "n": 4}));
+    mock.send(Ctl::Refresh { only: vec![] });
+    signals.until_true("the fourth row", || {
+        mirror.pull(&store, subscription);
+        mirror.rows.len() == 4
+    });
+    assert!(mirror.patches[patches_before..]
+        .iter()
+        .all(|patch| patch.kind == wire::PATCH_DELTA));
+    assert_eq!(
+        store.telemetry().rows_encoded - before.rows_encoded,
+        1,
+        "an append crosses as one row, not four"
+    );
+
+    // One row edited: one row crosses, in its place.
+    let (before, patches_before) = (store.telemetry(), mirror.patches.len());
+    mock.put("todos", "t2", json!({"title": "TWO", "n": 2.5}));
+    mock.send(Ctl::Refresh { only: vec![] });
+    signals.until_true("the edit", || {
+        mirror.pull(&store, subscription);
+        text_of(&by_id(&mirror, "t2"), "title") == "TWO"
+    });
+    assert!(mirror.patches[patches_before..]
+        .iter()
+        .all(|patch| patch.kind == wire::PATCH_DELTA));
+    assert_eq!(store.telemetry().rows_encoded - before.rows_encoded, 1);
+
+    // One row gone: no row crosses, only its position.
+    let (before, patches_before) = (store.telemetry(), mirror.patches.len());
+    mock.delete("todos", "t1");
+    mock.send(Ctl::Refresh { only: vec![] });
+    signals.until_true("the removal", || {
+        mirror.pull(&store, subscription);
+        mirror.rows.len() == 3
+    });
+    assert_eq!(store.telemetry().rows_encoded - before.rows_encoded, 0);
+    assert!(mirror.patches[patches_before..].iter().any(|patch| matches!(
+        &patch.collections[0].change,
+        DecodedChange::Delta { removed, inserted, updated } if removed.len() == 1 && inserted.is_empty() && updated.is_empty()
+    )));
+
+    // The rows built from patches are the query's rows, in its order.
+    let mut fresh = Mirror::default();
+    fresh.pull(&store, subscription);
+    assert_eq!(mirror.rows, fresh.rows);
+    assert_eq!(
+        mirror.titles(),
+        pairs(&[("t2", "TWO"), ("t3", "three"), ("t4", "four")])
+    );
+
+    let telemetry = store.telemetry();
+    assert_eq!(telemetry.whole_fallbacks, 0);
+    assert_eq!(
+        telemetry.patches_whole, 2,
+        "the first pull and the check just above"
+    );
+    assert_eq!(
+        telemetry.crossings,
+        telemetry.calls_in + telemetry.signals_out
+    );
+    assert!(telemetry.signals_out > 0 && telemetry.bytes_out > 0);
+
+    // A host that lost a patch names the version it really holds.
+    mock.put("todos", "t5", json!({"title": "five", "n": 5}));
+    mock.send(Ctl::Refresh { only: vec![] });
+    signals.until_true("the fifth row", || {
+        fresh.pull(&store, subscription);
+        fresh.rows.len() == 4
+    });
+    let mut behind = vec![0u8; 1 << 16];
+    let written = store.pull_patch(subscription, mirror.epoch, mirror.version, &mut behind);
+    let patch = wire::decode_patch(&behind[..written as usize]).unwrap();
+    assert_eq!(
+        patch.kind,
+        wire::PATCH_WHOLE,
+        "the store cannot patch from a version it no longer holds"
+    );
+    assert_eq!(store.telemetry().whole_fallbacks, 1);
+
+    store.unsubscribe(subscription);
+    assert_eq!(
+        store.pull_patch(subscription, 0, 0, &mut behind),
+        0,
+        "an ended subscription has nothing"
+    );
+    signals.until_true("the server is told", || {
+        mock.frames_with_op("remove-query").len() == 1
+    });
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn the_foil_restates_every_row_on_every_pull() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    for n in 1..=3 {
+        mock.put(
+            "todos",
+            &format!("t{n}"),
+            json!({"title": format!("todo {n}"), "n": n}),
+        );
+    }
+    let path = temp_store("foil");
+    let mut foil = options(&path, &mock.url(), FfiTransportMode::RustSocket);
+    foil.emit_whole_result = true;
+    let (store, signals) = open(foil);
+    store.connect().unwrap();
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the three rows", || {
+        mirror.pull(&store, subscription);
+        mirror.rows.len() == 3
+    });
+
+    let before = store.telemetry();
+    mock.put("todos", "t4", json!({"title": "todo 4", "n": 4}));
+    mock.send(Ctl::Refresh { only: vec![] });
+    signals.until_true("the fourth row", || {
+        mirror.pull(&store, subscription);
+        mirror.rows.len() == 4
+    });
+    let after = store.telemetry();
+    assert!(mirror
+        .patches
+        .iter()
+        .all(|patch| patch.kind == wire::PATCH_WHOLE));
+    assert_eq!(
+        after.rows_encoded - before.rows_encoded,
+        4,
+        "an append restates all four rows"
+    );
+    assert_eq!(
+        (after.patches_delta, after.whole_fallbacks),
+        (0, 0),
+        "restating was asked for, nothing fell back"
+    );
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_query_the_server_refuses_is_told_once_as_a_failed_patch() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts {
+        error_for_ns: Some("notes".into()),
+        ..Opts::default()
+    }));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let path = temp_store("failed-query");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+
+    assert!(matches!(
+        store.subscribe("not json".to_owned()),
+        Err(FfiError::BadInput { .. })
+    ));
+    assert!(matches!(
+        store.subscribe("[1]".to_owned()),
+        Err(FfiError::BadInput { .. })
+    ));
+
+    let refused = store.subscribe(json!({"notes": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the refusal", || {
+        mirror.pull(&store, refused);
+        mirror.failure.is_some()
+    });
+    assert_eq!(mirror.patches.last().unwrap().kind, wire::PATCH_FAILED);
+    assert_eq!(
+        store.pull_patch(refused, mirror.epoch, mirror.version, &mut [0u8; 512]),
+        0,
+        "a failure is told once"
+    );
+
+    // Another query on the same store is not touched by it.
+    let fine = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    assert_ne!(fine, refused);
+    let mut todos = Mirror::default();
+    signals.until_true("the other query's row", || {
+        todos.pull(&store, fine);
+        todos.titles() == pairs(&[("t1", "one")])
+    });
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_blocking_call_from_inside_a_signal_is_refused_and_a_pull_is_not() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let path = temp_store("inside-a-signal");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    signals.call_back_inside.store(true, Ordering::SeqCst);
+    store.connect().unwrap();
+    store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let (refused, pulled) = signals.until("the calls made inside the signal", |seen| {
+        let refused = seen.iter().find_map(|signal| match signal {
+            Signal::FlushInsideASignal { refused } => Some(*refused),
+            _ => None,
+        })?;
+        let pulled = seen.iter().find_map(|signal| match signal {
+            Signal::PullInsideASignal(answer) => Some(*answer),
+            _ => None,
+        })?;
+        Some((refused, pulled))
+    });
+    assert!(
+        refused,
+        "flush waits on the client's runtime: from one of its threads it is refused, not hung"
+    );
+    assert!(
+        pulled < 0,
+        "a pull never waits: it answered {pulled} (a size) from inside the signal"
+    );
+    // From the host's own thread the same call goes through.
+    store.flush().unwrap();
+    store.close();
+    assert!(
+        matches!(store.flush(), Err(FfiError::Unavailable { .. })),
+        "a closed store refuses"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Writes: durable before the call returns, answered later
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_write_is_on_disk_and_shown_when_transact_returns_and_accepted_later() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts {
+        hold_transacts: true,
+        ..Opts::default()
+    }));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let path = temp_store("write");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+
+    // No catalog yet: the store says so, and keeps nothing.
+    let early = WriteBuffer::new()
+        .update("todos", &new_id(), &[("title", Value::from("too early"))])
+        .finish();
+    assert!(matches!(
+        store.transact(new_id(), &early),
+        Err(FfiError::NotReady { .. })
+    ));
+    assert!(matches!(
+        store.transact(new_id(), b"not a write"),
+        Err(FfiError::BadInput { .. })
+    ));
+
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    assert!(store.connection_health().is_open);
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the server's row", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "one")])
+    });
+
+    let (row, mutation) = (new_id(), new_id());
+    let write = WriteBuffer::new()
+        .update(
+            "todos",
+            &row,
+            &[("title", Value::from("written here")), ("n", Value::Int(7))],
+        )
+        .finish();
+    let before = store.telemetry();
+    store.transact(mutation.clone(), &write).unwrap();
+
+    // On disk under the id the host chose, read by a second connection.
+    assert_eq!(
+        outbox_on_disk(&path),
+        vec![(mutation.clone(), "pending".to_owned())]
+    );
+    assert_eq!(store.pending_count(), 1);
+    assert_eq!(
+        store.telemetry().bytes_in - before.bytes_in,
+        write.len() as u64
+    );
+    // The store is the WAL file of 8,192-byte pages the client's own
+    // `Durability::Normal` makes.
+    let db = read_only(&path);
+    let journal: String = db
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    let page_size: i64 = db
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!((journal.as_str(), page_size), ("wal", 8192));
+    // The store says so itself, with what a second connection cannot see:
+    // how the client's own connection syncs, checkpoints and caches.
+    let settings = store.store_settings().unwrap();
+    assert_eq!(
+        (
+            settings.journal_mode.as_str(),
+            settings.synchronous,
+            settings.wal_autocheckpoint,
+            settings.checkpoint_fullfsync,
+            settings.cache_size,
+            settings.page_size,
+        ),
+        ("wal", 1, 4000, true, -2048, 8192)
+    );
+    assert_eq!(settings.sqlite_version, rusqlite::version());
+    let integrity: String = db
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+
+    // Shown over the query's rows before the server has said anything.
+    let (before, patches_before) = (store.telemetry(), mirror.patches.len());
+    signals.until_true("the written row", || {
+        mirror.pull(&store, subscription);
+        mirror.rows.iter().any(|shown| shown.id == row)
+    });
+    assert!(mirror.patches[patches_before..]
+        .iter()
+        .all(|patch| patch.kind == wire::PATCH_DELTA));
+    assert_eq!(
+        store.telemetry().rows_encoded - before.rows_encoded,
+        1,
+        "the write crosses as one row"
+    );
+    let shown = mirror.rows.iter().find(|shown| shown.id == row).unwrap();
+    assert_eq!(
+        (text_of(shown, "title").as_str(), field(shown, "n")),
+        ("written here", Some(&Value::Int(7)))
+    );
+    signals.until_true("the server holds the write", || {
+        transacts_seen(&mock) == vec![mutation.clone()]
+    });
+    assert!(
+        !signals
+            .seen()
+            .iter()
+            .any(|signal| matches!(signal, Signal::Mutation(..))),
+        "the server has not answered"
+    );
+
+    // A second write under the id of one the server has not answered is
+    // refused, and the first is untouched.
+    let again = store.transact(mutation.clone(), &write);
+    assert!(matches!(again, Err(FfiError::Store { .. })), "{again:?}");
+    assert_eq!(store.pending_count(), 1);
+    assert_eq!(
+        outbox_on_disk(&path),
+        vec![(mutation.clone(), "pending".to_owned())]
+    );
+
+    mock.send(Ctl::ReplyTransact { idx: 0, ok: true });
+    let answer = signals.until("the server's answer", |seen| {
+        seen.iter().find_map(|signal| match signal {
+            Signal::Mutation(id, state) if *id == mutation => Some(state.clone()),
+            _ => None,
+        })
+    });
+    assert!(
+        matches!(answer, FfiMutationState::Accepted { tx_id: Some(_) }),
+        "{answer:?}"
+    );
+    signals.until_true("the outbox is answered", || store.pending_count() == 0);
+    // The signal follows the count: it is waited for, not read at once.
+    let outbox = signals.until("the outbox's two signals", |seen| {
+        let counts: Vec<u64> = seen
+            .iter()
+            .filter_map(|signal| match signal {
+                Signal::Outbox(unanswered) => Some(*unanswered),
+                _ => None,
+            })
+            .collect();
+        (counts.len() >= 2).then_some(counts)
+    });
+    assert_eq!(
+        outbox,
+        vec![1, 0],
+        "the host heard the outbox fill and empty"
+    );
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_write_made_offline_waits_on_disk_and_the_next_process_sends_it() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let addr = mock.addr;
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let path = temp_store("offline");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the server's row", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "one")])
+    });
+
+    // The server goes away.
+    rt.block_on(mock.stop_listening());
+    mock.send(Ctl::CloseAll);
+    signals.until_true("the connection is seen to be down", || {
+        !store.connection_health().is_open
+    });
+
+    let (row, mutation) = (new_id(), new_id());
+    let write = WriteBuffer::new()
+        .update("todos", &row, &[("title", Value::from("made offline"))])
+        .finish();
+    store.transact(mutation.clone(), &write).unwrap();
+    assert_eq!(store.pending_count(), 1);
+    assert_eq!(
+        outbox_on_disk(&path),
+        vec![(mutation.clone(), "pending".to_owned())]
+    );
+    signals.until_true("the row is shown offline", || {
+        mirror.pull(&store, subscription);
+        mirror.rows.iter().any(|shown| shown.id == row)
+    });
+    assert!(
+        transacts_seen(&mock).is_empty(),
+        "nothing reached the server"
+    );
+
+    // The process ends with the write unanswered.
+    store.close();
+    assert!(signals.seen().contains(&Signal::Mutation(
+        mutation.clone(),
+        FfiMutationState::Unanswered
+    )));
+    drop(store);
+
+    // The next process: the write is there before any connection, and the
+    // rows the last process showed are shown from the disk.
+    let mock = rt.block_on(Mock::start_at(addr, Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    assert_eq!(
+        store.pending_count(),
+        1,
+        "read back from the outbox at open"
+    );
+    assert_eq!(store.connection_health().state, FfiConnectionState::Idle);
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the rows from the disk, the unsent write over them", || {
+        mirror.pull(&store, subscription);
+        mirror
+            .titles()
+            .iter()
+            .any(|(id, title)| *id == row && title == "made offline")
+            && mirror.titles().iter().any(|(id, _)| id == "t1")
+    });
+    assert!(
+        transacts_seen(&mock).is_empty(),
+        "nothing is sent before connect"
+    );
+
+    store.connect().unwrap();
+    signals.until_true("the write is sent under the id it was made with", || {
+        transacts_seen(&mock) == vec![mutation.clone()]
+    });
+    signals.until_true("the outbox is answered", || store.pending_count() == 0);
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_refused_write_is_kept_listed_sent_again_and_discarded() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts {
+        refuse_writes_touching: Some("bad".into()),
+        ..Opts::default()
+    }));
+    let path = temp_store("refusal");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    assert_eq!(
+        (
+            store.failed_count().unwrap(),
+            store.quarantined_count().unwrap()
+        ),
+        (0, 0)
+    );
+
+    let mutation = new_id();
+    let write = WriteBuffer::new()
+        .update("todos", "bad-1", &[("title", Value::from("refused"))])
+        .finish();
+    store.transact(mutation.clone(), &write).unwrap();
+    let refusals = |seen: &[Signal]| -> Vec<String> {
+        seen.iter()
+            .filter_map(|signal| match signal {
+                Signal::Mutation(id, FfiMutationState::Refused { message }) if *id == mutation => {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let told = signals.until("the refusal", |seen| refusals(seen).first().cloned());
+    assert!(told.contains("Permission denied"), "{told}");
+    signals.until_true("the refusal is kept", || store.failed_count().unwrap() == 1);
+    signals.until_true("the outbox lets it go", || store.pending_count() == 0);
+
+    let page = store
+        .failed_page(FfiPageOrder::NewestFirst, None, 10)
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(
+        (
+            page[0].mutation_id.as_str(),
+            page[0].kind.as_str(),
+            page[0].status
+        ),
+        (mutation.as_str(), "permission-denied", Some(400))
+    );
+    assert!(
+        page[0].message.contains("Permission denied"),
+        "{}",
+        page[0].message
+    );
+    assert!(
+        store
+            .failed_page(FfiPageOrder::NewestFirst, Some(page[0].id), 10)
+            .unwrap()
+            .is_empty(),
+        "nothing is older than the only one"
+    );
+    assert!(
+        store
+            .failed_page(FfiPageOrder::OldestFirst, Some(page[0].id), 10)
+            .unwrap()
+            .is_empty(),
+        "and nothing is newer"
+    );
+    assert!(matches!(
+        store.failed_page(FfiPageOrder::NewestFirst, None, 0),
+        Err(FfiError::BadInput { .. })
+    ));
+    assert!(matches!(
+        store.failed_page(FfiPageOrder::OldestFirst, None, 501),
+        Err(FfiError::BadInput { .. })
+    ));
+
+    // Sent again as it was, under the same id; the server refuses it again
+    // and it is kept again.
+    assert!(store.retry_failed(mutation.clone()).unwrap());
+    signals.until("the second refusal", |seen| {
+        (refusals(seen).len() == 2).then_some(())
+    });
+    signals.until_true("kept again", || store.failed_count().unwrap() == 1);
+    assert_eq!(
+        transacts_seen(&mock),
+        vec![mutation.clone(), mutation.clone()]
+    );
+
+    assert!(store.discard_failed(mutation.clone()).unwrap());
+    assert_eq!(store.failed_count().unwrap(), 0);
+    assert!(
+        !store.discard_failed(mutation.clone()).unwrap(),
+        "it is gone"
+    );
+    assert!(
+        !store.retry_failed(mutation.clone()).unwrap(),
+        "nothing to send again"
+    );
+    assert!(
+        !store.retry_failed(new_id()).unwrap(),
+        "a write the store never refused"
+    );
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn refused_writes_are_paged_from_either_end() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts {
+        refuse_writes_touching: Some("bad".into()),
+        ..Opts::default()
+    }));
+    let path = temp_store("refusal-pages");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+
+    // Five refusals, one after the other, so their order is the order made.
+    let mut made = Vec::new();
+    for n in 0..5 {
+        let mutation = new_id();
+        let write = WriteBuffer::new()
+            .update(
+                "todos",
+                &format!("bad-{n}"),
+                &[("title", Value::from("refused"))],
+            )
+            .finish();
+        store.transact(mutation.clone(), &write).unwrap();
+        signals.until_true("the refusal is kept", || {
+            store.failed_count().unwrap() == made.len() as u64 + 1
+        });
+        made.push(mutation);
+    }
+
+    let walk = |order: FfiPageOrder| -> Vec<String> {
+        let (mut seen, mut from) = (Vec::new(), None);
+        loop {
+            let page = store.failed_page(order, from, 2).unwrap();
+            if page.is_empty() {
+                return seen;
+            }
+            assert!(page.len() <= 2);
+            from = page.last().map(|refused| refused.id);
+            seen.extend(page.into_iter().map(|refused| refused.mutation_id));
+        }
+    };
+    assert_eq!(
+        walk(FfiPageOrder::OldestFirst),
+        made,
+        "the order refused in"
+    );
+    let mut backwards = made.clone();
+    backwards.reverse();
+    assert_eq!(walk(FfiPageOrder::NewestFirst), backwards);
+    store.close();
+}
+
+// ---------------------------------------------------------------------------
+// Disconnected, and connected again
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_store_disconnected_keeps_what_it_holds_and_connects_again() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let path = temp_store("reconnect");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the server's row", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "one")])
+    });
+
+    // The socket is closed when `disconnect` returns.
+    store.disconnect().unwrap();
+    let health = store.connection_health();
+    assert_eq!(
+        (health.state, health.is_open),
+        (FfiConnectionState::Closed, false)
+    );
+
+    // A write made while disconnected is held, and shown by the
+    // subscription made before.
+    let (row, mutation) = (new_id(), new_id());
+    let write = WriteBuffer::new()
+        .update(
+            "todos",
+            &row,
+            &[("title", Value::from("made while disconnected"))],
+        )
+        .finish();
+    store.transact(mutation.clone(), &write).unwrap();
+    assert_eq!(store.pending_count(), 1);
+    mirror.pull(&store, subscription);
+    assert!(
+        mirror.rows.iter().any(|shown| shown.id == row),
+        "the subscription lives on while disconnected"
+    );
+
+    // Several times the longest wait between attempts: no socket is made,
+    // and the write is waiting, not given up.
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        mock.conn_count(),
+        1,
+        "a disconnected store does not reconnect"
+    );
+    assert_eq!(store.connection_health().state, FfiConnectionState::Closed);
+    assert!(transacts_seen(&mock).is_empty());
+    assert!(
+        !signals
+            .seen()
+            .iter()
+            .any(|signal| matches!(signal, Signal::Mutation(..))),
+        "nothing is said of a write that is still waiting"
+    );
+    // Disconnecting twice is disconnecting once.
+    store.disconnect().unwrap();
+
+    // Connected again: the write is sent under its id, and the same
+    // subscription is fed over the new socket.
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    let answer = signals.until("the server's answer", |seen| {
+        seen.iter().find_map(|signal| match signal {
+            Signal::Mutation(id, state) if *id == mutation => Some(state.clone()),
+            _ => None,
+        })
+    });
+    assert!(
+        matches!(answer, FfiMutationState::Accepted { tx_id: Some(_) }),
+        "{answer:?}"
+    );
+    assert_eq!(transacts_seen(&mock), vec![mutation.clone()]);
+    assert_eq!(mock.conn_count(), 2);
+    signals.until_true("the outbox is answered", || store.pending_count() == 0);
+    mock.put("todos", "t3", json!({"title": "three"}));
+    mock.send(Ctl::Refresh { only: vec![] });
+    signals.until_true("a row sent over the second socket", || {
+        mirror.pull(&store, subscription);
+        mirror.titles().iter().any(|(id, _)| id == "t3")
+    });
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_write_names_the_subscriptions_it_changed_and_each_is_ready_to_pull() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts {
+        hold_transacts: true,
+        ..Opts::default()
+    }));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    mock.put("notes", "n1", json!({"title": "a note"}));
+    let path = temp_store("write-names");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    let todos = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let notes = store.subscribe(json!({"notes": {}}).to_string()).unwrap();
+    let (mut todo_rows, mut note_rows) = (Mirror::default(), Mirror::default());
+    signals.until_true("both results", || {
+        todo_rows.pull(&store, todos);
+        note_rows.pull(&store, notes);
+        todo_rows.titles() == pairs(&[("t1", "one")])
+            && note_rows.titles() == pairs(&[("n1", "a note")])
+    });
+
+    let (row, mutation) = (new_id(), new_id());
+    let write = WriteBuffer::new()
+        .update("todos", &row, &[("title", Value::from("written here"))])
+        .finish();
+    let changed = store.transact(mutation, &write).unwrap();
+    assert_eq!(changed, vec![todos], "the one query the write shows in");
+
+    // No waiting and no signal: the row is there to pull the moment
+    // `transact` has returned.
+    let note_patches = note_rows.patches.len();
+    todo_rows.pull(&store, todos);
+    note_rows.pull(&store, notes);
+    assert!(todo_rows.rows.iter().any(|shown| shown.id == row));
+    assert_eq!(
+        note_rows.patches.len(),
+        note_patches,
+        "the other query has nothing new"
+    );
+
+    // A write over both names both, lowest number first.
+    let both = WriteBuffer::new()
+        .update("todos", &new_id(), &[("title", Value::from("a"))])
+        .update("notes", &new_id(), &[("title", Value::from("b"))])
+        .finish();
+    assert_eq!(store.transact(new_id(), &both).unwrap(), vec![todos, notes]);
+    store.close();
+}
+
+// ---------------------------------------------------------------------------
+// A Swift client's store, brought across
+// ---------------------------------------------------------------------------
+
+/// A store as the Swift client leaves one: two writes the server has not
+/// answered, one it refused, one held aside. Written in no order: the
+/// Swift client reads them by the time they were made.
+fn swift_file(dir: &Path) -> PathBuf {
+    use swift_store::{body, failure, insert, text, SWIFT_SCHEMA};
+    let path = dir.join("swift.sqlite");
+    let db = rusqlite::Connection::open(&path).expect("a new file");
+    db.execute_batch(SWIFT_SCHEMA).unwrap();
+    let refused = "Permission denied: not perms-pass?";
+    for (id, status, made_at, delivery, message) in [
+        (
+            "m-3-refused",
+            "failed",
+            3000,
+            Some("terminal"),
+            Some(refused),
+        ),
+        ("m-2", "pending", 2000, None, None),
+        ("m-1", "pending", 1000, None, None),
+    ] {
+        db.execute(
+            "INSERT INTO instant_outbox (mutation_id, status, created_at_ms, delivery_state, failure_message)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, status, made_at, delivery, message],
+        )
+        .unwrap();
+        let extra = message
+            .map(|message| failure("permission-denied", message))
+            .unwrap_or_default();
+        let stored = body(
+            id,
+            made_at,
+            &[insert(&format!("e-{id}"), "todos/title", &text(id))],
+            &extra,
+        );
+        db.execute(
+            "INSERT INTO instant_outbox_bodies (mutation_id, json) VALUES (?1, ?2)",
+            rusqlite::params![id, stored],
+        )
+        .unwrap();
+    }
+    db.execute_batch(
+        r#"INSERT INTO instant_outbox_quarantined
+             (quarantine_id, mutation_id, reason, quarantined_at_ms, created_at_ms, status, json, outbox_row_json, resolution)
+           VALUES
+             (1, 'q-held', 'no-preparation-receipt', 700, 500, 'pending', '{"id":"q-held"}', '{"mutation_id":"q-held"}', NULL);"#,
+    )
+    .unwrap();
+    path
+}
+
+/// Every step the server was sent, in order, over every frame: the entity
+/// it is on and the attribute it sets, by the server's id. (Writes waiting
+/// together leave in one frame.)
+fn steps_sent(mock: &Mock) -> Vec<(String, String)> {
+    mock.frames_with_op("transact")
+        .into_iter()
+        .flat_map(|(_, frame)| frame["tx-steps"].as_array().cloned().unwrap_or_default())
+        .map(|step| {
+            let text = |at: usize| step[at].as_str().unwrap_or_default().to_owned();
+            (text(1), text(2))
+        })
+        .collect()
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_swift_clients_store_comes_across_and_its_writes_are_sent_in_the_order_made() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("from-swift");
+    let swift = swift_file(path.parent().unwrap());
+    let as_it_was = std::fs::read(&swift).unwrap();
+    let migrate = || {
+        instant_ffi::migrate_from_swift_sqlite(
+            swift.to_str().unwrap().to_owned(),
+            path.to_str().unwrap().to_owned(),
+            "app".to_owned(),
+            mock.url(),
+        )
+    };
+
+    let done = migrate().expect("the migration");
+    assert!(!done.already_migrated);
+    assert_eq!(
+        (
+            done.writes_found,
+            done.found_pending,
+            done.found_failed,
+            done.found_quarantined
+        ),
+        (4, 2, 1, 1)
+    );
+    assert_eq!(
+        (
+            done.to_outbox,
+            done.to_refused,
+            done.to_quarantined,
+            done.archived_only,
+            done.already_held
+        ),
+        (2, 1, 1, 0, 0),
+        "every write found went somewhere"
+    );
+    assert_eq!(done.archive_sha256.len(), 64);
+    assert_eq!(
+        std::fs::read(&swift).unwrap(),
+        as_it_was,
+        "the Swift file is the same bytes after"
+    );
+
+    // A second run reads and writes nothing, and says so.
+    let again = migrate().expect("the second run");
+    assert!(again.already_migrated);
+    assert_eq!(again.archive_sha256, done.archive_sha256);
+    assert_eq!((again.to_outbox, again.to_refused), (2, 1));
+
+    // The store opens over what came across, before any connection.
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    assert_eq!(store.pending_count(), 2);
+    assert_eq!(store.failed_count().unwrap(), 1);
+    assert_eq!(store.quarantined_count().unwrap(), 1);
+    let receipt = store
+        .swift_migration()
+        .unwrap()
+        .expect("the store keeps the receipt");
+    assert!(receipt.already_migrated);
+    assert_eq!(receipt.archive_sha256, done.archive_sha256);
+    let refused = store
+        .failed_page(FfiPageOrder::OldestFirst, None, 10)
+        .unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(
+        (refused[0].mutation_id.as_str(), refused[0].kind.as_str()),
+        ("m-3-refused", "permission-denied")
+    );
+
+    // Connected: the two unanswered writes go out, the older first, their
+    // attribute named by the server's id. The held one is never sent.
+    store.connect().unwrap();
+    signals.until_true("both writes are sent, in the order they were made", || {
+        steps_sent(&mock)
+            == vec![
+                ("e-m-1".to_owned(), fake_server::attr_id("todos", "title")),
+                ("e-m-2".to_owned(), fake_server::attr_id("todos", "title")),
+            ]
+    });
+    signals.until_true("the outbox is answered", || store.pending_count() == 0);
+    assert_eq!(store.quarantined_count().unwrap(), 1);
+    assert_eq!(store.failed_count().unwrap(), 1);
+    store.close();
+}
+
+#[test]
+fn a_store_that_was_never_migrated_holds_nothing_aside_and_no_receipt() {
+    let path = temp_store("never-migrated");
+    let nowhere = "ws://127.0.0.1:9/runtime/session";
+    let (store, _signals) = open(options(&path, nowhere, FfiTransportMode::HostTransport));
+    assert_eq!(store.quarantined_count().unwrap(), 0);
+    assert_eq!(store.swift_migration().unwrap(), None);
+    assert!(matches!(
+        instant_ffi::migrate_from_swift_sqlite(
+            path.with_file_name("no-such.sqlite")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            path.with_file_name("other.sqlite")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            "app".to_owned(),
+            nowhere.to_owned(),
+        ),
+        Err(FfiError::Store { .. })
+    ));
+    store.close();
+}
+
+// ---------------------------------------------------------------------------
+// Rows from a trusted peer
+// ---------------------------------------------------------------------------
+
+fn line_key(n: u32) -> Vec<u8> {
+    format!("e{n:05}").into_bytes()
+}
+
+fn rows_in(path: &Path, table: &str) -> i64 {
+    read_only(path)
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_peers_frame_is_read_through_at_once_and_kept_when_asked() {
+    use instant_client::persist::{OpenOptions, PeerDeltaBuilder, QueryMeta, Store};
+    let path = temp_store("peer");
+    let nowhere = "ws://127.0.0.1:9/runtime/session";
+    let query = json!({"lines": {}});
+    let asked = query.to_string();
+    // The store holds a result of 100 entities at version 7, as a session
+    // before left it.
+    {
+        let mut seeded = Store::open(&path, OpenOptions::default()).unwrap();
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..100)
+            .map(|n| (line_key(n), format!("line {n}").into_bytes()))
+            .collect();
+        let meta = QueryMeta {
+            query: asked.clone(),
+            version: Some(7),
+            processed_tx_id: Some(1),
+            page_info: None,
+            aggregate: None,
+        };
+        seeded
+            .write(|tx| {
+                tx.save_query(
+                    &instant_client::query_hash(&query),
+                    &meta,
+                    rows.iter().map(|(e, d)| (e.as_slice(), d.as_slice())),
+                )
+            })
+            .unwrap();
+    }
+    let (store, _signals) = open(options(&path, nowhere, FfiTransportMode::HostTransport));
+    assert_eq!(store.peer_version(asked.clone()).unwrap(), Some(7));
+    assert!(matches!(
+        store.peer_version("{\"never\":{}}".to_owned()),
+        Err(FfiError::NotReady { .. })
+    ));
+    assert!(matches!(
+        store.peer_version("not json".to_owned()),
+        Err(FfiError::BadInput { .. })
+    ));
+
+    // A frame from version 7 to 8: one entity said again, one removed, two
+    // new.
+    let mut frame = PeerDeltaBuilder::new(7, 8);
+    frame
+        .upsert(&line_key(5), b"line 5, said again", false)
+        .remove(&line_key(9))
+        .upsert(&line_key(100), b"line 100", true)
+        .upsert(&line_key(101), b"line 101", true);
+    let frame = frame.build().unwrap();
+    let applied = store.peer_lay_over(asked.clone(), &frame).unwrap();
+    assert_eq!(
+        (
+            applied.rows,
+            applied.added,
+            applied.removed,
+            applied.version,
+            applied.frame_bytes
+        ),
+        (4, 2, 1, 8, frame.len() as u64)
+    );
+
+    // Read through the frame at once, with nothing written.
+    let read = |store: &FfiStore| {
+        assert_eq!(store.peer_version(asked.clone()).unwrap(), Some(8));
+        assert_eq!(store.peer_count(asked.clone()).unwrap(), 101);
+        let get = |n: u32| store.peer_get(asked.clone(), &line_key(n)).unwrap();
+        assert_eq!(get(5).as_deref(), Some(&b"line 5, said again"[..]));
+        assert_eq!(get(9), None, "removed by the frame");
+        assert_eq!(get(4).as_deref(), Some(&b"line 4"[..]), "untouched");
+        assert_eq!(get(100).as_deref(), Some(&b"line 100"[..]));
+        let newest: Vec<Vec<u8>> = store
+            .peer_newest(asked.clone(), 3)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.entity)
+            .collect();
+        assert_eq!(newest, vec![line_key(101), line_key(100), line_key(99)]);
+    };
+    read(&store);
+    assert_eq!(rows_in(&path, "peer_segments"), 0, "laid over, not kept");
+
+    // A frame made on another version, and a damaged one, change nothing.
+    assert!(
+        matches!(
+            store.peer_lay_over(asked.clone(), &frame),
+            Err(FfiError::BadInput { .. })
+        ),
+        "made on version 7, and the result is at 8"
+    );
+    let mut damaged = frame.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 0x40;
+    assert!(matches!(
+        store.peer_lay_over(asked.clone(), &damaged),
+        Err(FfiError::BadInput { .. })
+    ));
+    read(&store);
+
+    // Kept in one commit, once.
+    assert_eq!(store.peer_keep(asked.clone()).unwrap(), 1);
+    assert_eq!(store.peer_keep(asked.clone()).unwrap(), 0);
+    assert_eq!(rows_in(&path, "peer_segments"), 1);
+    read(&store);
+    store.close();
+
+    // The next launch reads the result with the frame over it.
+    let (again, _signals) = open(options(&path, nowhere, FfiTransportMode::HostTransport));
+    read(&again);
+    again.close();
+}
+
+#[test]
+fn a_host_that_owns_the_socket_carries_every_frame_both_ways() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    mock.put("todos", "t2", json!({"title": "two"}));
+    let path = temp_store("host-socket");
+
+    let signals = Arc::new(Recorder::default());
+    let host = Host::new(&rt);
+    let _ = signals.host.set(host.clone());
+    let store = FfiStore::open(
+        options(&path, &mock.url(), FfiTransportMode::HostTransport),
+        signals.clone(),
+    )
+    .expect("open the store");
+    let _ = host.store.set(Arc::downgrade(&store));
+    host.pump();
+    assert_eq!(mock.conn_count(), 0, "no socket before connect");
+
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    let first = signals.until("the host was asked for a socket", |seen| {
+        seen.iter().find_map(|signal| match signal {
+            Signal::HostOpen(connection, uri) => Some((*connection, uri.clone())),
+            _ => None,
+        })
+    });
+    assert_eq!(
+        first.1,
+        mock.url(),
+        "the host opens the address the store was given"
+    );
+
+    // Rows arrive as frames the host fed in.
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the two rows", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "one"), ("t2", "two")])
+    });
+
+    // A write leaves as a frame the host drained and sent.
+    let (row, mutation) = (new_id(), new_id());
+    let write = WriteBuffer::new()
+        .update("todos", &row, &[("title", Value::from("through the host"))])
+        .finish();
+    store.transact(mutation.clone(), &write).unwrap();
+    let answer = signals.until("the server's answer", |seen| {
+        seen.iter().find_map(|signal| match signal {
+            Signal::Mutation(id, state) if *id == mutation => Some(state.clone()),
+            _ => None,
+        })
+    });
+    assert!(
+        matches!(answer, FfiMutationState::Accepted { tx_id: Some(_) }),
+        "{answer:?}"
+    );
+    assert_eq!(transacts_seen(&mock), vec![mutation.clone()]);
+    let telemetry = store.telemetry();
+    assert!(
+        telemetry.bytes_in > write.len() as u64,
+        "frames were fed in: {telemetry:?}"
+    );
+    assert!(
+        telemetry.bytes_out > 0,
+        "frames were drained: {telemetry:?}"
+    );
+    assert_eq!(
+        store.socket_totals(),
+        FfiSocketTotals::default(),
+        "a socket the host owns is the host's to count"
+    );
+
+    // The server cuts the socket: the host says so, is asked for another,
+    // and the subscription lives on over it.
+    mock.send(Ctl::CloseAll);
+    let second = signals.until("the host was asked for a second socket", |seen| {
+        seen.iter().find_map(|signal| match signal {
+            Signal::HostOpen(connection, _) if *connection != first.0 => Some(*connection),
+            _ => None,
+        })
+    });
+    assert!(
+        second > first.0,
+        "connections are numbered upward: {} then {second}",
+        first.0
+    );
+    signals.until_true("authenticated over the second socket", || {
+        mock.conn_count() == 2
+            && store.connection_health().state == FfiConnectionState::Authenticated
+    });
+    mock.put("todos", "t3", json!({"title": "three"}));
+    mock.send(Ctl::Refresh { only: vec![] });
+    signals.until_true("a row sent over the second socket", || {
+        mirror.pull(&store, subscription);
+        mirror.titles().iter().any(|(id, _)| id == "t3")
+    });
+
+    // A frame from the socket the client has left is dropped.
+    assert!(!store.host_feed_frame(first.0, b"{\"op\":\"refresh-ok\"}"));
+    assert!(
+        !store.host_feed_frame(second, &[0xff, 0xfe]),
+        "bytes that are not UTF-8 are no frame"
+    );
+    store.close();
+}
+
+/// A host that has a frame in memory of its own need not lend it for a
+/// copy: it holds the frame, and the store reads it there until it is done.
+#[test]
+fn a_frame_the_host_holds_is_read_where_it_lies_and_let_go_when_it_is_read() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    mock.put("todos", "t2", json!({"title": "two"}));
+    let path = temp_store("host-holds");
+
+    let signals = Arc::new(Recorder::default());
+    let host = Host::new(&rt);
+    let holds = Arc::new(Holds::default());
+    let _ = host.holds.set(holds.clone());
+    let _ = signals.host.set(host.clone());
+    let store = FfiStore::open(
+        options(&path, &mock.url(), FfiTransportMode::HostTransport),
+        signals.clone(),
+    )
+    .expect("open the store");
+    let _ = host.store.set(Arc::downgrade(&store));
+    host.pump();
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    let connection = signals.until("the host was asked for a socket", |seen| {
+        seen.iter().find_map(|signal| match signal {
+            Signal::HostOpen(connection, _) => Some(*connection),
+            _ => None,
+        })
+    });
+
+    // Rows come out of frames the host held, the same rows as out of
+    // frames it lends.
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the two rows", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "one"), ("t2", "two")])
+    });
+    mock.put("todos", "t3", json!({"title": "three"}));
+    mock.send(Ctl::Refresh { only: vec![] });
+    signals.until_true("a third row", || {
+        mirror.pull(&store, subscription);
+        mirror.titles().iter().any(|(id, _)| id == "t3")
+    });
+    assert!(
+        holds.counts().0 >= 3,
+        "frames were held: {:?}",
+        holds.counts()
+    );
+
+    // A frame with no result in it is let go before the call returns: there
+    // is nothing in it to read later.
+    signals.until_true("the frames read so far were let go", || {
+        let (held, let_go) = holds.counts();
+        held == let_go
+    });
+    let (before, _) = holds.counts();
+    assert!(
+        holds.feed(&store, connection, b"[]"),
+        "an empty batch is a frame"
+    );
+    assert_eq!(
+        holds.counts(),
+        (before + 1, before + 1),
+        "held past the call"
+    );
+
+    // A frame that is refused is let go at once too: one of a socket the
+    // client has left, and one that is not UTF-8.
+    assert!(!holds.feed(&store, connection + 1, b"{\"op\":\"refresh-ok\"}"));
+    assert!(
+        !holds.feed(&store, connection, &[0xff, 0xfe]),
+        "bytes that are not UTF-8 are no frame"
+    );
+    assert_eq!(
+        holds.counts(),
+        (before + 3, before + 3),
+        "a refused frame was kept"
+    );
+
+    // A closed store holds nothing of the host's.
+    store.close();
+    drop(store);
+    signals.until_true("every frame was let go", || {
+        let (held, let_go) = holds.counts();
+        held == let_go
+    });
+}
+
+#[cfg(not(feature = "rust-socket"))]
+#[test]
+fn a_build_without_its_own_socket_opens_only_with_the_hosts() {
+    let path = temp_store("no-socket");
+    let signals = Arc::new(Recorder::default());
+    let refused = FfiStore::open(
+        options(
+            &path,
+            "ws://127.0.0.1:9/runtime/session",
+            FfiTransportMode::RustSocket,
+        ),
+        signals,
+    );
+    assert!(matches!(refused, Err(FfiError::Unavailable { .. })));
+}
+
+// ---------------------------------------------------------------------------
+// Compressed messages
+// ---------------------------------------------------------------------------
+
+/// A title with characters of one, two, three and four bytes.
+fn wide_title(n: usize) -> String {
+    format!("line {n}: \u{201c}it\u{2019}s d\u{e9}j\u{e0} vu\u{201d} \u{65e5}\u{672c}\u{8a9e} \u{1f600}")
+}
+
+/// What the relay counted, as the store counts it.
+#[cfg(feature = "rust-socket")]
+fn counted_by(relay: &Relay, compressed: bool) -> FfiSocketTotals {
+    let read = |count: &std::sync::atomic::AtomicU64| count.load(Ordering::SeqCst);
+    FfiSocketTotals {
+        compressed,
+        wire_bytes_in: read(&relay.seen.wire_to_client),
+        wire_bytes_out: read(&relay.seen.wire_from_client),
+        text_bytes_in: read(&relay.seen.text_to_client),
+        text_bytes_out: read(&relay.seen.text_from_client),
+    }
+}
+
+/// The server compresses each message for a client that asks. A store that
+/// opens its own socket asks, unless it is told not to, and says what the
+/// socket carried: a host can see that it pays for a tenth of the bytes.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn the_stores_own_socket_asks_for_compressed_messages_and_says_what_it_carried() {
+    const ROWS: usize = 400;
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    for n in 0..ROWS {
+        mock.put(
+            "todos",
+            &format!("t{n:03}"),
+            json!({"title": wide_title(n), "n": n}),
+        );
+    }
+    let relay = rt.block_on(Relay::start(&mock.url(), Wire::agreeing()));
+    let path = temp_store("compressed");
+    let (store, signals) = open(options(&path, &relay.url(), FfiTransportMode::RustSocket));
+    assert_eq!(
+        store.socket_totals(),
+        FfiSocketTotals::default(),
+        "nothing is carried before connect"
+    );
+
+    store.connect().unwrap();
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("every row", || {
+        mirror.pull(&store, subscription);
+        mirror.rows.len() == ROWS
+    });
+    let mut titles = mirror.titles();
+    titles.sort();
+    let written: Vec<(String, String)> = (0..ROWS)
+        .map(|n| (format!("t{n:03}"), wide_title(n)))
+        .collect();
+    assert_eq!(titles, written, "every character as it was written");
+    assert_eq!(
+        *relay.seen.offers.lock().unwrap(),
+        vec![Some("permessage-deflate".to_owned())],
+        "the store asked, with no parameter"
+    );
+
+    // A write leaves compressed, and the server reads it as written.
+    let (row, mutation) = (new_id(), new_id());
+    let write = WriteBuffer::new()
+        .update("todos", &row, &[("title", Value::from(wide_title(ROWS)))])
+        .finish();
+    store.transact(mutation.clone(), &write).unwrap();
+    signals.until_true("the server has the write", || {
+        transacts_seen(&mock) == vec![mutation.clone()]
+    });
+    let sent = mock.frames_with_op("transact")[0].1.to_string();
+    assert!(
+        sent.contains(&serde_json::to_string(&wide_title(ROWS)).unwrap()),
+        "the server read another title: {sent}"
+    );
+
+    // The store's count is the relay's, to the byte.
+    signals.until_true("the store counted what the relay did", || {
+        store.socket_totals() == counted_by(&relay, true)
+    });
+    let totals = store.socket_totals();
+    assert!(totals.compressed);
+    assert!(
+        totals.wire_bytes_in * 4 < totals.text_bytes_in,
+        "rows that repeat each other take a quarter of their bytes at most: {totals:?}"
+    );
+    assert!(totals.text_bytes_out > 0 && totals.wire_bytes_out > 0);
+    assert_eq!(
+        relay.seen.plain_from_client.load(Ordering::SeqCst),
+        0,
+        "every message of the store's was compressed"
+    );
+    assert_eq!(relay.seen.faults(), Vec::<String>::new());
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_store_told_not_to_compress_offers_nothing_and_reads_plain_frames() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    for n in 0..50 {
+        mock.put(
+            "todos",
+            &format!("t{n:02}"),
+            json!({"title": wide_title(n)}),
+        );
+    }
+    let relay = rt.block_on(Relay::start(&mock.url(), Wire::agreeing()));
+    let path = temp_store("not-compressed");
+    let told = FfiOpenOptions {
+        socket_compression: false,
+        ..options(&path, &relay.url(), FfiTransportMode::RustSocket)
+    };
+    let (store, signals) = open(told);
+
+    store.connect().unwrap();
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("every row", || {
+        mirror.pull(&store, subscription);
+        mirror.rows.len() == 50
+    });
+    assert_eq!(
+        *relay.seen.offers.lock().unwrap(),
+        vec![None],
+        "nothing was offered"
+    );
+    signals.until_true("the store counted what the relay did", || {
+        store.socket_totals() == counted_by(&relay, false)
+    });
+    let totals = store.socket_totals();
+    assert!(
+        totals.wire_bytes_in > totals.text_bytes_in,
+        "plain frames carry the text and their headers: {totals:?}"
+    );
+    assert_eq!(relay.seen.compressed_to_client.load(Ordering::SeqCst), 0);
+    assert_eq!(relay.seen.compressed_from_client.load(Ordering::SeqCst), 0);
+    assert_eq!(relay.seen.faults(), Vec::<String>::new());
+    store.close();
+}
+
+// ---------------------------------------------------------------------------
+// Closing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_closed_store_refuses_and_its_file_opens_again() {
+    let path = temp_store("closed");
+    let nowhere = "ws://127.0.0.1:9/runtime/session";
+    let (store, _signals) = open(options(&path, nowhere, FfiTransportMode::HostTransport));
+    let subscription = store
+        .subscribe("{\"todos\":{}}".to_owned())
+        .expect("a subscription");
+    assert!(matches!(
+        store.subscribe("not json".to_owned()),
+        Err(FfiError::BadInput { .. })
+    ));
+    assert!(matches!(
+        store.subscribe("[]".to_owned()),
+        Err(FfiError::BadInput { .. })
+    ));
+
+    store.close();
+    assert!(matches!(
+        store.subscribe("{\"todos\":{}}".to_owned()),
+        Err(FfiError::Unavailable { .. })
+    ));
+    assert!(matches!(store.connect(), Err(FfiError::Unavailable { .. })));
+    assert!(matches!(store.flush(), Err(FfiError::Unavailable { .. })));
+    let mut out = [0u8; 64];
+    assert_eq!(
+        store.pull_patch(subscription, 0, 0, &mut out),
+        0,
+        "a closed store has nothing to pull"
+    );
+    // Closing twice is closing once.
+    store.close();
+
+    let (again, _signals) = open(options(&path, nowhere, FfiTransportMode::HostTransport));
+    assert_eq!(again.pending_count(), 0);
+    again.close();
+}
+// ---------------------------------------------------------------------------
+// A host that was the Swift client: its device, its user, its writes
+// ---------------------------------------------------------------------------
+
+/// Operations as the Swift client codes them (`[InstantTripleOperation]`).
+mod swift_ops {
+    pub(crate) fn text(value: &str) -> String {
+        format!(r#"{{"string":{{"_0":"{value}"}}}}"#)
+    }
+
+    fn triple(entity: &str, attribute: &str, value: &str) -> String {
+        format!(
+            r#"{{"attributeID":"{attribute}","entityID":"{entity}","txID":"t","txTime":{{"milliseconds":1}},"value":{value}}}"#
+        )
+    }
+
+    pub(crate) fn insert(entity: &str, attribute: &str, value: &str) -> String {
+        format!(
+            r#"{{"insert":{{"_0":{}}}}}"#,
+            triple(entity, attribute, value)
+        )
+    }
+
+    pub(crate) fn merge(entity: &str, attribute: &str, value: &str) -> String {
+        format!(
+            r#"{{"merge":{{"_0":{}}}}}"#,
+            triple(entity, attribute, value)
+        )
+    }
+
+    pub(crate) fn retract(entity: &str, attribute: &str, value: &str) -> String {
+        format!(
+            r#"{{"retract":{{"_0":{}}}}}"#,
+            triple(entity, attribute, value)
+        )
+    }
+
+    pub(crate) fn missing(entity: &str, namespace: &str) -> String {
+        format!(r#"{{"requireEntityMissing":{{"entityID":"{entity}","namespace":"{namespace}"}}}}"#)
+    }
+
+    pub(crate) fn exists(entity: &str, namespace: &str) -> String {
+        format!(r#"{{"requireEntityExists":{{"entityID":"{entity}","namespace":"{namespace}"}}}}"#)
+    }
+
+    pub(crate) fn delete(entity: &str, namespace: &str) -> String {
+        format!(
+            r#"{{"deleteEntityInNamespace":{{"entityID":"{entity}","namespace":"{namespace}"}}}}"#
+        )
+    }
+
+    pub(crate) fn insert_by(attribute: &str, of: &str, set: &str, value: &str) -> String {
+        format!(
+            r#"{{"insertByLookup":{{"entity":{{"attributeID":"{attribute}","value":{of}}},"attributeID":"{set}","value":{value},"txID":"t","txTime":{{"milliseconds":1}}}}}}"#
+        )
+    }
+
+    pub(crate) fn rule_params(entity: &str, namespace: &str) -> String {
+        format!(
+            r#"{{"ruleParams":{{"entityID":"{entity}","namespace":"{namespace}","params":{{"object":{{"_0":{{"k":{{"string":{{"_0":"v"}}}}}}}}}}}}}}"#
+        )
+    }
+
+    pub(crate) fn all(operations: &[String]) -> String {
+        format!("[{}]", operations.join(","))
+    }
+}
+
+/// Every transaction the server was sent, as its steps.
+fn frames_of_steps(mock: &Mock) -> Vec<serde_json::Value> {
+    mock.frames_with_op("transact")
+        .into_iter()
+        .map(|(_, frame)| frame["tx-steps"].clone())
+        .collect()
+}
+
+#[test]
+fn the_device_keeps_one_id_for_a_name_on_every_launch() {
+    let path = temp_store("local-id");
+    let nowhere = "ws://127.0.0.1:9/runtime/session";
+    let (store, _signals) = open(options(&path, nowhere, FfiTransportMode::HostTransport));
+    let device = store.local_id("device".to_owned()).unwrap();
+    assert_eq!(device.len(), 36, "a UUID: {device}");
+    assert_eq!(store.local_id("device".to_owned()).unwrap(), device);
+    let other = store.local_id("another".to_owned()).unwrap();
+    assert_ne!(other, device);
+    store.close();
+    assert!(matches!(
+        store.local_id("device".to_owned()),
+        Err(FfiError::Unavailable { .. })
+    ));
+
+    let (again, _signals) = open(options(&path, nowhere, FfiTransportMode::HostTransport));
+    assert_eq!(again.local_id("device".to_owned()).unwrap(), device);
+    assert_eq!(again.local_id("another".to_owned()).unwrap(), other);
+    again.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_write_as_the_swift_client_codes_it_is_sent_as_that_client_sends_it() {
+    use swift_ops::*;
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("stored-write");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the server's answer", || {
+        mirror.pull(&store, subscription);
+        mirror.version > 0
+    });
+
+    // A create, a merge, a retraction, a guarded update, a write addressed
+    // by a lookup, rule parameters and a delete: one transaction each.
+    let writes = [
+        all(&[
+            missing("e1", "todos"),
+            insert("e1", "todos/id", &text("e1")),
+            insert("e1", "todos/title", &text("made")),
+        ]),
+        all(&[merge(
+            "e1",
+            "todos/status",
+            r#"{"json":{"_0":{"object":{"_0":{"done":{"bool":{"_0":true}}}}}}}"#,
+        )]),
+        all(&[retract(
+            "e1",
+            "todos/n",
+            r#"{"number":{"_0":0.008567385895756813}}"#,
+        )]),
+        all(&[
+            exists("e1", "todos"),
+            insert("e1", "todos/title", &text("changed")),
+        ]),
+        all(&[insert_by(
+            "todos/title",
+            &text("changed"),
+            "todos/status",
+            &text("found"),
+        )]),
+        all(&[
+            rule_params("e1", "todos"),
+            insert("e1", "todos/n", r#"{"number":{"_0":7}}"#),
+        ]),
+        all(&[delete("e1", "todos")]),
+    ];
+    let mut ids = Vec::new();
+    for write in &writes {
+        let id = new_id();
+        store.transact_stored(id.clone(), write.clone()).unwrap();
+        // Writes waiting together leave in one frame: each is answered
+        // before the next is made, so each is a frame of its own.
+        signals.until_true("the write is answered", || store.pending_count() == 0);
+        ids.push(id);
+    }
+    assert_eq!(
+        transacts_seen(&mock),
+        ids,
+        "each under the id the host made, in order"
+    );
+
+    let (id, title, status, n) = (
+        fake_server::attr_id("todos", "id"),
+        fake_server::attr_id("todos", "title"),
+        fake_server::attr_id("todos", "status"),
+        fake_server::attr_id("todos", "n"),
+    );
+    let sent = frames_of_steps(&mock);
+    assert_eq!(
+        sent,
+        vec![
+            json!([["add-triple", "e1", id, "e1", {"mode": "create"}], ["add-triple", "e1", title, "made", {"mode": "create"}]]),
+            json!([["deep-merge-triple", "e1", status, {"done": true}]]),
+            json!([["retract-triple", "e1", n, 0.008567385895756813]]),
+            json!([["add-triple", "e1", title, "changed", {"mode": "update"}]]),
+            json!([["add-triple", [title, "changed"], status, "found"]]),
+            json!([["rule-params", "e1", "todos", {"k": "v"}], ["add-triple", "e1", n, 7]]),
+            json!([["delete-entity", "e1", "todos"]]),
+        ],
+        "every attribute by the server's id, as the Swift client sends it"
+    );
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_write_made_before_the_first_connection_waits_and_is_sent_when_one_opens() {
+    use swift_ops::*;
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("before-connecting");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+
+    // No catalog yet: a write given as chunks cannot be built.
+    let chunks = WriteBuffer::new()
+        .update("todos", "t0", &[("title", Value::from("chunks"))])
+        .finish();
+    assert!(matches!(
+        store.transact(new_id(), &chunks),
+        Err(FfiError::NotReady { .. })
+    ));
+
+    // One coded as the Swift client codes it names its attributes, and
+    // needs none.
+    let (first, second) = (new_id(), new_id());
+    store
+        .transact_stored(
+            first.clone(),
+            all(&[
+                missing("t1", "todos"),
+                insert("t1", "todos/title", &text("offline")),
+            ]),
+        )
+        .unwrap();
+    store
+        .transact_stored(
+            second.clone(),
+            all(&[merge("t1", "todos/status", &text("kept"))]),
+        )
+        .unwrap();
+    assert_eq!(store.pending_count(), 2);
+    assert_eq!(
+        outbox_on_disk(&path),
+        vec![
+            (first.clone(), "pending".to_owned()),
+            (second.clone(), "pending".to_owned())
+        ]
+    );
+    assert!(
+        matches!(
+            store.transact_stored(first.clone(), all(&[delete("t1", "todos")])),
+            Err(FfiError::Store { .. })
+        ),
+        "an id is one write's"
+    );
+    assert!(matches!(
+        store.transact_stored(new_id(), "not json".to_owned()),
+        Err(FfiError::BadInput { .. })
+    ));
+    assert!(matches!(
+        store.transact_stored(new_id(), r#"[{"teleport":{}}]"#.to_owned()),
+        Err(FfiError::BadInput { .. })
+    ));
+    assert_eq!(
+        store.pending_count(),
+        2,
+        "a write that could not be read kept nothing"
+    );
+
+    // The process ends before any connection; the next one connects.
+    store.close();
+    drop(store);
+    drop(signals);
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    assert_eq!(store.pending_count(), 2);
+    assert!(transacts_seen(&mock).is_empty());
+    store.connect().unwrap();
+    signals.until_true("both are answered", || store.pending_count() == 0);
+    let (title, status) = (
+        fake_server::attr_id("todos", "title"),
+        fake_server::attr_id("todos", "status"),
+    );
+    // Writes waiting together leave in one frame, in the order made.
+    let steps: Vec<serde_json::Value> = frames_of_steps(&mock)
+        .into_iter()
+        .flat_map(|frame| frame.as_array().cloned().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            json!(["add-triple", "t1", title, "offline", {"mode": "create"}]),
+            json!(["deep-merge-triple", "t1", status, "kept"]),
+        ]
+    );
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
+    use swift_ops::*;
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts {
+        refuse_writes_touching: Some("bad".into()),
+        ..Opts::default()
+    }));
+    let path = temp_store("host-body");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    let bodies = || rows_in(&path, "host_bodies");
+
+    // Refused: the write is listed with the text the host made it from.
+    let refused = new_id();
+    let refused_ops = all(&[
+        missing("bad-1", "todos"),
+        merge("bad-1", "todos/title", &text("refused")),
+    ]);
+    store
+        .transact_stored(refused.clone(), refused_ops.clone())
+        .unwrap();
+    signals.until_true("the refusal is kept", || {
+        store.failed_count().unwrap() == 1 && store.pending_count() == 0
+    });
+    let body = store
+        .write_body(refused.clone())
+        .unwrap()
+        .expect("a refused write");
+    assert_eq!(
+        body.operations.as_deref(),
+        Some(refused_ops.as_str()),
+        "the host's text, as it was"
+    );
+    assert!(body.refused);
+    let steps: serde_json::Value = serde_json::from_str(&body.steps).unwrap();
+    assert_eq!(
+        steps,
+        json!([["deep-merge-triple", "bad-1", "todos/title", "refused", {"mode": "create"}]]),
+        "its steps name each attribute as a host names it"
+    );
+    assert_eq!(
+        store.write_body(new_id()).unwrap(),
+        None,
+        "a write the store does not hold"
+    );
+    assert_eq!(bodies(), 1);
+
+    // Sent again and refused again, it still has it; discarded, it is gone.
+    assert!(store.retry_failed(refused.clone()).unwrap());
+    signals.until("the second refusal", |seen| {
+        (seen
+            .iter()
+            .filter(|signal| matches!(signal, Signal::Mutation(id, FfiMutationState::Refused { .. }) if *id == refused))
+            .count()
+            == 2)
+            .then_some(())
+    });
+    signals.until_true("kept again", || store.failed_count().unwrap() == 1);
+    assert_eq!(
+        store
+            .write_body(refused.clone())
+            .unwrap()
+            .and_then(|b| b.operations)
+            .as_deref(),
+        Some(refused_ops.as_str())
+    );
+    assert!(store.discard_failed(refused.clone()).unwrap());
+    assert_eq!(store.write_body(refused.clone()).unwrap(), None);
+    assert_eq!(bodies(), 0);
+
+    // Waiting, with no connection: listed oldest first, each with what it
+    // was made from.
+    store.disconnect().unwrap();
+    let (waiting, plain) = (new_id(), new_id());
+    let waiting_ops = all(&[
+        exists("ok-1", "todos"),
+        insert("ok-1", "todos/title", &text("waits")),
+    ]);
+    store
+        .transact_stored(waiting.clone(), waiting_ops.clone())
+        .unwrap();
+    let chunks = WriteBuffer::new()
+        .update("todos", "ok-2", &[("title", Value::from("chunks"))])
+        .finish();
+    store.transact(plain.clone(), &chunks).unwrap();
+    let page = store.pending_page(10).unwrap();
+    assert_eq!(
+        page.iter()
+            .map(|w| w.mutation_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![waiting.as_str(), plain.as_str()]
+    );
+    assert!(page.iter().all(|w| w.created_at_ms > 0));
+    assert_eq!(store.pending_page(1).unwrap().len(), 1);
+    assert!(matches!(
+        store.pending_page(0),
+        Err(FfiError::BadInput { .. })
+    ));
+    let body = store
+        .write_body(waiting.clone())
+        .unwrap()
+        .expect("a waiting write");
+    assert_eq!(body.operations.as_deref(), Some(waiting_ops.as_str()));
+    assert!(!body.refused);
+    // A write made of chunks has only its steps.
+    let body = store
+        .write_body(plain.clone())
+        .unwrap()
+        .expect("a waiting write");
+    assert_eq!(body.operations, None);
+    let steps: serde_json::Value = serde_json::from_str(&body.steps).unwrap();
+    assert!(
+        steps
+            .as_array()
+            .unwrap()
+            .contains(&json!(["add-triple", "ok-2", "todos/title", "chunks"])),
+        "{steps}"
+    );
+    assert_eq!(bodies(), 1);
+
+    // Accepted and done with, nothing is kept of it.
+    store.connect().unwrap();
+    signals.until_true("the outbox is answered", || store.pending_count() == 0);
+    signals.until_true("nothing is kept of a write that is done", || {
+        store.flush().unwrap();
+        bodies() == 0 && rows_in(&path, "outbox") == 0
+    });
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_refusal_brought_from_a_swift_store_has_the_body_that_store_held() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("migrated-body");
+    let swift = swift_file(path.parent().unwrap());
+    instant_ffi::migrate_from_swift_sqlite(
+        swift.to_str().unwrap().to_owned(),
+        path.to_str().unwrap().to_owned(),
+        "app".to_owned(),
+        mock.url(),
+    )
+    .expect("the migration");
+    let (store, _signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let body = store
+        .write_body("m-3-refused".to_owned())
+        .unwrap()
+        .expect("the refusal that came across");
+    assert!(body.refused);
+    let operations: serde_json::Value =
+        serde_json::from_str(body.operations.as_deref().expect("the Swift store's body")).unwrap();
+    assert_eq!(
+        operations["transaction"]["operations"][0]["insert"]["_0"]["attributeID"], "todos/title",
+        "the whole write as the Swift client stored it: {operations}"
+    );
+    let waiting = store
+        .write_body("m-1".to_owned())
+        .unwrap()
+        .expect("a waiting write");
+    assert!(!waiting.refused);
+    assert!(waiting
+        .operations
+        .is_some_and(|text| text.contains("\"transaction\"")));
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn the_signed_in_user_is_kept_changed_and_removed() {
+    let rt = runtime();
+    let path = temp_store("user");
+    let tokens = |mock: &Mock| -> Vec<Option<String>> {
+        mock.frames_with_op("init")
+            .into_iter()
+            .map(|(_, frame)| {
+                frame
+                    .get("refresh-token")
+                    .and_then(|t| t.as_str())
+                    .map(String::from)
+            })
+            .collect()
+    };
+    let kept = |store: &FfiStore| -> Option<serde_json::Value> {
+        store
+            .stored_user()
+            .unwrap()
+            .map(|text| serde_json::from_str(&text).expect("the user is JSON"))
+    };
+    // A server that names `user` as the one a session's token belongs to.
+    let serving = |at: Option<std::net::SocketAddr>, user: Option<serde_json::Value>| {
+        let opts = Opts {
+            user,
+            ..Opts::default()
+        };
+        match at {
+            Some(at) => rt.block_on(Mock::start_at(at, opts)),
+            None => rt.block_on(Mock::start(opts)),
+        }
+    };
+    let gone = |mock: &Mock| {
+        rt.block_on(mock.stop_listening());
+        mock.send(Ctl::CloseAll);
+    };
+
+    let first =
+        json!({"id": "u1", "refresh_token": "token-1", "email": "a@example.com", "isGuest": false});
+    let mock = serving(None, Some(first.clone()));
+    let addr = mock.addr;
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    assert_eq!(kept(&store), None, "nobody yet");
+    assert!(matches!(
+        store.set_user(Some("not json".to_owned())),
+        Err(FfiError::BadInput { .. })
+    ));
+
+    // Signed in before any connection: kept at once, and the first session
+    // opens as that user.
+    store.set_user(Some(first.to_string())).unwrap();
+    assert_eq!(kept(&store), Some(first.clone()));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    assert_eq!(tokens(&mock), vec![Some("token-1".to_owned())]);
+    store.close();
+    drop(store);
+
+    // The next process is that user without being told.
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    assert_eq!(kept(&store), Some(first.clone()));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    assert_eq!(
+        tokens(&mock).last().cloned().flatten().as_deref(),
+        Some("token-1")
+    );
+
+    // Another user signs in: kept at once, and a session opens as them.
+    gone(&mock);
+    let second = json!({"id": "u2", "refresh_token": "token-2", "isGuest": true});
+    let mock = serving(Some(addr), Some(second.clone()));
+    store.set_user(Some(second.to_string())).unwrap();
+    assert_eq!(kept(&store), Some(second.clone()));
+    signals.until_true("a session as the second user", || {
+        tokens(&mock).last().cloned().flatten().as_deref() == Some("token-2")
+            && store.connection_health().state == FfiConnectionState::Authenticated
+    });
+    assert_eq!(kept(&store), Some(second.clone()));
+
+    // Signed out: nobody is kept, and the next session carries no token.
+    gone(&mock);
+    let mock = serving(Some(addr), None);
+    store.set_user(None).unwrap();
+    assert_eq!(kept(&store), None);
+    signals.until_true("a session as nobody", || {
+        tokens(&mock).last() == Some(&None)
+            && store.connection_health().state == FfiConnectionState::Authenticated
+    });
+    assert_eq!(kept(&store), None);
+    store.close();
+    drop(store);
+    let (store, _signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    assert_eq!(kept(&store), None, "and the next process is nobody");
+    store.close();
+}
+
+// ---------------------------------------------------------------------------
+// A query the server has not answered
+// ---------------------------------------------------------------------------
+
+/// What every row shows of itself and one more field.
+fn shown(mirror: &Mirror, name: &str) -> Vec<(String, String)> {
+    let mut shown: Vec<(String, String)> = mirror
+        .rows
+        .iter()
+        .map(|row| (row.id.clone(), text_of(row, name)))
+        .collect();
+    shown.sort();
+    shown
+}
+
+/// Whether the newest patch pulled says its rows are the server's.
+fn from_server(mirror: &Mirror) -> bool {
+    mirror.patches.last().expect("a patch").from_server
+}
+
+/// Whether the newest patch pulled says no server ever answered its query:
+/// the rows are this device's unanswered writes, over nothing.
+fn device_only(mirror: &Mirror) -> bool {
+    mirror.patches.last().expect("a patch").device_only
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_query_the_server_has_not_answered_shows_what_this_device_wrote() {
+    use swift_ops::*;
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts {
+        hold_transacts: true,
+        ..Opts::default()
+    }));
+    mock.put("todos", "t9", json!({"title": "the server's"}));
+    let path = temp_store("local-answers");
+    let local = || FfiOpenOptions {
+        local_answers: true,
+        ..options(&path, &mock.url(), FfiTransportMode::RustSocket)
+    };
+
+    // One session, so that the store holds the server's catalog. It asks
+    // for nothing: the store holds no result of any query.
+    let (store, signals) = open(local());
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    store.close();
+    drop(store);
+    drop(signals);
+
+    // The next process never connects. What it writes is what its queries
+    // show, said not to be the server's.
+    let (store, signals) = open(local());
+    store
+        .transact_stored(
+            new_id(),
+            all(&[
+                insert("t1", "todos/id", &text("t1")),
+                insert("t1", "todos/title", &text("written offline")),
+            ]),
+        )
+        .unwrap();
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the row written offline", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "written offline")])
+    });
+    assert!(!from_server(&mirror), "no server has said these rows");
+    assert!(device_only(&mirror), "nor did one in an earlier session");
+
+    // A query with nothing written for it shows no row, and says so at once.
+    let notes = store.subscribe(json!({"notes": {}}).to_string()).unwrap();
+    let mut none = Mirror::default();
+    signals.until_true("an answer with no row", || {
+        none.pull(&store, notes);
+        !none.patches.is_empty()
+    });
+    assert!(none.rows.is_empty() && none.failure.is_none() && !from_server(&none));
+
+    // A later write changes the rows shown.
+    store
+        .transact_stored(
+            new_id(),
+            all(&[merge("t1", "todos/title", &text("written again"))]),
+        )
+        .unwrap();
+    signals.until_true("the row as it was last written", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "written again")])
+    });
+    assert!(!from_server(&mirror));
+    assert!(mock.frames_with_op("add-query").is_empty());
+
+    // Connected, the query is asked like any other, and the server's rows
+    // take the place of none, under the writes it has not answered.
+    store.connect().unwrap();
+    signals.until_true("the server's row and this device's", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "written again"), ("t9", "the server's")])
+    });
+    assert!(from_server(&mirror));
+    assert_eq!(
+        store.pending_count(),
+        2,
+        "both writes still wait for their answer"
+    );
+    let asked: Vec<serde_json::Value> = mock
+        .frames_with_op("add-query")
+        .into_iter()
+        .map(|(_, frame)| frame["q"].clone())
+        .collect();
+    assert!(
+        asked.contains(&json!({"todos": {}})) && asked.contains(&json!({"notes": {}})),
+        "a query answered here is still asked of the server: {asked:?}"
+    );
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_store_that_never_connected_shows_its_writes_by_the_attributes_the_host_declared() {
+    use swift_ops::*;
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts {
+        hold_transacts: true,
+        ..Opts::default()
+    }));
+    mock.put("todos", "t9", json!({"title": "the server's"}));
+    let path = temp_store("declared-attrs");
+    // As a host that names each attribute `namespace/name` declares them.
+    // `todos/status` is the server's too, and this host did not declare it.
+    let declared = json!([
+        {"id": "todos/id", "forward-identity": ["todos/id", "todos", "id"],
+         "value-type": "blob", "cardinality": "one", "unique?": true, "index?": true},
+        {"id": "todos/title", "forward-identity": ["todos/title", "todos", "title"],
+         "value-type": "blob", "cardinality": "one"},
+    ]);
+    let (store, signals) = open(FfiOpenOptions {
+        local_answers: true,
+        declared_attrs: Some(declared.to_string()),
+        ..options(&path, &mock.url(), FfiTransportMode::RustSocket)
+    });
+
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("an answer with no row", || {
+        mirror.pull(&store, subscription);
+        !mirror.patches.is_empty()
+    });
+    assert!(mirror.rows.is_empty() && !from_server(&mirror) && device_only(&mirror));
+
+    store
+        .transact_stored(
+            new_id(),
+            all(&[
+                insert("t1", "todos/id", &text("t1")),
+                insert("t1", "todos/title", &text("never connected")),
+            ]),
+        )
+        .unwrap();
+    // One that names an attribute the host did not declare shows nothing of
+    // itself, and is kept to be sent.
+    store
+        .transact_stored(
+            new_id(),
+            all(&[insert("t1", "todos/status", &text("kept"))]),
+        )
+        .unwrap();
+    signals.until_true("the row written before any connection", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "never connected")])
+    });
+    assert!(!from_server(&mirror));
+    assert_eq!(
+        shown(&mirror, "status"),
+        vec![("t1".to_owned(), "None".to_owned())],
+        "nothing is shown of an attribute the host did not declare"
+    );
+    assert_eq!(store.pending_count(), 2);
+
+    // The first session names both writes by the server's ids, and its
+    // answer is shown under them.
+    store.connect().unwrap();
+    signals.until_true("the server's row and this device's", || {
+        mirror.pull(&store, subscription);
+        mirror.titles() == pairs(&[("t1", "never connected"), ("t9", "the server's")])
+            && shown(&mirror, "status").contains(&("t1".to_owned(), "kept".to_owned()))
+    });
+    assert!(from_server(&mirror) && !device_only(&mirror));
+    let steps: Vec<serde_json::Value> = frames_of_steps(&mock)
+        .into_iter()
+        .flat_map(|frame| frame.as_array().cloned().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            json!([
+                "add-triple",
+                "t1",
+                fake_server::attr_id("todos", "id"),
+                "t1"
+            ]),
+            json!([
+                "add-triple",
+                "t1",
+                fake_server::attr_id("todos", "title"),
+                "never connected"
+            ]),
+            json!([
+                "add-triple",
+                "t1",
+                fake_server::attr_id("todos", "status"),
+                "kept"
+            ]),
+        ]
+    );
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_store_not_asked_to_answer_here_shows_nothing_until_the_server_answers() {
+    use swift_ops::*;
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("no-local-answers");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    store.close();
+    drop(store);
+    drop(signals);
+
+    let (store, _signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    store
+        .transact_stored(
+            new_id(),
+            all(&[
+                insert("t1", "todos/id", &text("t1")),
+                insert("t1", "todos/title", &text("written offline")),
+            ]),
+        )
+        .unwrap();
+    // The write is held and the query registered when those two return.
+    assert_eq!(store.pending_count(), 1);
+    assert_eq!(
+        store.pull_patch(subscription, 0, 0, &mut [0u8; 64]),
+        0,
+        "nothing to show for a query no server has answered"
+    );
+    store.close();
+}
+
+// ---------------------------------------------------------------------------
+// Refusals a later write has covered
+// ---------------------------------------------------------------------------
+
+/// Set one todo's title, and wait until the server holds the write: the
+/// `sent`th it was sent in this test.
+#[cfg(feature = "rust-socket")]
+fn set_title(store: &FfiStore, signals: &Recorder, mock: &Mock, todo: &str, sent: usize) -> String {
+    let mutation = new_id();
+    let write = WriteBuffer::new()
+        .update("todos", todo, &[("title", Value::from("a title"))])
+        .finish();
+    store.transact(mutation.clone(), &write).unwrap();
+    signals.until_true("the server holds the write", || {
+        transacts_seen(mock).len() == sent
+    });
+    mutation
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_store_asked_to_lets_go_of_each_refusal_a_later_accepted_write_covers() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts {
+        hold_transacts: true,
+        ..Opts::default()
+    }));
+    let path = temp_store("retire-covered");
+    let refusals = |store: &FfiStore| -> Vec<(String, bool)> {
+        store
+            .failed_page(FfiPageOrder::OldestFirst, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|refused| (refused.mutation_id, refused.superseded))
+            .collect()
+    };
+
+    // Not asked to: a refusal a later accepted write covers is marked, and
+    // stays.
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    let refused = set_title(&store, &signals, &mock, "t1", 1);
+    mock.send(Ctl::ReplyTransact { idx: 0, ok: false });
+    signals.until_true("the refusal is kept", || store.failed_count().unwrap() == 1);
+    set_title(&store, &signals, &mock, "t1", 2);
+    mock.send(Ctl::ReplyTransact { idx: 1, ok: true });
+    signals.until_true("the later write covers it", || {
+        refusals(&store) == vec![(refused.clone(), true)]
+    });
+    store.close();
+    drop(store);
+    drop(signals);
+
+    // Asked to at the next launch: the one already covered is gone when the
+    // store is open.
+    let (store, signals) = open(FfiOpenOptions {
+        retire_superseded_refusals: true,
+        ..options(&path, &mock.url(), FfiTransportMode::RustSocket)
+    });
+    assert_eq!(store.failed_count().unwrap(), 0);
+    assert_eq!(refusals(&store), vec![]);
+
+    // From then on each goes when the write that covers it is accepted. One
+    // nothing covers is the only copy of what was written, and stays.
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    let alone = set_title(&store, &signals, &mock, "t2", 3);
+    mock.send(Ctl::ReplyTransact { idx: 0, ok: false });
+    signals.until_true("the refusal is kept", || store.failed_count().unwrap() == 1);
+    set_title(&store, &signals, &mock, "t3", 4);
+    mock.send(Ctl::ReplyTransact { idx: 1, ok: false });
+    signals.until_true("and the next", || store.failed_count().unwrap() == 2);
+    let covering = set_title(&store, &signals, &mock, "t3", 5);
+    mock.send(Ctl::ReplyTransact { idx: 2, ok: true });
+    signals.until("the covering write is accepted", |seen| {
+        seen.iter()
+            .any(|signal| {
+                matches!(signal, Signal::Mutation(id, FfiMutationState::Accepted { .. }) if *id == covering)
+            })
+            .then_some(())
+    });
+    assert_eq!(refusals(&store), vec![(alone, false)]);
+    assert_eq!(store.failed_count().unwrap(), 1);
+    store.close();
+}
+
+/// A refused write lost nothing when the server itself holds what it wrote:
+/// a result the server sent after the write was made states the same value.
+///
+/// ```text
+///   write t1.title = "one" ──▶ server says t1.title = "one" ──▶ refused   covered
+///   write t2.title = "two" ──▶ refused ──▶ server says t2.title = "two"   covered
+///   write t3.title = "three" ─▶ server says t3.title = "other"            still the only copy
+/// ```
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_refusal_is_covered_once_the_server_itself_shows_what_it_wrote() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts {
+        hold_transacts: true,
+        ..Opts::default()
+    }));
+    let path = temp_store("covered-by-the-server");
+    let refusals = |store: &FfiStore| -> Vec<(String, bool)> {
+        store
+            .failed_page(FfiPageOrder::OldestFirst, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|refused| (refused.mutation_id, refused.superseded))
+            .collect()
+    };
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    signals.until_true("the query was asked", || !mock.frames_with_op("add-query").is_empty());
+    let q = mock.frames_with_op("add-query")[0].1["q"].clone();
+
+    let write = |todo: &str, title: &str, sent: usize| -> String {
+        let mutation = new_id();
+        let steps = WriteBuffer::new()
+            .update("todos", todo, &[("title", Value::from(title))])
+            .finish();
+        store.transact(mutation.clone(), &steps).unwrap();
+        signals.until_true("the server holds the write", || transacts_seen(&mock).len() == sent);
+        mutation
+    };
+    // The server states these titles, and nothing else, of the query.
+    let server_says = |titles: &[(&str, &str)], tx: i64| {
+        let (id, title) = (fake_server::attr_id("todos", "id"), fake_server::attr_id("todos", "title"));
+        let triples: Vec<serde_json::Value> = titles
+            .iter()
+            .flat_map(|(todo, said)| [json!([todo, id, todo, 1000 + tx]), json!([todo, title, said, 1000 + tx])])
+            .collect();
+        mock.send(Ctl::SendRaw(json!({
+            "op": "refresh-ok",
+            "computations": [{
+                "instaql-query": q,
+                "instaql-result": [{"data": {"datalog-result": {"join-rows": [triples]}}, "child-nodes": []}],
+            }],
+            "processed-tx-id": tx,
+        })));
+    };
+
+    // Shown while the write still waited for its answer.
+    let one = write("t1", "one", 1);
+    server_says(&[("t1", "one")], 10);
+    mock.send(Ctl::ReplyTransact { idx: 0, ok: false });
+    signals.until_true("the server's own row covers the refusal", || {
+        refusals(&store) == vec![(one.clone(), true)]
+    });
+
+    // The server shows another value: the refusal is the only copy of what
+    // was written, and stays open.
+    let three = write("t3", "three", 2);
+    server_says(&[("t1", "one"), ("t3", "other")], 11);
+    mock.send(Ctl::ReplyTransact { idx: 1, ok: false });
+    signals.until_true("the second refusal is kept", || store.failed_count().unwrap() == 2);
+    assert_eq!(refusals(&store), vec![(one.clone(), true), (three.clone(), false)]);
+
+    // Shown after the refusal.
+    let two = write("t2", "two", 3);
+    mock.send(Ctl::ReplyTransact { idx: 2, ok: false });
+    signals.until_true("the third refusal is kept", || store.failed_count().unwrap() == 3);
+    assert_eq!(
+        refusals(&store),
+        vec![(one.clone(), true), (three.clone(), false), (two.clone(), false)]
+    );
+    server_says(&[("t1", "one"), ("t3", "else"), ("t2", "two")], 12);
+    signals.until_true("the server's later row covers it", || {
+        refusals(&store) == vec![(one.clone(), true), (three.clone(), false), (two.clone(), true)]
+    });
+    store.close();
+    drop(store);
+    drop(signals);
+
+    // Kept across a launch: asked to let go of what is covered, the store
+    // keeps the one refusal nothing covers.
+    let (store, _signals) = open(FfiOpenOptions {
+        retire_superseded_refusals: true,
+        ..options(&path, &mock.url(), FfiTransportMode::RustSocket)
+    });
+    assert_eq!(refusals(&store), vec![(three, false)]);
+    assert_eq!(store.failed_count().unwrap(), 1);
+    store.close();
+}
+
+// ---------------------------------------------------------------------------
+// What a host reads beside a query's rows, and keeps beside the rows
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_paged_querys_bounds_are_read_beside_its_rows() {
+    let rt = runtime();
+    // The server answers no query by itself: the test sends the answer.
+    let mock = rt.block_on(Mock::start(Opts { drop_add_query_ok: true, ..Opts::default() }));
+    let path = temp_store("page-info");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+
+    let q = json!({"todos": {"$": {"first": 2, "order": {"serverCreatedAt": "asc"}}}});
+    let subscription = store.subscribe(q.to_string()).unwrap();
+    assert!(store.page_info(subscription).unwrap().is_none(), "nothing is said before an answer");
+    signals.until_true("the query was asked", || !mock.frames_with_op("add-query").is_empty());
+
+    let id = fake_server::attr_id("todos", "id");
+    let title = fake_server::attr_id("todos", "title");
+    mock.send(Ctl::SendRaw(json!({
+        "op": "add-query-ok",
+        "q": q,
+        "result": [{
+            "data": {
+                "datalog-result": {"join-rows": [[
+                    ["t1", id, "t1", 1001], ["t1", title, "one", 1001],
+                    ["t2", id, "t2", 1002], ["t2", title, "two", 1002],
+                ]]},
+                "page-info": {"todos": {
+                    "start-cursor": ["t1", id, "t1", 1001],
+                    "end-cursor": ["t2", id, "t2", 1002],
+                    "has-next-page?": true,
+                    "has-previous-page?": false,
+                }},
+            },
+            "child-nodes": [],
+        }],
+        "processed-tx-id": 40,
+    })));
+
+    let info = signals.until("the page's bounds", |_| store.page_info(subscription).unwrap());
+    assert!(info.has_next_page && !info.has_previous_page);
+    let (start, end) = (info.start_cursor.expect("a first row"), info.end_cursor.expect("a last row"));
+    // A cursor is the server's own, to hand back as it came, and the
+    // attribute it orders by is named as the catalog names it.
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&start.tuple).unwrap(), json!(["t1", id, "t1", 1001]));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&end.tuple).unwrap(), json!(["t2", id, "t2", 1002]));
+    assert_eq!(end.attribute.as_deref(), Some("todos/id"));
+
+    // A query that is neither ordered nor paged has none, and a subscription
+    // that never was is an error.
+    assert!(matches!(store.page_info(subscription + 100), Err(FfiError::BadInput { .. })));
+    store.close();
+}
+
+struct RoomHeard(Mutex<Vec<(String, String)>>);
+
+impl instant_ffi::FfiRoomListener for RoomHeard {
+    fn room_changed(&self, room_type: String, room_id: String) {
+        self.0.lock().unwrap().push((room_type, room_id));
+    }
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_room_is_joined_its_presence_set_and_read_and_left() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("rooms");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+
+    let room = store.room("daemon".into(), "mac".into()).unwrap();
+    assert!(!room.joined && room.presence.is_none(), "a room nobody joined");
+
+    // Joined with the presence published before the join.
+    let heard = Arc::new(RoomHeard(Mutex::new(Vec::new())));
+    store
+        .join_room("daemon".into(), "mac".into(), Some(json!({"status": "starting"}).to_string()), heard.clone())
+        .unwrap();
+    signals.until_true("the join was sent", || !mock.frames_with_op("join-room").is_empty());
+    assert_eq!(mock.frames_with_op("join-room")[0].1["data"], json!({"status": "starting"}));
+    signals.until_true("the server answered the join", || store.room("daemon".into(), "mac".into()).unwrap().joined);
+    signals.until_true("the listener was told", || !heard.0.lock().unwrap().is_empty());
+    assert_eq!(heard.0.lock().unwrap()[0], ("daemon".to_owned(), "mac".to_owned()));
+
+    // A second join of the same room is refused: one listener a room.
+    assert!(matches!(
+        store.join_room("daemon".into(), "mac".into(), None, heard.clone()),
+        Err(FfiError::BadInput { .. })
+    ));
+
+    store.set_presence("daemon".into(), "mac".into(), json!({"status": "available"}).to_string()).unwrap();
+    signals.until_true("the presence was sent", || !mock.frames_with_op("set-presence").is_empty());
+    assert_eq!(mock.frames_with_op("set-presence")[0].1["data"], json!({"status": "available"}));
+    assert!(matches!(
+        store.set_presence("daemon".into(), "mac".into(), "not json".into()),
+        Err(FfiError::BadInput { .. })
+    ));
+
+    // What the server says of the room's sessions is read whole, with this
+    // session's own id beside it.
+    let told = heard.0.lock().unwrap().len();
+    mock.send(Ctl::SendRaw(json!({
+        "op": "refresh-presence",
+        "room-id": "mac",
+        "data": {"peer-2": {"peer-id": "peer-2", "user": null, "data": {"status": "watching"}}},
+    })));
+    signals.until_true("the listener was told of the peers", || heard.0.lock().unwrap().len() > told);
+    let room = signals.until("the peers", |_| {
+        let room = store.room("daemon".into(), "mac".into()).unwrap();
+        room.presence.as_deref().is_some_and(|p| p.contains("peer-2")).then_some(room)
+    });
+    let presence: serde_json::Value = serde_json::from_str(room.presence.as_deref().unwrap()).unwrap();
+    assert_eq!(presence["peer-2"]["data"]["status"], "watching");
+    assert!(room.session_id.is_some(), "this session's id, to tell its own entry from a peer's");
+
+    store.leave_room("daemon".into(), "mac".into()).unwrap();
+    assert!(!mock.frames_with_op("leave-room").is_empty(), "the leave was sent before the call returned");
+    let room = store.room("daemon".into(), "mac".into()).unwrap();
+    assert!(!room.joined && room.presence.is_none(), "a room that was left");
+    // Leaving a room nobody is in sends nothing and is no error.
+    store.leave_room("daemon".into(), "mac".into()).unwrap();
+    assert_eq!(mock.frames_with_op("leave-room").len(), 1);
+    store.close();
+}
+
+fn ffi_file(id: &str, created_at_ms: i64, local_path: &str) -> instant_ffi::FfiFile {
+    instant_ffi::FfiFile {
+        app_id: "app".into(),
+        id: id.into(),
+        name: format!("{id}.m4a"),
+        content_type: Some("audio/mp4".into()),
+        byte_count: 12,
+        local_path: local_path.into(),
+        owner_user_id: "user-1".into(),
+        created_at_ms,
+        updated_at_ms: created_at_ms,
+        remote_url: None,
+    }
+}
+
+#[test]
+fn file_records_free_pages_and_held_writes_are_the_hosts_to_read_with_no_connection() {
+    let path = temp_store("host-records");
+    let (store, _signals) = open(options(&path, "ws://127.0.0.1:9/never", FfiTransportMode::HostTransport));
+
+    // File records, by app, in the order made.
+    store.file_put(ffi_file("f-2", 200, "/files/app/f-2/f-2.m4a")).unwrap();
+    store.file_put(ffi_file("f-1", 100, "")).unwrap();
+    let listed = store.files("app".into(), None).unwrap();
+    assert_eq!(listed.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["f-1", "f-2"]);
+    assert_eq!(store.files("app".into(), Some(vec!["f-2".into(), "f-9".into()])).unwrap().len(), 1);
+    assert_eq!(store.file("app".into(), "f-2".into()).unwrap().map(|f| f.local_path), Some("/files/app/f-2/f-2.m4a".into()));
+    let copies = store.file_copies("app".into()).unwrap();
+    assert_eq!((copies.count, copies.bytes), (1, 12));
+    assert!(store.file_delete("app".into(), "f-2".into()).unwrap());
+    assert!(!store.file_delete("app".into(), "f-2".into()).unwrap());
+    assert!(store.file("app".into(), "f-2".into()).unwrap().is_none());
+
+    // The file's pages, and one VACUUM.
+    let pages = store.store_file().unwrap();
+    assert!(pages.page_size >= 512 && pages.page_count > 0, "{pages:?}");
+    let after = store.vacuum().unwrap();
+    assert_eq!(after.free_page_count, 0, "{after:?}");
+
+    // Nothing is held aside in a store no older client wrote.
+    assert!(store.held_writes(10).unwrap().is_empty());
+    assert!(store.held_write("nobody".into()).unwrap().is_none());
+    assert!(!store.settle_held_write("nobody".into(), "sent-again".into()).unwrap());
+    assert!(matches!(store.held_writes(0), Err(FfiError::BadInput { .. })));
+    store.close();
+}
+
+#[test]
+fn a_host_that_asks_for_its_files_at_once_is_answered_from_every_record_an_older_store_held() {
+    const NOWHERE: &str = "ws://127.0.0.1:9/never";
+    // More records than a launch brings, and enough that bringing the rest
+    // takes longer than a host takes to ask.
+    const FILES: usize = 40_000;
+    let swift = temp_store("older-files-swift").parent().unwrap().join("many-files-swift.sqlite");
+    {
+        let mut db = rusqlite::Connection::open(&swift).expect("a new file");
+        db.execute_batch(swift_store::SWIFT_SCHEMA).unwrap();
+        let tx = db.transaction().unwrap();
+        {
+            let mut insert =
+                tx.prepare("INSERT INTO instant_files (app_id, file_id, json) VALUES ('app', ?1, ?2)").unwrap();
+            for n in 0..FILES {
+                let id = format!("file-{n:05}");
+                let json = format!(
+                    r#"{{"appID":"app","byteCount":{n},"contentType":"audio/mp4","createdAt":{{"milliseconds":{}}},"id":"{id}","localPath":"/old/files/app/{id}/a.m4a","name":"a.m4a","ownerUserID":"user-1","remoteURL":"https://files.example.test/{id}","updatedAt":{{"milliseconds":{}}}}}"#,
+                    1_000 + n,
+                    2_000 + n,
+                );
+                insert.execute((&id, json)).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    let as_it_was = std::fs::read(&swift).unwrap();
+    let opened = |name: &str| {
+        let path = temp_store(name);
+        let done = instant_ffi::migrate_from_swift_sqlite(
+            swift.to_str().unwrap().to_owned(),
+            path.to_str().unwrap().to_owned(),
+            "app".to_owned(),
+            NOWHERE.to_owned(),
+        )
+        .expect("the migration");
+        assert_eq!(done.files, 0, "40,000 records are more than a launch brings");
+        assert!(done.older_rows_waiting);
+        open(options(&path, NOWHERE, FfiTransportMode::HostTransport)).0
+    };
+    let last = format!("file-{:05}", FILES - 1);
+
+    // Whichever a host asks first, with no wait after the open: the list,
+    let store = opened("older-files-list");
+    assert_eq!(store.files("app".into(), None).unwrap().len(), FILES);
+    assert!(!store.older_rows_waiting().unwrap());
+    store.close();
+
+    // one record and the count of copies,
+    let store = opened("older-files-one");
+    assert_eq!(store.file("app".into(), last.clone()).unwrap().map(|file| file.id), Some(last.clone()));
+    assert_eq!(store.file_copies("app".into()).unwrap().count, FILES as u64);
+    store.close();
+
+    // or a removal, which finds the record there to remove,
+    let store = opened("older-files-remove");
+    assert!(store.file_delete("app".into(), last.clone()).unwrap());
+    assert!(store.files("app".into(), Some(vec![last.clone()])).unwrap().is_empty());
+    assert_eq!(store.file_copies("app".into()).unwrap().count, FILES as u64 - 1);
+    store.close();
+
+    // or a record of the host's own, which stands over the older store's.
+    let store = opened("older-files-own");
+    store.file_put(ffi_file(&last, 9_000, "/new/files/app/own/own.m4a")).unwrap();
+    assert_eq!(
+        store.file("app".into(), last.clone()).unwrap().map(|file| file.local_path),
+        Some("/new/files/app/own/own.m4a".into())
+    );
+    assert_eq!(store.files("app".into(), None).unwrap().len(), FILES);
+    store.close();
+    assert_eq!(std::fs::read(&swift).unwrap(), as_it_was, "the Swift file was written");
+}

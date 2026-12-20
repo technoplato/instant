@@ -6,6 +6,7 @@
    [instant.db.datalog :as d]
    [instant.db.model.attr :as attr-model]
    [instant.db.model.entity :as entity-model]
+   [instant.db.permission-audit :as permission-audit]
    [instant.db.transaction :as tx]
    [instant.jdbc.aurora :as aurora]
    [instant.model.rule :as rule-model]
@@ -625,9 +626,21 @@
                  (ex/throw-validation-err! :lookup eid [{:message "Could not find the entity for this lookup"}]))
         results (cel/eval-programs! ctx checks)]
     (doall
-     (for [{:keys [scope etype result] :as check} results]
+     (for [{:keys [scope etype action program result] :as check} results]
        (do
          (when-not (:admin-check? ctx)
+           (when-not result
+             (permission-audit/record-event!
+              {:app-id (:app-id ctx)
+               :kind "write-denied"
+               :entity-type etype
+               :action action
+               :rule (if (some? (:display-code program))
+                       (:display-code program)
+                       (or (:code program)
+                           (when (= scope :attr) "admin-only")))
+               :auth-user-id (some-> ctx :current-user :id)
+               :count 1}))
            (ex/assert-permitted! :perms-pass? [etype scope] result))
          (-> check
              (dissoc :result)

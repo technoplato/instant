@@ -1,0 +1,5 @@
+# Made by rust/scripts/build_instant_xcframework.sh from crates/instant-ffi.
+/InstantRustFFI.xcframework/
+/Sources/InstantRustEngine/Generated/
+/.build/
+/.swiftpm/

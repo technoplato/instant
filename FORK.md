@@ -18,8 +18,8 @@ Today that is:
 
 - **Refresh deltas.** A session that sends `features: ["refresh-delta"]` when it starts (websocket `init` or the
   admin SSE `admin-init!`) gets each changed query result as an `instaql-delta`: the triples the result gained and
-  lost since the version the client holds, instead of the whole result again. `@instantdb/core` applies a delta in
-  place and resubscribes when its `base-version` does not match. Sessions that do not ask get the same frames as
+  lost since the version the client holds, instead of the whole result again. `@instantdb/core` and the Rust client (`rust/`) apply a
+  delta in place and ask for the query again when its `base-version` does not match. Sessions that do not ask get the same frames as
   before.
 - **The attribute catalog is sent once to admin sessions.** `admin-init!` reads the session's features from the
   client's `versions`, so an admin `subscribeQuery` no longer receives the whole `attrs` catalog on every refresh.
@@ -35,8 +35,8 @@ The README's note at the top carries the measured numbers.
 | `server/` | Upstream's server (Clojure, Postgres), plus our protocol changes | here |
 | `client/` | Upstream's pnpm workspace. Packages keep their `@instantdb/*` names | here |
 | `swift/instant-data-swift/` | The Swift package, with its history | planned |
-| `rust/` | The Rust crates, as one Cargo workspace with unchanged crate names | planned |
-| `protocol/fixtures/` | Wire fixtures that every client's tests read | planned |
+| `rust/` | The Rust crates, as one Cargo workspace with unchanged crate names. The client's store on disk is part of `instant-client` (`src/persist`), not a crate of its own | here |
+| `protocol/fixtures/` | Wire fixtures that every client's tests read | here: `live-line` (see its README) |
 
 Until a planned folder exists here, that library still lives in its own repository.
 

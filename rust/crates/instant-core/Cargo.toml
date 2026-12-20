@@ -1,0 +1,17 @@
+[package]
+name = "instant-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# raw_value: a triple's value is left in the frame's text until the store needs it.
+serde_json = { version = "1", features = ["raw_value"] }
+getrandom = "0.2"
+# The compact store's maps: read with a borrowed key, and a fast hash.
+hashbrown = "0.16"
+
+[features]
+# Compiles the counters in `probe` (store copies, duplicate checks) so that
+# another crate's tests can read them. Off in every normal build.
+test-counters = []

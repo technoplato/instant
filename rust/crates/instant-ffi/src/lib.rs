@@ -1,0 +1,2364 @@
+//! The Instant Rust client behind a C ABI, for hosts in other languages.
+//!
+//! ```text
+//!   host (Swift, Kotlin, C++)                     this crate
+//!   ─────────────────────────                     ──────────────────────────
+//!   FfiStore.open(options, signals) ───────────▶  Durable + Reactor on a
+//!   subscribe / transact / retry …   control      tokio runtime of its own
+//!                                    (UniFFI)
+//!   signals.queryChanged(id)  ◀────────────────   "query 7 changed" (no data)
+//!   pullPatch(id, since, &buffer) ─────────────▶  the rows that changed, as
+//!                                    data         flat bytes in the host's
+//!   hostFeedFrame / hostDrain        (bytes)      own buffer
+//! ```
+//!
+//! Two planes:
+//!
+//! - **Control** is UniFFI's generated code: opening, subscribing, writing,
+//!   the outbox and the refusals, the connection. Calls are few and small.
+//! - **Data** is four synchronous functions over buffers the host owns
+//!   ([`FfiStore::pull_patch`], [`FfiStore::transact`],
+//!   [`FfiStore::host_feed_frame`], [`FfiStore::host_drain`]). UniFFI lends
+//!   the buffer for the length of the call and copies nothing; what is in
+//!   it is laid out by [`wire`], with no JSON.
+//!
+//! A signal carries no rows. The host hears that a query changed and pulls
+//! what changed since the version it holds; several changes between two
+//! pulls come back as one patch.
+//!
+//! The socket is the client's own (`rust_socket`, the `rust-socket`
+//! feature) or the host's (`host_transport`): the host opens a WebSocket
+//! when asked, feeds each frame it receives and sends what
+//! [`FfiStore::host_drain`] hands it.
+
+uniffi::setup_scaffolding!();
+
+pub mod wire;
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
+
+use instant_client::persist::{
+    FilePages, FileRecord, HeldAside, PeerSegment, PeerView, SwiftMigration,
+};
+use instant_client::{
+    ClientOptions, ConnectionConfig, ConnectionStatus, Durability, Durable, DurableOptions,
+    HostCommand, HostSocketDriver, HostSockets, PageLimit, PatchLog, QueryState, QueuedWrite,
+    Reactor, Retention, WhenFull,
+};
+use tokio::runtime::Runtime;
+use tokio::sync::{oneshot, watch};
+
+/// Why a call failed.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum FfiError {
+    /// The store on disk could not be opened, read or written.
+    #[error("store: {message}")]
+    Store { message: String },
+    /// What the host passed is not what the call takes.
+    #[error("bad input: {message}")]
+    BadInput { message: String },
+    /// The client is not ready for this yet (no attribute catalog, say).
+    #[error("not ready: {message}")]
+    NotReady { message: String },
+    /// The store was closed, or this build cannot do what was asked.
+    #[error("unavailable: {message}")]
+    Unavailable { message: String },
+    /// The connection could not be started or stopped.
+    #[error("connection: {message}")]
+    Connection { message: String },
+}
+
+fn store_error(error: impl std::fmt::Display) -> FfiError {
+    FfiError::Store {
+        message: error.to_string(),
+    }
+}
+
+/// Who owns the WebSocket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTransportMode {
+    /// The client opens its own, and asks the server to compress each
+    /// message (see `FfiOpenOptions::socket_compression`).
+    RustSocket,
+    /// The host opens it when asked and carries the frames.
+    HostTransport,
+}
+
+/// How hard a commit is pushed to the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiDurability {
+    /// `synchronous = NORMAL`: a commit survives a crash of the process,
+    /// and is synced at each checkpoint.
+    Normal,
+    /// `synchronous = FULL`: every commit is synced.
+    Full,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiOpenOptions {
+    pub app_id: String,
+    /// The session endpoint, `wss://…/runtime/session`.
+    pub ws_uri: String,
+    /// The SQLite file the client keeps its outbox, catalog and results in.
+    pub sqlite_path: String,
+    pub durability: FfiDurability,
+    pub transport: FfiTransportMode,
+    /// Ask the server for refresh deltas.
+    pub refresh_delta: bool,
+    /// Restate every row on every pull, as a binding without patches would.
+    /// For measuring patches against; off in an app.
+    pub emit_whole_result: bool,
+    /// The signed-in user's refresh token. `None`: an anonymous session.
+    pub refresh_token: Option<String>,
+    /// Threads of the client's runtime. 0: two.
+    pub runtime_threads: u32,
+    /// The first and the longest wait between attempts to connect, in
+    /// milliseconds. 0 for either: the client's own (see
+    /// `instant_client::ClientOptions`).
+    pub reconnect_base_ms: u32,
+    pub reconnect_max_ms: u32,
+    /// The client's own socket asks the server to compress each message
+    /// (RFC 7692, permessage-deflate): a query's result is rows that repeat
+    /// each other, and crosses in about a tenth of its bytes. Off for
+    /// measuring against, or for a server that compresses wrongly. A socket
+    /// the host owns is the host's to set up: this says nothing about it.
+    #[uniffi(default = true)]
+    pub socket_compression: bool,
+    /// Show a query the server has not answered, and the store holds no
+    /// result of, from the writes this device holds: those writes over
+    /// nothing, in a patch that says its rows are not the server's, until
+    /// the server answers. Off, such a query has nothing to pull until then.
+    #[uniffi(default = false)]
+    pub local_answers: bool,
+    /// The attributes the host declares, as JSON: an array, each as the
+    /// server states one (`id`, `forward-identity`, `value-type`,
+    /// `cardinality`…). A store that never had a session holds no catalog;
+    /// with these and `local_answers` it shows a write that names its
+    /// attributes (`namespace/name`). They are used for nothing else, and
+    /// not at all once the store holds the server's catalog.
+    #[uniffi(default = None)]
+    pub declared_attrs: Option<String>,
+    /// Let go of each refused write once later accepted writes of this
+    /// device have set everything it set: what it holds, the server has had
+    /// since. Those already covered go when the store opens, each later one
+    /// in the transaction that covers it. A refusal nothing covers is the
+    /// only copy of what was written, and always stays. Off, every refusal
+    /// stays until the host discards it or sends it again.
+    #[uniffi(default = false)]
+    pub retire_superseded_refusals: bool,
+}
+
+/// What the host hears. Each call comes from one of the client's threads
+/// and must return at once: note it and do the work elsewhere. None
+/// carries rows.
+#[uniffi::export(foreign)]
+pub trait FfiSignals: Send + Sync {
+    /// A subscription has a newer result (or failed): pull it.
+    fn query_changed(&self, subscription: u64);
+    /// The connection's state changed: read [`FfiStore::connection_health`].
+    fn connection_changed(&self);
+    /// How many writes the server has not answered, now.
+    fn outbox_changed(&self, unanswered: u64);
+    /// The server answered the write made under `mutation_id`.
+    fn mutation_changed(&self, mutation_id: String, state: FfiMutationState);
+    /// Host transport: open a WebSocket to `uri` for `connection`, and
+    /// answer with `host_opened` or `host_closed`.
+    fn host_open(&self, connection: u64, uri: String, max_message_size: u64);
+    /// Host transport: there is something to send. Call `host_drain` until
+    /// it returns 0.
+    fn host_wake(&self);
+}
+
+/// Who hears that the device's own copy of the entities changed
+/// ([`FfiStore::watch_device`]). The call comes from one of the client's
+/// threads and must return at once; it carries nothing.
+#[uniffi::export(foreign)]
+pub trait FfiDeviceListener: Send + Sync {
+    /// Something changed: ask which ([`FfiStore::device_changes`]).
+    fn device_changed(&self);
+}
+
+/// The entities of the device's copy that changed since this was last asked.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDeviceChanged {
+    pub ids: Vec<String>,
+    /// More changed than are named: any entity may have.
+    pub all: bool,
+}
+
+/// Who hears that a room this client joined changed
+/// ([`FfiStore::join_room`]): the server answered the join, said who is in
+/// the room, or the connection went. The call comes from one of the client's
+/// threads and must return at once; it carries nothing but the room.
+#[uniffi::export(foreign)]
+pub trait FfiRoomListener: Send + Sync {
+    /// Something of the room changed: read it ([`FfiStore::room`]).
+    fn room_changed(&self, room_type: String, room_id: String);
+}
+
+/// A room as the client holds it now.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRoom {
+    /// The server has answered this client's join on the current
+    /// connection. False before that, while the connection is down, and for
+    /// a room that was left or never joined.
+    pub joined: bool,
+    /// What the server last said of the room's sessions: a JSON object by
+    /// session id, each with its `peer-id`, `user` and `data`. `None` until
+    /// it has said anything.
+    pub presence: Option<String>,
+    /// This client's own session, to tell its entry from a peer's.
+    pub session_id: Option<String>,
+}
+
+/// A place in a query's order, as the server gave it.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiCursor {
+    /// The server's own cursor, as JSON: `[entity id, attribute id, value,
+    /// created-at in milliseconds]`. Handed back as it came.
+    pub tuple: String,
+    /// The attribute the query orders by, as the catalog names it:
+    /// `todos/title`. `None` when the catalog does not hold it.
+    pub attribute: Option<String>,
+}
+
+/// Where the page of a query's rows starts and ends, and whether there are
+/// rows before and after it, as the server said.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPageInfo {
+    /// The first row of the page. `None` for a page with no rows.
+    pub start_cursor: Option<FfiCursor>,
+    /// The last row of the page.
+    pub end_cursor: Option<FfiCursor>,
+    pub has_next_page: bool,
+    pub has_previous_page: bool,
+}
+
+/// The record of one stored file. The store keeps the record and nothing of
+/// the file: its bytes are the host's to send, fetch and keep.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiFile {
+    pub app_id: String,
+    pub id: String,
+    pub name: String,
+    pub content_type: Option<String>,
+    pub byte_count: i64,
+    /// Where the device's copy is. Empty when it holds none.
+    pub local_path: String,
+    pub owner_user_id: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub remote_url: Option<String>,
+}
+
+impl From<FileRecord> for FfiFile {
+    fn from(file: FileRecord) -> FfiFile {
+        FfiFile {
+            app_id: file.app_id,
+            id: file.id,
+            name: file.name,
+            content_type: file.content_type,
+            byte_count: file.byte_count,
+            local_path: file.local_path,
+            owner_user_id: file.owner_user_id,
+            created_at_ms: file.created_at_ms,
+            updated_at_ms: file.updated_at_ms,
+            remote_url: file.remote_url,
+        }
+    }
+}
+
+impl From<FfiFile> for FileRecord {
+    fn from(file: FfiFile) -> FileRecord {
+        FileRecord {
+            app_id: file.app_id,
+            id: file.id,
+            name: file.name,
+            content_type: file.content_type,
+            byte_count: file.byte_count,
+            local_path: file.local_path,
+            owner_user_id: file.owner_user_id,
+            created_at_ms: file.created_at_ms,
+            updated_at_ms: file.updated_at_ms,
+            remote_url: file.remote_url,
+        }
+    }
+}
+
+/// The copies an app's file records name on this device.
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiFileCopies {
+    pub count: u64,
+    /// The sizes the records give, summed.
+    pub bytes: i64,
+}
+
+/// The store file's pages, as SQLite counts them.
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiStoreFile {
+    /// Bytes a page.
+    pub page_size: i64,
+    /// Pages in the file, free ones among them.
+    pub page_count: i64,
+    /// Pages no row is on: a later write uses them, and only
+    /// [`FfiStore::vacuum`] gives them back to the file system.
+    pub free_page_count: i64,
+    /// SQLite's `auto_vacuum`: 0 none, 1 full, 2 incremental.
+    pub auto_vacuum: i64,
+}
+
+impl From<FilePages> for FfiStoreFile {
+    fn from(pages: FilePages) -> FfiStoreFile {
+        FfiStoreFile {
+            page_size: pages.page_size,
+            page_count: pages.page_count,
+            free_page_count: pages.free_page_count,
+            auto_vacuum: pages.auto_vacuum,
+        }
+    }
+}
+
+/// A write held aside, never to be sent by this client, and not yet settled
+/// ([`FfiStore::settle_held_write`]).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiHeldWrite {
+    /// The id the write was made under.
+    pub mutation_id: String,
+    /// Where it came from: `swift-sqlite`.
+    pub source: String,
+    /// Why it was held aside, in the words of the client that did.
+    pub reason: String,
+    /// The state it was in there: `pending`, `failed`, `confirmed`.
+    pub state: String,
+    /// What was said of it there, when anything was.
+    pub note: Option<String>,
+    pub created_at_ms: i64,
+    pub held_at_ms: i64,
+    /// The body as it was stored where it came from, text or bytes.
+    pub body: Vec<u8>,
+    /// The body as text. `None` for one this build does not read.
+    pub body_text: Option<String>,
+    /// Every other column of the row it was there, as a JSON object, when a
+    /// migration kept it.
+    pub row_json: Option<String>,
+}
+
+impl From<HeldAside> for FfiHeldWrite {
+    fn from(held: HeldAside) -> FfiHeldWrite {
+        FfiHeldWrite {
+            mutation_id: held.event_id,
+            source: held.source,
+            reason: held.reason,
+            state: held.state,
+            note: held.message,
+            created_at_ms: held.created_at_ms,
+            held_at_ms: held.quarantined_at_ms,
+            body: held.body,
+            body_text: held.text,
+            row_json: held.row,
+        }
+    }
+}
+
+/// What a host holds a frame with ([`FfiStore::host_feed_held`]). It has
+/// nothing to answer. The client keeps it for as long as it reads the
+/// frame's bytes and frees it when it reads them no longer; the host lets
+/// the bytes go when this is freed, and not before.
+#[uniffi::export(foreign)]
+pub trait FfiHeldFrame: Send + Sync {}
+
+/// A frame's bytes in the host's memory, and what keeps them there.
+struct HeldBytes {
+    address: *const u8,
+    length: usize,
+    /// Freed when the last reader of the bytes is gone.
+    _holder: Arc<dyn FfiHeldFrame>,
+}
+
+// SAFETY: the host answers for the address ([`FfiStore::host_feed_held`]):
+// the bytes stay where they are, unchanged, until the holder is freed, and
+// this holds the holder. Nothing writes through the pointer, so the bytes
+// may be read from any thread.
+unsafe impl Send for HeldBytes {}
+
+impl AsRef<[u8]> for HeldBytes {
+    fn as_ref(&self) -> &[u8] {
+        if self.length == 0 {
+            return &[];
+        }
+        // SAFETY: as above; `host_feed_held` refuses an address of 0.
+        unsafe { std::slice::from_raw_parts(self.address, self.length) }
+    }
+}
+
+/// The server's answer to a write.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiMutationState {
+    /// Taken, as this transaction when the server said which.
+    Accepted { tx_id: Option<i64> },
+    /// Refused for good, in the server's words. The write is kept among
+    /// the refusals.
+    Refused { message: String },
+    /// The client stopped before the server answered. The write is still
+    /// in the outbox and is sent by the next process.
+    Unanswered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiConnectionState {
+    /// `connect` has not been called, or the store is closed.
+    Idle,
+    Connecting,
+    /// The socket is open and the session is not yet authenticated.
+    Opened,
+    Authenticated,
+    /// The socket ended and another is being made, or `disconnect` was
+    /// called and none is made until `connect`.
+    Closed,
+    Errored,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiConnectionHealth {
+    pub state: FfiConnectionState,
+    /// The socket is open (`Opened` or `Authenticated`).
+    pub is_open: bool,
+    /// Why the last connection ended or could not be made.
+    pub last_error: Option<String>,
+}
+
+/// A write the server refused, without its body.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRefusedWrite {
+    /// The store's number for the refusal: pass the last one of a page as
+    /// `from` for the next page.
+    pub id: i64,
+    /// The id the write was made under: what `retry_failed` and
+    /// `discard_failed` take.
+    pub mutation_id: String,
+    /// `permission-denied`, `invalid` or `refused`.
+    pub kind: String,
+    pub status: Option<u16>,
+    pub server_type: Option<String>,
+    pub message: String,
+    pub created_at_ms: i64,
+    pub refused_at_ms: i64,
+    /// A later write the server took has set everything this one set.
+    pub superseded: bool,
+}
+
+/// A write the store holds, waiting or refused, as a host reads it back.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWriteBody {
+    /// The text the host made the write from, exactly as it gave it to
+    /// [`FfiStore::transact_stored`]; for a write brought across from a
+    /// Swift client's store, the body that store held (the whole stored
+    /// write, its `transaction` among its members). `None` for a write made
+    /// of chunks ([`FfiStore::transact`]): its steps are all there is.
+    pub operations: Option<String>,
+    /// The steps the write is sent as, JSON text, with each attribute the
+    /// catalog has named as a host names it (`todos/title`).
+    pub steps: String,
+    pub created_at_ms: i64,
+    /// The server refused it; else it waits to be sent or answered.
+    pub refused: bool,
+}
+
+/// A write waiting in the line.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPendingWrite {
+    pub mutation_id: String,
+    pub created_at_ms: i64,
+}
+
+/// Which end of the refusals a page starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPageOrder {
+    /// The refusal made last comes first.
+    NewestFirst,
+    /// The order they were refused in.
+    OldestFirst,
+}
+
+/// What bringing a Swift client's store across did: counts and one digest,
+/// nothing a store holds. Every write found is in exactly one of the `to_`
+/// counts, `archived_only` or `already_held`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSwiftMigration {
+    /// The store had been through a migration: this is that run's receipt,
+    /// and this call read and wrote nothing.
+    pub already_migrated: bool,
+    pub migrated_at_ms: i64,
+    pub duration_micros: u64,
+    /// The size of the Swift file, without its log.
+    pub source_bytes: u64,
+    pub writes_found: u64,
+    /// Writes the server had not answered.
+    pub found_pending: u64,
+    /// Writes the server refused.
+    pub found_failed: u64,
+    /// Writes the server accepted that the Swift client still held.
+    pub found_confirmed: u64,
+    /// Writes the Swift client had moved aside and still held.
+    pub found_quarantined: u64,
+    /// Writes it had moved aside and since dealt with.
+    pub found_resolved_quarantined: u64,
+    /// Writes in a state this build does not know.
+    pub found_other: u64,
+    /// Now in the outbox, to be sent, in the order they were made.
+    pub to_outbox: u64,
+    /// Now in the outbox as accepted.
+    pub to_confirmed: u64,
+    /// Now refusals.
+    pub to_refused: u64,
+    /// Held aside whole and never sent.
+    pub to_quarantined: u64,
+    /// Kept only as the bytes they were: nothing is left to send.
+    pub archived_only: u64,
+    /// Not copied: the store already held a write under that id.
+    pub already_held: u64,
+    /// Steps written, over every write.
+    pub steps: u64,
+    /// SHA-256 over every write read, in the order read.
+    pub archive_sha256: String,
+    /// The Swift file held one sign-in for this app, and it was copied.
+    pub signed_in: bool,
+    /// The store already had a signed-in user; it was kept.
+    pub kept_existing_user: bool,
+    pub local_ids: u64,
+    pub sync_keys: u64,
+    /// The last transaction the Swift client had processed.
+    pub processed_tx_id: Option<i64>,
+    /// Tables of the Swift file with rows that were left there.
+    pub left_in_source: Vec<String>,
+    /// Rows of the Swift catalog kept, each as it was stored.
+    pub attributes: u64,
+    /// Entities of the server's that the Swift client held, written to the
+    /// device's copy by this run.
+    pub older_entities: u64,
+    /// The Swift file holds more rows, or more records of stored files,
+    /// than a launch brings. The store opened over this one brings them
+    /// behind its own work ([`FfiStore::older_rows_waiting`]).
+    pub older_rows_waiting: bool,
+    /// Records of stored files the Swift client held, written by this run.
+    pub files: u64,
+}
+
+impl From<SwiftMigration> for FfiSwiftMigration {
+    fn from(done: SwiftMigration) -> FfiSwiftMigration {
+        FfiSwiftMigration {
+            already_migrated: done.already_migrated,
+            migrated_at_ms: done.migrated_at_ms,
+            duration_micros: done.duration_micros,
+            source_bytes: done.source_bytes,
+            writes_found: done.writes_found,
+            found_pending: done.found_pending,
+            found_failed: done.found_failed,
+            found_confirmed: done.found_confirmed,
+            found_quarantined: done.found_quarantined,
+            found_resolved_quarantined: done.found_resolved_quarantined,
+            found_other: done.found_other,
+            to_outbox: done.to_outbox,
+            to_confirmed: done.to_confirmed,
+            to_refused: done.to_refused,
+            to_quarantined: done.to_quarantined,
+            archived_only: done.archived_only,
+            already_held: done.already_held,
+            steps: done.steps,
+            archive_sha256: done.archive_sha256,
+            signed_in: done.signed_in,
+            kept_existing_user: done.kept_existing_user,
+            local_ids: done.local_ids,
+            sync_keys: done.sync_keys,
+            processed_tx_id: done.processed_tx_id,
+            left_in_source: done.left_in_source,
+            attributes: done.attributes,
+            older_entities: done.older_entities,
+            older_rows_waiting: done.older_rows_waiting || done.older_files_waiting,
+            files: done.files,
+        }
+    }
+}
+
+/// How many facts of an older store one turn brings into the device's copy:
+/// a few milliseconds of the store's thread, between the client's own jobs.
+const OLDER_ROWS_A_TURN: usize = 4_096;
+
+/// Bring what only a Swift client's store holds into the store at
+/// `rust_path`, making that file when it is new: the sign-in, the device's
+/// ids, the sync position, and every write the server has not taken, in
+/// the order they were made, with every refusal and every write held aside.
+///
+/// The rows that client held of the server's answers come across as the
+/// device's own copy of each entity ([`FfiStore::device_read`]): here, for a
+/// file of at most 50,000 facts; behind the store that is opened next, for a
+/// larger one, which this call does not read (`older_rows_waiting`).
+///
+/// Call it before [`FfiStore::open`] on `rust_path`, and before anything in
+/// the process opens the Swift file to write. The Swift file is opened to
+/// read only and is the same bytes after. Called again, it reads and writes
+/// nothing and returns the first run's receipt (`already_migrated`), even
+/// with the Swift file gone. A run that fails leaves the store as it was.
+///
+/// `app_id` and `ws_uri` are those the store is opened with: the store is
+/// made that app's on that server, and only that app's sign-in is taken.
+#[uniffi::export]
+pub fn migrate_from_swift_sqlite(
+    swift_path: String,
+    rust_path: String,
+    app_id: String,
+    ws_uri: String,
+) -> Result<FfiSwiftMigration, FfiError> {
+    let origin = ConnectionConfig::anonymous(&app_id)
+        .with_ws_uri(&ws_uri)
+        .api_uri();
+    instant_client::persist::migrate_from_swift_sqlite_for(
+        &swift_path,
+        &rust_path,
+        &app_id,
+        &origin,
+    )
+    .map(FfiSwiftMigration::from)
+    .map_err(store_error)
+}
+
+/// What laying a peer's frame over a result did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPeerApplied {
+    /// Rows in the frame.
+    pub rows: u32,
+    /// Of them, entities the result did not hold.
+    pub added: u32,
+    /// Of them, entities taken out of the result.
+    pub removed: u32,
+    /// The result's version with the frame over it.
+    pub version: i64,
+    pub frame_bytes: u64,
+}
+
+/// An entity of a result read through a peer's frames.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPeerRow {
+    pub entity: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+/// The settings the store's connection runs with, read back from SQLite:
+/// what was asked for is not always what a file, or a system's SQLite,
+/// allows.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiStoreSettings {
+    /// `wal` for a store that is a file.
+    pub journal_mode: String,
+    /// 1 is NORMAL, 2 is FULL.
+    pub synchronous: i64,
+    /// Pages of the log written before a checkpoint.
+    pub wal_autocheckpoint: i64,
+    /// Whether a checkpoint asks the drive to write what it holds.
+    pub checkpoint_fullfsync: bool,
+    /// The page cache: negative is KiB, positive is pages.
+    pub cache_size: i64,
+    /// Bytes in a page of this file.
+    pub page_size: i64,
+    /// The SQLite the store runs on: the one compiled in, or the system's.
+    pub sqlite_version: String,
+}
+
+/// What the client's own socket has carried since the store was opened,
+/// over every connection it made. A socket the host owns is the host's to
+/// count: these stay at zero for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSocketTotals {
+    /// The newest connection's server agreed to compress each message.
+    pub compressed: bool,
+    /// Bytes of WebSocket frames read from the network, headers and
+    /// payloads as they were carried (under TLS, before it).
+    pub wire_bytes_in: u64,
+    /// The same for the frames the client wrote.
+    pub wire_bytes_out: u64,
+    /// Bytes of the server's text messages as they were read: inflated,
+    /// when they came compressed.
+    pub text_bytes_in: u64,
+    /// Bytes of the client's text messages before they were compressed.
+    pub text_bytes_out: u64,
+}
+
+/// What crossed the boundary since the store was opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTelemetry {
+    /// Calls and signals in both directions: `calls_in + signals_out`.
+    pub crossings: u64,
+    pub calls_in: u64,
+    pub signals_out: u64,
+    /// Bytes the host handed in: writes and fed frames.
+    pub bytes_in: u64,
+    /// Bytes written into the host's buffers: patches and drained frames.
+    pub bytes_out: u64,
+    /// Rows written into patches, nested rows included.
+    pub rows_encoded: u64,
+    pub patches_whole: u64,
+    pub patches_delta: u64,
+    /// Pulls that restated every row because the host named a version the
+    /// client could not patch from.
+    pub whole_fallbacks: u64,
+    /// Time spent writing patches, in nanoseconds.
+    pub encode_ns: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    calls_in: AtomicU64,
+    signals_out: AtomicU64,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    rows_encoded: AtomicU64,
+    patches_whole: AtomicU64,
+    patches_delta: AtomicU64,
+    encode_ns: AtomicU64,
+}
+
+/// The host's signals, counted on the way out.
+struct Signals {
+    host: Arc<dyn FfiSignals>,
+    counters: Arc<Counters>,
+}
+
+impl Signals {
+    fn out(&self) -> &dyn FfiSignals {
+        self.counters.signals_out.fetch_add(1, Ordering::Relaxed);
+        &*self.host
+    }
+}
+
+impl HostSocketDriver for Signals {
+    fn open(&self, connection: u64, uri: &str, max_message_size: u64) {
+        self.out()
+            .host_open(connection, uri.to_owned(), max_message_size);
+    }
+
+    fn wake(&self) {
+        self.out().host_wake();
+    }
+}
+
+struct Subscription {
+    log: PatchLog,
+    /// The server's refusal of the query, and the version the log gave it.
+    failure: Option<(u64, String)>,
+    /// A patch the host's buffer was too small for, kept for its retry:
+    /// the `since` it answers, and its bytes.
+    held: Option<(u64, u64, Vec<u8>)>,
+    stop: Option<oneshot::Sender<()>>,
+    /// The query's results, once the client has the query: what `transact`
+    /// reads to show a write before it returns.
+    results: Option<watch::Receiver<QueryState>>,
+    /// The query's first top-level name: whose page the server's page info
+    /// is read for ([`FfiStore::page_info`]).
+    key: Option<String>,
+}
+
+#[derive(Default)]
+struct Shared {
+    subscriptions: HashMap<u64, Subscription>,
+    next_subscription: u64,
+    /// Host commands taken from the client and not yet handed to the host.
+    host_commands: VecDeque<HostCommand>,
+    scratch: Vec<u8>,
+    /// The rooms joined through [`FfiStore::join_room`], by type and id,
+    /// each with what stops its listener.
+    rooms: HashMap<(String, String), oneshot::Sender<()>>,
+}
+
+/// One client over one store on disk.
+#[derive(uniffi::Object)]
+pub struct FfiStore {
+    runtime: RwLock<Option<Runtime>>,
+    reactor: Arc<Reactor>,
+    durable: Durable,
+    signals: Arc<Signals>,
+    counters: Arc<Counters>,
+    host: Option<HostSockets>,
+    shared: Arc<Mutex<Shared>>,
+    unanswered: watch::Receiver<usize>,
+    started: AtomicBool,
+    /// `close` stopped the client. It ends its queries and its unsent
+    /// requests when it stops, so it does not start a second time.
+    stopped: AtomicBool,
+    whole_only: bool,
+    /// The results a peer's frames were laid over, by the query's name in
+    /// the store. Held for the length of each peer call, so two calls on
+    /// one result are one after the other.
+    peers: Mutex<HashMap<String, PeerView>>,
+    /// Every record of stored files an older store held is in: a call about
+    /// files need not look again.
+    files_brought: AtomicBool,
+}
+
+fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    // Nothing panics while it holds this lock; a poisoned one still guards
+    // a state that is whole.
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl FfiStore {
+    fn called(&self) {
+        self.counters.calls_in.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Run `work` on the client's runtime and wait for it. Refused from one
+    /// of the runtime's own threads (inside a signal): a signal must
+    /// return, and the host calls back from a thread of its own.
+    fn block<T>(&self, work: impl Future<Output = T>) -> Result<T, FfiError> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(FfiError::Unavailable {
+                message: "called from inside a signal; call from a thread of the host's".to_owned(),
+            });
+        }
+        let runtime = self
+            .runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match runtime.as_ref() {
+            Some(runtime) => Ok(runtime.block_on(work)),
+            None => Err(FfiError::Unavailable {
+                message: "the store is closed".to_owned(),
+            }),
+        }
+    }
+
+    /// Start `work` on the client's runtime. Dropped when the store is
+    /// closed.
+    fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let runtime = self
+            .runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(runtime) = runtime.as_ref() {
+            runtime.spawn(work);
+        }
+    }
+
+    /// Refuse when the store is closed.
+    fn alive(&self) -> Result<(), FfiError> {
+        let runtime = self
+            .runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match runtime.as_ref() {
+            Some(_) => Ok(()),
+            None => Err(FfiError::Unavailable {
+                message: "the store is closed".to_owned(),
+            }),
+        }
+    }
+
+    /// Before a call about stored files: every record an older store held
+    /// is brought first, so the call is answered from all of them. Once
+    /// they are in, this is one flag read.
+    fn older_files(&self) -> Result<(), FfiError> {
+        if self.files_brought.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.block(self.reactor.older_files_brought())?
+            .map_err(store_error)?;
+        self.files_brought.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// The version each subscription is at.
+    fn versions(&self) -> HashMap<u64, u64> {
+        lock(&self.shared)
+            .subscriptions
+            .iter()
+            .map(|(subscription, held)| (*subscription, held.log.version()))
+            .collect()
+    }
+
+    /// Take, for every subscription, the result its query shows now, and
+    /// say which are past the version `before` has for them, lowest number
+    /// first. The subscription's own task finds the same result after and
+    /// has nothing to announce.
+    fn shown_since(&self, before: &HashMap<u64, u64>) -> Vec<u64> {
+        let mut shared = lock(&self.shared);
+        let mut changed = Vec::new();
+        for (subscription, held) in shared.subscriptions.iter_mut() {
+            let shown = held
+                .results
+                .as_ref()
+                .map(|results| results.borrow().clone());
+            if let Some(QueryState::Data(data)) = shown {
+                held.failure = None;
+                held.log.advance(data);
+            }
+            if before
+                .get(subscription)
+                .is_some_and(|was| held.log.version() > *was)
+            {
+                changed.push(*subscription);
+            }
+        }
+        changed.sort_unstable();
+        changed
+    }
+
+    /// Run `work` on the view of the result kept for `query_json`, holding
+    /// it between calls. A view the store has moved on from (the server
+    /// restated the result, or it was removed) is made again from the
+    /// store, without the frames that were laid over it and not kept.
+    fn with_peer_view<T: Send + 'static>(
+        &self,
+        query_json: &str,
+        work: impl FnOnce(
+                &mut instant_client::persist::Tx<'_>,
+                &mut PeerView,
+            ) -> instant_client::persist::Result<T>
+            + Send
+            + 'static,
+        write: bool,
+    ) -> Result<T, FfiError> {
+        let query: serde_json::Value =
+            serde_json::from_str(query_json).map_err(|e| FfiError::BadInput {
+                message: format!("the query is not JSON: {e}"),
+            })?;
+        let hash = instant_client::query_hash(&query);
+        let mut peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The job works on a copy (the frames themselves are shared, not
+        // copied): the view held here changes only when the job succeeds.
+        let held = peers.get(&hash).cloned();
+        let name = hash.clone();
+        let job = move |tx: &mut instant_client::persist::Tx<'_>| {
+            let standing = match held {
+                Some(view) if tx.peer_view_stands(&view)? => Some(view),
+                _ => tx.peer_view(&name)?,
+            };
+            let Some(mut view) = standing else {
+                return Ok(None);
+            };
+            match work(tx, &mut view) {
+                Ok(done) => Ok(Some(Ok((view, done)))),
+                // What the caller handed in was refused: nothing changed.
+                Err(instant_client::persist::Error::Invariant(why)) if !write => Ok(Some(Err(why))),
+                // Anything else fails the job, and a write is undone whole.
+                Err(error) => Err(error),
+            }
+        };
+        let ran = if write {
+            self.block(self.durable.run(job))?
+        } else {
+            self.block(self.durable.read(job))?
+        };
+        match ran.map_err(store_error)? {
+            None => Err(FfiError::NotReady {
+                message: "the store holds no result for this query".to_owned(),
+            }),
+            Some(Ok((view, done))) => {
+                peers.insert(hash, view);
+                Ok(done)
+            }
+            Some(Err(message)) => Err(FfiError::BadInput { message }),
+        }
+    }
+
+    /// Tell the host the server's answer to `queued`, when it comes.
+    fn follow(&self, mutation_id: String, queued: QueuedWrite) {
+        let signals = self.signals.clone();
+        self.spawn(async move {
+            let state = match queued.confirmed().await {
+                Ok(tx_id) => FfiMutationState::Accepted { tx_id },
+                Err(instant_client::ClientError::ConnectionClosed) => FfiMutationState::Unanswered,
+                Err(error) => FfiMutationState::Refused {
+                    message: match error {
+                        instant_client::ClientError::ServerError(message) => message,
+                        other => other.to_string(),
+                    },
+                },
+            };
+            signals.out().mutation_changed(mutation_id, state);
+        });
+    }
+}
+
+#[uniffi::export]
+impl FfiStore {
+    /// Open the store and the client over it. Nothing is sent and no socket
+    /// is opened until [`FfiStore::connect`]. What the store holds is read
+    /// back before this returns: the writes the last process did not see
+    /// answered are in the outbox again, and the catalog is there.
+    #[uniffi::constructor]
+    pub fn open(
+        options: FfiOpenOptions,
+        signals: Arc<dyn FfiSignals>,
+    ) -> Result<Arc<FfiStore>, FfiError> {
+        if options.transport == FfiTransportMode::RustSocket && !cfg!(feature = "rust-socket") {
+            return Err(FfiError::Unavailable {
+                message: "this build has no socket of its own; open with host_transport".to_owned(),
+            });
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(FfiError::Unavailable {
+                message: "opened from inside a tokio runtime; open from a thread of the host's"
+                    .to_owned(),
+            });
+        }
+        let threads = match options.runtime_threads {
+            0 => 2,
+            n => n as usize,
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name("instant-client")
+            .enable_all()
+            .build()
+            .map_err(|e| FfiError::Unavailable {
+                message: format!("the client's runtime did not start: {e}"),
+            })?;
+
+        let path = PathBuf::from(&options.sqlite_path);
+        let durable = Durable::open(
+            &path,
+            DurableOptions {
+                durability: match options.durability {
+                    FfiDurability::Normal => Durability::Normal,
+                    FfiDurability::Full => Durability::Full,
+                },
+                refused: if options.retire_superseded_refusals {
+                    Retention::KeepNewest {
+                        rows: 0,
+                        when_full: WhenFull::RetireSuperseded,
+                    }
+                } else {
+                    Retention::KeepAll
+                },
+                ..DurableOptions::default()
+            },
+        )
+        .map_err(|e| FfiError::Store {
+            message: format!("could not open the store at {}: {e}", path.display()),
+        })?;
+
+        let counters = Arc::new(Counters::default());
+        let signals = Arc::new(Signals {
+            host: signals,
+            counters: counters.clone(),
+        });
+        let host = (options.transport == FfiTransportMode::HostTransport)
+            .then(|| HostSockets::new(signals.clone() as Arc<dyn HostSocketDriver>));
+
+        let mut config = ConnectionConfig::anonymous(&options.app_id).with_ws_uri(&options.ws_uri);
+        config.refresh_token = options.refresh_token.clone();
+        let declared = options
+            .declared_attrs
+            .as_deref()
+            .map(serde_json::from_str::<Vec<instant_core::attrs::InstantDBAttr>>)
+            .transpose()
+            .map_err(|e| FfiError::BadInput {
+                message: format!("the declared attributes are not a catalog: {e}"),
+            })?;
+        let mut client_options = ClientOptions::default()
+            .with_refresh_delta(options.refresh_delta)
+            .with_compression(options.socket_compression)
+            .with_local_answers(options.local_answers);
+        if options.reconnect_base_ms != 0 && options.reconnect_max_ms != 0 {
+            client_options = client_options.with_backoff(
+                Duration::from_millis(options.reconnect_base_ms.into()),
+                Duration::from_millis(options.reconnect_max_ms.into()),
+            );
+        }
+        if let Some(host) = &host {
+            client_options = client_options.with_host_sockets(host.clone());
+        }
+        let (reactor, unanswered) = runtime
+            .block_on(async {
+                let reactor = Reactor::open(config, client_options, durable.clone()).await?;
+                if let Some(declared) = declared {
+                    reactor.declare_attrs(declared).await;
+                }
+                let unanswered = reactor.subscribe_unanswered_writes().await;
+                Ok::<_, instant_client::ClientError>((reactor, unanswered))
+            })
+            .map_err(|e| FfiError::Store {
+                message: format!("could not open the client over {}: {e}", path.display()),
+            })?;
+        let reactor = Arc::new(reactor);
+
+        // What an older store held and a launch did not bring, behind
+        // everything else. A turn that fails is taken again at the next
+        // open: what it read was not written.
+        let older = reactor.clone();
+        runtime.spawn(async move {
+            // The client logs a failure: nobody waits here to be told.
+            let _ = older.bring_older_rows(OLDER_ROWS_A_TURN).await;
+        });
+
+        // The connection's state and the outbox's size, as signals.
+        let mut status = reactor.subscribe_connection_status();
+        let on_status = signals.clone();
+        runtime.spawn(async move {
+            while status.changed().await.is_ok() {
+                status.borrow_and_update();
+                on_status.out().connection_changed();
+            }
+        });
+        let mut outbox = unanswered.clone();
+        let on_outbox = signals.clone();
+        runtime.spawn(async move {
+            while outbox.changed().await.is_ok() {
+                let now = *outbox.borrow_and_update();
+                on_outbox.out().outbox_changed(now as u64);
+            }
+        });
+
+        Ok(Arc::new(FfiStore {
+            runtime: RwLock::new(Some(runtime)),
+            reactor,
+            durable,
+            signals,
+            counters,
+            host,
+            shared: Arc::new(Mutex::new(Shared::default())),
+            unanswered,
+            started: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            whole_only: options.emit_whole_result,
+            peers: Mutex::new(HashMap::new()),
+            files_brought: AtomicBool::new(false),
+        }))
+    }
+
+    /// Stop the client and let go of the store. Every later call that can
+    /// fail fails with `Unavailable`; a pull finds nothing. Writes the
+    /// server has not answered stay on disk for the next process.
+    pub fn close(&self) {
+        self.called();
+        if self.started.load(Ordering::SeqCst) && !self.stopped.swap(true, Ordering::SeqCst) {
+            let _ = self.block(self.reactor.stop());
+        }
+        let _ = self.block(self.durable.flush());
+        let mut runtime = self
+            .runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(runtime) = runtime.take() {
+            runtime.shutdown_background();
+        }
+        let mut shared = lock(&self.shared);
+        shared.subscriptions.clear();
+        shared.host_commands.clear();
+    }
+
+    // -- the connection ------------------------------------------------------
+
+    /// Start connecting. Returns at once; the connection is made, and made
+    /// again after a cut, behind it. The host hears each change. After
+    /// `disconnect` it connects again: every subscription is asked for
+    /// again and every write the server has not answered is sent.
+    pub fn connect(&self) -> Result<(), FfiError> {
+        self.called();
+        self.alive()?;
+        self.reactor.resume();
+        if self.started.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let started = self.block(self.reactor.start())?;
+        started.map_err(|e| {
+            self.started.store(false, Ordering::SeqCst);
+            FfiError::Connection {
+                message: e.to_string(),
+            }
+        })
+    }
+
+    /// Close the socket and stop reconnecting, until `connect` is called
+    /// again. Nothing is given up: every subscription stays, showing the
+    /// rows it has, and a write the server has not answered stays in the
+    /// outbox, as does one made while disconnected; the next connection
+    /// sends them. Returns when the socket is closed.
+    pub fn disconnect(&self) -> Result<(), FfiError> {
+        self.called();
+        if self.alive().is_err() {
+            // A closed store holds no socket.
+            return Ok(());
+        }
+        self.block(self.reactor.pause())
+    }
+
+    pub fn connection_health(&self) -> FfiConnectionHealth {
+        self.called();
+        if !self.started.load(Ordering::SeqCst)
+            || self.stopped.load(Ordering::SeqCst)
+            || self.alive().is_err()
+        {
+            return FfiConnectionHealth {
+                state: FfiConnectionState::Idle,
+                is_open: false,
+                last_error: None,
+            };
+        }
+        let (state, last_error) = match self.reactor.connection_status() {
+            ConnectionStatus::Connecting => (FfiConnectionState::Connecting, None),
+            ConnectionStatus::Opened => (FfiConnectionState::Opened, None),
+            ConnectionStatus::Authenticated => (FfiConnectionState::Authenticated, None),
+            ConnectionStatus::Closed => (FfiConnectionState::Closed, None),
+            ConnectionStatus::Errored(why) => (FfiConnectionState::Errored, Some(why)),
+        };
+        FfiConnectionHealth {
+            state,
+            is_open: matches!(
+                state,
+                FfiConnectionState::Opened | FfiConnectionState::Authenticated
+            ),
+            last_error,
+        }
+    }
+
+    // -- queries -------------------------------------------------------------
+
+    /// Subscribe to an InstaQL query, given as JSON text
+    /// (`{"todos": {"$": {"where": {..}}}}`). Returns the subscription's
+    /// number at once. The rows the store holds for the query are shown
+    /// first, then the server's; the host hears each with `query_changed`
+    /// and reads it with [`FfiStore::pull_patch`].
+    pub fn subscribe(&self, query_json: String) -> Result<u64, FfiError> {
+        self.called();
+        self.alive()?;
+        let query: serde_json::Value =
+            serde_json::from_str(&query_json).map_err(|e| FfiError::BadInput {
+                message: format!("the query is not JSON: {e}"),
+            })?;
+        if !query.is_object() {
+            return Err(FfiError::BadInput {
+                message: "a query is a JSON object".to_owned(),
+            });
+        }
+        let (stop, mut stopped) = oneshot::channel();
+        let subscription = {
+            let mut shared = lock(&self.shared);
+            shared.next_subscription += 1;
+            let subscription = shared.next_subscription;
+            shared.subscriptions.insert(
+                subscription,
+                Subscription {
+                    log: if self.whole_only {
+                        PatchLog::whole_only()
+                    } else {
+                        PatchLog::new()
+                    },
+                    failure: None,
+                    held: None,
+                    stop: Some(stop),
+                    results: None,
+                    key: query.as_object().and_then(|forms| {
+                        let mut names: Vec<&String> =
+                            forms.keys().filter(|name| !name.starts_with("$$")).collect();
+                        names.sort_unstable();
+                        names.first().map(|name| (*name).clone())
+                    }),
+                },
+            );
+            subscription
+        };
+        let (reactor, shared, signals) = (
+            self.reactor.clone(),
+            self.shared.clone(),
+            self.signals.clone(),
+        );
+        self.spawn(async move {
+            let mut results = reactor.subscribe(query.clone()).await;
+            if let Some(held) = lock(&shared).subscriptions.get_mut(&subscription) {
+                held.results = Some(results.clone());
+            }
+            loop {
+                let state = results.borrow_and_update().clone();
+                let changed = {
+                    let mut shared = lock(&shared);
+                    let Some(held) = shared.subscriptions.get_mut(&subscription) else {
+                        break;
+                    };
+                    match state {
+                        QueryState::Loading => false,
+                        QueryState::Data(data) => {
+                            held.failure = None;
+                            held.log.advance(data)
+                        }
+                        QueryState::Error(why) => {
+                            let new = held.failure.as_ref().map_or(true, |(_, held)| *held != why);
+                            if new {
+                                held.failure = Some((held.log.fail(), why));
+                                held.held = None;
+                            }
+                            new
+                        }
+                    }
+                };
+                if changed {
+                    signals.out().query_changed(subscription);
+                }
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    more = results.changed() => {
+                        if more.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            reactor.unsubscribe(&query).await;
+        });
+        Ok(subscription)
+    }
+
+    /// End a subscription. Its number is not used again.
+    pub fn unsubscribe(&self, subscription: u64) {
+        self.called();
+        let gone = lock(&self.shared).subscriptions.remove(&subscription);
+        if let Some(stop) = gone.and_then(|mut gone| gone.stop.take()) {
+            let _ = stop.send(());
+        }
+    }
+
+    // -- writes --------------------------------------------------------------
+
+    /// Make a write from the chunks in `writes` ([`wire`]'s `ITX1`), under
+    /// the id `mutation_id` (new, and the host's to choose: a UUID).
+    ///
+    /// Returns when the write is on disk, shown over every query's rows,
+    /// and sent or waiting for a connection: the subscriptions whose rows
+    /// it changed, lowest number first, each ready to be pulled now. (One
+    /// that changed for another reason in the same moment is among them.)
+    /// The server's answer comes later, as `mutation_changed` with the
+    /// same id. Fails, keeping nothing, when the store could not take it.
+    pub fn transact(&self, mutation_id: String, writes: &[u8]) -> Result<Vec<u64>, FfiError> {
+        self.called();
+        self.counters
+            .bytes_in
+            .fetch_add(writes.len() as u64, Ordering::Relaxed);
+        let chunks =
+            wire::decode_writes(writes).map_err(|message| FfiError::BadInput { message })?;
+        let before = self.versions();
+        let queued = self
+            .block(self.reactor.enqueue_chunks_as(mutation_id.clone(), &chunks))?
+            .map_err(|e| match e {
+                instant_client::ClientError::AttrsNotReady => FfiError::NotReady {
+                    message: "the client holds no attribute catalog yet: connect once first"
+                        .to_owned(),
+                },
+                other => store_error(other),
+            })?;
+        self.follow(mutation_id, queued);
+        Ok(self.shown_since(&before))
+    }
+
+    /// [`FfiStore::transact`] for a write given as the Swift client codes
+    /// one: `operations_json` is the JSON of that client's operations
+    /// (`[{"insert":{"_0":{"attributeID":"todos/title", ..}}}, ..]`), every
+    /// kind it has (inserts, merges, retractions, deletes, writes addressed
+    /// by a lookup, guards that an entity exists or is missing, rule
+    /// parameters).
+    ///
+    /// It is read by the reading a migration gives a stored write
+    /// ([`migrate_from_swift_sqlite`]), so it is sent as that client would
+    /// send it. It needs no catalog: made before the first connection, it
+    /// waits on disk naming its attributes as the host does, and is given the
+    /// server's ids when a session opens. The text is kept beside the write
+    /// until the write is done with ([`FfiStore::write_body`]).
+    ///
+    /// Fails with `BadInput`, keeping nothing, when the text is not such a
+    /// list in full.
+    pub fn transact_stored(
+        &self,
+        mutation_id: String,
+        operations_json: String,
+    ) -> Result<Vec<u64>, FfiError> {
+        self.called();
+        self.counters
+            .bytes_in
+            .fetch_add(operations_json.len() as u64, Ordering::Relaxed);
+        let steps = instant_client::persist::swift_operations_steps(&operations_json)
+            .and_then(|steps| {
+                instant_client::persist::read_steps(&steps)
+                    .ok_or_else(|| "the write's steps are not JSON".to_owned())
+            })
+            .map_err(|message| FfiError::BadInput { message })?;
+        let before = self.versions();
+        let queued = self
+            .block(self.reactor.enqueue_named_as(
+                mutation_id.clone(),
+                steps,
+                Some(operations_json),
+            ))?
+            .map_err(store_error)?;
+        self.follow(mutation_id, queued);
+        Ok(self.shown_since(&before))
+    }
+
+    /// The write made under `mutation_id`, when it waits in the line or is
+    /// kept as a refusal: what it was made from and what it is sent as.
+    /// `None` for any other write.
+    pub fn write_body(&self, mutation_id: String) -> Result<Option<FfiWriteBody>, FfiError> {
+        self.called();
+        let held = self
+            .block(self.reactor.held_write(&mutation_id))?
+            .map_err(store_error)?;
+        Ok(held.map(|held| FfiWriteBody {
+            operations: held.host_body,
+            steps: held.steps,
+            created_at_ms: held.created_at_ms,
+            refused: held.refused,
+        }))
+    }
+
+    /// The writes waiting in the line, oldest first: at most `limit` of them
+    /// (1 to 500).
+    pub fn pending_page(&self, limit: u32) -> Result<Vec<FfiPendingWrite>, FfiError> {
+        self.called();
+        let limit = u16::try_from(limit)
+            .ok()
+            .and_then(PageLimit::new)
+            .ok_or_else(|| FfiError::BadInput {
+                message: format!("a page holds 1 to {} writes, not {limit}", PageLimit::MAX),
+            })?;
+        let page = self
+            .block(self.reactor.pending_page(limit))?
+            .map_err(store_error)?;
+        Ok(page
+            .into_iter()
+            .map(|(mutation_id, created_at_ms)| FfiPendingWrite {
+                mutation_id,
+                created_at_ms,
+            })
+            .collect())
+    }
+
+    /// How many writes the server has not answered: made here or read back
+    /// from the store, sent or waiting for a connection.
+    pub fn pending_count(&self) -> u64 {
+        self.called();
+        *self.unanswered.borrow() as u64
+    }
+
+    /// How many refused writes the store holds.
+    pub fn failed_count(&self) -> Result<u64, FfiError> {
+        self.called();
+        let counts = self
+            .block(self.reactor.refused_counts())?
+            .map_err(store_error)?;
+        Ok(counts.total)
+    }
+
+    /// How many writes are held aside, never to be sent: those a Swift
+    /// client's store held aside, and those of its writes this build could
+    /// not read ([`migrate_from_swift_sqlite`]). This client moves none of
+    /// its own aside: a stored write it cannot read stays where it is and
+    /// is reported in the log.
+    pub fn quarantined_count(&self) -> Result<u64, FfiError> {
+        self.called();
+        self.block(self.durable.read(|tx| tx.quarantined_count()))?
+            .map_err(store_error)
+    }
+
+    /// The receipt of the migration from a Swift client's store, when this
+    /// store has been through one.
+    pub fn swift_migration(&self) -> Result<Option<FfiSwiftMigration>, FfiError> {
+        self.called();
+        let receipt = self
+            .block(self.durable.read(|tx| tx.swift_migration()))?
+            .map_err(store_error)?;
+        Ok(receipt.map(|mut receipt| {
+            // What a second migration would answer.
+            receipt.already_migrated = true;
+            FfiSwiftMigration::from(receipt)
+        }))
+    }
+
+    /// One page of refused writes, from either end: at most `limit` of
+    /// them (1 to 500), past the refusal numbered `from` when given (the
+    /// `id` of the last one of the page before).
+    pub fn failed_page(
+        &self,
+        order: FfiPageOrder,
+        from: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<FfiRefusedWrite>, FfiError> {
+        self.called();
+        let limit = u16::try_from(limit)
+            .ok()
+            .and_then(PageLimit::new)
+            .ok_or_else(|| FfiError::BadInput {
+                message: format!("a page holds 1 to {} refusals, not {limit}", PageLimit::MAX),
+            })?;
+        let page = match order {
+            FfiPageOrder::NewestFirst => self.block(self.reactor.refused_page(from, limit))?,
+            FfiPageOrder::OldestFirst => {
+                self.block(self.reactor.refused_page_oldest(from, limit))?
+            }
+        }
+        .map_err(store_error)?;
+        Ok(page
+            .into_iter()
+            .map(|refused| FfiRefusedWrite {
+                id: refused.id,
+                mutation_id: refused.event_id,
+                kind: refused.kind.as_str().to_owned(),
+                status: refused.status,
+                server_type: refused.server_type,
+                message: refused.message,
+                created_at_ms: refused.created_at_ms,
+                refused_at_ms: refused.refused_at_ms,
+                superseded: refused.superseded,
+            })
+            .collect())
+    }
+
+    /// Put the refused write made under `mutation_id` back in the outbox,
+    /// to be sent again as it was. `false` when the store holds no refusal
+    /// of that write. The server's new answer comes as `mutation_changed`.
+    pub fn retry_failed(&self, mutation_id: String) -> Result<bool, FfiError> {
+        self.called();
+        let resent = self
+            .block(async {
+                let Some(id) = self.reactor.refused_id(&mutation_id).await? else {
+                    return Ok(None);
+                };
+                self.reactor.send_again(id).await
+            })?
+            .map_err(store_error)?;
+        match resent {
+            Some(queued) => {
+                self.follow(mutation_id, queued);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Remove the refused write made under `mutation_id` for good. `false`
+    /// when the store holds no refusal of that write.
+    pub fn discard_failed(&self, mutation_id: String) -> Result<bool, FfiError> {
+        self.called();
+        self.block(async {
+            match self.reactor.refused_id(&mutation_id).await? {
+                Some(id) => self.reactor.discard_refused(id).await,
+                None => Ok(false),
+            }
+        })?
+        .map_err(store_error)
+    }
+
+    // -- the device's own copy of every entity ------------------------------
+
+    /// The entities of a scope as this device holds them, as `IDR1`
+    /// ([`wire`]): what any query brought and what the server took of this
+    /// device's writes, with the writes it has not answered laid on top.
+    /// Nothing is asked of the server.
+    ///
+    /// `scope_json` names a namespace, perhaps one value of one attribute,
+    /// and the links to read across: `{"ns": "todos", "where":
+    /// ["todos/owner", "<id>"], "follow": [{"attr": "notes/todo", "reverse":
+    /// true, "follow": []}]}`. An attribute is named `namespace/label`, by
+    /// the end of a link that holds it.
+    pub fn device_read(&self, scope_json: String) -> Result<Vec<u8>, FfiError> {
+        self.called();
+        let scope = serde_json::from_str::<serde_json::Value>(&scope_json)
+            .ok()
+            .as_ref()
+            .and_then(instant_client::persist::device::Scope::from_json)
+            .ok_or_else(|| FfiError::BadInput {
+                message: "the scope is not {\"ns\": .., \"where\": [attr, value], \"follow\": [..]}".to_owned(),
+            })?;
+        let rows = self.block(self.reactor.device_read(scope))?.map_err(store_error)?;
+        let mut out = Vec::new();
+        wire::encode_device_rows(&rows, &mut out);
+        Ok(out)
+    }
+
+    /// The entities `ids` name as this device holds them, as `IDR1`; the
+    /// ids it holds nothing of are listed after them.
+    pub fn device_entities(&self, ids: Vec<String>) -> Result<Vec<u8>, FfiError> {
+        self.called();
+        let rows = self.block(self.reactor.device_entities(ids))?.map_err(store_error)?;
+        let mut out = Vec::new();
+        wire::encode_device_rows(&rows, &mut out);
+        Ok(out)
+    }
+
+    /// The entities of the device's copy that changed since this was last
+    /// asked: by a result of the server's, by a write of this device's made,
+    /// taken or refused, or by an older store's rows brought over.
+    pub fn device_changes(&self) -> Result<FfiDeviceChanged, FfiError> {
+        self.called();
+        let changed = self.block(self.reactor.take_device_changes())?;
+        Ok(FfiDeviceChanged {
+            ids: changed.ids.iter().filter_map(|id| id.to_text()).collect(),
+            all: changed.all,
+        })
+    }
+
+    /// Tell `listener` each time the device's copy changes, until the store
+    /// is closed.
+    pub fn watch_device(&self, listener: Arc<dyn FfiDeviceListener>) -> Result<(), FfiError> {
+        self.called();
+        self.alive()?;
+        let reactor = self.reactor.clone();
+        self.spawn(async move {
+            let mut turn = reactor.device_changes().await;
+            // What changed before anyone listened is told once, now.
+            if *turn.borrow_and_update() > 0 {
+                listener.device_changed();
+            }
+            while turn.changed().await.is_ok() {
+                listener.device_changed();
+            }
+        });
+        Ok(())
+    }
+
+    /// Whether rows an older store held are still being brought into the
+    /// device's copy ([`migrate_from_swift_sqlite`]). While they are, a read
+    /// of the device finds those brought so far; the device's listener is
+    /// told as they come, and when the last are in.
+    pub fn older_rows_waiting(&self) -> Result<bool, FfiError> {
+        self.called();
+        self.block(self.reactor.older_rows_waiting())?.map_err(store_error)
+    }
+
+    // -- beside a query's rows ----------------------------------------------
+
+    /// Where the page of `subscription`'s rows starts and ends, and whether
+    /// there are rows before and after it, as the server said of the result
+    /// the client holds now. `None` until the server has answered, and for a
+    /// query that is neither ordered nor paged. For a query of several
+    /// top-level names it is the first's, in the order of the names.
+    pub fn page_info(&self, subscription: u64) -> Result<Option<FfiPageInfo>, FfiError> {
+        self.called();
+        let (key, results) = {
+            let shared = lock(&self.shared);
+            let Some(held) = shared.subscriptions.get(&subscription) else {
+                return Err(FfiError::BadInput {
+                    message: format!("no subscription is numbered {subscription}"),
+                });
+            };
+            (held.key.clone(), held.results.clone())
+        };
+        let (Some(key), Some(results)) = (key, results) else {
+            return Ok(None);
+        };
+        let Some(info) = results.borrow().page_info(&key) else {
+            return Ok(None);
+        };
+        let attrs = self.block(self.reactor.attrs_store())?;
+        let cursor = |cursor: Option<instant_core::paging::Cursor>| {
+            cursor.map(|cursor| FfiCursor {
+                attribute: attrs
+                    .as_ref()
+                    .and_then(|attrs| attrs.get_attr(cursor.attr_id()))
+                    .map(|attr| format!("{}/{}", attr.fwd_etype(), attr.fwd_label())),
+                tuple: cursor.to_text(),
+            })
+        };
+        Ok(Some(FfiPageInfo {
+            start_cursor: cursor(info.start_cursor),
+            end_cursor: cursor(info.end_cursor),
+            has_next_page: info.has_next_page,
+            has_previous_page: info.has_previous_page,
+        }))
+    }
+
+    // -- rooms -----------------------------------------------------------------
+
+    /// Join a room, with the presence this client shows in it from the first
+    /// moment (`presence_json`, a JSON value) when it has one. The join is
+    /// sent now, or when there is a connection, and again after each
+    /// reconnect with the presence last set. `listener` is told each time
+    /// the room changes, until the room is left or the store closed.
+    ///
+    /// A room is joined once: a second join of one this client is in is
+    /// refused. The host counts who holds the room.
+    pub fn join_room(
+        &self,
+        room_type: String,
+        room_id: String,
+        presence_json: Option<String>,
+        listener: Arc<dyn FfiRoomListener>,
+    ) -> Result<(), FfiError> {
+        self.called();
+        self.alive()?;
+        let presence = match presence_json {
+            Some(text) => Some(serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+                FfiError::BadInput {
+                    message: format!("the presence is not JSON: {e}"),
+                }
+            })?),
+            None => None,
+        };
+        let (stop, mut stopped) = oneshot::channel();
+        {
+            let mut shared = lock(&self.shared);
+            let name = (room_type.clone(), room_id.clone());
+            if shared.rooms.contains_key(&name) {
+                return Err(FfiError::BadInput {
+                    message: format!("the room {room_type}:{room_id} is joined already"),
+                });
+            }
+            shared.rooms.insert(name, stop);
+        }
+        // Joined before this returns, so that what the host sets or leaves
+        // next comes after it.
+        let joined = self.block(
+            self.reactor
+                .join_room_with_presence(&room_type, &room_id, presence),
+        );
+        let mut changes = match joined {
+            Ok(changes) => changes,
+            Err(error) => {
+                lock(&self.shared).rooms.remove(&(room_type, room_id));
+                return Err(error);
+            }
+        };
+        self.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    more = changes.changed() => {
+                        if more.is_err() {
+                            break;
+                        }
+                        changes.borrow_and_update();
+                        listener.room_changed(room_type.clone(), room_id.clone());
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Leave a room joined with [`FfiStore::join_room`]. With a connection
+    /// the leave is sent before this returns, and the server's answer waited
+    /// for, for half a second at the most. Its listener hears nothing more.
+    /// Leaving a room this client is not in does nothing.
+    pub fn leave_room(&self, room_type: String, room_id: String) -> Result<(), FfiError> {
+        self.called();
+        let stop = lock(&self.shared)
+            .rooms
+            .remove(&(room_type.clone(), room_id.clone()));
+        let Some(stop) = stop else {
+            return Ok(());
+        };
+        let _ = stop.send(());
+        self.block(self.reactor.leave_room(&room_type, &room_id))
+    }
+
+    /// Show `presence_json` (a JSON value) as this client's presence in a
+    /// room: sent now or when there is a connection, and with each rejoin
+    /// after.
+    pub fn set_presence(
+        &self,
+        room_type: String,
+        room_id: String,
+        presence_json: String,
+    ) -> Result<(), FfiError> {
+        self.called();
+        self.alive()?;
+        let presence: serde_json::Value =
+            serde_json::from_str(&presence_json).map_err(|e| FfiError::BadInput {
+                message: format!("the presence is not JSON: {e}"),
+            })?;
+        self.block(self.reactor.set_presence(&room_type, &room_id, presence))
+    }
+
+    /// A room as the client holds it now: whether the server has answered
+    /// the join, who it last said is there, and this client's own session.
+    pub fn room(&self, room_type: String, room_id: String) -> Result<FfiRoom, FfiError> {
+        self.called();
+        let reactor = &self.reactor;
+        self.block(async {
+            FfiRoom {
+                joined: reactor.room_joined(&room_type, &room_id).await,
+                presence: reactor
+                    .get_presence(&room_type, &room_id)
+                    .await
+                    .map(|presence| presence.to_string()),
+                session_id: reactor.session_id().await,
+            }
+        })
+    }
+
+    // -- the records of stored files -----------------------------------------
+
+    /// Keep `file`'s record, in place of the one held under its id.
+    pub fn file_put(&self, file: FfiFile) -> Result<(), FfiError> {
+        self.called();
+        self.older_files()?;
+        let file = FileRecord::from(file);
+        self.block(self.durable.run(move |tx| tx.file_put(&file)))?
+            .map_err(store_error)
+    }
+
+    /// The record of one file, when the store holds one.
+    pub fn file(&self, app_id: String, id: String) -> Result<Option<FfiFile>, FfiError> {
+        self.called();
+        self.older_files()?;
+        let file = self
+            .block(self.durable.read(move |tx| tx.file(&app_id, &id)))?
+            .map_err(store_error)?;
+        Ok(file.map(FfiFile::from))
+    }
+
+    /// An app's records in the order the files were made: all of them, or
+    /// those of `ids` alone (an id the store holds nothing of is passed
+    /// over).
+    pub fn files(&self, app_id: String, ids: Option<Vec<String>>) -> Result<Vec<FfiFile>, FfiError> {
+        self.called();
+        self.older_files()?;
+        let files = self
+            .block(self.durable.read(move |tx| match ids {
+                Some(ids) => tx.files_named(&app_id, &ids),
+                None => tx.files(&app_id),
+            }))?
+            .map_err(store_error)?;
+        Ok(files.into_iter().map(FfiFile::from).collect())
+    }
+
+    /// Remove a file's record. `false` when the store held none.
+    pub fn file_delete(&self, app_id: String, id: String) -> Result<bool, FfiError> {
+        self.called();
+        self.older_files()?;
+        self.block(self.durable.run(move |tx| tx.file_delete(&app_id, &id)))?
+            .map_err(store_error)
+    }
+
+    /// How many of an app's records name a copy on this device, and the
+    /// sizes those records give, summed.
+    pub fn file_copies(&self, app_id: String) -> Result<FfiFileCopies, FfiError> {
+        self.called();
+        self.older_files()?;
+        let copies = self
+            .block(self.durable.read(move |tx| tx.file_copies(&app_id)))?
+            .map_err(store_error)?;
+        Ok(FfiFileCopies {
+            count: copies.count,
+            bytes: copies.bytes,
+        })
+    }
+
+    // -- the store's file -------------------------------------------------------
+
+    /// The store file's pages as SQLite counts them, after every write made
+    /// so far.
+    pub fn store_file(&self) -> Result<FfiStoreFile, FfiError> {
+        self.called();
+        let pages = self
+            .block(self.durable.file_pages())?
+            .map_err(store_error)?;
+        Ok(pages.into())
+    }
+
+    /// Write the store's file again without its free pages: one `VACUUM`.
+    /// Every write waits until it is done, and the volume needs room for the
+    /// file twice over meanwhile: a host runs it when the free pages are
+    /// worth it and nothing else needs the store. Returns the pages after.
+    pub fn vacuum(&self) -> Result<FfiStoreFile, FfiError> {
+        self.called();
+        let pages = self.block(self.durable.vacuum())?.map_err(store_error)?;
+        Ok(pages.into())
+    }
+
+    // -- writes held aside -------------------------------------------------------
+
+    /// The writes held aside and not settled, oldest first, each whole: at
+    /// most `limit` of them (1 to 500).
+    pub fn held_writes(&self, limit: u32) -> Result<Vec<FfiHeldWrite>, FfiError> {
+        self.called();
+        let limit = u16::try_from(limit)
+            .ok()
+            .and_then(PageLimit::new)
+            .ok_or_else(|| FfiError::BadInput {
+                message: format!("a page holds 1 to {} writes, not {limit}", PageLimit::MAX),
+            })?;
+        let held = self
+            .block(self.durable.read(move |tx| tx.held_aside_page(limit)))?
+            .map_err(store_error)?;
+        Ok(held.into_iter().map(FfiHeldWrite::from).collect())
+    }
+
+    /// The write held aside under `mutation_id`, when one is and is not
+    /// settled.
+    pub fn held_write(&self, mutation_id: String) -> Result<Option<FfiHeldWrite>, FfiError> {
+        self.called();
+        let held = self
+            .block(self.durable.read(move |tx| tx.held_aside(&mutation_id)))?
+            .map_err(store_error)?;
+        Ok(held.map(FfiHeldWrite::from))
+    }
+
+    /// Record what the host did with the write held aside under
+    /// `mutation_id` (`sent-again`, `completed`, `discarded`). The write is
+    /// kept as it was and no longer listed or counted as held. `false` when
+    /// none is held under that id.
+    pub fn settle_held_write(&self, mutation_id: String, resolution: String) -> Result<bool, FfiError> {
+        self.called();
+        self.block(
+            self.durable
+                .run(move |tx| tx.settle_held_aside(&mutation_id, &resolution)),
+        )?
+        .map_err(store_error)
+    }
+
+    // -- the device and the user -------------------------------------------
+
+    /// The device's id for `name`: made the first time it is asked for, kept
+    /// in the store, and the same on every launch after. A store brought
+    /// across from a Swift client's answers with the ids that client made.
+    pub fn local_id(&self, name: String) -> Result<String, FfiError> {
+        self.called();
+        self.block(self.reactor.get_local_id(&name))
+    }
+
+    /// The signed-in user the store keeps, as JSON text (`id`,
+    /// `refresh_token`, and what else the server or the host gave), or
+    /// `None` for nobody: the user the last session opened as, or the one
+    /// [`FfiStore::set_user`] was given since. Read from the store; it
+    /// needs no connection.
+    pub fn stored_user(&self) -> Result<Option<String>, FfiError> {
+        self.called();
+        self.block(self.reactor.stored_user())?.map_err(store_error)
+    }
+
+    /// Become the user `user_json` describes (a JSON object with the user's
+    /// `refresh_token`), or nobody with `None`. The store keeps it before
+    /// this returns, so the next process is that user with no connection at
+    /// all; the session then opens again as them. Queries are asked again
+    /// and waiting writes are sent in the new session.
+    pub fn set_user(&self, user_json: Option<String>) -> Result<(), FfiError> {
+        self.called();
+        let user = match user_json {
+            None => None,
+            Some(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(user) if user.is_object() => Some(user),
+                Ok(_) => {
+                    return Err(FfiError::BadInput {
+                        message: "a user is a JSON object".to_owned(),
+                    })
+                }
+                Err(e) => {
+                    return Err(FfiError::BadInput {
+                        message: format!("the user is not JSON: {e}"),
+                    })
+                }
+            },
+        };
+        // A client that was never started has no session to open again: the
+        // first one it opens is this user's.
+        let reopen = self.started.load(Ordering::SeqCst);
+        self.block(self.reactor.set_stored_user(user, reopen))?
+            .map_err(store_error)
+    }
+
+    /// Wait until everything sent to the store so far is committed.
+    pub fn flush(&self) -> Result<(), FfiError> {
+        self.called();
+        self.block(self.durable.flush())?.map_err(store_error)
+    }
+
+    /// The settings the store's connection runs with, as SQLite reports
+    /// them, and the SQLite it runs on. A host that is held to a store's
+    /// settings (a benchmark, a diagnostics page) reads them here, since a
+    /// second connection sees only the journal mode and the page size.
+    pub fn store_settings(&self) -> Result<FfiStoreSettings, FfiError> {
+        self.called();
+        let settings = self.block(self.durable.settings())?.map_err(store_error)?;
+        Ok(FfiStoreSettings {
+            journal_mode: settings.journal_mode,
+            synchronous: settings.synchronous,
+            wal_autocheckpoint: settings.wal_autocheckpoint,
+            checkpoint_fullfsync: settings.checkpoint_fullfsync,
+            cache_size: settings.cache_size,
+            page_size: settings.page_size,
+            sqlite_version: instant_client::persist::sqlite_version().to_owned(),
+        })
+    }
+
+    // -- rows from a trusted peer -------------------------------------------
+
+    /// The version of the result the store holds for a query, with every
+    /// frame laid over it: what a peer's next frame must be made on.
+    /// `None` when the result has no version. Fails with `NotReady` when
+    /// the store holds no result for the query.
+    pub fn peer_version(&self, query_json: String) -> Result<Option<i64>, FfiError> {
+        self.called();
+        self.with_peer_view(&query_json, |_, view| Ok(view.version()), false)
+    }
+
+    /// Lay a frame from a peer that is trusted over the result the store
+    /// holds for a query ([`instant_client::persist::PeerSegment`] says how
+    /// a frame is laid out). The frame is checked for damage and for the
+    /// version it was made on, and is read through from here on by the
+    /// `peer_` reads; nothing is written, and nothing is read from the
+    /// disk but the result's one row. Keep it with [`FfiStore::peer_keep`]
+    /// once the screen is up: a process that ends before that starts again
+    /// without the frame, and the peer sends it again.
+    ///
+    /// The frame is believed: it is checked for who made it nowhere here.
+    /// Fails with `BadInput`, changing nothing, for a damaged frame or one
+    /// made on another version of the result.
+    pub fn peer_lay_over(
+        &self,
+        query_json: String,
+        frame: &[u8],
+    ) -> Result<FfiPeerApplied, FfiError> {
+        self.called();
+        self.counters
+            .bytes_in
+            .fetch_add(frame.len() as u64, Ordering::Relaxed);
+        let segment = PeerSegment::parse(frame).map_err(|e| FfiError::BadInput {
+            message: e.to_string(),
+        })?;
+        self.with_peer_view(
+            &query_json,
+            move |_, view| {
+                view.lay_over(&segment)?;
+                Ok(FfiPeerApplied {
+                    rows: segment.len() as u32,
+                    added: segment.added(),
+                    removed: segment.removed(),
+                    version: segment.version(),
+                    frame_bytes: segment.bytes().len() as u64,
+                })
+            },
+            false,
+        )
+    }
+
+    /// Keep every frame laid over a query's result and not yet kept, in
+    /// one commit: a small row each, the frame itself in a file beside the
+    /// store when it is large. Returns how many were kept. A launch after
+    /// this reads the result with them.
+    pub fn peer_keep(&self, query_json: String) -> Result<u32, FfiError> {
+        self.called();
+        self.with_peer_view(
+            &query_json,
+            |tx, view| Ok(tx.keep_peer_deltas(view)?.len() as u32),
+            true,
+        )
+    }
+
+    /// How many entities a query's result holds, read through its frames.
+    pub fn peer_count(&self, query_json: String) -> Result<u64, FfiError> {
+        self.called();
+        self.with_peer_view(&query_json, |tx, view| tx.peer_count(view), false)
+    }
+
+    /// One entity's data, from the newest frame that names it or else from
+    /// the stored rows. `None` when the result does not hold it.
+    pub fn peer_get(&self, query_json: String, entity: &[u8]) -> Result<Option<Vec<u8>>, FfiError> {
+        self.called();
+        let entity = entity.to_vec();
+        self.with_peer_view(
+            &query_json,
+            move |tx, view| tx.peer_get(view, &entity),
+            false,
+        )
+    }
+
+    /// The `limit` entities with the greatest ids, greatest first: the
+    /// newest rows of a result whose ids rise with time.
+    pub fn peer_newest(&self, query_json: String, limit: u32) -> Result<Vec<FfiPeerRow>, FfiError> {
+        self.called();
+        self.with_peer_view(
+            &query_json,
+            move |tx, view| {
+                Ok(tx
+                    .peer_newest(view, limit as usize)?
+                    .into_iter()
+                    .map(|(entity, data)| FfiPeerRow { entity, data })
+                    .collect())
+            },
+            false,
+        )
+    }
+
+    // -- a socket the host owns ----------------------------------------------
+
+    /// Host transport: the socket for `connection` is open.
+    pub fn host_opened(&self, connection: u64) {
+        self.called();
+        if let Some(host) = &self.host {
+            host.opened(connection);
+        }
+    }
+
+    /// Host transport: the socket for `connection` is gone. `error` is why
+    /// it failed; none when the server closed it.
+    pub fn host_closed(&self, connection: u64, error: Option<String>) {
+        self.called();
+        if let Some(host) = &self.host {
+            host.closed(connection, error.as_deref());
+        }
+    }
+
+    /// Host transport: the peer of `connection` answered a ping.
+    pub fn host_alive(&self, connection: u64) {
+        self.called();
+        if let Some(host) = &self.host {
+            host.alive(connection);
+        }
+    }
+
+    /// Host transport: a text frame the socket for `connection` received,
+    /// as UTF-8. It is read before this returns, where it lies. `false`
+    /// when the client has left that connection (or the frame is not
+    /// UTF-8), and the frame was dropped.
+    pub fn host_feed_frame(&self, connection: u64, frame: &[u8]) -> bool {
+        self.called();
+        self.counters
+            .bytes_in
+            .fetch_add(frame.len() as u64, Ordering::Relaxed);
+        let (Some(host), Ok(text)) = (&self.host, std::str::from_utf8(frame)) else {
+            return false;
+        };
+        host.feed_text(connection, text)
+    }
+
+    /// Host transport: a text frame the socket for `connection` received,
+    /// as UTF-8 that lies at `address`, `length` bytes long, in memory the
+    /// host keeps as it is for as long as `holder` lives. Nothing is
+    /// copied: a frame of query results is read where it lies, after this
+    /// returns too, and `holder` is freed when nothing reads the frame any
+    /// longer. For a frame with no results in it, and for one that was
+    /// dropped, that is before this returns.
+    ///
+    /// For a host whose frame already lies in memory that will not move;
+    /// any other lends its frame with [`Self::host_feed_frame`]. The host
+    /// answers for the address: the bytes must stay there, unchanged, until
+    /// `holder` is freed. `false` when the client has left that connection
+    /// (or the frame is not UTF-8, or `address` is 0), and the frame was
+    /// dropped.
+    pub fn host_feed_held(
+        &self,
+        connection: u64,
+        address: u64,
+        length: u64,
+        holder: Arc<dyn FfiHeldFrame>,
+    ) -> bool {
+        self.called();
+        self.counters.bytes_in.fetch_add(length, Ordering::Relaxed);
+        let Some(host) = &self.host else {
+            return false;
+        };
+        if address == 0 && length != 0 {
+            return false;
+        }
+        let held = HeldBytes {
+            address: address as usize as *const u8,
+            length: length as usize,
+            _holder: holder,
+        };
+        match instant_client::frames::text_held_by(held) {
+            Some(text) => host.feed_owned(connection, text),
+            None => false,
+        }
+    }
+
+    // -- what it cost --------------------------------------------------------
+
+    /// What the client's own socket has carried. It reads counters: it
+    /// waits for nothing, and may be called from inside a signal.
+    pub fn socket_totals(&self) -> FfiSocketTotals {
+        let carried = self.reactor.socket_totals();
+        FfiSocketTotals {
+            compressed: carried.compressed,
+            wire_bytes_in: carried.wire_bytes_in,
+            wire_bytes_out: carried.wire_bytes_out,
+            text_bytes_in: carried.text_bytes_in,
+            text_bytes_out: carried.text_bytes_out,
+        }
+    }
+
+    pub fn telemetry(&self) -> FfiTelemetry {
+        let counters = &self.counters;
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let whole_fallbacks = lock(&self.shared)
+            .subscriptions
+            .values()
+            .map(|subscription| subscription.log.whole_fallbacks())
+            .sum();
+        let (calls_in, signals_out) = (read(&counters.calls_in), read(&counters.signals_out));
+        FfiTelemetry {
+            crossings: calls_in + signals_out,
+            calls_in,
+            signals_out,
+            bytes_in: read(&counters.bytes_in),
+            bytes_out: read(&counters.bytes_out),
+            rows_encoded: read(&counters.rows_encoded),
+            patches_whole: read(&counters.patches_whole),
+            patches_delta: read(&counters.patches_delta),
+            whole_fallbacks,
+            encode_ns: read(&counters.encode_ns),
+        }
+    }
+}
+
+// The two calls that write into a buffer the host owns. They are exported
+// as functions, not methods: UniFFI 0.33's Swift generator writes a
+// method's `&mut [u8]` as `inout Data` on the class and as plain `Data` on
+// the protocol it writes beside it, and the two do not compile together. A
+// function has no protocol.
+impl FfiStore {
+    /// Write what changed in `subscription` since the host's
+    /// `(since_epoch, since_version)` into `out` (pass 0 and 0 the first
+    /// time), laid out as [`wire`] says.
+    ///
+    /// Returns how many bytes were written; 0 when the host holds the
+    /// newest version, or there is no result yet. When `out` is too small
+    /// it returns the size needed, negated, and writes nothing: call again
+    /// with the same `since` and a buffer of that size.
+    pub fn pull_patch(
+        &self,
+        subscription: u64,
+        since_epoch: u64,
+        since_version: u64,
+        out: &mut [u8],
+    ) -> i64 {
+        self.called();
+        let mut shared = lock(&self.shared);
+        let Shared {
+            subscriptions,
+            scratch,
+            ..
+        } = &mut *shared;
+        let Some(held) = subscriptions.get_mut(&subscription) else {
+            return 0;
+        };
+        // The patch the last call's buffer was too small for, when this
+        // call asks for the same.
+        let kept = held
+            .held
+            .take()
+            .filter(|(epoch, version, _)| (*epoch, *version) == (since_epoch, since_version))
+            .map(|(_, _, bytes)| bytes);
+        if kept.is_none() {
+            if let Some((at, why)) = &held.failure {
+                // A failure is told once: the host that names its version
+                // hears nothing more until there is a result.
+                if (since_epoch, since_version) == (held.log.epoch(), *at) {
+                    return 0;
+                }
+                wire::encode_failure(held.log.epoch(), *at, why, scratch);
+            } else {
+                let started = Instant::now();
+                let Some(patch) = held.log.pull(since_epoch, since_version) else {
+                    return 0;
+                };
+                let encoded = wire::encode_patch(&patch, scratch);
+                let counters = &self.counters;
+                counters
+                    .encode_ns
+                    .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                counters
+                    .rows_encoded
+                    .fetch_add(encoded.rows, Ordering::Relaxed);
+                let kind = if encoded.whole {
+                    &counters.patches_whole
+                } else {
+                    &counters.patches_delta
+                };
+                kind.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let bytes: &[u8] = kept.as_deref().unwrap_or(scratch.as_slice());
+        let written = bytes.len();
+        if written > out.len() {
+            let keep = match kept {
+                Some(bytes) => bytes,
+                None => scratch.clone(),
+            };
+            held.held = Some((since_epoch, since_version, keep));
+            return -(written as i64);
+        }
+        out[..written].copy_from_slice(bytes);
+        self.counters
+            .bytes_out
+            .fetch_add(written as u64, Ordering::Relaxed);
+        written as i64
+    }
+
+    /// Host transport: write what the client wants sent into `out`, as
+    /// [`wire`]'s host commands, as many as fit.
+    ///
+    /// Returns how many bytes were written; 0 when there is nothing more.
+    /// When the next command alone does not fit, returns the size it
+    /// needs, negated. After a `host_wake`, call until it returns 0.
+    pub fn host_drain(&self, out: &mut [u8]) -> i64 {
+        self.called();
+        let Some(host) = &self.host else {
+            return 0;
+        };
+        let mut shared = lock(&self.shared);
+        let Shared {
+            host_commands,
+            scratch,
+            ..
+        } = &mut *shared;
+        host_commands.extend(host.take());
+        let mut written = 0usize;
+        while let Some(next) = host_commands.front() {
+            let len = wire::host_command_len(next);
+            if written + len > out.len() {
+                if written == 0 {
+                    return -(len as i64);
+                }
+                break;
+            }
+            scratch.clear();
+            wire::put_host_command(scratch, next);
+            out[written..written + len].copy_from_slice(scratch);
+            written += len;
+            host_commands.pop_front();
+        }
+        self.counters
+            .bytes_out
+            .fetch_add(written as u64, Ordering::Relaxed);
+        written as i64
+    }
+}
+
+/// [`FfiStore::pull_patch`], as a host calls it.
+#[uniffi::export]
+pub fn pull_patch(
+    store: &FfiStore,
+    subscription: u64,
+    since_epoch: u64,
+    since_version: u64,
+    out: &mut [u8],
+) -> i64 {
+    store.pull_patch(subscription, since_epoch, since_version, out)
+}
+
+/// [`FfiStore::host_drain`], as a host calls it.
+#[uniffi::export]
+pub fn host_drain(store: &FfiStore, out: &mut [u8]) -> i64 {
+    store.host_drain(out)
+}
+
+impl Drop for FfiStore {
+    fn drop(&mut self) {
+        let runtime = self
+            .runtime
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(runtime) = runtime.take() {
+            // Dropped from any thread, one of the runtime's own included:
+            // nothing here waits.
+            runtime.shutdown_background();
+        }
+    }
+}

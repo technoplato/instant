@@ -1,0 +1,29 @@
+# How instant-ffi's bindings are named. Read by instant-ffi-bindgen.
+
+[bindings.swift]
+# The Swift file: InstantRustBindings.swift, compiled into the
+# InstantRustEngine target beside the patch reader.
+module_name = "InstantRustBindings"
+# The C module the Swift file imports: the header and module map carried in
+# InstantRustFFI.xcframework.
+ffi_module_name = "InstantRustFFI"
+ffi_module_filename = "InstantRustFFI"
+generate_module_map = true
+
+[bindings.kotlin]
+package_name = "com.instantdb.client.ffi"
+cdylib_name = "instant_ffi"
+
+# In Kotlin an error is an exception, and an exception already has a property
+# named `message`: a field of that name does not compile there. The text of
+# each error is named `reason` in Kotlin only. Swift and Rust keep `message`.
+[bindings.kotlin.rename]
+"FfiError.Store.message" = "reason"
+"FfiError.BadInput.message" = "reason"
+"FfiError.NotReady.message" = "reason"
+"FfiError.Unavailable.message" = "reason"
+"FfiError.Connection.message" = "reason"
+# A Kotlin object already has `close()`, which gives back the handle (it is
+# AutoCloseable). The store's own close, which stops the client and its
+# connection, is `closeStore()` in Kotlin only.
+"FfiStore.close" = "closeStore"

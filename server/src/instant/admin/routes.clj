@@ -6,6 +6,7 @@
    [instant.db.datalog :as d]
    [instant.db.instaql :as iq]
    [instant.db.model.attr :as attr-model]
+   [instant.db.permission-audit :as permission-audit]
    [instant.db.permissioned-transaction :as permissioned-tx]
    [instant.flags :as flags]
    [instant.jdbc.aurora :as aurora]
@@ -146,26 +147,98 @@
                                          :bucket-name (str "__instant-admin-" type)
                                          :config rate-limit-config})))
 
+(defn- permission-diagnostics-header? [req]
+  (= "true" (some-> (get-in req [:headers "x-instant-permission-diagnostics"])
+                    string-util/coerce-non-blank-str
+                    string/lower-case)))
+
+(defn- extract-bearer-token-parts [auth-header]
+  (when (string? auth-header)
+    (when-let [[_ raw-token] (re-matches #"(?i)^bearer\s+(.+)$" (string/trim auth-header))]
+      (let [trimmed (string/trim raw-token)]
+        (when-not (string/blank? trimmed)
+          (when-let [token (token-util/coerce-token-from-string trimmed)]
+            {:raw trimmed
+             :token token}))))))
+
+(defn- auth-admin-app!
+  "Authenticates an admin request using an app admin token (UUID) or platform
+   token with `oauth-scope`. Accepts case-insensitive `Bearer` schemes and
+   returns clean 401/403 responses on missing, malformed, non-UUID (e.g. JWT),
+   or unauthorized tokens."
+  [req oauth-scope]
+  (let [auth-header (get-in req [:headers "authorization"])
+        {:keys [raw token]} (extract-bearer-token-parts auth-header)]
+    (cond
+      (nil? token)
+      {:error (response/unauthorized {:type :unauthorized
+                                      :message "Missing or invalid authorization token."})}
+
+      (and (not (token-util/is-platform-token? token))
+           (not (uuid? token)))
+      {:error (response/unauthorized {:type :unauthorized
+                                      :message "Invalid authorization token."})}
+
+      :else
+      (let [app-id (ex/get-some-param! req
+                                       [[:headers "app-id"]
+                                        [:query-params "app_id"]
+                                        [:params :app_id]]
+                                       uuid-util/coerce)
+            normalized-req (assoc-in req [:headers "authorization"] (str "Bearer " raw))]
+        (if-not (token-util/is-platform-token? token)
+          (if-let [{authed-app-id :app_id} (app-admin-token-model/fetch {:app-id app-id :token token})]
+            {:app-id authed-app-id
+             :normalized-req normalized-req}
+            {:error (response/forbidden {:type :forbidden
+                                         :message "This admin token is not valid for the requested app."})})
+          (try
+            (let [{user-id :id} (req->superadmin-user! oauth-scope normalized-req)
+                  app (app-model/get-by-id-and-creator! {:user-id user-id
+                                                         :app-id app-id})]
+              {:app-id (:id app)
+               :normalized-req normalized-req})
+            (catch Exception e
+              (let [t (::ex/type (ex-data (ex/find-instant-exception e)))]
+                (if (contains? #{::ex/record-not-found ::ex/permission-denied} t)
+                  {:error (response/forbidden {:type :forbidden
+                                               :message "Not authorized for the requested app."})}
+                  (throw e))))))))))
+
 ;; ------
 ;; Query
 
 (defn query-post [req]
   (let [query (ex/get-param! req [:body :query] #(when (map? %) %))
         inference? (-> req :body :inference? boolean)
-        {:keys [app-id] :as perms} (get-perms! req :data/read)
-        _ (rate-limit! app-id "query")
-        attrs (attr-model/get-by-app-id app-id)
-        ctx (merge {:db {:conn-pool (aurora/conn-pool :read)}
-                    :app-id app-id
-                    :attrs attrs
-                    :datalog-query-fn d/query
-                    :datalog-loader (d/make-loader)
-                    :inference? inference?
-                    :versions (-> req :body :versions)}
-                   perms)
-        nodes (iq/permissioned-query ctx query)
-        result (instaql-nodes->object-tree ctx nodes)]
-    (response/ok result)))
+        include-permission-diagnostics? (or (true? (-> req :body :include-permission-diagnostics))
+                                            (permission-diagnostics-header? req))
+        admin-auth (when include-permission-diagnostics?
+                     (auth-admin-app! req :data/read))]
+    (if-let [auth-error (:error admin-auth)]
+      auth-error
+      (let [eff-req (or (:normalized-req admin-auth) req)
+            {:keys [app-id] :as perms} (get-perms! eff-req :data/read)
+            _ (rate-limit! app-id "query")
+            attrs (attr-model/get-by-app-id app-id)
+            ctx (merge (cond-> {:db {:conn-pool (aurora/conn-pool :read)}
+                                :app-id app-id
+                                :attrs attrs
+                                :datalog-query-fn d/query
+                                :datalog-loader (d/make-loader)
+                                :inference? inference?
+                                :versions (-> req :body :versions)}
+                         include-permission-diagnostics?
+                         (assoc :include-permission-diagnostics? true
+                                :use-rule-wheres? false))
+                       perms)
+            nodes (iq/permissioned-query ctx query)
+            result (instaql-nodes->object-tree ctx nodes)
+            permission-warnings (when include-permission-diagnostics?
+                                  (vec (or (::iq/permission-warnings (meta nodes)) [])))]
+        (response/ok (cond-> result
+                       include-permission-diagnostics?
+                       (assoc :permission-warnings permission-warnings)))))))
 
 (defn query-sse [req]
   (let [query (ex/get-param! req [:body :query] #(when (map? %) %))
@@ -179,6 +252,9 @@
                     :datalog-loader (d/make-loader)
                     :inference? inference?
                     :query query
+                    :admin-authenticated? (boolean (or (:admin? perms)
+                                                       (and (nil? (get-in req [:headers "as-token"]))
+                                                            (some? (get-in req [:headers "as-email"])))))
                     :versions (ex/get-optional-param! req [:body :versions] identity)
                     :app (app-model/get-by-id {:id app-id})
                     :creator (instant-user-model/get-by-app-id {:app-id app-id})}
@@ -201,6 +277,9 @@
                     :datalog-query-fn d/query
                     :datalog-loader (d/make-loader)
                     :inference? inference?
+                    :admin-authenticated? (boolean (or (:admin? perms)
+                                                       (and (nil? (get-in req [:headers "as-token"]))
+                                                            (some? (get-in req [:headers "as-email"])))))
                     :versions (ex/get-optional-param! req [:body :versions] identity)
                     :app (app-model/get-by-id {:id app-id})
                     :creator (instant-user-model/get-by-app-id {:app-id app-id})}
@@ -788,6 +867,59 @@
                             app-id)]
     (response/ok {:attrs soft-deleted-attrs :grace-period-days sweeper/grace-period-days})))
 
+;; -----------------
+;; Permission events
+
+(defn- query-param [req k-str k-kw]
+  (or (get-in req [:query-params k-str])
+      (get-in req [:query-params k-kw])
+      (get-in req [:params k-kw])
+      (get-in req [:params k-str])))
+
+(defn- parse-optional-long-param! [req k-str k-kw min-val]
+  (when-some [raw (query-param req k-str k-kw)]
+    (let [parsed (cond
+                   (integer? raw) (long raw)
+                   (string? raw) (parse-long (string/trim raw))
+                   :else nil)]
+      (if (and (some? parsed) (>= parsed min-val))
+        parsed
+        (ex/throw-malformed-param! [:query-params k-kw] raw)))))
+
+(defn- parse-optional-string-param! [req k-str k-kw]
+  (when-some [raw (query-param req k-str k-kw)]
+    (if (string? raw)
+      (let [trimmed (string/trim raw)]
+        (if (string/blank? trimmed)
+          (ex/throw-malformed-param! [:query-params k-kw] raw)
+          trimmed))
+      (ex/throw-malformed-param! [:query-params k-kw] raw))))
+
+(defn- parse-optional-kind-param! [req]
+  (when-some [kind (parse-optional-string-param! req "kind" :kind)]
+    (if (contains? permission-audit/valid-kinds kind)
+      kind
+      (ex/throw-malformed-param! [:query-params :kind] kind))))
+
+(defn permission-events-get [req]
+  (let [{:keys [app-id error]} (auth-admin-app! req :data/read)]
+    (if error
+      error
+      (do
+        (when (flags/app-rate-limited? app-id)
+          (ex/throw-rate-limited!))
+        (let [limit (some-> (parse-optional-long-param! req "limit" :limit 1)
+                            (min permission-audit/max-limit))
+              since-ms (parse-optional-long-param! req "since_ms" :since_ms 0)
+              kind (parse-optional-kind-param! req)
+              entity-type (parse-optional-string-param! req "entity_type" :entity_type)
+              events (permission-audit/list-events app-id
+                                                   {:limit limit
+                                                    :since-ms since-ms
+                                                    :kind kind
+                                                    :entity-type entity-type})]
+          (response/ok {:events events}))))))
+
 (defroutes routes
   (POST "/admin/query" []
     (with-rate-limiting query-post))
@@ -829,6 +961,8 @@
     (with-rate-limiting files-delete)) ;; bulk delete
 
   (GET "/admin/soft_deleted_attrs" [] soft-deleted-attrs-get)
+
+  (GET "/admin/permission-events" [] permission-events-get)
 
   (GET "/admin/schema" [] schema-get)
 

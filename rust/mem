@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# One command for what the Rust client holds in memory and on disk, with a real SQLite file under it.
+#
+#   rust/mem                  build, run the full-stack client at 500, 3,000 and 10,000 lines, print the table
+#   rust/mem quick            the same at 500 and 3,000 lines only
+#
+#   --sizes "500 3000"        line counts (each must be pinned in protocol/fixtures/live-line/pins.json)
+#   --workloads "refresh-apply refresh-delta transact-ack"
+#   --durability normal|full  how a commit is pushed to the disk (default normal: `synchronous = NORMAL`, synced
+#                             at checkpoints; full syncs on every commit and is this client's own default)
+#   --observer rows|json      how the run's subscriber takes each result (default rows: the store's own rows,
+#                             nothing copied; json gives each result as its own JSON value)
+#   --with-memory             also run the same client keeping nothing on disk, to show what the disk adds
+#   --out <dir>               where results go (default target/perf/mem/<time>)
+#   --no-build                use the binary already in target/release
+#
+# What it runs: the real client (InstantAsync over a store opened with Durable::open) on a loopback socket,
+# played the shared live-line frames. An operation ends when a subscriber holds the result and the store has
+# committed everything it was sent. Each run is one process, so every figure is that run's alone.
+#
+# What the table says, per size and workload:
+#   peak footprint        the most memory the system charged the process, start to end (phys_footprint)
+#   heap peak, heap held  the most heap the process held over its baseline, and what it still held when the
+#                         last operation was done and the client still connected
+#   store bytes per line  about what the client's own store holds for a line, by its own count
+#   database, log         the SQLite file and its write-ahead log when the last operation was on disk
+#   commits, entities,    what the store wrote per operation (one refresh, one delta, or one write with the
+#   KB written            refresh that covers it), counted by the store itself; and what the first answer wrote.
+#                         The wait that ends an operation is an empty transaction, and is among the commits.
+#
+# Every run ends at the fixture's state hash, in memory and read back from the file with no socket, or it is
+# FAILED and its figures are not shown.
+#
+# Nothing here reaches off this machine. Builds go through the build queue (m5q) when it is installed.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/.." && pwd)"
+fixtures="$repo/protocol/fixtures/live-line"
+support="$here/perf-support"
+
+sizes=""
+workloads="refresh-apply refresh-delta transact-ack"
+durability="normal"
+observer="rows"
+with_memory=0
+out=""
+build=1
+mode="default"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    quick) mode="quick"; shift ;;
+    --sizes) sizes="$2"; shift 2 ;;
+    --workloads) workloads="$2"; shift 2 ;;
+    --durability) durability="$2"; shift 2 ;;
+    --observer) observer="$2"; shift 2 ;;
+    --with-memory) with_memory=1; shift ;;
+    --out) out="$2"; shift 2 ;;
+    --no-build) build=0; shift ;;
+    -h|--help) sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "mem: unknown argument $1 (see rust/mem --help)" >&2; exit 64 ;;
+  esac
+done
+case "$durability" in
+  normal|full) ;;
+  *) echo "mem: --durability is normal or full, not $durability" >&2; exit 64 ;;
+esac
+case "$observer" in
+  rows|json) ;;
+  *) echo "mem: --observer is rows or json, not $observer" >&2; exit 64 ;;
+esac
+case "$mode" in
+  quick) sizes="${sizes:-500 3000}" ;;
+  *) sizes="${sizes:-500 3000 10000}" ;;
+esac
+
+# Builds wait their turn in the Mac's build queue when there is one.
+queue=()
+if command -v m5q >/dev/null 2>&1 && [[ -z "${PERF_NO_QUEUE:-}" ]]; then
+  queue=(m5q run --class medium --)
+fi
+
+cd "$here"
+bin="$here/target/release/cross-sdk-core-benchmark"
+if (( build )); then
+  "${queue[@]+"${queue[@]}"}" cargo build --release -p cross-sdk-core-benchmark 2>&1 | grep -E "^(error|warning: unused)|Finished|Compiling instant" || true
+fi
+if [[ ! -x "$bin" ]]; then
+  echo "mem: $bin is not built" >&2
+  exit 66
+fi
+
+commit="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+if [[ -n "$(git -C "$repo" status --porcelain -- rust 2>/dev/null)" ]]; then
+  commit="$commit+dirty"
+fi
+
+fixture_root="$here/target/perf/fixtures"
+# shellcheck source=perf-support/fixtures.sh
+source "$support/fixtures.sh"
+# shellcheck disable=SC2086  # the sizes are words by design
+ensure_fixtures "$fixtures" "$fixture_root" $sizes
+
+out="${out:-$here/target/perf/mem/$(date +%Y%m%d-%H%M%S)}"
+mkdir -p "$out/raw"
+
+lanes=("sqlite-$durability")
+(( with_memory )) && lanes+=(none)
+
+failed=0
+for lines in $sizes; do
+  for workload in $workloads; do
+    for lane in "${lanes[@]}"; do
+      # One run, counting allocations: that is what follows the heap. The footprint is the process's own.
+      file="$out/raw/$lane.$lines.$workload.json"
+      if ! "$bin" --suite live-line --commit "$commit" --fixture "$fixture_root/$lines" --workload "$workload" \
+          --pins "$fixtures/pins.json" --timeout-ms 120000 --observer "$observer" --persistence "$lane" \
+          > "$file" 2> "$file.stderr"; then
+        failed=$((failed + 1))
+      fi
+      [[ -s "$file.stderr" ]] || rm -f "$file.stderr"
+    done
+  done
+done
+
+node "$support/mem-table.mjs" "$out"
+status=$?
+echo "results: $out (table.md, summary.json, raw/); $failed run(s) ended not ok" >&2
+(( failed == 0 )) || exit 1
+exit $status

@@ -51,6 +51,12 @@
                            receive-queue/receive-q
                            {:id (squuid)}))
 
+(defn session-get-fast [_req]
+  (session/undertow-config rs/store
+                           receive-queue/receive-q
+                           (assoc (config/get-fast-session-ws-opts)
+                                  :id (squuid))))
+
 ;; ---
 ;; sse
 
@@ -727,20 +733,33 @@
   (let [query (ex/get-param! req [:body :query] #(when (map? %) %))
         auth-token (http-util/req->bearer-token req)
         app-id (req->app-id-untrusted! req)
+        include-permission-diagnostics?
+        (and (config/allow-client-permission-diagnostics?)
+             (or (true? (-> req :body :include-permission-diagnostics))
+                 (= "true" (some-> (get-in req [:headers "x-instant-permission-diagnostics"])
+                                   string-util/coerce-non-blank-str
+                                   string/lower-case))))
         user (when auth-token
                (app-user-model/get-by-refresh-token {:refresh-token auth-token
                                                      :app-id app-id}))
         attrs (attr-model/get-by-app-id app-id)
-        ctx {:db {:conn-pool (aurora/conn-pool :read)}
-             :app-id app-id
-             :attrs attrs
-             :datalog-query-fn d/query
-             :datalog-loader (d/make-loader)
-             :current-user user
-             :versions (-> req :body :versions)}
+        ctx (cond-> {:db {:conn-pool (aurora/conn-pool :read)}
+                     :app-id app-id
+                     :attrs attrs
+                     :datalog-query-fn d/query
+                     :datalog-loader (d/make-loader)
+                     :current-user user
+                     :versions (-> req :body :versions)}
+              include-permission-diagnostics?
+              (assoc :include-permission-diagnostics? true
+                     :use-rule-wheres? false))
         nodes (iq/permissioned-query ctx query)
-        result (collect-instaql-results-for-client nodes)]
-    (response/ok {:result result :attrs attrs})))
+        result (collect-instaql-results-for-client nodes)
+        permission-warnings (when include-permission-diagnostics?
+                              (vec (or (::iq/permission-warnings (meta nodes)) [])))]
+    (response/ok (cond-> {:result result :attrs attrs}
+                   include-permission-diagnostics?
+                   (assoc :permission-warnings permission-warnings)))))
 
 (defroutes routes
   (POST "/runtime/auth/send_magic_code" []
@@ -767,9 +786,10 @@
   (POST "/runtime/oauth/token" [] oauth-token-callback)
   (POST "/runtime/:app_id/oauth/token" [] (http-util/with-rate-limiting oauth-token-callback))
   (POST "/runtime/oauth/id_token" [] oauth-id-token-callback)
-  ;; The realtime transports (`/runtime/session` and `/runtime/sse`) are gated
-  ;; by the rate-limit check in `session.clj`, so we leave off route wrapper
+  ;; The realtime transports (`/runtime/session`, `/runtime/session-fast`, and `/runtime/sse`)
+  ;; are gated by the rate-limit check in `session.clj`, so we leave off route wrapper
   (GET "/runtime/session" [] session-get)
+  (GET "/runtime/session-fast" [] session-get-fast)
   (GET "/runtime/sse" [] sse-get)
   (POST "/runtime/sse" [] sse-post)
   (POST "/runtime/signout" [] signout-post)
