@@ -55,6 +55,7 @@ mod inflate;
 mod migrate_swift;
 pub(crate) mod older_rows;
 mod outbox;
+pub mod page;
 mod peer;
 mod schema;
 mod swift_body;

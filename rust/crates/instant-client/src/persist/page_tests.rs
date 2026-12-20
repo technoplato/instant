@@ -1,0 +1,826 @@
+//! The page's own parts, and every way a page is read checked against a
+//! plain reading of the namespace.
+//!
+//! The check ([`check`]) reads a scope twice: with its page, and without.
+//! What the page must hand over is worked out from the second reading alone,
+//! by rules written here over the values as a host sees them, and the two
+//! are compared: no index, no way in and no walk has a part in the second.
+
+use std::collections::HashMap;
+
+use instant_core::attrs::AttrsStore;
+use instant_core::value::Value;
+use serde_json::{json, Value as Json};
+
+use super::*;
+use crate::persist::device::eid;
+use crate::persist::Store;
+
+// ---------------------------------------------------------------------------
+// The page's parts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn keys_order_as_values_do() {
+    let numbers = [
+        f64::NEG_INFINITY,
+        -1e300,
+        -2.5,
+        -1.0,
+        -1e-300,
+        0.0,
+        1e-300,
+        1.0,
+        2.5,
+        1e300,
+        f64::INFINITY,
+    ];
+    for pair in numbers.windows(2) {
+        assert!(
+            number_key(pair[0]) < number_key(pair[1]),
+            "{} before {}",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert_eq!(number_key(-0.0), number_key(0.0), "one zero");
+    assert_eq!(
+        value_key(&SVal::Int(3)),
+        number_key(3.0),
+        "a whole number is the same number"
+    );
+    assert_eq!(number_key(f64::NAN), vec![K_NAN]);
+
+    // Nothing, then booleans, then numbers, then what the store does not place.
+    let classes = [
+        value_key(&SVal::Null),
+        value_key(&SVal::Bool(false)),
+        value_key(&SVal::Bool(true)),
+        number_key(f64::NEG_INFINITY),
+        number_key(f64::INFINITY),
+        text_key(""),
+        text_key("a"),
+        number_key(f64::NAN),
+    ];
+    for pair in classes.windows(2) {
+        assert!(pair[0] < pair[1], "{:?} before {:?}", pair[0], pair[1]);
+    }
+    // A text is in its key by its first bytes, and an id by its text.
+    assert_eq!(text_key(&"a".repeat(200)).len(), 1 + TEXT);
+    let id = "11111111-1111-4111-8111-111111111111";
+    assert_eq!(value_key(&SVal::string(id)), text_key(id));
+    // A text past ASCII has one key, whatever it says: it is not found by
+    // its bytes.
+    assert_eq!(value_key(&SVal::string("na\u{ef}ve")), vec![K_WIDE]);
+    assert_eq!(value_key(&SVal::string("nai\u{308}ve")), vec![K_WIDE]);
+    assert!(text_key("zzz") < vec![K_WIDE] && vec![K_WIDE] < number_key(f64::NAN));
+}
+
+#[test]
+fn two_texts_are_one_to_the_store_only_when_they_must_be_to_a_host() {
+    let text = |text: &str| Scalar::Text(text.to_string());
+    assert_eq!(alike(&SVal::string("plain"), &text("plain")), Passes::Yes);
+    assert_eq!(alike(&SVal::string("plain"), &text("Plain")), Passes::No);
+    assert_eq!(
+        alike(&SVal::string("na\u{ef}ve"), &text("na\u{ef}ve")),
+        Passes::Yes
+    );
+    // Composed and apart, and a sign that is a letter: the host's to say.
+    assert_eq!(
+        alike(&SVal::string("nai\u{308}ve"), &text("na\u{ef}ve")),
+        Passes::Maybe
+    );
+    assert_eq!(alike(&SVal::string("\u{212a}"), &text("K")), Passes::Maybe);
+    assert_eq!(alike(&SVal::string("K"), &text("\u{212a}")), Passes::Maybe);
+    // What is no text is no text, and a number is itself whole or not.
+    assert_eq!(alike(&SVal::Int(3), &text("3")), Passes::No);
+    assert_eq!(alike(&SVal::Int(3), &Scalar::Number(3.0)), Passes::Yes);
+    assert_eq!(alike(&SVal::Bool(true), &Scalar::Number(1.0)), Passes::No);
+    assert_eq!(alike(&SVal::Null, &text("")), Passes::No);
+    // No text is an id's text but itself.
+    let id = text("11111111-1111-4111-8111-111111111111");
+    assert_eq!(alike(&SVal::string("na\u{ef}ve"), &id), Passes::No);
+    // An id is found by itself; a text past ASCII by nothing.
+    assert!(text("11111111-1111-4111-8111-111111111111").finds());
+    assert!(!text("na\u{ef}ve").finds());
+}
+
+#[test]
+fn a_page_reads_from_a_hosts_text() {
+    let page = Page::from_json(&json!({
+        "pred": {"and": [{"null": "t/a", "one": true}, {"matches": "t/b", "v": "^a"}, {"in": "t/c", "vs": [1, "x"]}]},
+        "order": {"attr": "t/at", "desc": true, "one": true},
+        "keep": 13,
+    }))
+    .expect("a page");
+    assert_eq!(
+        page.pred,
+        Some(Pred::And(vec![
+            Pred::Null {
+                attr: "t/a".into(),
+                one: true
+            },
+            Pred::Any,
+            Pred::In {
+                attr: "t/c".into(),
+                values: vec![Scalar::Number(1.0), Scalar::Text("x".into())],
+                one: false
+            },
+        ]))
+    );
+    assert_eq!(
+        page.order,
+        Some(Order {
+            attr: "t/at".into(),
+            descending: true,
+            one: true
+        })
+    );
+    assert_eq!(page.keep, Some(13));
+
+    // A bound with no order bounds nothing.
+    assert_eq!(Page::from_json(&json!({"keep": 3})), Some(Page::default()));
+    // A value the store does not compare with: only the host can say.
+    assert_eq!(Pred::from_json(&json!({"eq": "t/a", "v": [1]})), Pred::Any);
+    assert_eq!(
+        Pred::from_json(&json!({"lt": "t/a", "v": "text"})),
+        Pred::Any
+    );
+    assert_eq!(Pred::from_json(&json!("anything")), Pred::Any);
+    assert_eq!(Page::from_json(&json!([1])), None);
+
+    // The indexes a page is read by: its order when each entity has one
+    // place in it, and the parts of its filter that find entities.
+    let mut wanted = Vec::new();
+    page.indexes(&mut wanted);
+    assert_eq!(wanted, ["t/at", "t/a", "t/c"]);
+    let mut wanted = Vec::new();
+    Page::from_json(&json!({
+        "pred": {"or": [{"null": "t/a"}, {"ne": "t/b", "v": 1}]},
+        "order": {"attr": "t/at"},
+        "keep": 2,
+    }))
+    .expect("a page")
+    .indexes(&mut wanted);
+    assert!(
+        wanted.is_empty(),
+        "a branch that finds nothing leaves the others no use: {wanted:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A world of items
+// ---------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+
+    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.below(of.len() as u64) as usize]
+    }
+}
+
+/// Two of these are one text for their first sixty-four bytes, and two are
+/// past ASCII.
+const KINDS: [&str; 7] = [
+    "image",
+    "audio",
+    "note",
+    "a kind with a name longer than the sixty-four bytes a key holds of it: one",
+    "a kind with a name longer than the sixty-four bytes a key holds of it: two",
+    // One text to a host, of different bytes: its letters composed and apart.
+    "na\u{ef}ve",
+    "nai\u{308}ve",
+];
+const TAGS: [&str; 3] = ["red", "green", "blue"];
+
+fn item(n: u32) -> String {
+    format!("00000000-0000-4000-8000-{n:012}")
+}
+
+fn owner(n: u64) -> String {
+    format!("00000000-0000-4000-a000-{n:012}")
+}
+
+fn fact(attr: &str, value: Json, time: i64) -> Fact {
+    Fact {
+        attr: Arc::from(attr),
+        value: SVal::from_value(&Value::from_json(&value)),
+        time,
+    }
+}
+
+/// A number an item may be at: whole, or not.
+fn a_number(rng: &mut Rng) -> Json {
+    match rng.below(4) {
+        0 => json!(rng.below(6) as f64),
+        1 => json!(rng.below(12) as f64 + 0.5),
+        _ => json!(rng.below(12) as i64 - 3),
+    }
+}
+
+/// Item `n`, with whatever an item may hold or lack.
+fn an_item(rng: &mut Rng, n: u32) -> (Eid, Vec<Fact>) {
+    let id = item(n);
+    let mut facts = Vec::new();
+    if !rng.one_in(8) {
+        facts.push(fact("items/id", json!(id), 7));
+    }
+    match rng.below(12) {
+        0 => {}
+        1 => facts.push(fact("items/at", Json::Null, 7)),
+        2 => facts.push(fact("items/at", json!("soon"), 7)),
+        3 => facts.push(fact("items/at", json!([1, 2]), 7)),
+        4 => {
+            // Two values, one newer.
+            let older = rng.below(12);
+            facts.push(fact("items/at", json!(older), 5));
+            facts.push(fact("items/at", json!(older as f64 + 20.5), 9));
+        }
+        5 => {
+            // Two values, equally new.
+            let lesser = rng.below(12);
+            facts.push(fact("items/at", json!(lesser), 7));
+            facts.push(fact("items/at", json!(lesser + 30), 7));
+        }
+        _ => facts.push(fact("items/at", a_number(rng), 7)),
+    }
+    if !rng.one_in(6) {
+        facts.push(fact("items/kind", json!(rng.pick(&KINDS)), 7));
+    }
+    if !rng.one_in(3) {
+        facts.push(fact("items/flag", json!(rng.one_in(2)), 7));
+    }
+    for tag in TAGS {
+        if rng.one_in(3) {
+            facts.push(fact("items/tags", json!(tag), 7));
+        }
+    }
+    if !rng.one_in(4) {
+        facts.push(fact("items/owner", json!(owner(rng.below(3))), 7));
+    }
+    (eid(&id), facts)
+}
+
+fn catalog() -> AttrsStore {
+    let attrs: Vec<instant_core::attrs::InstantDBAttr> = serde_json::from_value(json!([
+        {"id": "a-id", "value-type": "blob", "cardinality": "one", "forward-identity": ["f1", "items", "id"]},
+        {"id": "a-at", "value-type": "blob", "cardinality": "one", "forward-identity": ["f2", "items", "at"]},
+        {"id": "a-kind", "value-type": "blob", "cardinality": "one", "forward-identity": ["f3", "items", "kind"]},
+        {"id": "a-flag", "value-type": "blob", "cardinality": "one", "forward-identity": ["f4", "items", "flag"]},
+        {"id": "a-tags", "value-type": "blob", "cardinality": "many", "forward-identity": ["f5", "items", "tags"]},
+        {"id": "a-owner", "value-type": "blob", "cardinality": "one", "forward-identity": ["f6", "items", "owner"]},
+        {"id": "a-file", "value-type": "blob", "cardinality": "one", "forward-identity": ["f7", "items", "file"]},
+    ]))
+    .unwrap();
+    AttrsStore::new(
+        attrs
+            .into_iter()
+            .map(|attr| (attr.id.clone(), attr))
+            .collect(),
+        None,
+    )
+}
+
+/// One write of `steps`.
+fn writes(steps: &[Json]) -> Vec<Vec<Vec<Value>>> {
+    let steps = steps
+        .iter()
+        .map(|step| {
+            step.as_array()
+                .expect("a step")
+                .iter()
+                .map(Value::from_json)
+                .collect()
+        })
+        .collect();
+    vec![steps]
+}
+
+// ---------------------------------------------------------------------------
+// What a page must hand over, from a plain reading
+// ---------------------------------------------------------------------------
+
+struct Row {
+    id: String,
+    /// As the reading has them, in its order: attribute, value, time.
+    facts: Vec<(String, Json, i64)>,
+}
+
+fn rows_of(rows: &Rows) -> Vec<Row> {
+    rows.entities
+        .iter()
+        .map(|(id, facts)| Row {
+            id: id.to_text().expect("an id"),
+            facts: facts
+                .iter()
+                .map(|fact| (fact.attr.to_string(), fact.value.to_json(), fact.time))
+                .collect(),
+        })
+        .collect()
+}
+
+/// The values a host reads of `attr`: all, or with `one` the newest (of
+/// equally new ones, the last). An entity is its own `id`.
+fn values_of(row: &Row, attr: &str, one: bool) -> Vec<Json> {
+    let mut found: Vec<&(String, Json, i64)> =
+        row.facts.iter().filter(|fact| fact.0 == attr).collect();
+    if one && found.len() > 1 {
+        let newest = found.iter().map(|fact| fact.2).max().expect("some");
+        let last = *found
+            .iter()
+            .rev()
+            .find(|fact| fact.2 == newest)
+            .expect("some");
+        found = vec![last];
+    }
+    if found.is_empty() && attr.ends_with("/id") {
+        return vec![json!(row.id)];
+    }
+    found.into_iter().map(|fact| fact.1.clone()).collect()
+}
+
+/// Whether a host reads the two as one value: `None` when they are texts
+/// of different bytes and either is past ASCII, which only the host can say.
+fn one_value(held: &Json, asked: &Json) -> Option<bool> {
+    match (held, asked) {
+        (Json::Number(held), Json::Number(asked)) => Some(held.as_f64() == asked.as_f64()),
+        (Json::String(held), Json::String(asked)) if held == asked => Some(true),
+        (Json::String(held), Json::String(asked)) => {
+            // An id's text is no other text.
+            let an_id =
+                asked.len() == 36 && asked.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+            ((held.is_ascii() && asked.is_ascii()) || an_id).then_some(false)
+        }
+        (Json::Bool(held), Json::Bool(asked)) => Some(held == asked),
+        _ => Some(false),
+    }
+}
+
+/// Whether the filter holds of the row, with each part the store does not
+/// know, and each comparison of texts only a host can make, taken to come
+/// out as `unknown` wants: to pass the row when it is `true`.
+fn holds(pred: &Json, row: &Row, unknown: bool) -> bool {
+    let one = pred.get("one").and_then(Json::as_bool).unwrap_or(false);
+    let of = |key: &str| {
+        pred.get(key)
+            .and_then(Json::as_str)
+            .map(|attr| values_of(row, attr, one))
+    };
+    let nothing = |values: &[Json]| values.is_empty() || values.iter().any(Json::is_null);
+    if let Some(parts) = pred.get("and").and_then(Json::as_array) {
+        return parts.iter().all(|part| holds(part, row, unknown));
+    }
+    if let Some(parts) = pred.get("or").and_then(Json::as_array) {
+        return parts.iter().any(|part| holds(part, row, unknown));
+    }
+    if let Some(values) = of("null") {
+        return nothing(&values);
+    }
+    if let Some(values) = of("held") {
+        return !nothing(&values);
+    }
+    if let Some(values) = of("eq") {
+        return values
+            .iter()
+            .any(|held| one_value(held, &pred["v"]).unwrap_or(unknown));
+    }
+    if let Some(values) = of("ne") {
+        return values.is_empty()
+            || values
+                .iter()
+                .any(|held| !one_value(held, &pred["v"]).unwrap_or(!unknown));
+    }
+    if let Some(values) = of("in") {
+        let asked = pred["vs"].as_array().expect("values");
+        return values.iter().any(|held| {
+            asked
+                .iter()
+                .any(|asked| one_value(held, asked).unwrap_or(unknown))
+        });
+    }
+    let compares: [(&str, fn(f64, f64) -> bool); 4] = [
+        ("lt", |x, y| x < y),
+        ("le", |x, y| x <= y),
+        ("gt", |x, y| x > y),
+        ("ge", |x, y| x >= y),
+    ];
+    for (key, compare) in compares {
+        if let Some(values) = of(key) {
+            let asked = pred["v"].as_f64().expect("a number");
+            return values
+                .iter()
+                .any(|held| held.as_f64().is_some_and(|held| compare(held, asked)));
+        }
+    }
+    unknown
+}
+
+/// Where a row stands in an order: nothing, then booleans, then numbers.
+/// `None` when the row holds a text, a list or several values.
+fn place_of(row: &Row, attr: &str, one: bool) -> Option<(u8, f64)> {
+    match values_of(row, attr, one).as_slice() {
+        [] | [Json::Null] => Some((0, 0.0)),
+        [Json::Bool(b)] => Some((1, f64::from(u8::from(*b)))),
+        [Json::Number(n)] => Some((2, n.as_f64().expect("a number"))),
+        _ => None,
+    }
+}
+
+/// The ids `page` must hand over of `rows`, and no other: every row that
+/// may pass and that the bound does not cut. The bound counts the rows that
+/// pass whatever the unknown parts say and that have a place; it keeps the
+/// first so many and those that tie with the last of them.
+fn expected(rows: &[Row], page: &Json) -> Vec<String> {
+    let pred = page.get("pred").filter(|pred| !pred.is_null());
+    let may_pass = |row: &Row| pred.is_none_or(|pred| holds(pred, row, true));
+    let surely = |row: &Row| pred.is_none_or(|pred| holds(pred, row, false));
+    let order = page
+        .get("order")
+        .filter(|order| order.get("attr").is_some());
+    let keep = order.and(page.get("keep")).and_then(Json::as_u64);
+    let mut out: Vec<String> = Vec::new();
+    let mut placed: Vec<((u8, f64), &Row)> = Vec::new();
+    for row in rows.iter().filter(|row| may_pass(row)) {
+        let place = match (order, keep) {
+            (Some(order), Some(_)) => {
+                let one = order.get("one").and_then(Json::as_bool).unwrap_or(false);
+                place_of(row, order["attr"].as_str().expect("a name"), one).filter(|_| surely(row))
+            }
+            _ => None,
+        };
+        match place {
+            Some(place) => placed.push((place, row)),
+            None => out.push(row.id.clone()),
+        }
+    }
+    if let (Some(order), Some(keep)) = (order, keep) {
+        let descending = order.get("desc").and_then(Json::as_bool).unwrap_or(false);
+        placed.sort_by(|x, y| {
+            let ordering = x.0.partial_cmp(&y.0).expect("no number is not one");
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        });
+        let mut last: Option<(u8, f64)> = None;
+        for (at, (place, row)) in placed.iter().enumerate() {
+            if at as u64 >= keep && last != Some(*place) {
+                break;
+            }
+            last = Some(*place);
+            out.push(row.id.clone());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Read `scope` with its page and without, and hold the first to what the
+/// second says it must be.
+fn check(store: &mut Store, scope: &Json, when: &str) {
+    let mut plain = scope.clone();
+    let page = plain
+        .as_object_mut()
+        .expect("a scope")
+        .remove("page")
+        .expect("a page");
+    let whole = store
+        .device_read(&Scope::from_json(&plain).expect("a scope"))
+        .expect("read");
+    let want = expected(&rows_of(&whole), &page);
+
+    let paged = Scope::from_json(scope).expect("a scope");
+    assert!(paged.page.is_some(), "{scope}");
+    let got = store.device_read(&paged).expect("read");
+    let mut have: Vec<String> = got
+        .entities
+        .iter()
+        .filter_map(|(id, _)| id.to_text())
+        .collect();
+    have.sort();
+    assert_eq!(have, want, "{when}: {scope}");
+    // Each entity as the plain reading has it.
+    let held: HashMap<&Eid, &Vec<Fact>> = whole
+        .entities
+        .iter()
+        .map(|(id, facts)| (id, facts))
+        .collect();
+    for (id, facts) in &got.entities {
+        assert_eq!(held.get(id), Some(&facts), "{when}: {scope}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pages at random
+// ---------------------------------------------------------------------------
+
+fn a_leaf(rng: &mut Rng, items: u32) -> Json {
+    let one = !rng.one_in(4);
+    match rng.below(15) {
+        0 => json!({"null": "items/at", "one": one}),
+        1 => json!({"null": "items/kind", "one": true}),
+        2 => json!({"held": "items/flag", "one": true}),
+        3 => json!({"held": "items/at", "one": one}),
+        4 => json!({"eq": "items/kind", "v": rng.pick(&KINDS), "one": true}),
+        5 => json!({"ne": "items/kind", "v": rng.pick(&KINDS), "one": true}),
+        6 => json!({"eq": "items/at", "v": a_number(rng), "one": one}),
+        7 => json!({"in": "items/at", "vs": [a_number(rng), a_number(rng), "soon"], "one": one}),
+        8 => {
+            let op = rng.pick(&["lt", "le", "gt", "ge"]);
+            let mut leaf = json!({"v": a_number(rng), "one": one});
+            leaf[op] = json!("items/at");
+            leaf
+        }
+        9 => json!({"eq": "items/flag", "v": rng.one_in(2), "one": true}),
+        10 => json!({"eq": "items/owner", "v": owner(rng.below(4)), "one": true}),
+        11 => json!({"in": "items/owner", "vs": [owner(rng.below(4)), "nobody"], "one": true}),
+        12 => json!({"eq": "items/tags", "v": rng.pick(&TAGS)}),
+        13 => json!({"eq": "items/id", "v": item(rng.below(u64::from(items) + 2) as u32)}),
+        _ => json!({"like": "items/kind", "v": "%a%"}),
+    }
+}
+
+fn a_filter(rng: &mut Rng, items: u32, depth: u32) -> Json {
+    if depth == 0 || rng.one_in(3) {
+        return a_leaf(rng, items);
+    }
+    let parts: Vec<Json> = (0..rng.below(4))
+        .map(|_| a_filter(rng, items, depth - 1))
+        .collect();
+    if rng.one_in(2) {
+        json!({"and": parts})
+    } else {
+        json!({"or": parts})
+    }
+}
+
+/// A read of the items with a page, the bound up to `most`.
+fn a_scope(rng: &mut Rng, items: u32, most: u64) -> Json {
+    let mut page = serde_json::Map::new();
+    if !rng.one_in(4) {
+        page.insert("pred".into(), a_filter(rng, items, 2));
+    }
+    if !rng.one_in(4) {
+        let attr = rng.pick(&[
+            "items/at",
+            "items/at",
+            "items/at",
+            "items/flag",
+            "items/kind",
+        ]);
+        page.insert(
+            "order".into(),
+            json!({"attr": attr, "desc": rng.one_in(2), "one": !rng.one_in(5)}),
+        );
+        if !rng.one_in(5) {
+            page.insert("keep".into(), json!(rng.below(most)));
+        }
+    }
+    let mut scope = json!({"ns": "items", "page": page});
+    if rng.one_in(6) {
+        scope["where"] = json!(["items/owner", owner(rng.below(4))]);
+    }
+    scope
+}
+
+/// New rows arrive, and the server takes writes of others.
+fn change(rng: &mut Rng, store: &mut Store, attrs: &mut AttrsStore, items: &mut u32) {
+    let mut fresh = Vec::new();
+    for _ in 0..rng.below(4) {
+        fresh.push(an_item(rng, *items));
+        *items += 1;
+    }
+    store.write(|tx| tx.device_import(fresh)).expect("import");
+    let mut steps = Vec::new();
+    for _ in 0..rng.below(6) {
+        let id = item(rng.below(u64::from(*items)) as u32);
+        steps.push(match rng.below(5) {
+            0 => json!(["delete-entity", id, "items"]),
+            1 => json!(["add-triple", id, "a-at", a_number(rng)]),
+            2 => json!(["add-triple", id, "a-at", "later"]),
+            3 => json!(["add-triple", id, "a-kind", rng.pick(&KINDS)]),
+            _ => json!(["add-triple", id, "a-tags", rng.pick(&TAGS)]),
+        });
+    }
+    if !steps.is_empty() {
+        store
+            .write(|tx| tx.device_apply(attrs, &writes(&steps)))
+            .expect("apply");
+    }
+}
+
+#[test]
+fn every_page_is_what_a_plain_reading_of_the_namespace_says_it_must_be() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for world in 0..160 {
+        // Most worlds are small; some are past what a narrow way in finds.
+        let (first, most) = if world % 20 == 19 {
+            (700, 150)
+        } else {
+            (rng.below(40) as u32 + 1, 8)
+        };
+        let mut store = Store::open_in_memory().expect("open");
+        let mut attrs = catalog();
+        let mut items = first;
+        let rows: Vec<(Eid, Vec<Fact>)> = (0..first).map(|n| an_item(&mut rng, n)).collect();
+        store.write(|tx| tx.device_import(rows)).expect("import");
+        for turn in 0..5 {
+            for read in 0..5 {
+                let scope = a_scope(&mut rng, items, most);
+                check(
+                    &mut store,
+                    &scope,
+                    &format!("world {world}, turn {turn}, read {read}"),
+                );
+            }
+            // The indexes the reads made are kept in step from here on.
+            change(&mut rng, &mut store, &mut attrs, &mut items);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The ways in, past their bounds
+// ---------------------------------------------------------------------------
+
+/// Item `n` of a large world at `n`: every seventh has no file, every item
+/// but the last two is a draft.
+fn many(count: u32) -> Store {
+    let mut store = Store::open_in_memory().expect("open");
+    let rows: Vec<(Eid, Vec<Fact>)> = (0..count)
+        .map(|n| {
+            let id = item(n);
+            let mut facts = vec![
+                fact("items/id", json!(id), 7),
+                fact("items/at", json!(n), 7),
+                fact(
+                    "items/kind",
+                    json!(if n + 2 < count { "draft" } else { "note" }),
+                    7,
+                ),
+            ];
+            if n % 7 != 0 {
+                facts.push(fact("items/file", json!(format!("file-{n}")), 7));
+            }
+            (eid(&id), facts)
+        })
+        .collect();
+    store.write(|tx| tx.device_import(rows)).expect("import");
+    store
+}
+
+#[test]
+fn a_page_past_what_a_narrow_way_or_a_walk_reads_is_still_the_page() {
+    const COUNT: u32 = 4_400;
+    let mut store = many(COUNT);
+    let order = |desc: bool| json!({"attr": "items/at", "desc": desc, "one": true});
+    let pages = [
+        // More than one stride of the order's index.
+        json!({"order": order(false), "keep": 200}),
+        json!({"order": order(true), "keep": 65}),
+        // A filter that finds more than a narrow way holds: the order is walked.
+        json!({"pred": {"null": "items/file", "one": true}, "order": order(false), "keep": 5}),
+        json!({"pred": {"null": "items/file", "one": true}, "order": order(true), "keep": 70}),
+        json!({"pred": {"held": "items/file", "one": true}, "order": order(true), "keep": 3}),
+        // A filter that passes two rows, the last a walk would come to: the
+        // walk gives way, and the namespace is read.
+        json!({"pred": {"ne": "items/kind", "v": "draft", "one": true}, "order": order(false), "keep": 3}),
+        // The same from the other end is two rows into the walk.
+        json!({"pred": {"ne": "items/kind", "v": "draft", "one": true}, "order": order(true), "keep": 3}),
+        // A range wider than a narrow way, and one within it.
+        json!({"pred": {"ge": "items/at", "v": 1000, "one": true}, "order": order(false), "keep": 4}),
+        json!({"pred": {"lt": "items/at", "v": 10, "one": true}}),
+        json!({"pred": {"eq": "items/kind", "v": "note", "one": true}}),
+        json!({"pred": {"null": "items/file", "one": true}}),
+    ];
+    for (at, page) in pages.iter().enumerate() {
+        check(
+            &mut store,
+            &json!({"ns": "items", "page": page}),
+            &format!("page {at}"),
+        );
+    }
+    let kept = |store: &mut Store, page: Json| {
+        let scope = Scope::from_json(&json!({"ns": "items", "page": page})).expect("a scope");
+        store.device_read(&scope).expect("read").entities.len()
+    };
+    assert_eq!(kept(&mut store, pages[0].clone()), 200);
+    assert_eq!(kept(&mut store, pages[5].clone()), 2);
+    assert_eq!(kept(&mut store, pages[6].clone()), 2);
+}
+
+#[test]
+fn an_index_is_made_when_a_page_first_reads_by_it_and_not_before() {
+    let mut store = many(30);
+    let count = |store: &mut Store, sql: &str| -> i64 {
+        store
+            .read(|tx| tx.row(sql, (), |r| r.get::<_, i64>(0)))
+            .expect("count")
+            .expect("a row")
+    };
+    let read = |store: &mut Store, scope: Json| {
+        store
+            .device_read(&Scope::from_json(&scope).expect("a scope"))
+            .expect("read")
+            .entities
+            .len()
+    };
+    assert_eq!(read(&mut store, json!({"ns": "items"})), 30);
+    assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_indexed"), 0);
+    assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_index"), 0);
+
+    let no_file = json!({"ns": "items", "page": {"pred": {"null": "items/file", "one": true}}});
+    assert_eq!(read(&mut store, no_file.clone()), 5);
+    assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_indexed"), 1);
+    assert_eq!(
+        count(&mut store, "SELECT COUNT(*) FROM device_index"),
+        30,
+        "a key for each item"
+    );
+    assert_eq!(read(&mut store, no_file), 5);
+    assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_indexed"), 1);
+
+    let oldest =
+        json!({"ns": "items", "page": {"order": {"attr": "items/at", "one": true}, "keep": 4}});
+    assert_eq!(read(&mut store, oldest), 4);
+    assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_indexed"), 2);
+    assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_index"), 60);
+
+    // A row that comes is in each index; one that goes leaves each.
+    let comes = vec![(
+        eid(&item(99)),
+        vec![
+            fact("items/id", json!(item(99)), 7),
+            fact("items/at", json!(99), 7),
+        ],
+    )];
+    store.write(|tx| tx.device_import(comes)).expect("import");
+    assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_index"), 62);
+    let mut attrs = catalog();
+    let goes = writes(&[json!(["delete-entity", item(99), "items"])]);
+    store
+        .write(|tx| tx.device_apply(&mut attrs, &goes))
+        .expect("apply");
+    assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_index"), 60);
+    assert_eq!(read(&mut store, json!({"ns": "items"})), 30);
+}
+
+#[test]
+fn a_walk_reads_an_unanswered_write_as_it_leaves_the_row() {
+    let mut store = many(400);
+    let mut attrs = catalog();
+    let oldest = Scope::from_json(
+        &json!({"ns": "items", "page": {"order": {"attr": "items/at", "one": true}, "keep": 2}}),
+    )
+    .expect("a scope");
+    let ids = |rows: &Rows| {
+        let mut ids: Vec<String> = rows
+            .entities
+            .iter()
+            .filter_map(|(id, _)| id.to_text())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        ids(&store.device_read(&oldest).expect("read")),
+        [item(0), item(1)]
+    );
+
+    // Unanswered: the oldest item is made the newest, item 300 is deleted,
+    // and an item older than all is made.
+    let waiting = writes(&[
+        json!(["add-triple", item(0), "a-at", 9000]),
+        json!(["delete-entity", item(300), "items"]),
+        json!(["add-triple", item(900), "a-id", item(900)]),
+        json!(["add-triple", item(900), "a-at", -5]),
+    ]);
+    let rows = store
+        .read(|tx| {
+            let over = tx.lay_over(&mut attrs, &waiting, &[])?;
+            tx.device_read(&oldest, &over)
+        })
+        .expect("read");
+    // The first two of the rows the writes do not touch, and each written
+    // entity that is still an item.
+    let mut want = vec![item(1), item(2), item(0), item(900)];
+    want.sort();
+    assert_eq!(ids(&rows), want);
+}

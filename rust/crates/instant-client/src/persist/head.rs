@@ -12,10 +12,11 @@ use rusqlite::{ffi, Connection};
 
 use super::PAGE_SIZE;
 
-/// How much of the front is read: 42 pages, 336 KiB. The tables and indexes
-/// of the schema start on pages 2 to 34 (the device's own copy of every
-/// entity and the Swift catalog, schema version 7, added eight).
-pub(crate) const HEAD_BYTES: usize = 42 * PAGE_SIZE as usize;
+/// How much of the front is read: 44 pages, 352 KiB. The tables and indexes
+/// of the schema start on pages 2 to 43 (the device's own copy of every
+/// entity and the Swift catalog, schema version 7, added eight; the index
+/// of the device's rows by value, version 10, added two).
+pub(crate) const HEAD_BYTES: usize = 44 * PAGE_SIZE as usize;
 
 /// Read the front of the store's file once and let go of it: what is wanted
 /// is that the system holds those pages. Returns how many bytes were asked

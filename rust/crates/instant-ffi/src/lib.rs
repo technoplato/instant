@@ -1566,6 +1566,19 @@ impl FfiStore {
     /// ["todos/owner", "<id>"], "follow": [{"attr": "notes/todo", "reverse":
     /// true, "follow": []}]}`. An attribute is named `namespace/label`, by
     /// the end of a link that holds it.
+    ///
+    /// The scope, and each link, may carry a `"page"`: the part of the
+    /// host's filter, order and bound the store answers itself, so that the
+    /// host is handed a page and not the namespace: `{"pred": {"and":
+    /// [{"null": "todos/doneAt", "one": true}, {"ne": "todos/kind", "v":
+    /// "draft", "one": true}]}, "order": {"attr": "todos/at", "desc": true,
+    /// "one": true}, "keep": 13}`. What comes back is never less than the
+    /// page and may be more (ties, values only the host can order, a part
+    /// of the filter the store does not know, unanswered writes): the host
+    /// answers its query over what it is handed. A store that does not know
+    /// `"page"` hands over the scope. With `"only": "ids"` each entity
+    /// comes back with no fact: which entities the scope holds now, for a
+    /// host that holds their rows.
     pub fn device_read(&self, scope_json: String) -> Result<Vec<u8>, FfiError> {
         self.called();
         let scope = serde_json::from_str::<serde_json::Value>(&scope_json)

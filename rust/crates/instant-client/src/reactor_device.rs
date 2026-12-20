@@ -105,6 +105,9 @@ pub(super) struct DeviceState {
     /// Which catalog `kept` and `coverage` were read by: the address of its
     /// map, which a changed catalog does not share.
     catalog: usize,
+    /// The attributes a page's read has had an index made of: a later read
+    /// by them sends the store nothing to make.
+    indexed: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 /// What one change of a query's base needs beside the change, gathered
@@ -319,6 +322,30 @@ impl Reactor {
                 }),
             });
             let ids: Option<Vec<Eid>> = ids.as_ref().map(|ids| ids.iter().map(|id| Eid::of(id)).collect());
+            // A page is read by an index, made the first time one is read by
+            // it: the making is sent here, before the read, so the read
+            // finds it.
+            let wanted = scope.as_ref().map(Scope::indexes).unwrap_or_default();
+            if !wanted.is_empty() {
+                let known = s.device.indexed.clone();
+                let missing: Vec<String> = {
+                    let mut known = known.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    wanted.into_iter().filter(|attr| known.insert(attr.clone())).collect()
+                };
+                if !missing.is_empty() {
+                    let unmade = missing.clone();
+                    durable.submit_or(
+                        "index what a page is read by",
+                        move |tx| tx.device_index(&missing).map(|_| ()),
+                        move || {
+                            let mut known = known.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            for attr in &unmade {
+                                known.remove(attr);
+                            }
+                        },
+                    );
+                }
+            }
             durable.begin_read(move |tx| {
                 let also: &[Eid] = ids.as_deref().unwrap_or(&[]);
                 let over = match pending {

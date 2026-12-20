@@ -27,6 +27,10 @@
 //!   and the device holds nothing of it that the query did not state. An
 //!   entity this device changed since a query last stated it stays (a row
 //!   moved to another list has left the first list's result, not the device).
+//!
+//! A read may carry a page ([`super::page`]): the part of its filter, order
+//! and bound the store answers itself, from an index, so that a host is
+//! handed a page of a namespace and not the namespace.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -37,6 +41,7 @@ use instant_core::value::Value;
 use rusqlite::params;
 
 use super::codec::{encode_eid, decode_eid, put_sval, put_varint, read_sval, unzigzag, zigzag, Reader};
+use super::page::Page;
 use super::{Result, Tx};
 
 /// The first byte of an entity's stored facts.
@@ -85,6 +90,11 @@ pub struct Scope {
     /// `(namespace/label, value)`: only the entities that hold it.
     pub filter: Option<(String, Value)>,
     pub follow: Vec<Follow>,
+    /// Which of those entities to hand over, when not all.
+    pub page: Option<Page>,
+    /// Hand over which entities the read reaches, and nothing they hold:
+    /// for a host that holds the rows and asks which are in the scope now.
+    pub only_ids: bool,
 }
 
 /// A link to read across, from the entities one level up.
@@ -95,6 +105,9 @@ pub struct Follow {
     /// The entities one level up are the link's values, not its holders.
     pub reverse: bool,
     pub follow: Vec<Follow>,
+    /// Which of the entities across the link to hand over for each entity
+    /// one level up, when not all.
+    pub page: Option<Page>,
 }
 
 impl Scope {
@@ -113,9 +126,33 @@ impl Scope {
         self
     }
 
+    /// Hand over only what `page` keeps of them.
+    pub fn paged(mut self, page: Page) -> Scope {
+        self.page = Some(page);
+        self
+    }
+
+    /// Whether a page is carried, here or on a link.
+    pub(crate) fn is_paged(&self) -> bool {
+        self.page.is_some() || self.follow.iter().any(Follow::is_paged)
+    }
+
+    /// The attributes the pages are read by an index of.
+    pub(crate) fn indexes(&self) -> Vec<String> {
+        let mut attrs = Vec::new();
+        if let Some(page) = &self.page {
+            page.indexes(&mut attrs);
+        }
+        attrs.sort();
+        attrs.dedup();
+        attrs
+    }
+
     /// From a host's text: `{"ns": "todos", "where": ["todos/status",
     /// "done"], "follow": [{"attr": "todos/owner", "reverse": false,
-    /// "follow": []}]}`.
+    /// "follow": []}]}`. The scope, and each link, may carry a `"page"`
+    /// ([`Page::from_json`]); with `"only": "ids"` the read hands over
+    /// which entities, and no fact of them.
     pub fn from_json(json: &serde_json::Value) -> Option<Scope> {
         let filter = match json.get("where") {
             None | Some(serde_json::Value::Null) => None,
@@ -128,6 +165,8 @@ impl Scope {
             ns: json.get("ns")?.as_str()?.to_string(),
             filter,
             follow: Follow::list(json.get("follow"))?,
+            page: json.get("page").and_then(Page::from_json),
+            only_ids: json.get("only").and_then(|only| only.as_str()) == Some("ids"),
         })
     }
 }
@@ -146,6 +185,17 @@ impl Follow {
         self
     }
 
+    /// Hand over, for each entity one level up, only what `page` keeps of
+    /// the entities across the link.
+    pub fn paged(mut self, page: Page) -> Follow {
+        self.page = Some(page);
+        self
+    }
+
+    fn is_paged(&self) -> bool {
+        self.page.is_some() || self.follow.iter().any(Follow::is_paged)
+    }
+
     fn list(json: Option<&serde_json::Value>) -> Option<Vec<Follow>> {
         let Some(items) = json.filter(|v| !v.is_null()) else { return Some(Vec::new()) };
         items
@@ -156,6 +206,7 @@ impl Follow {
                     attr: item.get("attr")?.as_str()?.to_string(),
                     reverse: item.get("reverse").and_then(|r| r.as_bool()).unwrap_or(false),
                     follow: Follow::list(item.get("follow"))?,
+                    page: item.get("page").and_then(Page::from_json),
                 })
             })
             .collect()
@@ -318,6 +369,9 @@ pub(crate) struct Names {
     by_id: HashMap<i64, Arc<str>>,
     /// Whether an entity that goes is written down ([`IMPORTING`]).
     gone_kept: Option<bool>,
+    /// The attributes that have an index ([`super::page`]), each with the
+    /// number it is kept under; `None` until they are read.
+    pub(super) indexed: Option<Arc<Vec<(i64, Arc<str>)>>>,
 }
 
 impl Names {
@@ -362,7 +416,7 @@ fn found_by<'a>(id: &Eid, entity: &'a Entity) -> (BTreeSet<&'a str>, BTreeSet<(&
     (spaces, values)
 }
 
-fn key_of(id: &Eid) -> Vec<u8> {
+pub(super) fn key_of(id: &Eid) -> Vec<u8> {
     let mut key = Vec::with_capacity(17);
     encode_eid(id, &mut key);
     key
@@ -386,7 +440,7 @@ impl Tx<'_> {
     }
 
     /// The number a name is kept under, given one if it is new.
-    fn name_id(&mut self, name: &str) -> Result<i64> {
+    pub(super) fn name_id(&mut self, name: &str) -> Result<i64> {
         self.load_names()?;
         if let Some(id) = self.names.by_name.get(name) {
             return Ok(*id);
@@ -400,7 +454,7 @@ impl Tx<'_> {
     }
 
     /// The number a name is kept under, if any row uses it.
-    fn known_name(&mut self, name: &str) -> Result<Option<i64>> {
+    pub(super) fn known_name(&mut self, name: &str) -> Result<Option<i64>> {
         self.load_names()?;
         Ok(self.names.by_name.get(name).copied())
     }
@@ -465,7 +519,7 @@ impl Tx<'_> {
                 params![attr, &value[..], key],
             )?;
         }
-        Ok(())
+        self.index_put(key, old, Some(new))
     }
 
     /// Whether an entity that goes is written down, so that an older
@@ -495,6 +549,7 @@ impl Tx<'_> {
                     params![attr, &value[..], key],
                 )?;
             }
+            self.index_put(key, Some(old), None)?;
         }
         if self.gone_is_kept()? {
             self.exec("INSERT OR IGNORE INTO device_gone (e) VALUES (?1)", params![key])?;
@@ -853,14 +908,14 @@ impl Tx<'_> {
     // Reading
     // -----------------------------------------------------------------------
 
-    fn state(&mut self, id: &Eid, over: &Over) -> Result<Option<Vec<Fact>>> {
+    pub(super) fn state(&mut self, id: &Eid, over: &Over) -> Result<Option<Vec<Fact>>> {
         if let Some(state) = over.state(id) {
             return Ok(state.clone());
         }
         Ok(self.device_entity(&key_of(id))?.map(|entity| entity.facts))
     }
 
-    fn ids(&mut self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Eid>> {
+    pub(super) fn ids(&mut self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Eid>> {
         let mut read = self.tx.prepare_cached(sql)?;
         let mut rows = read.query(params)?;
         let mut ids = Vec::new();
@@ -891,6 +946,21 @@ impl Tx<'_> {
     /// The entities of `scope`, and those its links lead to, as the device
     /// holds them under `over`.
     pub(crate) fn device_read(&mut self, scope: &Scope, over: &Over) -> Result<Rows> {
+        let mut rows = if scope.is_paged() {
+            self.device_read_paged(scope, over)?
+        } else {
+            self.device_read_whole(scope, over)?
+        };
+        if scope.only_ids {
+            for (_, facts) in &mut rows.entities {
+                *facts = Vec::new();
+            }
+        }
+        Ok(rows)
+    }
+
+    /// [`Tx::device_read`] of a scope with no page: every entity of it.
+    fn device_read_whole(&mut self, scope: &Scope, over: &Over) -> Result<Rows> {
         let mut reading = Reading::default();
         // What the rows say is in the namespace, by the shortest way to it.
         let by_value = scope.filter.as_ref().and_then(|(attr, value)| match SVal::from_value(value) {
@@ -939,64 +1009,72 @@ impl Tx<'_> {
 
     fn follow(&mut self, parents: &[usize], follows: &[Follow], over: &Over, reading: &mut Reading) -> Result<()> {
         for follow in follows {
-            let mut next: Vec<Eid> = Vec::new();
-            let mut parent_ids: HashSet<Eid> = HashSet::new();
-            if follow.reverse {
-                let attr = self.known_name(&follow.attr)?;
-                for parent in parents {
-                    let id = reading.entities[*parent].0.clone();
-                    if let (Some(attr), Eid::Uuid(uuid)) = (attr, &id) {
-                        next.extend(self.ids(
-                            "SELECT e FROM device_values WHERE attr = ?1 AND v = ?2",
-                            params![attr, &uuid.0[..]],
-                        )?);
-                    }
-                    parent_ids.insert(id);
-                }
-                // An unanswered write may have made the link.
-                for (id, state) in &over.states {
-                    let links = state.as_ref().is_some_and(|facts| {
-                        facts
-                            .iter()
-                            .any(|fact| *fact.attr == *follow.attr && parent_ids.contains(&fact.value.to_eid()))
-                    });
-                    if links {
-                        next.push(id.clone());
-                    }
-                }
-            } else {
-                for parent in parents {
-                    for fact in &reading.entities[*parent].1 {
-                        if *fact.attr == *follow.attr {
-                            next.push(fact.value.to_eid());
-                        }
-                    }
-                }
-            }
-            let mut children = Vec::new();
-            let mut seen: HashSet<Eid> = HashSet::new();
-            for id in next {
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                if let Some(at) = reading.at.get(&id) {
-                    children.push(*at);
-                    continue;
-                }
-                let Some(facts) = self.state(&id, over)? else { continue };
-                // Under the writes, the entity may no longer link here.
-                if follow.reverse
-                    && !facts
-                        .iter()
-                        .any(|fact| *fact.attr == *follow.attr && parent_ids.contains(&fact.value.to_eid()))
-                {
-                    continue;
-                }
-                children.push(reading.take(id, facts));
-            }
+            let children = self.across(parents, follow, over, reading)?;
             self.follow(&children, &follow.follow, over, reading)?;
         }
         Ok(())
+    }
+
+    /// Every entity across one link from `parents`, as the device holds it
+    /// under `over`: where each is in `reading`.
+    pub(super) fn across(
+        &mut self,
+        parents: &[usize],
+        follow: &Follow,
+        over: &Over,
+        reading: &mut Reading,
+    ) -> Result<Vec<usize>> {
+        let mut next: Vec<Eid> = Vec::new();
+        let mut parent_ids: HashSet<Eid> = HashSet::new();
+        if follow.reverse {
+            let attr = self.known_name(&follow.attr)?;
+            for parent in parents {
+                let id = reading.entities[*parent].0.clone();
+                if let (Some(attr), Eid::Uuid(uuid)) = (attr, &id) {
+                    next.extend(
+                        self.ids("SELECT e FROM device_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?,
+                    );
+                }
+                parent_ids.insert(id);
+            }
+            // An unanswered write may have made the link.
+            for (id, state) in &over.states {
+                let links = state.as_ref().is_some_and(|facts| {
+                    facts.iter().any(|fact| *fact.attr == *follow.attr && parent_ids.contains(&fact.value.to_eid()))
+                });
+                if links {
+                    next.push(id.clone());
+                }
+            }
+        } else {
+            for parent in parents {
+                for fact in &reading.entities[*parent].1 {
+                    if *fact.attr == *follow.attr {
+                        next.push(fact.value.to_eid());
+                    }
+                }
+            }
+        }
+        let mut children = Vec::new();
+        let mut seen: HashSet<Eid> = HashSet::new();
+        for id in next {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(at) = reading.at.get(&id) {
+                children.push(*at);
+                continue;
+            }
+            let Some(facts) = self.state(&id, over)? else { continue };
+            // Under the writes, the entity may no longer link here.
+            if follow.reverse
+                && !facts.iter().any(|fact| *fact.attr == *follow.attr && parent_ids.contains(&fact.value.to_eid()))
+            {
+                continue;
+            }
+            children.push(reading.take(id, facts));
+        }
+        Ok(children)
     }
 }
 
@@ -1027,16 +1105,25 @@ impl Over {
     fn state(&self, id: &Eid) -> Option<&Option<Vec<Fact>>> {
         self.at.get(id).map(|at| &self.states[*at].1)
     }
+
+    /// The entities the unanswered writes touch.
+    pub(super) fn touched(&self) -> impl Iterator<Item = &Eid> {
+        self.states.iter().map(|(id, _)| id)
+    }
+
+    pub(super) fn touches(&self, id: &Eid) -> bool {
+        self.at.contains_key(id)
+    }
 }
 
 #[derive(Default)]
-struct Reading {
-    entities: Vec<(Eid, Vec<Fact>)>,
-    at: HashMap<Eid, usize>,
+pub(super) struct Reading {
+    pub(super) entities: Vec<(Eid, Vec<Fact>)>,
+    pub(super) at: HashMap<Eid, usize>,
 }
 
 impl Reading {
-    fn take(&mut self, id: Eid, facts: Vec<Fact>) -> usize {
+    pub(super) fn take(&mut self, id: Eid, facts: Vec<Fact>) -> usize {
         let at = self.entities.len();
         self.at.insert(id.clone(), at);
         self.entities.push((id, facts));
@@ -1049,6 +1136,11 @@ impl super::Store {
     /// say: no write is laid over them. A client's read
     /// ([`crate::Reactor::device_read`]) lays its unanswered writes over.
     pub fn device_read(&mut self, scope: &Scope) -> Result<Rows> {
+        // A page's indexes are made the first time one is read by them.
+        let wanted = scope.indexes();
+        if !wanted.is_empty() && !self.read(|tx| tx.device_unindexed(&wanted))?.is_empty() {
+            self.write(|tx| tx.device_index(&wanted))?;
+        }
         self.read(|tx| tx.device_read(scope, &Over::nothing()))
     }
 }
@@ -1294,3 +1386,7 @@ mod tests {
         assert_eq!(gone, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "device_page_tests.rs"]
+mod page_tests;

@@ -8,7 +8,7 @@ use super::{Error, Result};
 use rusqlite::Connection;
 
 /// The newest schema this build writes.
-const VERSION: i64 = 9;
+const VERSION: i64 = 10;
 
 const V1: &str = r#"
 CREATE TABLE meta (
@@ -465,6 +465,27 @@ ALTER TABLE outbox_slots ADD COLUMN said TEXT;
 ALTER TABLE refused_slots ADD COLUMN said TEXT;
 "#;
 
+/// Version 10: an index of the device's rows by value ([`super::page`]).
+///
+/// - `device_index`: for each attribute that has an index, the entities of
+///   its namespace by their value of it, in an order values have; an entity
+///   with no value is under a key of its own.
+/// - `device_indexed`: which attributes have one. An index is made the
+///   first time a read needs it, so a file that is never read by a page
+///   holds none.
+const V10: &str = r#"
+CREATE TABLE device_index (
+  attr INTEGER NOT NULL,
+  k    BLOB NOT NULL,
+  e    BLOB NOT NULL,
+  PRIMARY KEY (attr, k, e)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE device_indexed (
+  attr INTEGER PRIMARY KEY NOT NULL
+) STRICT;
+"#;
+
 /// Bring the file to this build's schema, in one transaction. A file from a
 /// newer build is refused: this one does not know what its rows mean.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
@@ -505,6 +526,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     }
     if found < 9 {
         tx.execute_batch(V9)?;
+    }
+    if found < 10 {
+        tx.execute_batch(V10)?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
@@ -571,6 +595,27 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn a_file_made_before_pages_gains_an_empty_index_and_keeps_its_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        // As version 9 left it: the device's rows, and no index of them.
+        conn.execute_batch("DROP TABLE device_index; DROP TABLE device_indexed;").unwrap();
+        conn.execute("INSERT INTO device_entities (e, local, data) VALUES (x'01', 0, x'cc')", []).unwrap();
+        conn.pragma_update(None, "user_version", 9).unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(version(&conn), VERSION);
+        let tables = tables(&conn);
+        assert!(tables.contains(&"device_index".to_string()), "{tables:?}");
+        assert!(tables.contains(&"device_indexed".to_string()), "{tables:?}");
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM device_entities"), 1);
+        // No index is made until a read asks for one.
+        assert_eq!(count("SELECT COUNT(*) FROM device_indexed"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM device_index"), 0);
     }
 
     #[test]
