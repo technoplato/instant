@@ -1972,15 +1972,11 @@ pub(super) fn session_opened(s: &mut ReactorState) {
         // the token lives. The user kept is the server's fields with the
         // token this session opened with, or the next launch opens as nobody.
         //
-        // A hello that names nobody to a session opened with no token erases
-        // nothing: it says nothing about whose device it is. Only a sign-out
-        // ([`Reactor::set_stored_user`]) or a token the server answered with
-        // nobody forgets the user.
+        // A hello that names nobody erases nothing, whatever token the
+        // session opened with: forgetting the user made the next launch a new
+        // guest and left every write the device held without its owner (Build
+        // 524). Only a sign-out ([`Reactor::set_stored_user`]) forgets it.
         let Some(named) = s.user.clone().filter(|u| !u.is_null()) else {
-            if s.config.refresh_token.is_some() && s.writes.saved_user != Some(None) {
-                s.writes.saved_user = Some(None);
-                durable.submit("forget the refused user", |tx| tx.save_user(None));
-            }
             return;
         };
         let token = s.config.refresh_token.as_deref();

@@ -1216,6 +1216,41 @@ async fn an_anonymous_hello_never_erases_the_stored_user() {
     );
 }
 
+/// #3445: a session that opens with the stored user's token and is told of
+/// no user keeps the user too. Forgetting it made the next launch a new
+/// guest, and every write the device held lost its owner (Build 524); only a
+/// sign-out forgets the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hello_that_names_nobody_to_a_token_keeps_the_stored_user() {
+    let mock = Mock::start(Opts::default()).await;
+    let path = temp_store("nobody-for-a-token");
+    let kept_user = r#"{"id":"u-1","refresh_token":"t-1","type":"user"}"#;
+    {
+        let durable = Durable::open(&path, DurableOptions::default()).unwrap();
+        durable
+            .run(move |tx| tx.save_user(Some(kept_user)))
+            .await
+            .unwrap();
+    }
+    let durable = Durable::open(&path, DurableOptions::default()).unwrap();
+    let cfg = ConnectionConfig::anonymous("app").with_ws_uri(&mock.url());
+    let reactor = Reactor::open(cfg, quick(), durable.clone()).await.unwrap();
+    reactor.start().await.unwrap();
+    reactor
+        .wait_for_attrs(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(reactor.user().await, None, "the server named nobody");
+    // Give the store's writer its turn, then read what it holds.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    reactor.stop().await;
+    assert_eq!(
+        durable.run(|tx| tx.load_user()).await.unwrap().as_deref(),
+        Some(kept_user),
+        "a hello that named nobody to the stored user's token left the user alone"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_id_is_the_same_after_a_restart() {
     let nowhere = Mock::free_addr().await;
