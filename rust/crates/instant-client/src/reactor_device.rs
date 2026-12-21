@@ -97,6 +97,9 @@ pub(super) struct DeviceState {
     /// Held by whoever is bringing an older store's file records: a second
     /// bringer waits, then finds none left.
     older_files: Arc<tokio::sync::Mutex<()>>,
+    /// The same for its rows. Apart from the records': a host waits for
+    /// those alone, and the rows take far longer.
+    older_rows: Arc<tokio::sync::Mutex<()>>,
     /// Each attribute's name and kind by its id, under the catalog at
     /// `catalog`.
     kept: HashMap<Arc<str>, Option<Kept>>,
@@ -413,7 +416,7 @@ impl Reactor {
     /// last turn is in. Stopped part-way, the next call goes on from the
     /// last turn that was written.
     pub async fn bring_older_rows(&self, facts: usize) -> Result<u64> {
-        let brought = self.bring_older_rows_once(facts).await;
+        let brought = self.bring_older_rows_once(facts, crate::persist::older_rows::GATHERED).await;
         if let Err(why) = &brought {
             tracing::warn!("instant-client: an older store's rows were not all brought: {why}");
         }
@@ -454,15 +457,15 @@ impl Reactor {
         let source = Arc::new(Mutex::new(source));
         let mut after = place.after;
         loop {
-            let reader = source.clone();
+            let (reader, from) = (source.clone(), after.clone());
             let turn = tokio::task::spawn_blocking(move || {
                 let source = reader.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                source.by_ref().files_turn(after, A_TURN)
+                source.by_ref().files_turn(from.as_ref(), A_TURN)
             })
             .await
             .map_err(|e| ClientError::Persistence(format!("the older store could not be read: {e}")))?
             .map_err(|e| ClientError::Persistence(e.to_string()))?;
-            after = turn.last.or(after);
+            after = turn.last.clone().or(after);
             if !durable.run(move |tx| tx.older_files_take(turn)).await?.waiting {
                 return Ok(());
             }
@@ -470,9 +473,16 @@ impl Reactor {
         }
     }
 
-    async fn bring_older_rows_once(&self, facts: usize) -> Result<u64> {
-        use crate::persist::older_rows::Source;
+    /// [`Reactor::bring_older_rows`], what finds the entities written each
+    /// time `most` rows of it are gathered.
+    async fn bring_older_rows_once(&self, facts: usize, most: u64) -> Result<u64> {
+        use crate::persist::older_rows::{Source, Turn};
 
+        /// Rows of the run put into their tables by one job: a few pages.
+        const SETTLED_A_JOB: usize = 4_096;
+
+        let mine = self.state.read().await.device.older_rows.clone();
+        let _mine = mine.lock().await;
         self.bring_older_files().await?;
         let (durable, changes) = self.durable_of_device().await?;
         let waiting = durable
@@ -493,7 +503,7 @@ impl Reactor {
         let mut told = std::time::Instant::now();
         loop {
             let (reader, from) = (source.clone(), after.clone());
-            let turn = tokio::task::spawn_blocking(move || {
+            let Turn { entities, last, done } = tokio::task::spawn_blocking(move || {
                 let mut held = reader.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let (source, names) = &mut *held;
                 source.by_ref().turn(names, from.as_deref(), facts)
@@ -501,17 +511,26 @@ impl Reactor {
             .await
             .map_err(|e| ClientError::Persistence(format!("the older store could not be read: {e}")))?
             .map_err(|e| ClientError::Persistence(e.to_string()))?;
-            let last = turn.last().map(str::to_string);
-            let did = durable.run(move |tx| tx.older_rows_take(turn)).await?;
-            brought += did.entities;
-            if !did.waiting || told.elapsed() >= std::time::Duration::from_secs(1) {
+            after = last.or(after);
+            let (written, gathered) = durable.run(move |tx| tx.older_rows_take(entities)).await?;
+            brought += written;
+            if done || gathered >= most {
+                // A few pages a job: what a host sends meanwhile runs
+                // between two of them.
+                while durable.run(|tx| tx.settle_run(SETTLED_A_JOB)).await? > 0 {
+                    tokio::task::yield_now().await;
+                }
+                let last = after.clone();
+                durable.run(move |tx| tx.older_rows_reached(last.as_deref(), done)).await?;
+            }
+            if done || told.elapsed() >= std::time::Duration::from_secs(1) {
                 changes.note_any();
                 told = std::time::Instant::now();
             }
-            if !did.waiting {
+            if done {
+                durable.let_go_of_the_run().await?;
                 return Ok(brought);
             }
-            after = last.or(after);
             tokio::task::yield_now().await;
         }
     }
@@ -526,3 +545,7 @@ impl Reactor {
         Ok((durable, s.device.changes.clone()))
     }
 }
+
+#[cfg(test)]
+#[path = "reactor_device_tests.rs"]
+mod tests;

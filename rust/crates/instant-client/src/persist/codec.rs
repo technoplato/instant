@@ -467,8 +467,9 @@ pub struct EncodedDiff {
 const ROWS_SAMPLED: usize = 16;
 
 /// Entity ids as their rows' keys, end to end, and the order those keys sort
-/// in: byte by byte, which is the order SQLite keeps `query_entities` in.
-struct SortedKeys {
+/// in: byte by byte, which is the order SQLite keeps `query_entities` and
+/// the device's rows in.
+pub(super) struct SortedKeys {
     bytes: Vec<u8>,
     /// Where each id's key ends, in the order the ids were given.
     ends: Vec<usize>,
@@ -477,7 +478,7 @@ struct SortedKeys {
 }
 
 impl SortedKeys {
-    fn of<'a>(ids: impl ExactSizeIterator<Item = &'a Eid>) -> SortedKeys {
+    pub(super) fn of<'a>(ids: impl ExactSizeIterator<Item = &'a Eid>) -> SortedKeys {
         let count = ids.len();
         // A uuid's key is 17 bytes.
         let mut bytes = Vec::with_capacity(count * 17);
@@ -500,6 +501,12 @@ impl SortedKeys {
     fn key(&self, at: u32) -> &[u8] {
         let at = at as usize;
         &self.bytes[if at == 0 { 0 } else { self.ends[at - 1] }..self.ends[at]]
+    }
+
+    /// Each id's place among those given and its key, in the order of the
+    /// keys.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (usize, &[u8])> + '_ {
+        self.order.iter().map(|at| (*at as usize, self.key(*at)))
     }
 }
 

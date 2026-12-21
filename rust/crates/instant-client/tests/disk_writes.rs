@@ -17,7 +17,9 @@
 //! (`support/disk_writes.rs`), so nothing written is missed: the log, the
 //! file, and any temporary file.
 //!
-//! The last test is run by hand on a copy of a real store, at its real size:
+//! The last two are run by hand on a copy of a real store of the Swift
+//! client's, at its real size: its rows brought across, and the answers it
+//! kept sent again by a server to a store that is empty.
 //!
 //! ```sh
 //! INSTANT_OLDER_STORE=<swift.sqlite> INSTANT_OLDER_STORE_INDEXES=<ns/label a line> \
@@ -467,8 +469,129 @@ async fn a_second_open_writes_next_to_nothing() {
     assert!(written.total() <= NEXT_TO_NOTHING, "{} bytes were written by an open that changed nothing", written.total());
 }
 
-/// By hand, on a copy of a real store (see the top of this file).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The attributes a real store's screens read a page by, one to a line of
+/// the file `INSTANT_OLDER_STORE_INDEXES` names.
+fn screens_named() -> Vec<String> {
+    std::env::var_os("INSTANT_OLDER_STORE_INDEXES")
+        .map(|list| std::fs::read_to_string(list).expect("read the list of indexes"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains('/'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The attributes a store of the Swift client's holds, as a server's
+/// `init-ok` names them.
+fn catalog_of(swift: &Connection) -> Vec<Value> {
+    let mut read = swift.prepare("SELECT id, json FROM instant_attributes").unwrap();
+    let rows = read.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+    rows.filter_map(|row| {
+        let (id, json) = row.unwrap();
+        let attr: Value = serde_json::from_str(&json).ok()?;
+        let (ns, name) = (attr.get("namespace")?.as_str()?, attr.get("name")?.as_str()?);
+        let link = attr.get("valueType").and_then(Value::as_str) == Some("ref");
+        let mut said = json!({
+            "id": id, "cardinality": attr.get("cardinality").cloned().unwrap_or(json!("one")),
+            "value-type": if link { "ref" } else { "blob" },
+            "forward-identity": [format!("f-{id}"), ns, name], "unique?": name == "id", "index?": name == "id",
+        });
+        let far = attr.get("reverseIdentity").and_then(Value::as_str).and_then(|far| far.split_once('/'));
+        if let (true, Some((ns, name))) = (link, far) {
+            said["reverse-identity"] = json!([format!("r-{id}"), ns, name]);
+        }
+        Some(said)
+    })
+    .collect()
+}
+
+/// By hand: every answer a real store kept, sent to an empty one, each asked
+/// for when the one before it is in, as an account's screens are opened one
+/// after another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a copy of a real store: INSTANT_OLDER_STORE"]
+async fn the_answers_a_real_store_kept() {
+    let _alone = disk::alone();
+    let Some(swift) = std::env::var_os("INSTANT_OLDER_STORE").map(PathBuf::from) else {
+        eprintln!("INSTANT_OLDER_STORE names no store: nothing was measured");
+        return;
+    };
+    let kept = Connection::open_with_flags(&swift, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let asked: Vec<(i64, String)> = kept
+        .prepare("SELECT query_id, query_key FROM instant_live_query_results ORDER BY query_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mock =
+        Mock::start(Opts { extra_attrs: catalog_of(&kept), drop_add_query_ok: true, ..Opts::default() }).await;
+    let dir = temp_dir("kept-answers");
+    let path = dir.join("rust.sqlite");
+
+    let (before, t0) = (disk::written(), Instant::now());
+    let durable = Durable::open(
+        &path,
+        DurableOptions { durability: Durability::Normal, query_cache_limit: 1_000, ..DurableOptions::default() },
+    )
+    .expect("open the store");
+    let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
+    let reactor = Reactor::open(cfg, ClientOptions::default(), durable.clone()).await.expect("open the client");
+    for attr in screens_named() {
+        show(&reactor, &attr).await;
+    }
+    reactor.start().await.expect("start");
+    let (mut answers, mut facts) = (0, 0);
+    for (id, key) in asked {
+        let Ok(query) = serde_json::from_str::<Value>(&key) else { continue };
+        let rows: Vec<Value> = kept
+            .prepare_cached(
+                "SELECT entity_id, attribute_id, value_json FROM instant_live_query_triples WHERE query_id = ?1",
+            )
+            .unwrap()
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|(entity, attribute, coded)| {
+                // As the Swift client codes a value: its kind, then the value.
+                let coded: Value = serde_json::from_str(&coded).unwrap_or(Value::Null);
+                let value = coded.as_object().and_then(|kind| kind.values().next()).and_then(|v| v.get("_0"));
+                json!([entity, attribute, value.cloned().unwrap_or(Value::Null), 1_700_000_000_000i64])
+            })
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        (answers, facts) = (answers + 1, facts + rows.len());
+        let mut state = reactor.subscribe(query.clone()).await;
+        let frame = || {
+            let sent = mock.frames_with_op("add-query");
+            sent.into_iter().rev().find(|(_, frame)| frame["q"] == query).map(|(_, frame)| frame)
+        };
+        wait_until(20_000, || frame().is_some()).await.expect("the query is asked");
+        mock.send(Ctl::SendRaw(json!({
+            "op": "add-query-ok", "q": query, "processed-tx-id": 1,
+            "client-event-id": frame().expect("asked")["client-event-id"],
+            "result": [{"data": {"datalog-result": {"join-rows": [rows]}}, "child-nodes": []}],
+        })));
+        let answered = |state: &QueryState| matches!(state, QueryState::Data(data) if data.from_server());
+        tokio::time::timeout(Duration::from_secs(60), state.wait_for(answered))
+            .await
+            .expect("the answer is shown")
+            .expect("the subscription lives");
+    }
+    durable.flush().await.expect("flush");
+    reactor.stop().await;
+    drop((reactor, durable));
+    let filled = filled(&path, before);
+    filled.say(&format!("{answers} answers a real store kept, {facts} facts"), t0.elapsed());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(filled.times() <= TIMES, "{:.1} times the finished file, {} bytes a row", filled.times(), filled.a_row());
+}
+
+/// By hand, on a copy of a real store (see the top of this file). What it
+/// makes beside that copy it removes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a copy of a real store: INSTANT_OLDER_STORE"]
 async fn a_real_store_at_its_real_size() {
     let _alone = disk::alone();
@@ -476,35 +599,64 @@ async fn a_real_store_at_its_real_size() {
         eprintln!("INSTANT_OLDER_STORE names no store: nothing was measured");
         return;
     };
-    let screens: Vec<String> = std::env::var_os("INSTANT_OLDER_STORE_INDEXES")
-        .map(|list| std::fs::read_to_string(list).expect("read the list of indexes"))
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| line.contains('/'))
-        .map(str::to_string)
-        .collect();
+    let screens = screens_named();
     let dir = swift.parent().expect("a folder").join(format!("moved-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let rust = dir.join("rust.sqlite");
+    let part = |what: &str, since: DiskWrites, t0: Instant| {
+        let written = disk::written().since(&since);
+        eprintln!(
+            "{what}: {:.1} MB written (log {:.1}, file {:.1}, {} syncs) in {:.1} s",
+            written.total() as f64 / 1e6,
+            written.log as f64 / 1e6,
+            written.store as f64 / 1e6,
+            written.syncs,
+            t0.elapsed().as_secs_f64()
+        );
+    };
 
     let (before, t0) = (disk::written(), Instant::now());
     let receipt = migrate_from_swift_sqlite(&swift, &rust).expect("bring the store across");
-    let at_launch = disk::written().since(&before);
-    eprintln!(
-        "the launch copy: {:.1} MB written in {:.2} s ({} writes, {} steps)",
-        at_launch.total() as f64 / 1e6,
-        t0.elapsed().as_secs_f64(),
-        receipt.writes_found,
-        receipt.steps
-    );
-    let t1 = Instant::now();
+    part(&format!("the launch copy ({} writes, {} steps)", receipt.writes_found, receipt.steps), before, t0);
     let (reactor, durable) = open(&rust, NOWHERE).await;
     for attr in &screens {
         show(&reactor, attr).await;
     }
+
+    // A host's writes go on meanwhile: how long each waits for its commit.
+    let copying = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let host = tokio::spawn({
+        let (durable, copying) = (durable.clone(), copying.clone());
+        async move {
+            let mut waits: Vec<Duration> = Vec::new();
+            while copying.load(std::sync::atomic::Ordering::Relaxed) {
+                let t0 = Instant::now();
+                durable.run(|tx| tx.save_fence("a line", "said")).await.expect("a host's write");
+                waits.push(t0.elapsed());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            waits
+        }
+    });
+    let (at, t0) = (disk::written(), Instant::now());
+    reactor.older_files_brought().await.expect("bring the records of files");
+    part("the records of files", at, t0);
+    let (at, t1) = (disk::written(), Instant::now());
     let brought = reactor.bring_older_rows(A_TURN).await.expect("bring the rest");
+    part("the rows", at, t1);
+    let behind = t0.elapsed();
+    copying.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut waits = host.await.expect("the host's writes");
+    waits.sort();
+    let wait = |part: usize| waits[(waits.len() - 1) * part / 100].as_secs_f64() * 1e3;
+    eprintln!(
+        "{} writes of a host's meanwhile waited {:.1} ms (half), {:.1} ms (95 of 100), {:.1} ms (the longest)",
+        waits.len(),
+        wait(50),
+        wait(95),
+        wait(100)
+    );
     durable.flush().await.expect("flush");
-    let behind = t1.elapsed();
     drop((reactor, durable));
     let filled = filled(&rust, before);
     filled.say(&format!("a real store ({} indexes, {brought} entities behind)", screens.len()), behind);
@@ -513,7 +665,8 @@ async fn a_real_store_at_its_real_size() {
     moved(&swift, &rust, &screens).await;
     closed(&rust);
     let again = disk::written().since(&before);
-    eprintln!("a second open: {again:?} in {:.2} s", t0.elapsed().as_secs_f64());
+    part("a second open", before, t0);
+    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(
         filled.times() <= TIMES,

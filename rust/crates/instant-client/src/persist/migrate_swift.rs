@@ -43,7 +43,7 @@
 //! other's locks (see this crate's `bundled-sqlite` feature).
 
 use super::inflate::Sha256;
-use super::older_rows::Source;
+use super::older_rows::{Source, Turn};
 use super::swift_body::{body_text, lower, Json, Why};
 use super::{optional, Error, OpenOptions, PageLimit, Refusal, RefusalKind, Result, Store, Tx};
 use rusqlite::types::{Value, ValueRef};
@@ -985,9 +985,8 @@ fn copy_rows(
     let mut names = tx.swift_names()?;
     let mut after: Option<String> = None;
     loop {
-        let turn = source.turn(&mut names, after.as_deref(), ROWS_A_READ)?;
-        let (last, done) = (turn.last().map(str::to_string), turn.is_done());
-        receipt.older_entities += tx.device_import(turn.entities)?;
+        let Turn { entities, last, done } = source.turn(&mut names, after.as_deref(), ROWS_A_READ)?;
+        receipt.older_entities += tx.device_import(entities)?;
         if done {
             return Ok(());
         }

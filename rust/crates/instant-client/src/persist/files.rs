@@ -13,9 +13,12 @@
 //! A Swift client's store holds such records too, tens of thousands on a
 //! phone. They come across as its rows do ([`super::older_rows`]): a few in
 //! the first launch's own transaction, more a turn at a time behind the
-//! client, from where the last turn stopped. A record is written only when
-//! the device holds none under its id and has removed none since: what the
-//! device did since the first launch stands.
+//! client, from where the last turn stopped. They are read in the order of
+//! their keys, which is the order they are kept in here: a turn then fills
+//! pages one after another, where records in the order they were made would
+//! each rewrite a page of its own. A record is written only when the device
+//! holds none under its id and has removed none since: what the device did
+//! since the first launch stands.
 
 use std::path::{Path, PathBuf};
 
@@ -28,8 +31,11 @@ pub(crate) const AT_ONCE: u64 = 2_000;
 
 /// The note that says where the older store's records are.
 const SOURCE: &str = "older/files";
-/// The note that holds the row the last turn stopped at.
+/// The note that holds the key of the last record brought, `["app","file"]`.
 const CURSOR: &str = "older/files-cursor";
+
+/// A record's key: its app, and its id there.
+pub(crate) type FileKey = (String, String);
 
 /// One stored file, as the device records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,8 +74,8 @@ pub struct OlderFiles {
 /// What a turn read of the older store: records, and where it stopped.
 pub(crate) struct FilesTurn {
     pub(crate) records: Vec<FileRecord>,
-    /// The row the turn stopped at; `None` when it read none.
-    pub(crate) last: Option<i64>,
+    /// The key the turn stopped at; `None` when it read none.
+    pub(crate) last: Option<FileKey>,
     /// Nothing is left after it.
     pub(crate) done: bool,
 }
@@ -77,7 +83,7 @@ pub(crate) struct FilesTurn {
 /// Where a store is in bringing an older store's records.
 pub(crate) struct FilesPlace {
     pub(crate) source: PathBuf,
-    pub(crate) after: Option<i64>,
+    pub(crate) after: Option<FileKey>,
 }
 
 const COLUMNS: &str = "app_id, file_id, name, content_type, byte_count, local_path, owner_user_id,
@@ -194,7 +200,9 @@ impl Tx<'_> {
     /// `None` when none are waiting.
     pub(crate) fn older_files_place(&mut self) -> Result<Option<FilesPlace>> {
         let Some(source) = self.device_note(SOURCE)? else { return Ok(None) };
-        let after = self.device_note(CURSOR)?.and_then(|row| row.parse().ok());
+        // A note that names no key (an earlier build kept a row's number)
+        // starts over: a record that is held is passed over.
+        let after = self.device_note(CURSOR)?.and_then(|key| serde_json::from_str(&key).ok());
         Ok(Some(FilesPlace { source: PathBuf::from(source), after }))
     }
 
@@ -234,8 +242,8 @@ impl Tx<'_> {
             self.set_device_note(CURSOR, None)?;
             self.set_device_note(SOURCE, None)?;
             self.exec("DELETE FROM files_gone", [])?;
-        } else if let Some(last) = last {
-            self.set_device_note(CURSOR, Some(&last.to_string()))?;
+        } else if let Some((app_id, id)) = last {
+            self.set_device_note(CURSOR, Some(&serde_json::json!([app_id, id]).to_string()))?;
         }
         Ok(OlderFiles { records, waiting: !done })
     }
@@ -252,6 +260,6 @@ pub fn bring_older_files(store: &mut Store, records: usize) -> Result<OlderFiles
         return Ok(OlderFiles::default());
     };
     let source = super::older_rows::Source::open(&place.source)?;
-    let turn = source.by_ref().files_turn(place.after, records)?;
+    let turn = source.by_ref().files_turn(place.after.as_ref(), records)?;
     store.write(|tx| tx.older_files_take(turn))
 }

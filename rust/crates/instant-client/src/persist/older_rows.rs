@@ -17,9 +17,12 @@
 //! the ones a query brings.
 //!
 //! A store of gigabytes is not read at a launch. Its rows are brought behind
-//! the client, whole entities in the order of their ids, and where the last
-//! turn stopped is written with the rows it brought: a turn that dies is
-//! taken again, and a launch goes on from the last one that finished.
+//! the client, whole entities in the order of their ids, a turn at a time.
+//! A turn writes its entities; what finds them is gathered over many turns
+//! and written in the order of its own tables ([`super::found`]). Once that
+//! is in, how far the copy came is written down, and a launch goes on from
+//! there. What a killed one had brought past it is gone over again: the
+//! entities are held, and only what finds them is worked out once more.
 //!
 //! An entity is written only when the device holds nothing of it, and not
 //! when it went while the rows were being brought ([`Tx::device_import`]):
@@ -34,7 +37,7 @@ use instant_core::value::Value;
 use rusqlite::{params, Connection, OpenFlags};
 
 use super::device::{Fact, IMPORTING};
-use super::files::{FileRecord, FilesTurn};
+use super::files::{FileKey, FileRecord, FilesTurn};
 use super::swift_body::{value_text, Json};
 use super::{Result, Store, Tx};
 
@@ -46,8 +49,16 @@ const COUNTED_UNDER: u64 = 256 << 20;
 
 /// The note that says where the Swift file is.
 const SOURCE: &str = "older/source";
-/// The note that holds the id of the last entity brought.
+/// The note that holds the id of the last entity that is wholly in: its row,
+/// and every row that finds it.
 const CURSOR: &str = "older/cursor";
+
+/// How many rows that find an entity are gathered before they are written.
+/// Written in their order, they cost each page of their tables once; fewer at
+/// a time cost those pages that many times more often. They are about 60
+/// bytes each in memory: 30 MB of them, while a store of gigabytes is being
+/// brought and not after.
+pub(crate) const GATHERED: u64 = 500_000;
 
 /// What a turn did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,19 +78,9 @@ pub(crate) struct Source {
 pub(crate) struct Turn {
     pub(crate) entities: Vec<(Eid, Vec<Fact>)>,
     /// The id of the last entity read; `None` when the turn read none.
-    last: Option<String>,
+    pub(crate) last: Option<String>,
     /// Nothing is left after it.
-    done: bool,
-}
-
-impl Turn {
-    pub(crate) fn last(&self) -> Option<&str> {
-        self.last.as_deref()
-    }
-
-    pub(crate) fn is_done(&self) -> bool {
-        self.done
-    }
+    pub(crate) done: bool,
 }
 
 /// What each attribute id of the Swift catalog is called, `namespace/name`.
@@ -209,24 +210,26 @@ impl SourceRef<'_> {
         Ok(self.conn.prepare("SELECT 1 FROM instant_files LIMIT 1 OFFSET ?1")?.exists([at_once as i64])?)
     }
 
-    /// The file records after the row `after`, in the order of their rows,
-    /// `records` rows at the most. A record this build cannot read is passed
-    /// over: it stays where it is.
-    pub(crate) fn files_turn(&self, after: Option<i64>, records: usize) -> Result<FilesTurn> {
+    /// The file records after the one under `after`, in the order of their
+    /// keys, `records` of them at the most. A record this build cannot read
+    /// is passed over: it stays where it is.
+    pub(crate) fn files_turn(&self, after: Option<&FileKey>, records: usize) -> Result<FilesTurn> {
         let mut turn = FilesTurn { records: Vec::new(), last: None, done: true };
         if !self.has("instant_files")? {
             return Ok(turn);
         }
         let records = records.max(1);
         let mut select = self.conn.prepare_cached(
-            "SELECT rowid, app_id, file_id, json FROM instant_files WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+            "SELECT app_id, file_id, json FROM instant_files WHERE (app_id, file_id) > (?1, ?2)
+             ORDER BY app_id, file_id LIMIT ?3",
         )?;
-        let mut rows = select.query(params![after.unwrap_or(i64::MIN), records as i64])?;
+        let (app_id, id) = after.map_or(("", ""), |(app_id, id)| (app_id, id));
+        let mut rows = select.query(params![app_id, id, records as i64])?;
         let mut read = 0usize;
         while let Some(row) = rows.next()? {
             read += 1;
-            turn.last = Some(row.get(0)?);
-            let (app_id, id, json): (String, String, String) = (row.get(1)?, row.get(2)?, row.get(3)?);
+            let (app_id, id, json): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            turn.last = Some((app_id.clone(), id.clone()));
             if let Some(record) = file_record(app_id, id, &json) {
                 turn.records.push(record);
             }
@@ -353,18 +356,26 @@ impl Tx<'_> {
         Ok(Some(Place { source: PathBuf::from(source), after: self.device_note(CURSOR)? }))
     }
 
-    /// Write what a turn read, and where it stopped, as one change.
-    pub(crate) fn older_rows_take(&mut self, turn: Turn) -> Result<OlderRows> {
-        let Turn { entities, last, done } = turn;
-        let entities = self.device_import(entities)?;
+    /// Write the entities a turn read. What finds them waits in the run, to
+    /// be put into its tables ([`Tx::settle_run`]) before how far the copy
+    /// came is written down ([`Tx::older_rows_reached`]). Returns how many
+    /// were written, and how many rows the run holds.
+    pub(crate) fn older_rows_take(&mut self, entities: Vec<(Eid, Vec<Fact>)>) -> Result<(u64, u64)> {
+        let written = self.device_import_a_part(entities)?;
+        Ok((written, self.run_rows()?))
+    }
+
+    /// Every entity up to `last` is in, and so is what finds it. With `done`
+    /// there are no more, and the Swift file is not asked again.
+    pub(crate) fn older_rows_reached(&mut self, last: Option<&str>, done: bool) -> Result<()> {
         if done {
             self.set_device_note(CURSOR, None)?;
             self.set_device_note(SOURCE, None)?;
             self.set_device_note(IMPORTING, None)?;
-        } else if let Some(last) = last {
-            self.set_device_note(CURSOR, Some(&last))?;
+        } else if last.is_some() {
+            self.set_device_note(CURSOR, last)?;
         }
-        Ok(OlderRows { entities, waiting: !done })
+        Ok(())
     }
 }
 
@@ -383,6 +394,11 @@ pub fn bring_older_rows(store: &mut Store, facts: usize) -> Result<OlderRows> {
         return Ok(OlderRows::default());
     };
     let source = Source::open(&place.source)?;
-    let turn = source.by_ref().turn(&mut names, place.after.as_deref(), facts)?;
-    store.write(|tx| tx.older_rows_take(turn))
+    let Turn { entities, last, done } = source.by_ref().turn(&mut names, place.after.as_deref(), facts)?;
+    store.write(|tx| {
+        let (entities, _) = tx.older_rows_take(entities)?;
+        tx.settle_whole_run()?;
+        tx.older_rows_reached(last.as_deref(), done)?;
+        Ok(OlderRows { entities, waiting: !done })
+    })
 }

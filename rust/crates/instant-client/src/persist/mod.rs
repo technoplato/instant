@@ -50,6 +50,7 @@ mod cache;
 pub mod codec;
 pub mod device;
 mod files;
+mod found;
 mod head;
 mod inflate;
 mod migrate_swift;
@@ -427,6 +428,7 @@ impl Store {
             names: device::Names::default(),
         };
         schema::migrate(&mut store.conn)?;
+        found::prepare(&store.conn)?;
         store.known = store.read(|tx| tx.count_known())?;
         // The rule may be new to this file, or stricter than the one it was
         // last opened under. Asked only when it could remove a row, so an
@@ -709,6 +711,8 @@ impl Tx<'_> {
             Err(error) => {
                 self.known = known;
                 self.counts = counts;
+                // A name the step added is undone with it.
+                self.names.forget();
                 self.exec("ROLLBACK TO step", ())?;
                 self.exec("RELEASE step", ())?;
                 Err(error)

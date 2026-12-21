@@ -113,8 +113,10 @@ fn swift_store_with_files(dir: &Path, files: u32) -> (PathBuf, Connection) {
             .execute("INSERT INTO instant_files (app_id, file_id, json) VALUES ('app', ?1, ?2)", params![id, json])
             .unwrap();
     }
-    // A record this build cannot read is left where it is.
-    writer.execute("INSERT INTO instant_files (app_id, file_id, json) VALUES ('app', 'broken', 'not json')", []).unwrap();
+    // A record this build cannot read, the last of them all, is left where it is.
+    writer
+        .execute("INSERT INTO instant_files (app_id, file_id, json) VALUES ('app', 'unreadable', 'not json')", [])
+        .unwrap();
     (path, writer)
 }
 
@@ -210,6 +212,53 @@ fn more_file_records_than_a_launch_brings_come_behind_and_keep_what_the_device_d
 
     assert_eq!(read_file(&swift), before, "the Swift file was written");
     assert_eq!(read_file(&log_of(&swift)), log_before, "the Swift file's log was written");
+}
+
+#[test]
+fn file_records_come_in_the_order_they_are_kept_in_and_a_place_kept_by_row_starts_over() {
+    let dir = temp_dir("files-in-order");
+    let (swift, writer) = swift_store_with_files(&dir, 0);
+    // Made in one order, kept in another.
+    for (n, id) in ["file-c", "file-e", "file-a", "file-d", "file-b"].iter().enumerate() {
+        writer
+            .execute(
+                "INSERT INTO instant_files (app_id, file_id, json) VALUES ('app', ?1, ?2)",
+                rusqlite::params![
+                    id,
+                    serde_json::json!({
+                        "name": "a.m4a", "byteCount": 1, "localPath": "", "ownerUserID": "user-1",
+                        "createdAt": {"milliseconds": n}, "updatedAt": {"milliseconds": n},
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+    }
+    let rust = dir.join("rust.sqlite");
+    migrate_from_swift_sqlite_with(&swift, &rust, None, SwiftMigrationOptions { rows_at_once: 1 })
+        .expect("bring the store across");
+    let mut store = Store::open(&rust, OpenOptions::default()).unwrap();
+    let held = |store: &mut Store| -> Vec<String> {
+        let mut held: Vec<String> =
+            store.read(|tx| tx.files("app")).unwrap().into_iter().map(|file| file.id).collect();
+        held.sort();
+        held
+    };
+    // The record that does not read is under the first key of all.
+    bring_older_files(&mut store, 3).expect("a turn");
+    assert_eq!(held(&mut store), ["file-a", "file-b"], "each turn fills the pages after the last one's");
+
+    // A build that kept the row it stopped at left a number here.
+    drop(store);
+    Connection::open(&rust)
+        .unwrap()
+        .execute("UPDATE device_notes SET value = '4' WHERE key = 'older/files-cursor'", [])
+        .unwrap();
+    let mut store = Store::open(&rust, OpenOptions::default()).unwrap();
+    let turn = bring_older_files(&mut store, 3).expect("a turn from the start");
+    assert_eq!((turn.records, turn.waiting), (0, true), "both are held");
+    while bring_older_files(&mut store, 3).expect("a turn").waiting {}
+    assert_eq!(held(&mut store), ["file-a", "file-b", "file-c", "file-d", "file-e"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

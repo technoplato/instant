@@ -69,8 +69,8 @@ use instant_core::compact::{Eid, SVal};
 use rusqlite::params;
 
 use super::codec::decode_eid;
-use super::device::{namespace_of, Entity, Fact, Follow, Over, Reading, Rows, Scope};
-use super::{Result, Tx};
+use super::device::{namespace_of, Fact, Follow, Over, Reading, Rows, Scope};
+use super::{found, Result, Tx};
 
 /// Past this many candidates a way of finding them is not the narrow one.
 const NARROW: i64 = 256;
@@ -672,7 +672,7 @@ fn value_key(value: &SVal) -> Vec<u8> {
 }
 
 /// The keys an entity is under for `attr`.
-fn keys_of(facts: &[Fact], attr: &str) -> BTreeSet<Vec<u8>> {
+pub(super) fn keys_of(facts: &[Fact], attr: &str) -> BTreeSet<Vec<u8>> {
     let mut keys: BTreeSet<Vec<u8>> = facts
         .iter()
         .filter(|fact| &*fact.attr == attr)
@@ -699,9 +699,11 @@ fn in_namespace(facts: &[Fact], ns: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 impl Tx<'_> {
-    fn load_indexed(&mut self) -> Result<()> {
-        if self.names.indexed.is_some() {
-            return Ok(());
+    /// The attributes that have an index, each with the number it is kept
+    /// under.
+    pub(super) fn indexed(&mut self) -> Result<Arc<Vec<(i64, Arc<str>)>>> {
+        if let Some(indexed) = &self.names.indexed {
+            return Ok(indexed.clone());
         }
         let mut indexed = Vec::new();
         {
@@ -714,18 +716,14 @@ impl Tx<'_> {
                 indexed.push((attr, Arc::<str>::from(name)));
             }
         }
-        self.names.indexed = Some(Arc::new(indexed));
-        Ok(())
+        let indexed = Arc::new(indexed);
+        self.names.indexed = Some(indexed.clone());
+        Ok(indexed)
     }
 
     /// Whether `attr` has an index.
     fn is_indexed(&mut self, attr: &str) -> Result<bool> {
-        self.load_indexed()?;
-        Ok(self
-            .names
-            .indexed
-            .as_ref()
-            .is_some_and(|indexed| indexed.iter().any(|(_, name)| &**name == attr)))
+        Ok(self.indexed()?.iter().any(|(_, name)| &**name == attr))
     }
 
     /// Which of `attrs` have no index yet.
@@ -747,7 +745,7 @@ impl Tx<'_> {
         if missing.is_empty() {
             return Ok(0);
         }
-        let mut indexed = self.names.indexed.as_deref().cloned().unwrap_or_default();
+        let mut indexed = Vec::clone(&*self.indexed()?);
         let mut made: Vec<(i64, String)> = Vec::with_capacity(missing.len());
         for attr in missing {
             let number = self.name_id(&attr)?;
@@ -763,21 +761,21 @@ impl Tx<'_> {
         spaces.sort_unstable();
         spaces.dedup();
         let mut read = 0;
+        let mut rows = found::Rows::default();
         for space in spaces {
             let Some(ns) = self.known_name(space)? else {
                 continue;
             };
-            let keys: Vec<Vec<u8>> = {
+            let mut keys: Vec<Vec<u8>> = {
                 let mut stated = self
                     .tx
-                    .prepare_cached("SELECT e FROM device_scopes WHERE ns = ?1")?;
-                let mut rows = stated.query(params![ns])?;
-                let mut keys = Vec::new();
-                while let Some(row) = rows.next()? {
-                    keys.push(row.get::<_, Vec<u8>>(0)?);
-                }
+                    .prepare_cached("SELECT e FROM found_scopes WHERE ns = ?1 ORDER BY e")?;
+                let keys = stated
+                    .query_map(params![ns], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
                 keys
             };
+            keys.dedup();
             for key in keys {
                 let Some(entity) = self.device_entity(&key)? else {
                     continue;
@@ -785,54 +783,16 @@ impl Tx<'_> {
                 read += 1;
                 for (number, attr) in made.iter().filter(|(_, attr)| namespace_of(attr) == space) {
                     for k in keys_of(&entity.facts, attr) {
-                        self.exec(
-                            "INSERT OR IGNORE INTO device_index (attr, k, e) VALUES (?1, ?2, ?3)",
-                            params![number, k, key],
-                        )?;
+                        rows.put((found::Table::Index, *number, k), &key);
                     }
+                }
+                if rows.are_many() {
+                    self.write_rows(&mut rows)?;
                 }
             }
         }
+        self.write_rows(&mut rows)?;
         Ok(read)
-    }
-
-    /// Bring each index in step with an entity that was `old` and is `new`.
-    pub(super) fn index_put(
-        &mut self,
-        key: &[u8],
-        old: Option<&Entity>,
-        new: Option<&Entity>,
-    ) -> Result<()> {
-        self.load_indexed()?;
-        let Some(indexed) = self
-            .names
-            .indexed
-            .clone()
-            .filter(|indexed| !indexed.is_empty())
-        else {
-            return Ok(());
-        };
-        for (number, attr) in indexed.iter() {
-            let ns = namespace_of(attr);
-            let under = |entity: Option<&Entity>| match entity {
-                Some(entity) if in_namespace(&entity.facts, ns) => keys_of(&entity.facts, attr),
-                _ => BTreeSet::new(),
-            };
-            let (was, is) = (under(old), under(new));
-            for k in was.difference(&is) {
-                self.exec(
-                    "DELETE FROM device_index WHERE attr = ?1 AND k = ?2 AND e = ?3",
-                    params![number, k, key],
-                )?;
-            }
-            for k in is.difference(&was) {
-                self.exec(
-                    "INSERT OR IGNORE INTO device_index (attr, k, e) VALUES (?1, ?2, ?3)",
-                    params![number, k, key],
-                )?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -978,7 +938,7 @@ impl Tx<'_> {
             Way::Id { attr: Some(attr), uuid } => {
                 1 + self
                     .row(
-                        "SELECT COUNT(*) FROM (SELECT 1 FROM device_values WHERE attr = ?1 AND v = ?2 LIMIT ?3)",
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM found_values WHERE attr = ?1 AND v = ?2 LIMIT ?3)",
                         params![attr, &uuid[..], most],
                         |r| r.get::<_, i64>(0),
                     )?
@@ -987,14 +947,14 @@ impl Tx<'_> {
             Way::Id { attr: None, .. } => 1,
             Way::Point { attr, k } => self
                 .row(
-                    "SELECT COUNT(*) FROM (SELECT 1 FROM device_index WHERE attr = ?1 AND k = ?2 LIMIT ?3)",
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM found_index WHERE attr = ?1 AND k = ?2 LIMIT ?3)",
                     params![attr, k, most],
                     |r| r.get::<_, i64>(0),
                 )?
                 .unwrap_or(0),
             Way::Range { attr, from, to } => self
                 .row(
-                    "SELECT COUNT(*) FROM (SELECT 1 FROM device_index WHERE attr = ?1 AND k >= ?2 AND k <= ?3 LIMIT ?4)",
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM found_index WHERE attr = ?1 AND k >= ?2 AND k <= ?3 LIMIT ?4)",
                     params![attr, from, to, most],
                     |r| r.get::<_, i64>(0),
                 )?
@@ -1014,18 +974,18 @@ impl Tx<'_> {
             Way::Id { attr, uuid } => {
                 if let Some(attr) = attr {
                     into.extend(self.ids(
-                        "SELECT e FROM device_values WHERE attr = ?1 AND v = ?2",
+                        "SELECT e FROM found_values WHERE attr = ?1 AND v = ?2",
                         params![attr, &uuid[..]],
                     )?);
                 }
                 into.push(Eid::Uuid(instant_core::compact::Uuid(*uuid)));
             }
             Way::Point { attr, k } => into.extend(self.ids(
-                "SELECT e FROM device_index WHERE attr = ?1 AND k = ?2",
+                "SELECT e FROM found_index WHERE attr = ?1 AND k = ?2",
                 params![attr, k],
             )?),
             Way::Range { attr, from, to } => into.extend(self.ids(
-                "SELECT e FROM device_index WHERE attr = ?1 AND k >= ?2 AND k <= ?3",
+                "SELECT e FROM found_index WHERE attr = ?1 AND k >= ?2 AND k <= ?3",
                 params![attr, from, to],
             )?),
             Way::Either(ways) => {
@@ -1128,7 +1088,7 @@ impl Tx<'_> {
                     None => {
                         if let Some(ns) = self.known_name(&scope.ns)? {
                             candidates =
-                                self.ids("SELECT e FROM device_scopes WHERE ns = ?1", params![ns])?;
+                                self.ids("SELECT e FROM found_scopes WHERE ns = ?1", params![ns])?;
                         }
                     }
                 }
@@ -1252,7 +1212,7 @@ impl Tx<'_> {
         // an array, an object or no number, and those a write touches.
         let unplaced: i64 = self
             .row(
-                "SELECT COUNT(*) FROM (SELECT 1 FROM device_index WHERE attr = ?1 AND k >= ?2 AND k < ?3 LIMIT ?4)",
+                "SELECT COUNT(*) FROM (SELECT 1 FROM found_index WHERE attr = ?1 AND k >= ?2 AND k < ?3 LIMIT ?4)",
                 params![attr, &[K_TEXT][..], &[K_SEVERAL][..], NARROW + 1],
                 |r| r.get::<_, i64>(0),
             )?
@@ -1261,7 +1221,7 @@ impl Tx<'_> {
             return Ok(None);
         }
         let mut aside = self.ids(
-            "SELECT e FROM device_index WHERE attr = ?1 AND k >= ?2 AND k < ?3",
+            "SELECT e FROM found_index WHERE attr = ?1 AND k >= ?2 AND k < ?3",
             params![attr, &[K_TEXT][..], &[K_SEVERAL][..]],
         )?;
         // And what it cannot count: the entities whose text only the host
@@ -1272,7 +1232,7 @@ impl Tx<'_> {
             };
             let wide: i64 = self
                 .row(
-                    "SELECT COUNT(*) FROM (SELECT 1 FROM device_index WHERE attr = ?1 AND k = ?2 LIMIT ?3)",
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM found_index WHERE attr = ?1 AND k = ?2 LIMIT ?3)",
                     params![text, &[K_WIDE][..], NARROW + 1],
                     |r| r.get::<_, i64>(0),
                 )?
@@ -1281,7 +1241,7 @@ impl Tx<'_> {
                 return Ok(None);
             }
             aside.extend(self.ids(
-                "SELECT e FROM device_index WHERE attr = ?1 AND k = ?2",
+                "SELECT e FROM found_index WHERE attr = ?1 AND k = ?2",
                 params![text, &[K_WIDE][..]],
             )?);
         }
@@ -1305,17 +1265,19 @@ impl Tx<'_> {
             let rows: Vec<(Vec<u8>, Vec<u8>)> = {
                 let sql = match (order.descending, after.is_some()) {
                     (false, false) => {
-                        "SELECT k, e FROM device_index WHERE attr = ?1 AND k < ?2 ORDER BY k, e LIMIT ?3"
+                        "SELECT k, e FROM found_index WHERE attr = ?1 AND k < ?2 ORDER BY k, e LIMIT ?3"
                     }
                     (false, true) => {
-                        "SELECT k, e FROM device_index WHERE attr = ?1 AND k < ?2 AND (k, e) > (?4, ?5)
+                        "SELECT k, e FROM found_index WHERE attr = ?1 AND k < ?2 AND (k, e) > (?4, ?5)
                          ORDER BY k, e LIMIT ?3"
                     }
                     (true, false) => {
-                        "SELECT k, e FROM device_index WHERE attr = ?1 AND k < ?2 ORDER BY k DESC, e DESC LIMIT ?3"
+                        "SELECT k, e FROM found_index WHERE attr = ?1 AND k < ?2 ORDER BY k DESC, e DESC LIMIT ?3"
                     }
+                    // With `k < ?2` beside it SQLite would search by that
+                    // one, and read all it had read again.
                     (true, true) => {
-                        "SELECT k, e FROM device_index WHERE attr = ?1 AND k < ?2 AND (k, e) < (?4, ?5)
+                        "SELECT k, e FROM found_index WHERE attr = ?1 AND (k, e) < (?4, ?5)
                          ORDER BY k DESC, e DESC LIMIT ?3"
                     }
                 };
@@ -1404,7 +1366,7 @@ impl Tx<'_> {
                 if follow.reverse {
                     if let (Some(attr), Eid::Uuid(uuid)) = (attr, &parent_id) {
                         candidates.extend(self.ids(
-                            "SELECT e FROM device_values WHERE attr = ?1 AND v = ?2",
+                            "SELECT e FROM found_values WHERE attr = ?1 AND v = ?2",
                             params![attr, &uuid.0[..]],
                         )?);
                     }

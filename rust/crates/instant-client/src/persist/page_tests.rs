@@ -14,6 +14,7 @@ use serde_json::{json, Value as Json};
 
 use super::*;
 use crate::persist::device::eid;
+use crate::persist::found::tests::in_step;
 use crate::persist::Store;
 
 // ---------------------------------------------------------------------------
@@ -600,14 +601,25 @@ fn a_scope(rng: &mut Rng, items: u32, most: u64) -> Json {
     scope
 }
 
-/// New rows arrive, and the server takes writes of others.
+/// Rows arrive by themselves, or as one part of an older store's: what finds
+/// those is in the run until it is put into its tables.
+fn arrive(rng: &mut Rng, store: &mut Store, fresh: Vec<(Eid, Vec<Fact>)>) {
+    if rng.one_in(2) {
+        store.write(|tx| tx.device_import(fresh)).expect("import");
+    } else {
+        store.write(|tx| tx.older_rows_take(fresh)).expect("a turn");
+    }
+}
+
+/// New rows arrive, the server takes writes of others, and some of the run
+/// goes into its tables.
 fn change(rng: &mut Rng, store: &mut Store, attrs: &mut AttrsStore, items: &mut u32) {
     let mut fresh = Vec::new();
     for _ in 0..rng.below(4) {
         fresh.push(an_item(rng, *items));
         *items += 1;
     }
-    store.write(|tx| tx.device_import(fresh)).expect("import");
+    arrive(rng, store, fresh);
     let mut steps = Vec::new();
     for _ in 0..rng.below(6) {
         let id = item(rng.below(u64::from(*items)) as u32);
@@ -623,6 +635,10 @@ fn change(rng: &mut Rng, store: &mut Store, attrs: &mut AttrsStore, items: &mut 
         store
             .write(|tx| tx.device_apply(attrs, &writes(&steps)))
             .expect("apply");
+    }
+    if rng.one_in(2) {
+        let most = rng.below(40) as usize + 1;
+        store.write(|tx| tx.settle_run(most)).expect("settle");
     }
 }
 
@@ -640,7 +656,7 @@ fn every_page_is_what_a_plain_reading_of_the_namespace_says_it_must_be() {
         let mut attrs = catalog();
         let mut items = first;
         let rows: Vec<(Eid, Vec<Fact>)> = (0..first).map(|n| an_item(&mut rng, n)).collect();
-        store.write(|tx| tx.device_import(rows)).expect("import");
+        arrive(&mut rng, &mut store, rows);
         for turn in 0..5 {
             for read in 0..5 {
                 let scope = a_scope(&mut rng, items, most);
@@ -652,6 +668,7 @@ fn every_page_is_what_a_plain_reading_of_the_namespace_says_it_must_be() {
             }
             // The indexes the reads made are kept in step from here on.
             change(&mut rng, &mut store, &mut attrs, &mut items);
+            in_step(&mut store, &format!("world {world}, turn {turn}"));
         }
     }
 }

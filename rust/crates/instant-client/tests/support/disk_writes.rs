@@ -13,12 +13,16 @@
 //! each time a later commit changes one row of it. The rows can be few and
 //! the bytes many, and only the bytes wear a phone.
 //!
+//! A sync is counted and not made: the files are a test's, gone with it, and
+//! a test that waits for a busy disk measures the other work on it.
+//! `DISK_WRITES_SYNC=1` makes them, for a run whose time is the question.
+//!
 //! The counts are the process's own, so a test that reads them holds
 //! [`alone`] for as long as it measures.
 
 use rusqlite::ffi;
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
 
 /// What was written, in bytes, and how often the disk was asked to keep it.
@@ -93,8 +97,14 @@ unsafe extern "C" fn write(file: *mut ffi::sqlite3_file, from: *const c_void, n:
 
 unsafe extern "C" fn sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     SYNCS.fetch_add(1, Ordering::Relaxed);
+    if !SYNC.load(Ordering::Relaxed) {
+        return ffi::SQLITE_OK;
+    }
     ((*counted(file).inner).xSync.expect("a file is synced"))(file, flags)
 }
+
+/// Whether a sync is made, or only counted.
+static SYNC: AtomicBool = AtomicBool::new(false);
 
 /// SQLite's own layer, asked for by the one that counts.
 static INNER: AtomicU64 = AtomicU64::new(0);
@@ -133,6 +143,7 @@ unsafe extern "C" fn open(
 /// Count from now on, for every file this process opens through SQLite.
 pub(crate) fn count() {
     static ONCE: Once = Once::new();
+    SYNC.store(std::env::var_os("DISK_WRITES_SYNC").is_some(), Ordering::Relaxed);
     ONCE.call_once(|| unsafe {
         let own = ffi::sqlite3_vfs_find(std::ptr::null());
         assert!(!own.is_null(), "SQLite has a file layer");

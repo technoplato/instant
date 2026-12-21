@@ -414,6 +414,12 @@ impl Durable {
         self.between(|store| store.vacuum()).await
     }
 
+    /// Give back the memory an older store's rows were gathered in, once
+    /// they are all in their tables ([`persist::Store::let_go_of_the_run`]).
+    pub(crate) async fn let_go_of_the_run(&self) -> Result<()> {
+        self.between(|store| store.let_go_of_the_run()).await
+    }
+
     /// Run `f` on the store between two transactions, in its place among the
     /// jobs sent, and wait for its answer.
     fn between<T: Send + 'static>(
