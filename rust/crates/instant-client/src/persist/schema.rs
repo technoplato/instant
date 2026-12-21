@@ -8,7 +8,7 @@ use super::{Error, Result};
 use rusqlite::Connection;
 
 /// The newest schema this build writes.
-const VERSION: i64 = 10;
+const VERSION: i64 = 11;
 
 const V1: &str = r#"
 CREATE TABLE meta (
@@ -486,6 +486,23 @@ CREATE TABLE device_indexed (
 ) STRICT;
 "#;
 
+/// Version 11: whether a server was ever given a write that waits.
+///
+/// - `outbox.offered`: the write was made with a session open, and so is on
+///   the wire as soon as it is held. It is a column of the write's own row,
+///   so saying it costs no page more.
+/// - `counters.offered`: every write up to this place in the line may have
+///   been given to a server. Written before the first frame that carries a
+///   write made with no session. One number for however many wait: their rows
+///   hold their bodies, and are not written again to say it.
+///
+/// A write neither names was never on any wire, and its host may take it
+/// back. One in a file from before this version may have been.
+const V11: &str = r#"
+ALTER TABLE outbox ADD COLUMN offered INTEGER NOT NULL DEFAULT 1 CHECK (offered IN (0, 1));
+INSERT INTO counters (name, value) VALUES ('offered', 0);
+"#;
+
 /// Bring the file to this build's schema, in one transaction. A file from a
 /// newer build is refused: this one does not know what its rows mean.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
@@ -529,6 +546,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     }
     if found < 10 {
         tx.execute_batch(V10)?;
+    }
+    if found < 11 {
+        tx.execute_batch(V11)?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;

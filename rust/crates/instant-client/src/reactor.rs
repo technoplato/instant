@@ -119,7 +119,8 @@ mod writes;
 #[path = "reactor_device.rs"]
 mod device_rt;
 pub use device_rt::DeviceChanged;
-pub use writes::{QueuedWrite, WriteFailure};
+pub use writes::{QueuedWrite, TakenBack, WriteFailure};
+pub use crate::persist::Waiting;
 
 /// Who waits for which stream frame. In its own file.
 #[path = "reactor_streams.rs"]
@@ -499,6 +500,9 @@ struct PendingMutation {
     /// memory only: a launch forgets it, and such a slot then waits for the
     /// server to state the value again.
     shown: Vec<usize>,
+    /// Whether a server was ever given this write, and whether the disk says
+    /// that one may have been (`reactor_writes.rs`, "Taking a write back").
+    given: writes::Given,
 }
 
 /// The number of the next query store lent out of the state (#3468).
@@ -4407,6 +4411,7 @@ mod tests {
             s.pending_mutations.push(PendingMutation {
                 facts: Default::default(),
                 shown: Vec::new(),
+                given: Default::default(),
                 event_id,
                 client_event_id: format!("e-{event_id}"),
                 tx_steps: writes::core_steps(&steps),
@@ -5034,6 +5039,7 @@ mod tests {
         let mut mutations = vec![PendingMutation {
             facts: Default::default(),
             shown: Vec::new(),
+            given: Default::default(),
             event_id: 1,
             client_event_id: "e-1".to_string(),
             tx_steps: optimistic_steps.clone(),
@@ -5142,6 +5148,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             facts: Default::default(),
             shown: Vec::new(),
+            given: Default::default(),
             event_id: state.next_event_id,
             client_event_id: "e-1".to_string(),
             tx_steps: steps,
@@ -5249,6 +5256,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             facts: Default::default(),
             shown: Vec::new(),
+            given: Default::default(),
             event_id: 1,
             client_event_id: "e-1".to_string(),
             tx_steps: vec![],
@@ -5262,6 +5270,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             facts: Default::default(),
             shown: Vec::new(),
+            given: Default::default(),
             event_id: 2,
             client_event_id: "e-2".to_string(),
             tx_steps: vec![],
@@ -5610,6 +5619,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             facts: Default::default(),
             shown: Vec::new(),
+            given: Default::default(),
             event_id: 1,
             client_event_id: "e-1".to_string(),
             tx_steps: steps,
@@ -5695,6 +5705,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             facts: Default::default(),
             shown: Vec::new(),
+            given: Default::default(),
             event_id,
             client_event_id: format!("e-{event_id}"),
             tx_steps: steps,
@@ -5936,6 +5947,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             facts: Default::default(),
             shown: Vec::new(),
+            given: Default::default(),
             event_id,
             client_event_id: format!("e-{event_id}"),
             tx_steps: vec![],

@@ -38,7 +38,7 @@ use crate::protocol::ClientMessage;
 use crate::reactor::{Clock, ConnectionStatus};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, CompactStore};
-use crate::persist::{EncodedDiff, EntityRows, NewWrite, QueryMeta, Refusal, Slot, WriteState};
+use crate::persist::{EncodedDiff, EntityRows, NewWrite, QueryMeta, Refusal, Slot, Waiting, WriteState};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,6 +138,21 @@ pub(super) struct Writes {
     /// How many held writes the server has not answered, for whoever waits
     /// on that number ([`Reactor::subscribe_unanswered_writes`]).
     unanswered: Unanswered,
+}
+
+/// Whether a server was ever given a write, which decides whether its host
+/// may still take it back ("Taking a write back", below).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Given {
+    /// None was, and the disk does not say that one may have been: that is
+    /// written down before the write is sent.
+    #[default]
+    No,
+    /// None was yet, and nothing is left to write down before one is.
+    Soon,
+    /// A frame that carried it was sent, or an earlier process may have sent
+    /// one.
+    Yes,
 }
 
 /// The count of unanswered writes, published each time it changes.
@@ -488,6 +503,7 @@ impl Reactor {
                     order: event_id,
                     facts: Default::default(),
                     shown: Vec::new(),
+                    given: if row.offered { Given::Yes } else { Given::No },
                 });
             }
             // A write accepted with no transaction id has nothing left to
@@ -517,19 +533,21 @@ impl Reactor {
                 slots_of(&tx_steps, s.attrs_store.as_ref()),
             )
         };
+        let given = self.given_to_be();
         if let Some(durable) = &durable {
             let (id, steps) = (client_event_id.clone(), tx_steps.to_string());
             durable
                 .run(move |tx| {
-                    tx.enqueue(&NewWrite {
+                    let write = NewWrite {
                         event_id: &id,
                         steps: &steps,
                         slots: &slots,
-                    })
+                    };
+                    tx.enqueue_offered(&write, given != Given::No)
                 })
                 .await?;
         }
-        Ok(self.hold(client_event_id, tx_steps, durable.is_some()).await)
+        Ok(self.hold(client_event_id, tx_steps, durable.is_some(), given).await)
     }
 
     /// [`Reactor::enqueue_write`] for a write given as chunks (`update`,
@@ -564,6 +582,7 @@ impl Reactor {
         chunks: &[instant_core::instatx::TransactionChunk],
     ) -> Result<QueuedWrite> {
         let client_event_id = event_id;
+        let given = self.given_to_be();
         let (tx_steps, turn, on_disk) = {
             let mut s = self.state.write().await;
             let s = &mut *s;
@@ -607,11 +626,12 @@ impl Reactor {
                 let slots = slots_of(&tx_steps, s.attrs_store.as_ref());
                 let (id, steps) = (client_event_id.clone(), tx_steps.to_string());
                 durable.begin(move |tx| {
-                    tx.enqueue(&NewWrite {
+                    let write = NewWrite {
                         event_id: &id,
                         steps: &steps,
                         slots: &slots,
-                    })
+                    };
+                    tx.enqueue_offered(&write, given != Given::No)
                 })
             });
             (tx_steps, turn, on_disk)
@@ -621,7 +641,7 @@ impl Reactor {
             on_disk.await?;
         }
         turn.arrive().await;
-        let queued = self.hold(client_event_id, tx_steps, kept).await;
+        let queued = self.hold(client_event_id, tx_steps, kept, given).await;
         drop(turn);
         Ok(queued)
     }
@@ -647,6 +667,7 @@ impl Reactor {
         host_body: Option<String>,
     ) -> Result<QueuedWrite> {
         let client_event_id = event_id;
+        let given = self.given_to_be();
         let (tx_steps, turn, on_disk) = {
             let mut s = self.state.write().await;
             let s = &mut *s;
@@ -676,11 +697,12 @@ impl Reactor {
                 let slots = slots_of(&tx_steps, s.attrs_store.as_ref());
                 let (id, text) = (client_event_id.clone(), tx_steps.to_string());
                 durable.begin(move |tx| {
-                    let seq = tx.enqueue(&NewWrite {
+                    let write = NewWrite {
                         event_id: &id,
                         steps: &text,
                         slots: &slots,
-                    })?;
+                    };
+                    let seq = tx.enqueue_offered(&write, given != Given::No)?;
                     if let Some(body) = &host_body {
                         tx.keep_host_body(&id, body)?;
                     }
@@ -694,7 +716,7 @@ impl Reactor {
             on_disk.await?;
         }
         turn.arrive().await;
-        let queued = self.hold(client_event_id, tx_steps, kept).await;
+        let queued = self.hold(client_event_id, tx_steps, kept, given).await;
         drop(turn);
         Ok(queued)
     }
@@ -719,13 +741,31 @@ impl Reactor {
         }))
     }
 
-    /// The writes waiting in the line, oldest first: the id and the time made
-    /// of at most `limit` of them, as the store has them.
-    pub async fn pending_page(&self, limit: PageLimit) -> Result<Vec<(String, i64)>> {
-        self.store()
+    /// The writes waiting in the line, oldest first: at most `limit` of
+    /// them, past the place `after` (the last one's of the page before). With
+    /// entities in `naming`, only those whose steps name one of them.
+    pub async fn waiting_page(&self, after: Option<i64>, limit: PageLimit, naming: &[String]) -> Result<Vec<Waiting>> {
+        let naming = naming.to_vec();
+        let mut page = self
+            .store()
             .await?
-            .run(move |tx| tx.pending_page(limit))
-            .await
+            .read(move |tx| tx.waiting_page(after, limit, &naming))
+            .await?;
+        // The disk says which writes may have been given to a server before
+        // any is; the line knows which were.
+        let s = self.state.read().await;
+        let given: HashSet<&str> = s
+            .pending_mutations
+            .iter()
+            .filter(|m| m.given == Given::Yes)
+            .map(|m| m.client_event_id.as_str())
+            .collect();
+        for write in &mut page {
+            if s.writes.held.contains(&write.event_id) {
+                write.offered = given.contains(write.event_id.as_str());
+            }
+        }
+        Ok(page)
     }
 
     /// The user the store keeps: the one the last session opened as, or the
@@ -767,8 +807,17 @@ impl Reactor {
         Ok(())
     }
 
+    /// What the disk is to say of a write made now: with a session open it
+    /// goes out as soon as it is held.
+    fn given_to_be(&self) -> Given {
+        match self.connection_status() {
+            ConnectionStatus::Authenticated => Given::Soon,
+            _ => Given::No,
+        }
+    }
+
     /// Put a write in the line, show it and send it.
-    async fn hold(&self, client_event_id: String, tx_steps: Value, on_disk: bool) -> QueuedWrite {
+    async fn hold(&self, client_event_id: String, tx_steps: Value, on_disk: bool, given: Given) -> QueuedWrite {
         let (result_tx, result) = oneshot::channel();
         let mut s = self.state.write().await;
         let event_id = s.next_event_id;
@@ -786,6 +835,7 @@ impl Reactor {
             order: event_id,
             facts: Default::default(),
             shown: Vec::new(),
+            given,
         });
         s.pending_txs.insert(
             event_id,
@@ -931,7 +981,7 @@ impl Reactor {
             .await?;
         match resent {
             Ok(None) => Ok(None),
-            Ok(Some((event_id, steps))) => Ok(Some(self.hold(event_id, steps, true).await)),
+            Ok(Some((event_id, steps))) => Ok(Some(self.hold(event_id, steps, true, Given::Yes).await)),
             Err(unknown) => Err(ClientError::Other(unknown)),
         }
     }
@@ -1052,6 +1102,89 @@ fn withdraw(s: &mut ReactorState, event_id: u64) {
 }
 
 // ---------------------------------------------------------------------------
+// Taking a write back
+// ---------------------------------------------------------------------------
+//
+// A host may take back a write it made by mistake for as long as no server
+// was given it. One that was may be the server's already, answered or not,
+// in this process or an earlier one: it stays in the line.
+//
+//   made with no session          No ───▶ the disk is told ───▶ Soon ───▶ sent ───▶ Yes
+//   made with a session open      its row says so as it is made ─▶ Soon ───▶ sent ───▶ Yes
+//   read back at launch           No, or Yes when the disk was told
+//
+// The disk is told before a frame goes out, so a process that ends with the
+// frame on the wire leaves the next one knowing.
+
+/// What [`Reactor::discard_waiting`] did with the writes it was named.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TakenBack {
+    /// Gone from the line, the disk and the screen, oldest first.
+    pub discarded: Vec<String>,
+    /// Still in the line, oldest first: a server was given each, and may
+    /// hold it.
+    pub kept: Vec<String>,
+}
+
+impl Reactor {
+    /// Take back those of these writes that wait and that no server was ever
+    /// given: off the screen, where the writes after them show over what is
+    /// left, and off the disk before this returns. Whoever waits for one is
+    /// told [`ClientError::TakenBack`].
+    ///
+    /// A write named that is not in the line (answered, refused, or never
+    /// made) is in neither list.
+    pub async fn discard_waiting(&self, event_ids: &[String]) -> Result<TakenBack> {
+        let named: HashSet<&str> = event_ids.iter().map(String::as_str).collect();
+        let mut done = TakenBack::default();
+        let on_disk = {
+            let mut s = self.state.write().await;
+            let s = &mut *s;
+            let mut gone = Vec::new();
+            for write in std::mem::take(&mut s.pending_mutations) {
+                let waits = write.tx_id.is_none() && write.confirmed_at.is_none();
+                if !waits || !named.contains(write.client_event_id.as_str()) {
+                    s.pending_mutations.push(write);
+                } else if write.given == Given::Yes {
+                    done.kept.push(write.client_event_id.clone());
+                    s.pending_mutations.push(write);
+                } else {
+                    gone.push(write);
+                }
+            }
+            if gone.is_empty() {
+                return Ok(done);
+            }
+            let mut touched = super::touch::Touched::default();
+            for write in gone {
+                super::device_rt::unwrote(s, &write.tx_steps);
+                touched.extend(&write.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref())));
+                s.writes.held.remove(&write.client_event_id);
+                s.writes.attempts.remove(&write.client_event_id);
+                s.writes.line.suspect.retain(|id| id != &write.client_event_id);
+                if let Some(waiter) = s.pending_txs.remove(&write.event_id) {
+                    let _ = waiter.result_sender.send(Err(ClientError::TakenBack));
+                }
+                done.discarded.push(write.client_event_id);
+            }
+            count_unanswered(s);
+            Self::recompute_queries_touched(s, &touched, &[]);
+            let ids = done.discarded.clone();
+            s.writes.durable.as_ref().map(|durable| {
+                durable.begin(move |tx| {
+                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    tx.remove_writes(&ids)
+                })
+            })
+        };
+        if let Some(on_disk) = on_disk {
+            on_disk.await?;
+        }
+        Ok(done)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Sending
 // ---------------------------------------------------------------------------
 //
@@ -1143,6 +1276,9 @@ struct Line {
     careful: bool,
     /// The wait before the next frame after such a failure, by its turn.
     waiting: Option<u64>,
+    /// The disk is being told that a server may be given the writes waiting:
+    /// the next frame goes when it has been ([`say_given`]).
+    saying: bool,
     turn: u64,
 }
 
@@ -1443,12 +1579,16 @@ fn frame_id(members: &[String]) -> String {
 /// its queue ([`Line::wake`]). The frame it returns holds the line from here
 /// until the server answers it.
 pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Outgoing> {
+    if !say_given(cx, s) {
+        return None;
+    }
     let ReactorState {
         pending_mutations,
         attrs_store,
         writes,
         ..
     } = s;
+    let on_disk = writes.durable.is_some();
     let line = &mut writes.line;
     if line.in_flight.is_some() || line.waiting.is_some() {
         return None;
@@ -1475,6 +1615,7 @@ pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Ou
     let mut packing = Packing::new(most, cx.options.max_batch_steps);
     for write in waiting {
         if line.suspect.contains(&write.client_event_id) != of_suspects
+            || (on_disk && write.given == Given::No)
             || !packing.admit(write, attrs_store.as_ref())
         {
             break;
@@ -1498,6 +1639,13 @@ pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Ou
             ),
         ),
     };
+
+    // Whatever comes of the frame, its writes may be the server's from here.
+    for write in pending_mutations.iter_mut() {
+        if members.contains(&write.client_event_id) {
+            write.given = Given::Yes;
+        }
+    }
 
     line.turn += 1;
     let turn = line.turn;
@@ -1525,6 +1673,52 @@ pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Ou
         id,
         msg: ClientMessage::Transact { tx_steps },
     })
+}
+
+/// Whether the next frame may go as far as the disk is concerned: it says
+/// that a server may be given the oldest write waiting. When it does not
+/// yet, it is told so of every write in the line, and the line is woken when
+/// it has been.
+///
+/// Only writes made with no session open wait for this, once, at the next
+/// one: one small row, however many they are.
+fn say_given(cx: &SessionCtx<'_>, s: &mut ReactorState) -> bool {
+    let line = &s.writes.line;
+    if line.saying {
+        return false;
+    }
+    let Some(durable) = &s.writes.durable else { return true };
+    let next = s
+        .pending_mutations
+        .iter()
+        .find(|m| m.tx_id.is_none() && !line.is_out(&m.client_event_id));
+    if next.is_none_or(|m| m.given != Given::No) {
+        return true;
+    }
+    let told: HashSet<String> = s
+        .pending_mutations
+        .iter()
+        .filter(|m| m.given == Given::No)
+        .map(|m| m.client_event_id.clone())
+        .collect();
+    let on_disk = durable.begin(|tx| tx.offered_up_to_now());
+    s.writes.line.saying = true;
+    let state = cx.state.clone();
+    tokio::spawn(async move {
+        if let Err(error) = on_disk.await {
+            // A disk that takes nothing holds no write back.
+            tracing::warn!("instant-client: could not note that waiting writes are being sent: {error}");
+        }
+        let mut s = state.write().await;
+        for write in s.pending_mutations.iter_mut() {
+            if write.given == Given::No && told.contains(&write.client_event_id) {
+                write.given = Given::Soon;
+            }
+        }
+        s.writes.line.saying = false;
+        s.writes.line.wake();
+    });
+    false
 }
 
 /// Send nothing for `delay`, then the next frame.
