@@ -107,6 +107,10 @@ mod refresh_delta;
 #[path = "reactor_paging.rs"]
 mod page_rt;
 
+/// Which queries a write can change. In its own file.
+#[path = "reactor_touch.rs"]
+mod touch;
+
 /// The write path and the client's store on disk. In its own file.
 #[path = "reactor_writes.rs"]
 mod writes;
@@ -288,6 +292,12 @@ struct QuerySub {
     /// And those writes are on it under the catalog the host declared
     /// ([`Reactor::declare_attrs`]), for want of the server's.
     under_declared: bool,
+    /// While its store and answer are out of the state, computed with the
+    /// state lock free (#3468): the loan's number. `None` at every other time.
+    lent: Option<u64>,
+    /// A recompute was asked for while the store was out: it is done again
+    /// when the store comes back.
+    owed: bool,
 }
 
 /// Bring `store`'s confirmed base in step with a server result. With
@@ -337,12 +347,14 @@ impl QuerySub {
             answer: compact::IncrementalQuery::new(),
             local_only: false,
             under_declared: false,
+            lent: None,
+            owed: false,
         }
     }
 
     /// Whether the server, or the store on disk, has given this query rows.
     fn has_result(&self) -> bool {
-        self.server_store.is_some() && !self.local_only
+        (self.server_store.is_some() || self.lent.is_some()) && !self.local_only
     }
 
     /// Start over from nothing: what was shown for want of the server's
@@ -478,9 +490,9 @@ struct PendingMutation {
     /// Ordering key for FIFO replay.
     #[allow(dead_code)]
     order: u64,
-    /// Whether any step adds, deletes or changes an attribute: found once,
-    /// the first time it is asked. Reset when the steps are rewritten.
-    attr_flag: std::sync::OnceLock<bool>,
+    /// What is found once about the steps, the first time it is asked.
+    /// Reset when the steps are rewritten.
+    facts: WriteFacts,
     /// The steps, by their place, whose inserted value the server itself
     /// stated of a query while this write waited: should the server refuse
     /// the write, those slots lost nothing (`reactor_writes.rs`). Kept in
@@ -489,12 +501,56 @@ struct PendingMutation {
     shown: Vec<usize>,
 }
 
+/// The number of the next query store lent out of the state (#3468).
+static NEXT_LOAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// One query's store and answer, out of the state while its answer is
+/// computed with the state lock free (#3468). The rebase was done under the
+/// lock; running the query, the part that costs what the query reads, is not.
+struct Lent {
+    hash: String,
+    /// Matches the query's `lent` while the loan is good: a query dropped, or
+    /// subscribed again, meanwhile has another or none, and the loan is let go.
+    token: u64,
+    store: CompactStore,
+    answer: compact::IncrementalQuery,
+    attrs: AttrsStore,
+    page_info: Option<instant_core::value::Value>,
+    core_query: instant_core::value::Value,
+}
+
+/// What is found once about a write's steps, the first time it is asked.
+#[derive(Default)]
+struct WriteFacts {
+    /// Whether any step adds, deletes or changes an attribute.
+    changes_attrs: std::sync::OnceLock<bool>,
+    /// The namespaces the steps touch ([`touch`]), under the catalog they
+    /// were last read by (its identity): a new catalog reads them again.
+    touches: std::sync::Mutex<Option<(usize, Arc<touch::Touched>)>>,
+}
+
 impl PendingMutation {
     /// Whether this write changes the attribute catalog.
     fn changes_attrs(&self) -> bool {
         *self
-            .attr_flag
+            .facts
+            .changes_attrs
             .get_or_init(|| self.tx_steps.iter().any(|step| store::step_changes_attrs(step)))
+    }
+
+    /// The namespaces this write touches, read by `attrs`. Kept for the
+    /// catalog it was last read by; another catalog reads it again.
+    fn touches(&self, attrs: Option<&AttrsStore>) -> Arc<touch::Touched> {
+        let catalog = attrs.map_or(0, |attrs| Arc::as_ptr(&attrs.attrs) as usize);
+        let mut kept = self.facts.touches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*kept {
+            Some((read_by, touched)) if *read_by == catalog => touched.clone(),
+            _ => {
+                let touched = Arc::new(touch::Touched::of_steps(attrs, &self.tx_steps));
+                *kept = Some((catalog, touched.clone()));
+                touched
+            }
+        }
     }
 }
 
@@ -2605,7 +2661,10 @@ impl Reactor {
         let Some(sub) = s.queries.get_mut(hash) else {
             return;
         };
-        if sub.server_store.is_some() || matches!(*sub.result.borrow(), QueryState::Error(_)) {
+        if sub.server_store.is_some()
+            || sub.lent.is_some()
+            || matches!(*sub.result.borrow(), QueryState::Error(_))
+        {
             return;
         }
         sub.server_store = Some(CompactStore::new());
@@ -2634,7 +2693,7 @@ impl Reactor {
         let waiting: Vec<String> = s
             .queries
             .iter()
-            .filter(|(_, sub)| sub.server_store.is_none())
+            .filter(|(_, sub)| sub.server_store.is_none() && sub.lent.is_none())
             .map(|(hash, _)| hash.clone())
             .collect();
         for hash in waiting {
@@ -2642,9 +2701,102 @@ impl Reactor {
         }
     }
 
+    /// Every query, for tests that set a state up by hand: the reactor
+    /// itself recomputes only what a change can reach (#3468).
+    #[cfg(test)]
     fn recompute_queries_with_optimistic(s: &mut ReactorState) {
         let hashes: Vec<String> = s.queries.keys().cloned().collect();
         Self::recompute_queries(s, &hashes);
+    }
+
+    /// Re-evaluate the queries whose answer `touched` can change (#3468),
+    /// and the ones named in `also`: a write that came or went wakes the
+    /// queries that read what it wrote, not every subscribed query.
+    fn recompute_queries_touched(s: &mut ReactorState, touched: &touch::Touched, also: &[String]) {
+        let hashes = Self::queries_touched(s, touched, also);
+        Self::recompute_queries(s, &hashes);
+    }
+
+    /// [`Self::recompute_queries`] for a handler that gives the state lock
+    /// up before the answers are computed: see [`Self::finish_lent`].
+    fn lend_queries(s: &mut ReactorState, hashes: &[String]) -> Vec<Lent> {
+        Self::recompute_queries_lending(s, hashes, true)
+    }
+
+    /// [`Self::recompute_queries_touched`], lent: see [`Self::finish_lent`].
+    fn lend_queries_touched(
+        s: &mut ReactorState,
+        touched: &touch::Touched,
+        also: &[String],
+    ) -> Vec<Lent> {
+        let hashes = Self::queries_touched(s, touched, also);
+        Self::lend_queries(s, &hashes)
+    }
+
+    /// Compute the lent queries' answers with the state lock free, then take
+    /// the lock again to give each store back and show its answer (#3468).
+    ///
+    /// Subscribe, transact, liveness and the host's reads take the lock while
+    /// the queries run. What they did meanwhile is not lost: a recompute
+    /// asked of a lent query is owed, and done when it comes back; a query
+    /// dropped meanwhile lets its loan go.
+    async fn finish_lent(state: &RwLock<ReactorState>, mut lent: Vec<Lent>) {
+        if lent.is_empty() {
+            return;
+        }
+        let answers: Vec<Option<compact::Snapshot>> = lent
+            .iter_mut()
+            .map(|l| {
+                l.answer.refresh(
+                    &mut l.store,
+                    &mut l.attrs,
+                    l.page_info.as_ref(),
+                    &l.core_query,
+                )
+            })
+            .collect();
+        let mut s = state.write().await;
+        Self::take_back(&mut s, lent, answers);
+    }
+
+    /// Give lent stores back and show their answers; run again, under the
+    /// lock, those a recompute was asked of while they were out.
+    fn take_back(s: &mut ReactorState, lent: Vec<Lent>, answers: Vec<Option<compact::Snapshot>>) {
+        let mut again = Vec::new();
+        for (l, answer) in lent.into_iter().zip(answers) {
+            let Some(sub) = s.queries.get_mut(&l.hash) else {
+                continue;
+            };
+            if sub.lent != Some(l.token) {
+                continue;
+            }
+            sub.lent = None;
+            if sub.server_store.is_some() {
+                // Given a new base while out: that one stands.
+                sub.owed = false;
+                again.push(l.hash);
+                continue;
+            }
+            sub.server_store = Some(l.store);
+            sub.answer = l.answer;
+            // What it computed is a true answer as of the writes it held; a
+            // write that came meanwhile is put on next.
+            Self::publish_answer(sub, answer);
+            if std::mem::take(&mut sub.owed) {
+                again.push(l.hash);
+            }
+        }
+        Self::recompute_queries(s, &again);
+    }
+
+    /// The queries `touched` can change, and those named in `also`.
+    fn queries_touched(s: &ReactorState, touched: &touch::Touched, also: &[String]) -> Vec<String> {
+        let attrs = s.attrs_store.as_ref().or(s.declared_attrs.as_ref());
+        s.queries
+            .iter()
+            .filter(|(hash, sub)| also.contains(hash) || touched.may_change(&sub.query, attrs))
+            .map(|(hash, _)| hash.clone())
+            .collect()
     }
 
     /// Re-evaluate the named queries, each against its own store with the
@@ -2661,6 +2813,17 @@ impl Reactor {
     /// - the attribute catalog is shared, and copied only for a query whose
     ///   pending writes add or change an attribute.
     fn recompute_queries(s: &mut ReactorState, hashes: &[String]) {
+        let lent = Self::recompute_queries_lending(s, hashes, false);
+        debug_assert!(lent.is_empty());
+    }
+
+    /// [`Self::recompute_queries`]. With `lend`, each query is rebased here
+    /// (its writes put on and taken off, which costs what changed) and its
+    /// answer is left to compute: its store and answer are taken out of the
+    /// state and returned, to be run with the state lock free and given back
+    /// ([`Self::finish_lent`], #3468).
+    fn recompute_queries_lending(s: &mut ReactorState, hashes: &[String], lend: bool) -> Vec<Lent> {
+        let mut lent = Vec::new();
         let ReactorState {
             attrs_store,
             declared_attrs,
@@ -2672,10 +2835,17 @@ impl Reactor {
         // what was laid under it, and nothing else is touched.
         let declared = attrs_store.is_none();
         let Some(attrs_store) = attrs_store.as_mut().or(declared_attrs.as_mut()) else {
-            return;
+            return lent;
         };
         for hash in hashes {
             let Some(sub) = queries.get_mut(hash) else { continue };
+            if sub.lent.is_some() {
+                // Out being computed: it is done again when it comes back.
+                sub.owed = true;
+                continue;
+            }
+            #[cfg(test)]
+            tests::count_recompute();
             if declared != sub.under_declared {
                 if declared {
                     continue;
@@ -2693,13 +2863,19 @@ impl Reactor {
             // in the server's snapshot (`tx_id <= processed_tx_id`) is
             // skipped, matching Instant's Reactor.js, so a confirmed write
             // never overwrites newer server data.
+            //
+            // And only the writes that can change this query's answer
+            // (#3468): a write to a namespace the query never reads is not
+            // put on its store, so it costs this query nothing when it comes
+            // and nothing when it goes.
+            let reads = touch::Reads::of(&sub.query, Some(&*attrs_store));
             let pending: Vec<&PendingMutation> = pending_mutations
                 .iter()
                 .filter(|mutation| {
                     !matches!(
                         (mutation.tx_id, processed_tx_id),
                         (Some(tx), Some(p)) if tx <= p
-                    )
+                    ) && mutation.touches(Some(&*attrs_store)).meets(&reads)
                 })
                 .collect();
 
@@ -2763,6 +2939,30 @@ impl Reactor {
                     Err(_) => {}
                 }
             }
+            if lend {
+                // The rebase is done; the answer is computed outside the
+                // lock. The catalog goes with it: the pending writes' own,
+                // or a handle on the client's (shared, not copied).
+                let token = NEXT_LOAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let attrs = match optimistic_attrs.take() {
+                    Some(attrs) => attrs,
+                    None => attrs_store.clone(),
+                };
+                let Some(store) = sub.server_store.take() else {
+                    continue;
+                };
+                sub.lent = Some(token);
+                lent.push(Lent {
+                    hash: hash.clone(),
+                    token,
+                    store,
+                    answer: std::mem::take(&mut sub.answer),
+                    attrs,
+                    page_info: sub.page_info.clone(),
+                    core_query: sub.core_query.clone(),
+                });
+                continue;
+            }
             // The server's page info goes with the rows: a page it cut (a
             // query with a cursor or an offset) is shown by its bounds.
             // The answer is brought in step from the entities that changed
@@ -2771,6 +2971,15 @@ impl Reactor {
             let answer = sub
                 .answer
                 .refresh(store, attrs, sub.page_info.as_ref(), &sub.core_query);
+            Self::publish_answer(sub, answer);
+        }
+        lent
+    }
+
+    /// Show what a query's answer now is, when it is not what its
+    /// subscribers already hold.
+    fn publish_answer(sub: &mut QuerySub, answer: Option<compact::Snapshot>) {
+        {
             let info = sub.info();
             let answer = answer.or_else(|| {
                 // The same rows. They still go out when what goes beside
@@ -2858,7 +3067,7 @@ impl Reactor {
             }
 
             mutation.tx_steps = steps_to_keep;
-            mutation.attr_flag = Default::default();
+            mutation.facts = Default::default();
 
             // Also rewrite the JSON version for re-sending on reconnect.
             let json_steps: Vec<Value> = mutation
@@ -2884,27 +3093,40 @@ impl Reactor {
     ///    ever made, since no refresh comes to move those queries on.
     ///
     /// A write the server has not confirmed is never removed here.
-    fn cleanup_confirmed_mutations(s: &mut ReactorState) -> bool {
-        let cleaned = Self::drop_confirmed_mutations(s);
-        if cleaned {
-            // What left the line leaves the disk.
-            writes::reconcile(s);
+    fn cleanup_confirmed_mutations(s: &mut ReactorState) -> Option<touch::Touched> {
+        let gone = Self::drop_confirmed_mutations(s);
+        if gone.is_empty() {
+            return None;
         }
-        cleaned
+        // What left the line leaves the disk.
+        writes::reconcile(s);
+        // And it can change only the queries that read what it wrote.
+        Some(touch::Touched::by(
+            s.attrs_store.as_ref().or(s.declared_attrs.as_ref()),
+            &gone,
+        ))
     }
 
-    fn drop_confirmed_mutations(s: &mut ReactorState) -> bool {
+    /// Takes the confirmed writes that are done out of the line, and returns them.
+    fn drop_confirmed_mutations(s: &mut ReactorState) -> Vec<PendingMutation> {
+        let mut gone = Vec::new();
         if s.pending_mutations.is_empty() {
-            return false;
+            return gone;
         }
-        let before = s.pending_mutations.len();
+        let mut leave_if = |s: &mut ReactorState, done: &dyn Fn(&PendingMutation) -> bool| {
+            let (left, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut s.pending_mutations)
+                .into_iter()
+                .partition(|m| done(m));
+            s.pending_mutations = kept;
+            gone.extend(left);
+        };
 
         // With no query subscribed there is nothing to show a write on: a
         // confirmed one is done. (A client that only writes would otherwise
         // keep every write it ever made.)
         if s.queries.is_empty() {
-            s.pending_mutations.retain(|m| m.tx_id.is_none());
-            return s.pending_mutations.len() != before;
+            leave_if(s, &|m| m.tx_id.is_some());
+            return gone;
         }
 
         // Rule 1: the minimum processedTxId across all queries.
@@ -2915,26 +3137,21 @@ impl Reactor {
             .min();
 
         if let Some(min_tx_id) = min_processed {
-            s.pending_mutations.retain(|m| {
-                // Keep mutations that haven't been confirmed yet,
-                // or whose tx_id is above the min processed.
-                match m.tx_id {
-                    Some(tx_id) => tx_id > min_tx_id,
-                    None => true, // Unconfirmed — keep.
-                }
-            });
+            // A confirmed write at or below every query's processed tx is done;
+            // an unconfirmed one is kept.
+            leave_if(s, &|m| m.tx_id.is_some_and(|tx_id| tx_id <= min_tx_id));
         }
 
         // Rule 2: confirmed longer ago than the keep time.
         if s.pending_mutations.len() >= s.confirmed_write_threshold {
             let now = s.clock.now();
             let keep = s.confirmed_write_keep;
-            s.pending_mutations.retain(|m| match m.confirmed_at {
-                Some(at) => now.saturating_duration_since(at) <= keep,
-                None => true, // Unconfirmed — keep.
+            leave_if(s, &|m| {
+                m.confirmed_at
+                    .is_some_and(|at| now.saturating_duration_since(at) > keep)
             });
         }
-        s.pending_mutations.len() != before
+        gone
     }
 
     // -----------------------------------------------------------------------
@@ -2955,8 +3172,10 @@ impl Reactor {
         processed_isn: Option<String>,
     ) {
         let state = cx.state;
-        let mut s = state.write().await;
-        let s = &mut *s;
+        let mut guard = state.write().await;
+        let s = &mut *guard;
+        // The queries to compute once the lock is given up (#3468).
+        let mut lent = Vec::new();
         let processed_isn: Option<Arc<str>> = processed_isn.map(Arc::from);
         let requested_hash = client_event_id
             .as_ref()
@@ -2987,14 +3206,15 @@ impl Reactor {
             // Clean up confirmed mutations.
             let cleaned = Self::cleanup_confirmed_mutations(s);
 
-            // Recompute this query (or all queries if confirmed
-            // mutations were just cleaned up), with optimistic updates
-            // on top.
-            if cleaned {
-                Self::recompute_queries_with_optimistic(s);
-            } else {
-                Self::recompute_queries(s, std::slice::from_ref(&hash));
-            }
+            // Recompute this query, and those the cleaned-up writes can
+            // change (#3468), with optimistic updates on top.
+            // Each is rebased now and run with the lock free (#3468).
+            lent = match cleaned {
+                Some(touched) => {
+                    Self::lend_queries_touched(s, &touched, std::slice::from_ref(&hash))
+                }
+                None => Self::lend_queries(s, std::slice::from_ref(&hash)),
+            };
         } else {
             // No attrs yet — pass raw result as fallback.
             if let Some(sub) = s.queries.get_mut(&hash) {
@@ -3004,6 +3224,8 @@ impl Reactor {
                 sub.publish(QueryData::from_json(raw_result()));
             }
         }
+        drop(guard);
+        Self::finish_lent(state, lent).await;
     }
 
     /// `refresh-ok`: new results for some of the session's queries, each in
@@ -3021,8 +3243,8 @@ impl Reactor {
             link,
             ..
         } = cx;
-        let mut s = state.write().await;
-        let s = &mut *s;
+        let mut guard = state.write().await;
+        let s = &mut *guard;
 
         // Update attrs if the server sent new ones.
         if let Some(attrs_val) = attrs {
@@ -3169,14 +3391,27 @@ impl Reactor {
             }
         }
         if let Some(ptx) = processed_tx_id {
-            let has_pending = !s.pending_mutations.is_empty();
+            // The confirmed writes this transaction passes. A quiet query is
+            // recomputed only when its store holds one of them on top: one
+            // that never read what they wrote holds none of them, and its
+            // answer is the same (#3468).
+            let passed: std::collections::HashSet<u64> = s
+                .pending_mutations
+                .iter()
+                .filter(|m| m.tx_id.is_some_and(|tx| tx <= ptx))
+                .map(|m| m.event_id)
+                .collect();
             for (hash, sub) in s.queries.iter_mut() {
                 if missing_result_hashes.contains(hash) || !sub.has_result() {
                     continue;
                 }
                 if sub.processed_tx_id.is_none_or(|cur| ptx > cur) {
                     sub.processed_tx_id = Some(ptx);
-                    if has_pending && !updated.contains(hash) {
+                    let holds_a_passed_write = sub
+                        .server_store
+                        .as_ref()
+                        .is_some_and(|store| store.pending_writes().any(|e| passed.contains(&e)));
+                    if holds_a_passed_write && !updated.contains(hash) {
                         updated.push(hash.clone());
                     }
                 }
@@ -3201,13 +3436,19 @@ impl Reactor {
             });
         }
 
-        // Clean up confirmed mutations and recompute what changed.
-        let cleaned = Self::cleanup_confirmed_mutations(s);
-        if cleaned {
-            Self::recompute_queries_with_optimistic(s);
-        } else {
-            Self::recompute_queries(s, &updated);
-        }
+        // Clean up confirmed mutations and recompute what changed: the
+        // queries refreshed, and those the cleaned-up writes can change
+        // (#3468), never every query.
+        //
+        // Each is rebased under the lock, and its answer computed with the
+        // lock free (#3468): subscribe, transact and liveness never wait on
+        // a query being run.
+        let lent = match Self::cleanup_confirmed_mutations(s) {
+            Some(touched) => Self::lend_queries_touched(s, &touched, &updated),
+            None => Self::lend_queries(s, &updated),
+        };
+        drop(guard);
+        Self::finish_lent(state, lent).await;
     }
 
     /// A frame of query results whose rows were left in its text
@@ -4060,6 +4301,148 @@ fn editscript_delete(root: &mut Value, path: &[Value]) -> bool {
 mod tests {
     use super::*;
 
+    thread_local! {
+        static RECOMPUTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// One query was brought in step with the pending writes (#3468).
+    pub(super) fn count_recompute() {
+        RECOMPUTES.with(|c| c.set(c.get() + 1));
+    }
+
+    fn recomputes() -> u64 {
+        RECOMPUTES.with(|c| c.get())
+    }
+
+    fn reset_recomputes() {
+        RECOMPUTES.with(|c| c.set(0));
+    }
+
+    /// The phone's shape (#3468): 94 queries over 94 namespaces that never
+    /// see a transcript line, and one over `transcriptionSegments`, each
+    /// with a result from the server.
+    async fn reactor_with_95_queries() -> (Reactor, String) {
+        let mut attrs = Vec::new();
+        let mut namespaces: Vec<String> = (0..94).map(|n| format!("ns{n}")).collect();
+        namespaces.push("transcriptionSegments".to_owned());
+        for ns in &namespaces {
+            attrs.push(serde_json::json!({"id": format!("{ns}-id"), "value-type": "blob", "cardinality": "one",
+                "forward-identity": [format!("f-{ns}-id"), ns, "id"], "unique?": true, "index?": true}));
+            attrs.push(serde_json::json!({"id": format!("{ns}-text"), "value-type": "blob", "cardinality": "one",
+                "forward-identity": [format!("f-{ns}-text"), ns, "text"], "unique?": false, "index?": false}));
+        }
+        let attrs = parse_attrs(&Value::Array(attrs)).expect("attrs parse");
+        let reactor = dummy_reactor();
+        let lines = serde_json::json!({"transcriptionSegments": {}});
+        {
+            let mut s = reactor.state.write().await;
+            s.attrs_store = Some(attrs);
+            for ns in &namespaces {
+                let q = serde_json::json!({ns.as_str(): {}});
+                let (tx, _rx) = tokio::sync::watch::channel(QueryState::Loading);
+                s.queries.insert(
+                    ReactorState::query_hash(&q),
+                    QuerySub {
+                        processed_tx_id: Some(0),
+                        server_store: Some(CompactStore::new()),
+                        ..QuerySub::new(q, tx)
+                    },
+                );
+            }
+            Reactor::recompute_queries_with_optimistic(&mut s);
+        }
+        (reactor, ReactorState::query_hash(&lines))
+    }
+
+    fn a_line(id: &str, text: &str) -> Value {
+        serde_json::json!([
+            ["add-triple", id, "transcriptionSegments-id", id],
+            ["add-triple", id, "transcriptionSegments-text", text],
+        ])
+    }
+
+    /// #3468: a transcript line written on the device wakes the one query
+    /// that reads lines, not the 95 that are open.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_line_written_with_95_queries_open_wakes_only_the_query_that_reads_lines() {
+        let (reactor, lines_hash) = reactor_with_95_queries().await;
+        let reactor = Arc::new(reactor);
+        reset_recomputes();
+        let writer = reactor.clone();
+        let write = tokio::spawn(async move { writer.transact(a_line("l1", "hello")).await });
+        // The write is held and shown before it is sent; let that happen.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            recomputes(),
+            1,
+            "only the transcriptionSegments query was brought in step"
+        );
+        let s = reactor.state.read().await;
+        let data = s.queries[&lines_hash]
+            .result
+            .borrow()
+            .clone()
+            .into_data()
+            .expect("rows");
+        assert_eq!(
+            data["transcriptionSegments"][0]["text"], "hello",
+            "and it shows the line"
+        );
+        drop(s);
+        write.abort();
+    }
+
+    /// #3468: a confirmed line that leaves the line wakes, again, only the
+    /// query that reads lines.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_confirmed_line_with_95_queries_open_wakes_only_the_query_that_reads_lines() {
+        let (reactor, _lines_hash) = reactor_with_95_queries().await;
+        {
+            let mut s = reactor.state.write().await;
+            let steps = a_line("l1", "hello");
+            let event_id = s.next_event_id;
+            s.next_event_id += 1;
+            s.pending_mutations.push(PendingMutation {
+                facts: Default::default(),
+                shown: Vec::new(),
+                event_id,
+                client_event_id: format!("e-{event_id}"),
+                tx_steps: writes::core_steps(&steps),
+                tx_steps_json: steps,
+                tx_id: Some(101),
+                confirmed_at: None,
+                order: event_id,
+            });
+        }
+        reset_recomputes();
+        // The server's session-wide refresh: every query is past tx 101, the
+        // lines query has new rows.
+        deliver(
+            &reactor,
+            ServerMessage::RefreshOk {
+                computations: Some(serde_json::json!([{
+                    "instaql-query": {"transcriptionSegments": {}},
+                    "instaql-result": [],
+                }])),
+                attrs: None,
+                processed_tx_id: Some(101),
+                processed_isn: None,
+            },
+        )
+        .await;
+        assert!(
+            reactor.state.read().await.pending_mutations.is_empty(),
+            "the confirmed line left the line"
+        );
+        assert!(
+            recomputes() <= 2,
+            "the lines query, not 95: {} queries were brought in step",
+            recomputes()
+        );
+    }
+
     #[test]
     fn query_hash_deterministic() {
         let q = serde_json::json!({"users": {}});
@@ -4649,7 +5032,7 @@ mod tests {
 
         // Build a PendingMutation with the optimistic steps.
         let mut mutations = vec![PendingMutation {
-            attr_flag: Default::default(),
+            facts: Default::default(),
             shown: Vec::new(),
             event_id: 1,
             client_event_id: "e-1".to_string(),
@@ -4757,7 +5140,7 @@ mod tests {
         let steps = instaml::transform(&ctx, &chunks);
 
         state.pending_mutations.push(PendingMutation {
-            attr_flag: Default::default(),
+            facts: Default::default(),
             shown: Vec::new(),
             event_id: state.next_event_id,
             client_event_id: "e-1".to_string(),
@@ -4864,7 +5247,7 @@ mod tests {
 
         // Mutation 1: confirmed with tx_id = 100 (should be cleaned up).
         state.pending_mutations.push(PendingMutation {
-            attr_flag: Default::default(),
+            facts: Default::default(),
             shown: Vec::new(),
             event_id: 1,
             client_event_id: "e-1".to_string(),
@@ -4877,7 +5260,7 @@ mod tests {
 
         // Mutation 2: not yet confirmed (should be kept).
         state.pending_mutations.push(PendingMutation {
-            attr_flag: Default::default(),
+            facts: Default::default(),
             shown: Vec::new(),
             event_id: 2,
             client_event_id: "e-2".to_string(),
@@ -5225,7 +5608,7 @@ mod tests {
             &[tx("users", joe_id).update(val!({"handle": "stale-optimistic-v1"}))],
         );
         state.pending_mutations.push(PendingMutation {
-            attr_flag: Default::default(),
+            facts: Default::default(),
             shown: Vec::new(),
             event_id: 1,
             client_event_id: "e-1".to_string(),
@@ -5310,7 +5693,7 @@ mod tests {
         let event_id = state.next_event_id;
         state.next_event_id += 1;
         state.pending_mutations.push(PendingMutation {
-            attr_flag: Default::default(),
+            facts: Default::default(),
             shown: Vec::new(),
             event_id,
             client_event_id: format!("e-{event_id}"),
@@ -5551,7 +5934,7 @@ mod tests {
         state.next_event_id += 1;
         let confirmed_at = confirmed_tx.map(|_| state.clock.now());
         state.pending_mutations.push(PendingMutation {
-            attr_flag: Default::default(),
+            facts: Default::default(),
             shown: Vec::new(),
             event_id,
             client_event_id: format!("e-{event_id}"),
@@ -5574,7 +5957,7 @@ mod tests {
         hold_write(&mut state, Some(100));
 
         advance(&now, Duration::from_secs(29));
-        assert!(!Reactor::cleanup_confirmed_mutations(&mut state));
+        assert!(Reactor::cleanup_confirmed_mutations(&mut state).is_none());
         assert_eq!(
             state.pending_mutations.len(),
             1,
@@ -5582,7 +5965,7 @@ mod tests {
         );
 
         advance(&now, Duration::from_secs(2));
-        assert!(Reactor::cleanup_confirmed_mutations(&mut state));
+        assert!(Reactor::cleanup_confirmed_mutations(&mut state).is_some());
         assert!(
             state.pending_mutations.is_empty(),
             "31 s after confirmation and no refresh: the query is taken to be unaffected"
@@ -5853,7 +6236,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "known cost: a refresh that follows a confirmed write runs every subscribed query again, because dropping the write's overlay may change any of them; running only the refreshed query needs a rule for which queries a write can change"]
     async fn a_refresh_after_a_confirmed_write_runs_only_the_query_it_refreshed() {
         let (reactor, users_result) = reactor_with_two_queries_and_a_confirmed_write().await;
 
@@ -5868,7 +6250,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "known cost: a refreshed query is rebuilt and run while the reactor's state lock is held for writing, so subscribe, transact and liveness wait for it; moving it out needs query stores that can be shared without a copy"]
     async fn the_state_lock_is_free_while_a_refreshed_query_runs() {
         let (reactor, users_result) = reactor_with_two_queries_and_a_confirmed_write().await;
 

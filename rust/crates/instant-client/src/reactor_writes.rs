@@ -486,7 +486,7 @@ impl Reactor {
                     tx_id: if confirmed { row.tx_id } else { None },
                     confirmed_at: confirmed.then(|| s.clock.now()),
                     order: event_id,
-                    attr_flag: Default::default(),
+                    facts: Default::default(),
                     shown: Vec::new(),
                 });
             }
@@ -784,7 +784,7 @@ impl Reactor {
             tx_id: None,
             confirmed_at: None,
             order: event_id,
-            attr_flag: Default::default(),
+            facts: Default::default(),
             shown: Vec::new(),
         });
         s.pending_txs.insert(
@@ -794,10 +794,15 @@ impl Reactor {
             },
         );
         count_unanswered(&s);
-        if let Some(held) = s.pending_mutations.last() {
-            super::device_rt::wrote(&s, &held.tx_steps);
-        }
-        Self::recompute_queries_with_optimistic(&mut s);
+        let touched = match s.pending_mutations.last() {
+            Some(held) => {
+                super::device_rt::wrote(&s, &held.tx_steps);
+                held.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()))
+            }
+            None => Arc::new(super::touch::Touched::everything()),
+        };
+        // Shown by the queries that read what it writes, and no others (#3468).
+        Self::recompute_queries_touched(&mut s, &touched, &[]);
         // The order on the wire is the order of the line. The write takes a
         // place in the queue of messages to send (under the state lock, so
         // in the order writes are made): with nothing on the wire it goes
@@ -1040,7 +1045,8 @@ fn withdraw(s: &mut ReactorState, event_id: u64) {
     let gone = s.pending_mutations.remove(index);
     super::device_rt::unwrote(s, &gone.tx_steps);
     s.writes.line.forget(&gone.client_event_id, &s.pending_mutations);
-    Reactor::recompute_queries_with_optimistic(s);
+    let touched = gone.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
+    Reactor::recompute_queries_touched(s, &touched, &[]);
     reconcile(s);
     count_unanswered(s);
 }
@@ -1583,7 +1589,8 @@ pub(super) fn transact_ok(
         },
     };
 
-    let mut removed_directly = false;
+    let mut removed_directly = super::touch::Touched::default();
+    let mut any_removed_directly = false;
     let mut affected_hashes: Vec<String> = Vec::new();
     match members {
         Some(members) => {
@@ -1614,8 +1621,10 @@ pub(super) fn transact_ok(
                     }
                     None => {
                         // Confirmed without a tx-id: nothing to wait for.
-                        s.pending_mutations.remove(i);
-                        removed_directly = true;
+                        let gone = s.pending_mutations.remove(i);
+                        let attrs = s.attrs_store.as_ref().or(s.declared_attrs.as_ref());
+                        removed_directly.extend(&gone.touches(attrs));
+                        any_removed_directly = true;
                     }
                 }
                 // Resolve this write's caller, if it still waits.
@@ -1662,13 +1671,23 @@ pub(super) fn transact_ok(
 
     // Clean up mutations that have been processed by all queries.
     let cleaned = Reactor::cleanup_confirmed_mutations(s);
-    if removed_directly {
+    if any_removed_directly {
         reconcile(s);
     }
-    if removed_directly || cleaned {
-        Reactor::recompute_queries_with_optimistic(s);
-    } else if !affected_hashes.is_empty() {
-        Reactor::recompute_queries(s, &affected_hashes);
+    // The writes that left wake the queries that read what they wrote
+    // (#3468), with those already past this transaction.
+    match (any_removed_directly, cleaned) {
+        (false, None) => {
+            if !affected_hashes.is_empty() {
+                Reactor::recompute_queries(s, &affected_hashes);
+            }
+        }
+        (_, cleaned) => {
+            if let Some(cleaned) = cleaned {
+                removed_directly.extend(&cleaned);
+            }
+            Reactor::recompute_queries_touched(s, &removed_directly, &affected_hashes);
+        }
     }
 }
 
@@ -1833,8 +1852,9 @@ fn refuse(
         server_type: server_type.map(String::from),
         message: message.clone(),
     });
-    // Every query without the refused write.
-    Reactor::recompute_queries_with_optimistic(s);
+    // Every query that showed the refused write, without it (#3468).
+    let touched = removed.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
+    Reactor::recompute_queries_touched(s, &touched, &[]);
     if let Some(pending) = s.pending_txs.remove(&removed.event_id) {
         let _ = pending
             .result_sender
@@ -1915,7 +1935,7 @@ pub(super) fn name_writes(cx: &SessionCtx<'_>, s: &mut ReactorState) {
                 write.tx_steps = core_steps(&steps);
                 write.tx_steps_json = steps;
                 write.shown.clear();
-                write.attr_flag = Default::default();
+                write.facts = Default::default();
             }
             Err(why) => unknown.push((write.client_event_id.clone(), why)),
         }
@@ -1947,7 +1967,24 @@ pub(super) fn session_opened(s: &mut ReactorState) {
     let Some(durable) = &s.writes.durable else { return };
     // An admin session has no user of its own to come back as.
     if s.config.admin_token.is_none() {
-        let user = s.user.as_ref().filter(|u| !u.is_null()).map(Value::to_string);
+        // #3445: the server's hello names the user by its own fields and
+        // never by the refresh token, and the stored user is the only place
+        // the token lives. The user kept is the server's fields with the
+        // token this session opened with, or the next launch opens as nobody.
+        //
+        // A hello that names nobody to a session opened with no token erases
+        // nothing: it says nothing about whose device it is. Only a sign-out
+        // ([`Reactor::set_stored_user`]) or a token the server answered with
+        // nobody forgets the user.
+        let Some(named) = s.user.clone().filter(|u| !u.is_null()) else {
+            if s.config.refresh_token.is_some() && s.writes.saved_user != Some(None) {
+                s.writes.saved_user = Some(None);
+                durable.submit("forget the refused user", |tx| tx.save_user(None));
+            }
+            return;
+        };
+        let token = s.config.refresh_token.as_deref();
+        let user = Some(kept_user(s.writes.saved_user.as_ref(), named, token).to_string());
         // The user the store already holds is not written again.
         if s.writes.saved_user.as_ref() == Some(&user) {
             return;
@@ -1955,6 +1992,34 @@ pub(super) fn session_opened(s: &mut ReactorState) {
         s.writes.saved_user = Some(user.clone());
         durable.submit("keep the signed-in user", move |tx| tx.save_user(user.as_deref()));
     }
+}
+
+/// The user a session's hello leaves in the store (#3445): what the store
+/// held of the same user (a host's own fields, such as when it was saved),
+/// the server's fields over it, and the refresh token the session opened
+/// with when the server did not state one.
+fn kept_user(stored: Option<&Option<String>>, named: Value, token: Option<&str>) -> Value {
+    let Value::Object(server) = named else {
+        return named;
+    };
+    let mut user = stored
+        .and_then(|kept| kept.as_deref())
+        .and_then(|json| serde_json::from_str::<Value>(json).ok())
+        .and_then(|kept| match kept {
+            Value::Object(kept) if kept.get("id") == server.get("id") => Some(kept),
+            _ => None,
+        })
+        .unwrap_or_default();
+    // A token the store held for another session is not this one's.
+    if token.is_some() {
+        user.remove("refresh_token");
+    }
+    user.extend(server);
+    if let Some(token) = token {
+        user.entry("refresh_token")
+            .or_insert_with(|| Value::String(token.to_owned()));
+    }
+    Value::Object(user)
 }
 
 /// The catalog as the store keeps it, each attribute `(id, json)` in the
@@ -2255,7 +2320,8 @@ pub(super) fn show_stored(s: &mut ReactorState, hash: &str, stored: Stored) {
     let (Some(attrs), Some(sub)) = (s.attrs_store.as_ref(), s.queries.get_mut(hash)) else {
         return;
     };
-    if sub.server_store.is_some() {
+    // A store out being computed (#3468) is a base already.
+    if sub.server_store.is_some() || sub.lent.is_some() {
         return;
     }
     // Straight from the stored bytes into the store's own values.

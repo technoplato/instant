@@ -1115,6 +1115,107 @@ async fn the_signed_in_user_is_kept_and_the_next_launch_signs_in_as_them_with_no
     reactor.stop().await;
 }
 
+/// #3445 (build 524): the server's hello names the user by its own fields
+/// (`id`, `email`, `isGuest`…) and never by the refresh token. The token the
+/// session opened with is the only one there is, so the user the store keeps
+/// must carry it, or the next launch opens as nobody and every write is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hello_that_names_the_user_without_a_token_keeps_the_token_the_session_opened_with() {
+    // The shape the real server sends: no refresh_token.
+    let server_user =
+        json!({"id": "u-1", "email": "someone@example.test", "isGuest": false, "type": "user"});
+    let mock = Mock::start(Opts {
+        user: Some(server_user.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let path = temp_store("hello-without-token");
+    {
+        let durable = Durable::open(&path, DurableOptions::default()).unwrap();
+        let cfg = ConnectionConfig::user("app", "the-users-token").with_ws_uri(&mock.url());
+        let reactor = Reactor::open(cfg, quick(), durable.clone()).await.unwrap();
+        reactor.start().await.unwrap();
+        reactor
+            .wait_for_attrs(Duration::from_secs(5))
+            .await
+            .unwrap();
+        eventually("the user is kept with the session's token", async || {
+            let kept = durable.run(|tx| tx.load_user()).await.unwrap();
+            kept.and_then(|json| serde_json::from_str::<Value>(&json).ok())
+                .is_some_and(|u| u["id"] == "u-1" && u["refresh_token"] == "the-users-token")
+        })
+        .await;
+        reactor.stop().await;
+    }
+
+    // Launch 2 is handed no token: it must sign in as him from the store.
+    let durable = Durable::open(&path, DurableOptions::default()).unwrap();
+    let cfg = ConnectionConfig::anonymous("app").with_ws_uri(&mock.url());
+    let reactor = Reactor::open(cfg, quick(), durable.clone()).await.unwrap();
+    reactor.start().await.unwrap();
+    reactor
+        .wait_for_attrs(Duration::from_secs(5))
+        .await
+        .unwrap();
+    let inits = mock.frames_with_op("init");
+    assert_eq!(inits.len(), 2);
+    assert_eq!(
+        inits[1].1["refresh-token"],
+        json!("the-users-token"),
+        "the second launch opens as the user, from the token the store kept"
+    );
+    // And its own hello does not drop the token again.
+    reactor.stop().await;
+    let kept: Value = serde_json::from_str(
+        &durable
+            .run(|tx| tx.load_user())
+            .await
+            .unwrap()
+            .expect("a user is kept"),
+    )
+    .unwrap();
+    assert_eq!(kept["refresh_token"], "the-users-token");
+    assert_eq!(
+        kept["email"], "someone@example.test",
+        "with the server's fields"
+    );
+}
+
+/// #3445: a session opened with no token is told of no user. That says
+/// nothing about who the device belongs to: only a sign-out forgets the
+/// stored user, never a hello.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anonymous_hello_never_erases_the_stored_user() {
+    let mock = Mock::start(Opts::default()).await;
+    let path = temp_store("anonymous-hello");
+    let kept_user = r#"{"id":"u-1","type":"user"}"#;
+    {
+        let durable = Durable::open(&path, DurableOptions::default()).unwrap();
+        durable
+            .run(move |tx| tx.save_user(Some(kept_user)))
+            .await
+            .unwrap();
+    }
+    let durable = Durable::open(&path, DurableOptions::default()).unwrap();
+    let cfg = ConnectionConfig::anonymous("app").with_ws_uri(&mock.url());
+    let reactor = Reactor::open(cfg, quick(), durable.clone()).await.unwrap();
+    reactor.start().await.unwrap();
+    reactor
+        .wait_for_attrs(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(reactor.user().await, None, "the server named nobody");
+    // Give the store's writer its turn, then read what it holds.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    reactor.stop().await;
+    assert_eq!(
+        durable.run(|tx| tx.load_user()).await.unwrap().as_deref(),
+        Some(kept_user),
+        "the hello of a session with no token left the stored user alone"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_id_is_the_same_after_a_restart() {
     let nowhere = Mock::free_addr().await;
