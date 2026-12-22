@@ -2598,7 +2598,7 @@ fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
         .update("todos", "ok-2", &[("title", Value::from("chunks"))])
         .finish();
     store.transact(plain.clone(), &chunks).unwrap();
-    let page = store.pending_page(10).unwrap();
+    let page = store.pending_page(None, 10, vec![]).unwrap();
     assert_eq!(
         page.iter()
             .map(|w| w.mutation_id.as_str())
@@ -2606,9 +2606,12 @@ fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
         vec![waiting.as_str(), plain.as_str()]
     );
     assert!(page.iter().all(|w| w.created_at_ms > 0));
-    assert_eq!(store.pending_page(1).unwrap().len(), 1);
+    // A page at a time, and those that name an entity.
+    assert_eq!(store.pending_page(None, 1, vec![]).unwrap(), page[..1]);
+    assert_eq!(store.pending_page(Some(page[0].place), 1, vec![]).unwrap(), page[1..]);
+    assert_eq!(store.pending_page(None, 10, vec!["ok-2".into()]).unwrap(), page[1..]);
     assert!(matches!(
-        store.pending_page(0),
+        store.pending_page(None, 0, vec![]),
         Err(FfiError::BadInput { .. })
     ));
     let body = store
@@ -2640,6 +2643,49 @@ fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
         store.flush().unwrap();
         bodies() == 0 && rows_in(&path, "outbox") == 0
     });
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_host_takes_back_a_write_no_server_was_given_and_is_told_so() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"id": "t1", "title": "the server's"}));
+    let path = temp_store("taken-back");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let mut mirror = Mirror::default();
+    let titled = |title: &str| vec![("t1".to_owned(), title.to_owned())];
+    let todos = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    store.connect().unwrap();
+    signals.until_true("the server's row is shown", || {
+        mirror.pull(&store, todos);
+        mirror.titles() == titled("the server's")
+    });
+    store.disconnect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Closed);
+
+    let mistake = new_id();
+    let chunks = WriteBuffer::new().update("todos", "t1", &[("title", Value::from("a mistake"))]).finish();
+    assert_eq!(store.transact(mistake.clone(), &chunks).unwrap(), [todos]);
+    mirror.pull(&store, todos);
+    assert_eq!(mirror.titles(), titled("a mistake"));
+    assert!(!store.pending_page(None, 10, vec!["t1".into()]).unwrap()[0].offered);
+
+    let done = store.discard_pending(vec![mistake.clone(), new_id()]).unwrap();
+    assert_eq!((done.discarded, done.kept), (vec![mistake.clone()], vec![]));
+    assert_eq!(done.changed, [todos], "and the row is ready to be pulled now");
+    mirror.pull(&store, todos);
+    assert_eq!(mirror.titles(), titled("the server's"));
+    assert_eq!(store.pending_count(), 0);
+    assert_eq!(rows_in(&path, "outbox"), 0);
+    signals.until("the host is told", |heard| {
+        heard.contains(&Signal::Mutation(mistake.clone(), FfiMutationState::TakenBack)).then_some(())
+    });
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    store.flush().unwrap();
+    assert!(mock.frames_with_op("transact").is_empty(), "it is never sent");
     store.close();
 }
 
@@ -2969,12 +3015,15 @@ fn a_store_that_never_connected_shows_its_writes_by_the_attributes_the_host_decl
             && shown(&mirror, "status").contains(&("t1".to_owned(), "kept".to_owned()))
     });
     assert!(from_server(&mirror) && !device_only(&mirror));
-    let steps: Vec<serde_json::Value> = frames_of_steps(&mock)
-        .into_iter()
-        .flat_map(|frame| frame.as_array().cloned().unwrap_or_default())
-        .collect();
+    let steps = || -> Vec<serde_json::Value> {
+        frames_of_steps(&mock)
+            .into_iter()
+            .flat_map(|frame| frame.as_array().cloned().unwrap_or_default())
+            .collect()
+    };
+    signals.until_true("both writes are sent", || steps().len() == 3);
     assert_eq!(
-        steps,
+        steps(),
         vec![
             json!([
                 "add-triple",
