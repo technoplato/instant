@@ -175,6 +175,7 @@ pub(super) fn said_again(s: &mut ReactorState, mut taken: Vec<String>) -> Vec<St
     if !s.pending_mutations[..last].iter().any(waits) {
         return taken;
     }
+    let given = taken.len();
     let attrs = s.catalogs.all();
     let mut said = Said::default();
     let mut left: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -194,6 +195,16 @@ pub(super) fn said_again(s: &mut ReactorState, mut taken: Vec<String>) -> Vec<St
         } else {
             keep_only(s, place, &steps);
         }
+    }
+    let with_them = &taken[given..];
+    if !with_them.is_empty() {
+        tracing::info!(
+            name: "outbox.mutation.superseded",
+            notice = true,
+            count = with_them.len(),
+            mutation_ids = %crate::persist::a_dozen(with_them.iter().map(String::as_str)),
+            "instant-client: later writes that the server accepted say all that these do; they are taken with them"
+        );
     }
     taken
 }
@@ -267,6 +278,29 @@ enum Until {
     TheRows(#[allow(dead_code)] Later),
 }
 
+impl Until {
+    /// Say that a refused write waits for this.
+    fn say(&self, id: &str, error: &ServerError) {
+        let (error_message, server_trace_id) = (error.message.as_str(), error.trace_id.as_deref());
+        match self {
+            Until::ALaterWrite => tracing::info!(
+                name: "outbox.mutation.refusal-parked",
+                mutation_id = id,
+                error_message,
+                server_trace_id,
+                "instant-client: the server refused a write it may have taken before; a later one, not answered yet, says it too"
+            ),
+            Until::TheRows(_) => tracing::info!(
+                name: "outbox.mutation.refusal-awaiting-server-result",
+                mutation_id = id,
+                error_message,
+                server_trace_id,
+                "instant-client: the server refused a write it may have taken before; the rows that would show it are to come"
+            ),
+        }
+    }
+}
+
 /// What a refusal of a write comes to.
 enum Verdict {
     /// The server has what the write says.
@@ -319,12 +353,12 @@ fn judge(s: &ReactorState, place: usize) -> Verdict {
 
 /// The server refused this write, which it was offered alone.
 pub(super) fn refused(cx: &SessionCtx<'_>, s: &mut ReactorState, id: &str, error: &ServerError) {
-    settle(cx.state, cx.mutation_error_tx, s, id, error, tokio::time::Instant::now());
+    settle(cx.state, cx.mutation_error_tx, s, id, error, tokio::time::Instant::now(), None);
     a_later_write_ended(cx.state, cx.mutation_error_tx, s);
 }
 
 /// Give the write what its refusal, which came at `since`, comes to as far as
-/// is known now.
+/// is known now. `waited` for something already, when it was looked at before.
 fn settle(
     state: &Arc<RwLock<ReactorState>>,
     errors: &Listener<MutationError>,
@@ -332,6 +366,7 @@ fn settle(
     id: &str,
     error: &ServerError,
     since: tokio::time::Instant,
+    waited: Option<&Until>,
 ) {
     let waits = |write: &PendingMutation| write.client_event_id == id && write.tx_id.is_none();
     let Some(place) = s.pending_mutations.iter().position(waits) else { return };
@@ -339,7 +374,11 @@ fn settle(
         Verdict::Refused => return refuse(errors, s, id, error),
         Verdict::Taken => {
             tracing::info!(
-                event_id = %id,
+                name: "outbox.mutation.refusal-superseded",
+                notice = true,
+                mutation_id = id,
+                error_message = error.message.as_str(),
+                server_trace_id = error.trace_id.as_deref(),
                 "instant-client: the server refused a write it was offered before, and holds what the write says: it is taken"
             );
             // As far as any of its rows have come.
@@ -363,7 +402,11 @@ fn settle(
             })))
         }
     };
-    tracing::info!(event_id = %id, "instant-client: the server refused a write it may have taken before; waiting to know");
+    // Said once, however often what comes leaves it waiting for the same.
+    let waits_for = std::mem::discriminant(&until);
+    if waited.is_none_or(|waited| std::mem::discriminant(waited) != waits_for) {
+        until.say(id, error);
+    }
     let doubt = Doubt { write: id.to_string(), error: error.clone(), since, until };
     s.writes.line.doubts.push(doubt);
 }
@@ -385,7 +428,7 @@ fn settle_again(
     let place = |doubt: &Doubt| s.pending_mutations.iter().position(|write| write.client_event_id == doubt.write);
     now.sort_by_key(|doubt| std::cmp::Reverse(place(doubt)));
     for doubt in now {
-        settle(state, errors, s, &doubt.write, &doubt.error, doubt.since);
+        settle(state, errors, s, &doubt.write, &doubt.error, doubt.since, Some(&doubt.until));
     }
 }
 

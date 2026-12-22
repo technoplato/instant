@@ -213,9 +213,16 @@ impl Durable {
     fn spawn(mut store: Store, query_cache_limit: usize) -> Durable {
         let (jobs, inbox) = mpsc::channel::<Work>();
         let meters = store.meters();
+        // Its thread is nobody else's: what it says is heard by whoever hears
+        // the one that opened the store. With nobody there, it is left to
+        // whoever comes to hear the whole program.
+        let heard_by = tracing::dispatcher::get_default(|by| {
+            (!by.is::<tracing::subscriber::NoSubscriber>()).then(|| by.clone())
+        });
         std::thread::Builder::new()
             .name("instant-store".into())
             .spawn(move || {
+                let _heard = heard_by.as_ref().map(tracing::dispatcher::set_default);
                 let mut batch: Vec<Work> = Vec::new();
                 let mut writes: Vec<Box<dyn Change>> = Vec::new();
                 // Whether a long run is being put into its tables: a part at a
@@ -353,7 +360,8 @@ impl Durable {
     }
 
     /// Send `f` to the store without waiting. It runs after everything sent
-    /// before it. A failure is logged: nobody is waiting to be told.
+    /// before it. A failure is an error in the log: nobody is waiting to be
+    /// told.
     pub fn submit(
         &self,
         what: &'static str,
@@ -373,10 +381,19 @@ impl Durable {
     ) {
         // Whether it is told here or on the store's thread, it is told once.
         let _ = self.jobs.send(Job::work(f, move |told| {
-            if let Err(why) = told {
-                tracing::warn!("instant-client: the store could not {what}: {why}");
-                failed();
+            let Err(why) = told else { return };
+            if why == CLOSED {
+                // Whoever closed it knows.
+                tracing::debug!("instant-client: {CLOSED}, and did not {what}");
+            } else {
+                tracing::error!(
+                    name: "store.work-failed",
+                    work = what,
+                    error = %why,
+                    "instant-client: the store could not {what}: {why}"
+                );
             }
+            failed();
         }));
     }
 

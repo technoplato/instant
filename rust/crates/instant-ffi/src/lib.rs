@@ -1038,6 +1038,8 @@ struct Shared {
 #[derive(uniffi::Object)]
 pub struct FfiStore {
     runtime: RwLock<Option<Runtime>>,
+    /// Hears what is said inside a call of the host's, on the host's thread.
+    log: tracing::Dispatch,
     reactor: Arc<Reactor>,
     durable: Durable,
     signals: Arc<Signals>,
@@ -1120,7 +1122,7 @@ impl FfiStore {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match runtime.as_ref() {
-            Some(runtime) => Ok(runtime.block_on(work)),
+            Some(runtime) => Ok(tracing::dispatcher::with_default(&self.log, || runtime.block_on(work))),
             None => Err(FfiError::Unavailable {
                 message: "the store is closed".to_owned(),
             }),
@@ -1308,6 +1310,18 @@ impl FfiStore {
                     .to_owned(),
             });
         }
+        let counters = Arc::new(Counters::default());
+        let signals = Arc::new(Signals {
+            host: signals,
+            counters: counters.clone(),
+        });
+        let log = log::listening({
+            let signals = signals.clone();
+            move |line| signals.out().said(line)
+        });
+        // To the end of this call. The store's thread, started in it, is
+        // heard by whoever hears this one.
+        let _heard = tracing::dispatcher::set_default(&log);
         let threads = match options.runtime_threads {
             0 => 2,
             n => n as usize,
@@ -1315,6 +1329,10 @@ impl FfiStore {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
             .thread_name("instant-client")
+            .on_thread_start({
+                let log = log.clone();
+                move || log::hear_this_thread(&log)
+            })
             .enable_all()
             .build()
             .map_err(|e| FfiError::Unavailable {
@@ -1344,11 +1362,6 @@ impl FfiStore {
             message: format!("could not open the store at {}: {e}", path.display()),
         })?;
 
-        let counters = Arc::new(Counters::default());
-        let signals = Arc::new(Signals {
-            host: signals,
-            counters: counters.clone(),
-        });
         let host = (options.transport == FfiTransportMode::HostTransport)
             .then(|| HostSockets::new(signals.clone() as Arc<dyn HostSocketDriver>));
 
@@ -1432,6 +1445,7 @@ impl FfiStore {
 
         Ok(Arc::new(FfiStore {
             runtime: RwLock::new(Some(runtime)),
+            log,
             reactor,
             durable,
             signals,

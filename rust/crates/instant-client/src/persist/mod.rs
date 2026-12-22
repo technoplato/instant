@@ -414,6 +414,12 @@ fn version(conn: &Connection) -> Result<i64> {
     Ok(conn.prepare_cached("PRAGMA data_version")?.query_row((), |r| r.get(0))?)
 }
 
+/// The first dozen of these writes' ids, for a line of the log: enough to
+/// find the rest by.
+pub(crate) fn a_dozen<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
+    ids.into_iter().take(12).collect::<Vec<_>>().join(",")
+}
+
 /// The system's clock, in milliseconds since 1970.
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -575,6 +581,7 @@ impl Store {
             refused: self.refused,
             known: self.known,
             counts: PersistMetrics::default(),
+            retired: Vec::new(),
             files: peer::PeerFiles::new(
                 self.peer_dir.as_deref(),
                 self.durability == Durability::Full,
@@ -594,6 +601,7 @@ impl Store {
             tx,
             known,
             mut counts,
+            retired,
             files,
             names,
             laid,
@@ -616,6 +624,7 @@ impl Store {
                 self.known = known;
                 counts.commits = u64::from(writes);
                 self.meters.add(&counts);
+                outbox::say_retired(&retired);
                 return Ok(value);
             }
         }
@@ -695,6 +704,9 @@ pub struct Tx<'a> {
     pub(crate) known: Known,
     /// What this transaction has written so far.
     pub(crate) counts: PersistMetrics,
+    /// The refusals it has let go of, which is said once they are gone from
+    /// the disk.
+    pub(crate) retired: Vec<outbox::Retired>,
     /// The files of a peer's large frames this transaction wrote and forgot.
     pub(crate) files: peer::PeerFiles<'a>,
     /// The names the device's rows use, kept between transactions.
@@ -839,7 +851,7 @@ impl Tx<'_> {
     /// prepared once.
     pub fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.exec("SAVEPOINT step", ())?;
-        let (known, counts) = (self.known, self.counts);
+        let (known, counts, retired) = (self.known, self.counts, self.retired.len());
         match f(self) {
             Ok(value) => {
                 self.exec("RELEASE step", ())?;
@@ -848,6 +860,7 @@ impl Tx<'_> {
             Err(error) => {
                 self.known = known;
                 self.counts = counts;
+                self.retired.truncate(retired);
                 // A name the step added is undone with it.
                 self.names.forget();
                 self.laid.forget();

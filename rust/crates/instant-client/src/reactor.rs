@@ -3790,7 +3790,7 @@ impl Reactor {
                             }
                         } else {
                             tracing::warn!(
-                                query = ?query,
+                                query = query.map(tracing::field::display),
                                 "instant-client: refresh-ok computation carried no array instaql-result for unsubscribed query"
                             );
                         }

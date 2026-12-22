@@ -14,6 +14,11 @@
 //! the store opens, or as it closes, is as sure to come as any other. Two
 //! clients in one process each hear their own.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt::Debug;
+use tracing::dispatcher::DefaultGuard;
+use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 
@@ -39,7 +44,7 @@ pub struct FfiLogLine {
     pub event: Option<String>,
     pub message: String,
     /// What it says besides, by name.
-    pub fields: std::collections::HashMap<String, String>,
+    pub fields: HashMap<String, String>,
     /// Where it was said.
     pub file: Option<String>,
     pub line: Option<u32>,
@@ -50,6 +55,16 @@ pub(crate) fn listening(told: impl Fn(FfiLogLine) + Send + Sync + 'static) -> Di
     Dispatch::new(HostLog(told))
 }
 
+thread_local! {
+    static HEARD_BY: RefCell<Option<DefaultGuard>> = const { RefCell::new(None) };
+}
+
+/// From now on, and for as long as this thread runs, `log` hears it.
+pub(crate) fn hear_this_thread(log: &Dispatch) {
+    let heard = tracing::dispatcher::set_default(log);
+    HEARD_BY.with(|by| *by.borrow_mut() = Some(heard));
+}
+
 struct HostLog<T>(T);
 
 impl<T: Fn(FfiLogLine) + Send + Sync + 'static> Subscriber for HostLog<T> {
@@ -57,7 +72,30 @@ impl<T: Fn(FfiLogLine) + Send + Sync + 'static> Subscriber for HostLog<T> {
         line.is_event() && *line.level() <= Level::INFO && line.target().starts_with("instant_")
     }
 
-    fn event(&self, _said: &Event<'_>) {}
+    fn event(&self, said: &Event<'_>) {
+        let mut words = Words::default();
+        said.record(&mut words);
+        let line = said.metadata();
+        // One nobody named is called by where it stands.
+        let event = Some(line.name()).filter(|name| !name.starts_with("event "));
+        self.0(FfiLogLine {
+            level: match *line.level() {
+                Level::ERROR => FfiLogLevel::Error,
+                Level::WARN => FfiLogLevel::Warning,
+                _ if words.is_notice => FfiLogLevel::Notice,
+                _ => FfiLogLevel::Info,
+            },
+            event: event.map(str::to_owned),
+            message: words.message,
+            fields: words.fields,
+            file: line.file().map(str::to_owned),
+            line: line.line(),
+        });
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::INFO)
+    }
 
     // The client says lines, and measures no spans.
     fn new_span(&self, _: &Attributes<'_>) -> Id {
@@ -67,6 +105,44 @@ impl<T: Fn(FfiLogLine) + Send + Sync + 'static> Subscriber for HostLog<T> {
     fn record_follows_from(&self, _: &Id, _: &Id) {}
     fn enter(&self, _: &Id) {}
     fn exit(&self, _: &Id) {}
+}
+
+/// What a line says.
+#[derive(Default)]
+struct Words {
+    message: String,
+    /// `notice = true`: `tracing` has no level between information and a
+    /// warning.
+    is_notice: bool,
+    fields: HashMap<String, String>,
+}
+
+impl Words {
+    fn add(&mut self, field: &Field, value: String) {
+        match field.name() {
+            "message" => self.message = value,
+            name => {
+                self.fields.insert(name.to_owned(), value);
+            }
+        }
+    }
+}
+
+impl Visit for Words {
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        match field.name() {
+            "notice" => self.is_notice = value,
+            _ => self.add(field, value.to_string()),
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.add(field, value.to_owned());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        self.add(field, format!("{value:?}"));
+    }
 }
 
 #[cfg(test)]

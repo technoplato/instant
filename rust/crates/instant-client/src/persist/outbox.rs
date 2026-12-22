@@ -269,6 +269,29 @@ impl PageLimit {
     }
 }
 
+/// A refusal that was let go of.
+pub(crate) struct Retired {
+    id: i64,
+    event_id: String,
+    slots: i64,
+}
+
+/// Say which refusals went, once the disk is without them: this line is all
+/// that is left of them.
+pub(super) fn say_retired(gone: &[Retired]) {
+    if gone.is_empty() {
+        return;
+    }
+    tracing::info!(
+        name: "outbox.mutation.retired",
+        notice = true,
+        count = gone.len(),
+        slots = gone.iter().map(|refusal| refusal.slots).sum::<i64>(),
+        mutation_ids = %super::a_dozen(gone.iter().map(|refusal| refusal.event_id.as_str())),
+        "instant-client: refused writes were let go of; each held nothing that the server lacks"
+    );
+}
+
 /// What makes a refusal superseded, as SQL. A macro so that each statement
 /// using it is one fixed text, prepared once.
 macro_rules! superseded {
@@ -1076,14 +1099,18 @@ impl Tx<'_> {
     }
 
     fn retire_superseded(&mut self, at_most: i64) -> Result<usize> {
-        self.exec(
-            concat!(
-                "DELETE FROM refused WHERE id IN (SELECT id FROM refused WHERE ",
-                superseded!(),
-                " ORDER BY id LIMIT ?1)"
-            ),
-            [at_most],
-        )
+        let mut delete = self.tx.prepare_cached(concat!(
+            "DELETE FROM refused WHERE id IN (SELECT id FROM refused WHERE ",
+            superseded!(),
+            " ORDER BY id LIMIT ?1) RETURNING id, event_id, slot_count"
+        ))?;
+        let mut gone = delete
+            .query_map([at_most], |r| Ok(Retired { id: r.get(0)?, event_id: r.get(1)?, slots: r.get(2)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        gone.sort_unstable_by_key(|refusal| refusal.id);
+        let count = gone.len();
+        self.retired.append(&mut gone);
+        Ok(count)
     }
 
     /// Apply the store's size rule to the refusals it holds now. Adding and

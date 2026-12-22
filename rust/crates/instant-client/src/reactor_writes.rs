@@ -1896,9 +1896,14 @@ async fn unanswered(
     let line = &s.writes.line;
     let Some(flight) = line.late.iter().find(|flight| flight.turn == turn) else { return };
     let waits = |write: &PendingMutation| write.tx_id.is_none() && flight.members.contains(&write.client_event_id);
+    let expired: Vec<&str> =
+        s.pending_mutations.iter().filter(|write| waits(write)).map(|write| write.client_event_id.as_str()).collect();
     let is_open = *status.borrow() == ConnectionStatus::Authenticated;
-    if let (Some(reconnect), true, true) = (&line.reconnect, is_open, s.pending_mutations.iter().any(waits)) {
+    if let (Some(reconnect), true, false) = (&line.reconnect, is_open, expired.is_empty()) {
         tracing::warn!(
+            name: "outbox.mutation.ack-timeout-batch",
+            expired_count = expired.len(),
+            expired_mutation_ids = %crate::persist::a_dozen(expired.iter().copied()),
             "instant-client: the server has not answered a frame of writes for {limit:?}; they are offered again over a new connection"
         );
         let _ = reconnect.send(());
