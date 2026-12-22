@@ -16,6 +16,10 @@
 
 mod support;
 
+#[path = "support/by_hand.rs"]
+#[allow(dead_code)]
+mod by_hand;
+
 use instant_client::durable::{Durable, DurableOptions};
 use instant_client::persist::device::{Rows, Scope};
 use instant_client::{ClientOptions, ConnectionConfig, QueryState, Reactor};
@@ -245,6 +249,51 @@ async fn a_write_the_server_took_is_kept_with_no_query_open() {
     );
     let rows = reactor.device_read(Scope::of("todos")).await.expect("read after a relaunch");
     assert_eq!(titles(&rows), held(&[("t5", "written here")]));
+    reactor.stop().await;
+}
+
+/// A write the server took stays in the client's line until every open query's
+/// answer has passed it. After a reconnect that is until the slowest query is
+/// answered again, and for one the server keeps failing it is far longer. The
+/// write's values are in the device's rows by then, and the server may have
+/// said newer ones since: they are what is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_server_says_after_it_took_a_write_is_what_is_read() {
+    let mock = Mock::start(by_hand::waiting_for_the_test()).await;
+    mock.put("todos", "t1", json!({"title": "one", "status": "open"}));
+    mock.put("notes", "n1", json!({"title": "a note"}));
+    let path = temp_store("newer");
+    let (reactor, _durable) = open(&path, &mock.url()).await;
+    let mut todos = reactor.subscribe(json!({"todos": {}})).await;
+    let mut notes = reactor.subscribe(json!({"notes": {}})).await;
+    by_hand::answer(&mock, &by_hand::asking(&mock, "todos", 0).await, 1);
+    by_hand::answer(&mock, &by_hand::asking(&mock, "notes", 0).await, 1);
+    wait_for_count(&mut todos, "todos", 1).await;
+    wait_for_count(&mut notes, "notes", 1).await;
+
+    let title = attr_id("todos", "title");
+    let ours = reactor.enqueue_write(json!([["add-triple", "t1", title, "ours"]])).await.expect("held");
+    by_hand::request(&mock, "transact", 0).await;
+    mock.send(Ctl::ReplyTransact { idx: 0, ok: true });
+    ours.confirmed().await.expect("the server takes it");
+    eventually_titles(&reactor, "this device's own", &held(&[("t1", "ours")])).await;
+
+    // The connection is lost, another device names the row, and the new
+    // connection answers the todos before the notes.
+    mock.send(Ctl::DropAll);
+    mock.put("todos", "t1", json!({"title": "theirs", "status": "open"}));
+    by_hand::asking(&mock, "notes", 1).await;
+    by_hand::answer(&mock, &by_hand::asking(&mock, "todos", 1).await, 900);
+    eventually_titles(&reactor, "the server's newer word", &held(&[("t1", "theirs")])).await;
+    assert_eq!(reactor.liveness().await.pending_writes, 1, "the write is still in the line");
+
+    // By its id as well as in a list.
+    let one = reactor.device_entities(vec!["t1".to_string()]).await.expect("read by id");
+    assert_eq!(titles(&one), held(&[("t1", "theirs")]));
+
+    // A write made now is this device's newest word, and is shown over it.
+    reactor.enqueue_write(json!([["add-triple", "t1", title, "ours again"]])).await.expect("held");
+    eventually_titles(&reactor, "the unanswered write", &held(&[("t1", "ours again")])).await;
     reactor.stop().await;
 }
 
