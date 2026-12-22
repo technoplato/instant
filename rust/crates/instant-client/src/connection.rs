@@ -173,6 +173,12 @@ pub const MAX_BATCH_STEPS: usize = 256;
 /// connection if no answer ever comes.
 pub const DEFAULT_WRITE_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a connection that is open may leave a frame of writes unanswered
+/// before another is made, over which they are offered again. Long: a server
+/// under load still answers, and a new connection asks it for everything
+/// again.
+pub const DEFAULT_WRITE_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// What the socket keeps ready for reading, in bytes: 64 KiB. Most messages
 /// (a write's answer, a refresh delta, a ping) fit in it many times over,
 /// and are read where they lie.
@@ -304,6 +310,9 @@ pub struct ClientOptions {
     /// How long an unanswered frame of writes holds the writes behind it
     /// ([`DEFAULT_WRITE_ANSWER_TIMEOUT`]).
     pub write_answer_timeout: std::time::Duration,
+    /// How long an open connection may leave a frame of writes unanswered
+    /// before it makes way for another ([`DEFAULT_WRITE_ANSWER_LIMIT`]).
+    pub write_answer_limit: std::time::Duration,
     /// A host that owns the socket ([`crate::host`]). `None`: the client
     /// opens its own.
     pub host_sockets: Option<crate::host::HostSockets>,
@@ -342,6 +351,7 @@ impl Default for ClientOptions {
             max_batch_writes: MAX_BATCH_WRITES,
             max_batch_steps: MAX_BATCH_STEPS,
             write_answer_timeout: DEFAULT_WRITE_ANSWER_TIMEOUT,
+            write_answer_limit: DEFAULT_WRITE_ANSWER_LIMIT,
             host_sockets: None,
             compression: true,
             local_answers: false,
@@ -428,6 +438,13 @@ impl ClientOptions {
     /// Set how long an unanswered frame of writes holds the writes behind it.
     pub fn with_write_answer_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.write_answer_timeout = timeout;
+        self
+    }
+
+    /// Set how long an open connection may leave a frame of writes
+    /// unanswered before it makes way for another.
+    pub fn with_write_answer_limit(mut self, limit: std::time::Duration) -> Self {
+        self.write_answer_limit = limit;
         self
     }
 
