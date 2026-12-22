@@ -144,3 +144,53 @@ fn an_entity_many_point_at_goes_at_the_cost_of_each_once() {
     assert_eq!(store.entity_count(), 1 + NOTES);
     assert_eq!(store.entity(&Eid::of(&note(3))).expect("held").len(), 2, "its author is gone");
 }
+
+/// A board and its notes as a nested query's answer brings them: the board in
+/// its own node, and again beside each note it holds, notes the last to the
+/// first.
+fn a_nested_answer(notes: usize) -> Vec<Vec<Value>> {
+    let mut triples = vec![triple("board", "board-id", "board"), triple("board", "board-title", "a board")];
+    for n in (0..notes).rev() {
+        triples.push(triple("board", "board-notes", &note(n)));
+        triples.push(triple(&note(n), "note-id", &note(n)));
+        triples.push(triple(&note(n), "note-text", "a text"));
+    }
+    triples
+}
+
+/// The first answer, the same one restated, and one with a note more: each is
+/// taken in at the cost of its triples.
+#[test]
+fn an_entity_named_beside_each_of_its_children_is_put_together_once() {
+    let attrs = world();
+    let mut store = CompactStore::new();
+    let mut taken_in = |what: &str, answer: Vec<Vec<Value>>| {
+        probe::reset();
+        let stats = store.apply_result(&attrs, &answer);
+        let read = probe::triples_read();
+        assert!(read <= 16 * answer.len() as u64, "{what}: {read} triples read, for an answer of {}", answer.len());
+        assert_eq!(store.len(), answer.len());
+        assert_eq!(store.links_to(&Eid::of(&note(3))).len(), 1);
+        (stats.entities_added, stats.entities_changed, stats.entities_unchanged)
+    };
+    assert_eq!(taken_in("first", a_nested_answer(NOTES)), (1 + NOTES, 0, 0));
+    assert_eq!(taken_in("restated", a_nested_answer(NOTES)), (0, 0, 1 + NOTES));
+    assert_eq!(taken_in("a note more", a_nested_answer(NOTES + 1)), (1, 1, NOTES));
+}
+
+/// An entity of many triples that the server restates as it is held has not
+/// changed: nobody is told of it, and nothing is written again.
+#[test]
+fn an_entity_of_many_triples_restated_as_held_has_not_changed() {
+    let attrs = world();
+    let mut store = a_board_of_notes(&attrs);
+    let mut again = store.all_triples();
+    again.reverse();
+    again.sort_by_key(|triple| triple[0].as_str().map(str::to_string));
+    probe::reset();
+    let (stats, diff) = store.apply_result_with_diff(&attrs, &again);
+    assert!(!stats.changed(), "{stats:?}");
+    assert!(diff.is_empty(), "{} named as changed", diff.len());
+    let read = probe::triples_read();
+    assert!(read <= 16 * IN_ALL as u64, "{read} triples read, for {IN_ALL} in all");
+}
