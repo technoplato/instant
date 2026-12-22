@@ -335,6 +335,8 @@ struct Found {
     delivery_state: Option<String>,
     failure_message: Option<String>,
     server_tx: Option<String>,
+    /// The Swift client gave it to a server, or does not say that it did not.
+    offered: bool,
     /// Held aside by the Swift client and dealt with since.
     resolved: bool,
     reason: Option<String>,
@@ -393,7 +395,7 @@ fn outbox_rows(source: &Connection) -> Result<Vec<Found>> {
         "LEFT JOIN instant_outbox_bodies b ON b.mutation_id = o.mutation_id"
     };
     let sql = format!(
-        "SELECT o.mutation_id, o.status, o.created_at_ms, {}, {}, {}, {}, {}, {}, {}, {}
+        "SELECT o.mutation_id, o.status, o.created_at_ms, {}, {}, {}, {}, {}, {}, {}, {}, COALESCE({}, 1) <> 0
            FROM instant_outbox o {join}
           ORDER BY o.created_at_ms, o.mutation_id",
         optional_column("delivery_state"),
@@ -404,6 +406,7 @@ fn outbox_rows(source: &Connection) -> Result<Vec<Found>> {
         body("lifecycle_json"),
         body("quarantine_json"),
         body("quarantine_lifecycle_json"),
+        optional_column("delivery_started"),
     );
     let mut select = source.prepare(&sql)?;
     let rows = select
@@ -427,6 +430,7 @@ fn outbox_rows(source: &Connection) -> Result<Vec<Found>> {
                 lifecycle: r.get(8)?,
                 quarantine_body: r.get(9)?,
                 quarantine_lifecycle: r.get(10)?,
+                offered: r.get(11)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -470,6 +474,7 @@ fn quarantine_rows(source: &Connection) -> Result<Vec<Found>> {
                 lifecycle: Value::Null,
                 quarantine_body: Value::Null,
                 quarantine_lifecycle: Value::Null,
+                offered: true,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -626,11 +631,11 @@ impl Tx<'_> {
             return Ok(None);
         }
         let seq: Option<i64> = self.row(
-            "INSERT INTO outbox (event_id, steps, state, created_at_ms)
-             VALUES (?1, ?2, 'pending', ?3)
+            "INSERT INTO outbox (event_id, steps, state, created_at_ms, offered)
+             VALUES (?1, ?2, 'pending', ?3, ?4)
              ON CONFLICT (event_id) DO NOTHING
              RETURNING seq",
-            params![found.event_id, steps, found.created_at_ms],
+            params![found.event_id, steps, found.created_at_ms, found.offered],
             |r| r.get(0),
         )?;
         let Some(seq) = seq else { return Ok(None) };

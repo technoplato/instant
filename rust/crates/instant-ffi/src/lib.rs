@@ -407,6 +407,9 @@ pub enum FfiMutationState {
     /// The client stopped before the server answered. The write is still
     /// in the outbox and is sent by the next process.
     Unanswered,
+    /// The host took the write back before it was sent
+    /// ([`FfiStore::discard_pending`]).
+    TakenBack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -472,8 +475,26 @@ pub struct FfiWriteBody {
 /// A write waiting in the line.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPendingWrite {
+    /// Its place in the line: pass the last one of a page as `after` for the
+    /// next page.
+    pub place: i64,
     pub mutation_id: String,
     pub created_at_ms: i64,
+    /// A server may have been given it, in this process or an earlier one:
+    /// it cannot be taken back.
+    pub offered: bool,
+}
+
+/// What [`FfiStore::discard_pending`] did with the writes it was named.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTakenBack {
+    /// Gone, oldest first.
+    pub discarded: Vec<String>,
+    /// Still in the line, oldest first: a server was given each.
+    pub kept: Vec<String>,
+    /// The subscriptions whose rows changed, lowest number first, each ready
+    /// to be pulled now.
+    pub changed: Vec<u64>,
 }
 
 /// Which end of the refusals a page starts from.
@@ -976,6 +997,7 @@ impl FfiStore {
             let state = match queued.confirmed().await {
                 Ok(tx_id) => FfiMutationState::Accepted { tx_id },
                 Err(instant_client::ClientError::ConnectionClosed) => FfiMutationState::Unanswered,
+                Err(instant_client::ClientError::TakenBack) => FfiMutationState::TakenBack,
                 Err(error) => FfiMutationState::Refused {
                     message: match error {
                         instant_client::ClientError::ServerError(message) => message,
@@ -1418,8 +1440,14 @@ impl FfiStore {
     }
 
     /// The writes waiting in the line, oldest first: at most `limit` of them
-    /// (1 to 500).
-    pub fn pending_page(&self, limit: u32) -> Result<Vec<FfiPendingWrite>, FfiError> {
+    /// (1 to 500), past the place `after` when given. With entities in
+    /// `naming`, only those whose steps name one of them.
+    pub fn pending_page(
+        &self,
+        after: Option<i64>,
+        limit: u32,
+        naming: Vec<String>,
+    ) -> Result<Vec<FfiPendingWrite>, FfiError> {
         self.called();
         let limit = u16::try_from(limit)
             .ok()
@@ -1428,15 +1456,38 @@ impl FfiStore {
                 message: format!("a page holds 1 to {} writes, not {limit}", PageLimit::MAX),
             })?;
         let page = self
-            .block(self.reactor.pending_page(limit))?
+            .block(self.reactor.waiting_page(after, limit, &naming))?
             .map_err(store_error)?;
         Ok(page
             .into_iter()
-            .map(|(mutation_id, created_at_ms)| FfiPendingWrite {
-                mutation_id,
-                created_at_ms,
+            .map(|write| FfiPendingWrite {
+                place: write.place,
+                mutation_id: write.event_id,
+                created_at_ms: write.created_at_ms,
+                offered: write.offered,
             })
             .collect())
+    }
+
+    /// Take back those of these writes that wait and that no server was ever
+    /// given. When this returns each is off the disk and off the screen,
+    /// the writes after it showing over what is left, and it is never sent.
+    /// One a server was given stays in the line; one that is not in it
+    /// (answered, refused, never made) is in neither list.
+    ///
+    /// The host hears `mutation_changed` with `TakenBack` for each write
+    /// made in this process that went.
+    pub fn discard_pending(&self, mutation_ids: Vec<String>) -> Result<FfiTakenBack, FfiError> {
+        self.called();
+        let before = self.versions();
+        let done = self
+            .block(self.reactor.discard_waiting(&mutation_ids))?
+            .map_err(store_error)?;
+        Ok(FfiTakenBack {
+            discarded: done.discarded,
+            kept: done.kept,
+            changed: self.shown_since(&before),
+        })
     }
 
     /// How many writes the server has not answered: made here or read back

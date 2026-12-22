@@ -105,7 +105,7 @@ pub use protocol::{ClientMessage, ServerMessage};
 pub use query_data::{QueryData, ResultInfo};
 pub use reactor::{
     query_hash, Clock, ConnectionStatus, Counters, Liveness, QueryLiveness, QueryState,
-    QueuedWrite, Reactor, WriteFailure,
+    QueuedWrite, Reactor, TakenBack, Waiting, WriteFailure,
 };
 #[cfg(feature = "native-socket")]
 pub use rooms::Room;

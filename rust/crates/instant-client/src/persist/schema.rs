@@ -8,7 +8,7 @@ use super::{Error, Result};
 use rusqlite::Connection;
 
 /// The newest schema this build writes.
-const VERSION: i64 = 10;
+const VERSION: i64 = 11;
 
 const V1: &str = r#"
 CREATE TABLE meta (
@@ -486,6 +486,23 @@ CREATE TABLE device_indexed (
 ) STRICT;
 "#;
 
+/// Version 11: whether a server was ever given a write that waits.
+///
+/// - `outbox.offered`: the write was made with a session open, and so is on
+///   the wire as soon as it is held. It is a column of the write's own row,
+///   so saying it costs no page more.
+/// - `counters.offered`: every write up to this place in the line may have
+///   been given to a server. Written before the first frame that carries a
+///   write made with no session. One number for however many wait: their rows
+///   hold their bodies, and are not written again to say it.
+///
+/// A write neither names was never on any wire, and its host may take it
+/// back. One in a file from before this version may have been.
+const V11: &str = r#"
+ALTER TABLE outbox ADD COLUMN offered INTEGER NOT NULL DEFAULT 1 CHECK (offered IN (0, 1));
+INSERT INTO counters (name, value) VALUES ('offered', 0);
+"#;
+
 /// Bring the file to this build's schema, in one transaction. A file from a
 /// newer build is refused: this one does not know what its rows mean.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
@@ -529,6 +546,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     }
     if found < 10 {
         tx.execute_batch(V10)?;
+    }
+    if found < 11 {
+        tx.execute_batch(V11)?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
@@ -597,14 +617,22 @@ mod tests {
         conn
     }
 
+    /// A file as version `version` left it, with nothing in it.
+    fn a_file_of(version: usize) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for step in [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10].iter().take(version) {
+            conn.execute_batch(step).unwrap();
+        }
+        conn.pragma_update(None, "user_version", version as i64).unwrap();
+        conn
+    }
+
     #[test]
     fn a_file_made_before_pages_gains_an_empty_index_and_keeps_its_rows() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        migrate(&mut conn).unwrap();
-        // As version 9 left it: the device's rows, and no index of them.
-        conn.execute_batch("DROP TABLE device_index; DROP TABLE device_indexed;").unwrap();
+        // The device's rows, and no index of them.
+        let mut conn = a_file_of(9);
         conn.execute("INSERT INTO device_entities (e, local, data) VALUES (x'01', 0, x'cc')", []).unwrap();
-        conn.pragma_update(None, "user_version", 9).unwrap();
 
         migrate(&mut conn).unwrap();
         assert_eq!(version(&conn), VERSION);

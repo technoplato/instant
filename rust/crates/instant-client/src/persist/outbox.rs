@@ -95,6 +95,20 @@ pub struct OutboxRow {
     pub confirmed_at_ms: Option<i64>,
     pub attempts: u32,
     pub last_error: Option<String>,
+    /// A server may have been given it, in this process or an earlier one.
+    pub offered: bool,
+}
+
+/// A write waiting in the line, without its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    /// Its place in the line: a later write has a higher one, and none is
+    /// used twice.
+    pub place: i64,
+    pub event_id: String,
+    pub created_at_ms: i64,
+    /// A server may have been given it, in this process or an earlier one.
+    pub offered: bool,
 }
 
 /// What marking a write accepted did.
@@ -230,6 +244,13 @@ impl Tx<'_> {
     /// when its id is already there is anything read. While no refusal is
     /// held, none is looked for.
     pub fn enqueue(&mut self, write: &NewWrite<'_>) -> Result<i64> {
+        self.enqueue_offered(write, false)
+    }
+
+    /// [`Tx::enqueue`], saying whether a server is given the write as soon as
+    /// it is held: a session is open, and nothing will ask again before it is
+    /// sent ([`Tx::offered_up_to_now`]).
+    pub(crate) fn enqueue_offered(&mut self, write: &NewWrite<'_>, offered: bool) -> Result<i64> {
         if self.known.refusals > 0 {
             let refused: Option<i64> = self.row(
                 "SELECT id FROM refused WHERE event_id = ?1",
@@ -243,7 +264,7 @@ impl Tx<'_> {
                 )));
             }
         }
-        match self.insert_pending(write.event_id, write.steps, write.slots.iter())? {
+        match self.insert_pending(write.event_id, write.steps, write.slots.iter(), offered)? {
             Some(seq) => Ok(seq),
             None => Ok(self
                 .tx
@@ -259,13 +280,14 @@ impl Tx<'_> {
         event_id: &str,
         steps: &str,
         slots: impl Iterator<Item = &'s Slot>,
+        offered: bool,
     ) -> Result<Option<i64>> {
         let seq: Option<i64> = self.row(
-            "INSERT INTO outbox (event_id, steps, state, created_at_ms)
-             VALUES (?1, ?2, 'pending', ?3)
+            "INSERT INTO outbox (event_id, steps, state, created_at_ms, offered)
+             VALUES (?1, ?2, 'pending', ?3, ?4)
              ON CONFLICT (event_id) DO NOTHING
              RETURNING seq",
-            params![event_id, steps, self.now],
+            params![event_id, steps, self.now, offered],
             |r| r.get(0),
         )?;
         let Some(seq) = seq else { return Ok(None) };
@@ -304,7 +326,8 @@ impl Tx<'_> {
     /// Every write held, in the order it was made.
     pub fn load_outbox(&self) -> Result<Vec<OutboxRow>> {
         let mut select = self.tx.prepare_cached(
-            "SELECT seq, event_id, steps, state, tx_id, created_at_ms, confirmed_at_ms, attempts, last_error
+            "SELECT seq, event_id, steps, state, tx_id, created_at_ms, confirmed_at_ms, attempts, last_error,
+                    offered OR seq <= (SELECT value FROM counters WHERE name = 'offered')
                FROM outbox ORDER BY seq",
         )?;
         let rows = select
@@ -324,6 +347,7 @@ impl Tx<'_> {
                     confirmed_at_ms: r.get(6)?,
                     attempts: r.get(7)?,
                     last_error: r.get(8)?,
+                    offered: r.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -522,16 +546,42 @@ impl Tx<'_> {
         }))
     }
 
-    /// The writes waiting in the line, oldest first: the id and the time
-    /// made of at most `limit` of them.
-    pub fn pending_page(&self, limit: PageLimit) -> Result<Vec<(String, i64)>> {
+    /// The writes waiting in the line, oldest first: at most `limit` of
+    /// them, past the place `after`; with entities in `naming`, only those
+    /// whose steps name one of them.
+    pub fn waiting_page(&self, after: Option<i64>, limit: PageLimit, naming: &[String]) -> Result<Vec<Waiting>> {
         let mut select = self.tx.prepare_cached(
-            "SELECT event_id, created_at_ms FROM outbox WHERE state = 'pending' ORDER BY seq LIMIT ?1",
+            "SELECT seq, event_id, created_at_ms,
+                    offered OR seq <= (SELECT value FROM counters WHERE name = 'offered')
+               FROM outbox o
+              WHERE state = 'pending' AND seq > ?1
+                AND (?2 IS NULL OR EXISTS (
+                      SELECT 1 FROM json_each(?2) n
+                        JOIN outbox_slots s ON s.seq = o.seq AND s.entity = n.value))
+              ORDER BY seq LIMIT ?3",
         )?;
+        let named = (!naming.is_empty()).then(|| serde_json::json!(naming).to_string());
         let rows = select
-            .query_map([limit.get() as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(params![after.unwrap_or(0), named, limit.get() as i64], |r| {
+                Ok(Waiting {
+                    place: r.get(0)?,
+                    event_id: r.get(1)?,
+                    created_at_ms: r.get(2)?,
+                    offered: r.get(3)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Say that every write now in the line may have been given to a server.
+    pub(crate) fn offered_up_to_now(&mut self) -> Result<()> {
+        self.exec(
+            "UPDATE counters SET value = (SELECT MAX(seq) FROM outbox)
+              WHERE name = 'offered' AND value < (SELECT MAX(seq) FROM outbox)",
+            (),
+        )?;
+        Ok(())
     }
 
     // ----- refused writes --------------------------------------------------
@@ -872,7 +922,8 @@ impl Tx<'_> {
         self.exec("DELETE FROM refused WHERE id = ?1", [id])?;
         self.refusals_changed()?;
         let seq = self
-            .insert_pending(&event_id, &steps, slots.iter())?
+            // The server was given it, and refused it.
+            .insert_pending(&event_id, &steps, slots.iter(), true)?
             .ok_or_else(|| {
                 Error::Invariant(format!(
                     "write {event_id} is both refused and in the line; it is left refused"
