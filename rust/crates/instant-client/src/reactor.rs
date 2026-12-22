@@ -6412,7 +6412,22 @@ mod tests {
     /// runtime it runs on the test's own thread, so the thread's counters in
     /// `instant_core::probe` see what it does.
     async fn deliver(reactor: &Reactor, message: ServerMessage) {
-        let cx = SessionCtx {
+        deliver_over(&session_of(reactor), None, message).await;
+    }
+
+    /// The same over a session of the test's own, in answer to `asked`.
+    async fn deliver_over(cx: &SessionCtx<'_>, asked: Option<&str>, message: ServerMessage) {
+        let transport = NativeTransport::never_connected();
+        let frame = ServerFrame {
+            client_event_id: asked.map(str::to_owned),
+            message,
+        };
+        Reactor::handle_server_message(cx, &transport, true, frame).await;
+    }
+
+    /// A session opened now.
+    fn session_of(reactor: &Reactor) -> SessionCtx<'_> {
+        SessionCtx {
             state: &reactor.state,
             status_tx: &reactor.status_tx,
             auth_tx: &reactor.auth_tx,
@@ -6420,13 +6435,74 @@ mod tests {
             outgoing_tx: &reactor.outgoing_tx,
             options: &reactor.options,
             link: &reactor.link,
+        }
+    }
+
+    /// The client becomes another user while the last one's connection is
+    /// still open. Nothing of the new user's goes out over it, and what still
+    /// comes over it is not theirs: not its rows, not who is signed in, not
+    /// what it refuses. What it says of a write it was sent is true whoever
+    /// the user is now.
+    #[tokio::test]
+    async fn the_last_users_session_is_over_when_the_user_changes() {
+        let field = |name: &str| {
+            serde_json::json!({"id": format!("a-{name}"), "value-type": "blob", "cardinality": "one",
+                               "forward-identity": [format!("f-{name}"), "notes", name]})
         };
-        let transport = NativeTransport::never_connected();
-        let frame = ServerFrame {
-            client_event_id: None,
-            message,
+        let hello = |user: &str| ServerMessage::InitOk {
+            session_id: format!("the session of {user}"),
+            client_id: None,
+            user: Some(serde_json::json!({"id": user})),
+            auth: None,
+            attrs: Some(serde_json::json!([field("id"), field("text")])),
         };
-        Reactor::handle_server_message(&cx, &transport, true, frame).await;
+        let note = |id: &str| serde_json::json!([["add-triple", id, "a-id", id], ["add-triple", id, "a-text", "said"]]);
+        let refused = |what: &str| ServerMessage::Error {
+            message: Some(format!("{what} is not for you")),
+            hint: None,
+            original_event: None,
+            status: Some(403),
+            kind: Some("permission-denied".into()),
+        };
+        let q = serde_json::json!({"notes": {}});
+        let reactor = dummy_reactor();
+
+        let last = session_of(&reactor);
+        deliver_over(&last, None, hello("the last user")).await;
+        let mut notes = reactor.subscribe(q.clone()).await;
+        let of_the_last = reactor.enqueue_write(note("n1")).await.expect("held");
+        let sent = writes::next_frame(&last, &mut *reactor.state.write().await).expect("it goes out");
+
+        reactor.change_current_user(Some("theirs".into())).await;
+        reactor.enqueue_write(note("n2")).await.expect("held");
+        deliver_over(&last, Some(&sent.id), ServerMessage::TransactOk { tx_id: Some(5), isn: None }).await;
+        assert_eq!(of_the_last.confirmed().await.expect("the server took it"), Some(5));
+        assert!(
+            writes::next_frame(&last, &mut *reactor.state.write().await).is_none(),
+            "a write of the new user's goes out over their own session"
+        );
+        notes.borrow_and_update();
+        let of_the_last = ServerMessage::AddQueryOk {
+            q: q.clone(),
+            result: serde_json::json!([{"data": {"datalog-result": {"join-rows": [[
+                ["n9", "a-id", "n9", 1], ["n9", "a-text", "theirs", 1],
+            ]]}}}]),
+            processed_tx_id: Some(9),
+            version: None,
+            processed_isn: None,
+        };
+        deliver_over(&last, None, of_the_last).await;
+        let asked = reactor.state.read().await.requests.keys().next().cloned();
+        deliver_over(&last, asked.as_deref(), refused("this query")).await;
+        assert!(!notes.has_changed().expect("subscribed"), "its rows and refusals are the last user's");
+        deliver_over(&last, None, hello("the last user")).await;
+        assert_eq!((reactor.user().await, reactor.session_id().await), (None, None), "it signs nobody in");
+
+        let next = session_of(&reactor);
+        deliver_over(&next, None, hello("the new user")).await;
+        let mut s = reactor.state.write().await;
+        writes::connection_ready(&mut s);
+        assert!(writes::next_frame(&next, &mut s).is_some(), "the new user's session sends it");
     }
 
     /// A reactor holding the fixture's rows for two queries, `{"users": {}}`
@@ -6544,16 +6620,7 @@ mod tests {
         let Incoming::Results(frame) = frames.remove(0) else {
             panic!("a refresh-ok with computations is a frame of results");
         };
-        let cx = SessionCtx {
-            state: &reactor.state,
-            status_tx: &reactor.status_tx,
-            auth_tx: &reactor.auth_tx,
-            mutation_error_tx: &reactor.mutation_error_tx,
-            outgoing_tx: &reactor.outgoing_tx,
-            options: &reactor.options,
-            link: &reactor.link,
-        };
-        Reactor::handle_result_frame(&cx, *frame).await;
+        Reactor::handle_result_frame(&session_of(&reactor), *frame).await;
         let s = reactor.state.read().await;
         assert_eq!(published_joe(&s, &hash)["handle"], "joe-by-frame");
         assert_eq!(s.queries[&hash].version, Some(3));
@@ -6596,16 +6663,7 @@ mod tests {
         let Incoming::Results(frame) = frames.remove(0) else {
             panic!("a refresh-ok with computations is a frame of results");
         };
-        let cx = SessionCtx {
-            state: &reactor.state,
-            status_tx: &reactor.status_tx,
-            auth_tx: &reactor.auth_tx,
-            mutation_error_tx: &reactor.mutation_error_tx,
-            outgoing_tx: &reactor.outgoing_tx,
-            options: &reactor.options,
-            link: &reactor.link,
-        };
-        Reactor::handle_result_frame(&cx, *frame).await;
+        Reactor::handle_result_frame(&session_of(&reactor), *frame).await;
 
         let s = reactor.state.read().await;
         assert_eq!(published_joe(&s, &hash)["handle"], before);
