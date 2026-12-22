@@ -382,9 +382,6 @@ pub struct PatchLog {
     /// The version the consumer holds once it applied its last pull, and
     /// the result at it.
     pulled: Option<(u64, QueryData)>,
-    /// The version at which the query last showed an error: the consumer
-    /// holds no rows at it.
-    failed_at: Option<u64>,
     whole_only: bool,
     whole_fallbacks: u64,
 }
@@ -403,7 +400,6 @@ impl PatchLog {
             version: 0,
             current: None,
             pulled: None,
-            failed_at: None,
             whole_only: false,
             whole_fallbacks: 0,
         }
@@ -453,18 +449,6 @@ impl PatchLog {
         true
     }
 
-    /// Note that the query shows an error in place of a result. It is a new
-    /// version, returned: the consumer is told once and holds no rows from
-    /// then on, so the next result reaches it whole, even the very result
-    /// it held before.
-    pub fn fail(&mut self) -> u64 {
-        self.version += 1;
-        self.current = None;
-        self.pulled = None;
-        self.failed_at = Some(self.version);
-        self.version
-    }
-
     /// What changed since the consumer's `(since_epoch, since_version)`.
     /// `None` when it holds the newest version, or there is no result yet.
     ///
@@ -485,8 +469,7 @@ impl PatchLog {
             }
             _ => None,
         };
-        let held_rows = since_version != 0 && self.failed_at != Some(since_version);
-        if base.is_none() && !self.whole_only && since_epoch == self.epoch && held_rows {
+        if base.is_none() && !self.whole_only && since_epoch == self.epoch && since_version != 0 {
             self.whole_fallbacks += 1;
         }
         let patch = QueryPatch::between(self.epoch, base, self.version, current.clone());
@@ -498,11 +481,14 @@ impl PatchLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::failing::{Failure, QueryFailure};
+    use crate::query_data::ResultInfo;
     use instant_core::attrs::{AttrsStore, InstantDBAttr};
     use instant_core::compact::{self, CompactStore};
     use instant_core::value::Value;
     use serde_json::json;
     use std::collections::HashMap as Map;
+    use std::sync::Arc;
 
     /// A store of `lines`, and the query that lists them oldest first.
     struct World {
@@ -687,29 +673,41 @@ mod tests {
     }
 
     #[test]
-    fn a_result_after_a_failure_is_a_new_version_that_restates_every_row() {
+    fn a_failure_is_a_version_of_its_own_and_changes_no_row() {
+        let why = Arc::new(QueryFailure {
+            means: Failure::Transient,
+            message: "the database is restarting".into(),
+        });
         let mut world = World::new();
         let mut log = PatchLog::new();
+        // Failed before there was anything to show.
+        log.advance(QueryData::failed(why.clone()));
+        let patch = log.pull(0, 0).unwrap();
+        assert_eq!((patch.version, patch.collections.len()), (1, 0));
+        assert_eq!(patch.result.failure(), Some(&why));
+
         let rows = world.show(&[(1, "one")]);
         log.advance(rows.clone());
-        log.pull(0, 0);
-        let failed = log.fail();
-        assert_eq!(failed, 2, "a failure is a version of its own");
-        assert!(
-            log.pull(log.epoch(), 1).is_none(),
-            "there is no result to pull while it fails"
-        );
-        // The very rows it showed before the failure are new to a consumer
-        // that was told to drop them.
-        assert!(log.advance(rows));
-        let patch = log.pull(log.epoch(), failed).unwrap();
+        let patch = log.pull(log.epoch(), 1).unwrap();
         assert!(patch.is_whole());
-        assert_eq!(patch.version, 3);
-        assert_eq!(
-            log.whole_fallbacks(),
-            0,
-            "the consumer held no rows: nothing fell back"
-        );
+        assert_eq!((patch.version, patch.rows_to_read()), (2, 1));
+        assert_eq!(patch.result.failure(), None);
+
+        // Failed over rows: they stand, and none is read again.
+        log.advance(rows.with_info(ResultInfo {
+            failure: Some(why.clone()),
+            ..ResultInfo::default()
+        }));
+        let patch = log.pull(log.epoch(), 2).unwrap();
+        assert_eq!((patch.base_version, patch.version), (2, 3));
+        assert_eq!(change(&patch), &RowsChange::Unchanged);
+        assert_eq!(patch.result.failure(), Some(&why));
+
+        // And told again when the server answers with the same rows.
+        log.advance(rows);
+        let patch = log.pull(log.epoch(), 3).unwrap();
+        assert_eq!((change(&patch), patch.result.failure()), (&RowsChange::Unchanged, None));
+        assert_eq!(log.whole_fallbacks(), 0);
     }
 
     #[test]

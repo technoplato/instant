@@ -91,6 +91,7 @@ impl QuerySub {
             // a result in this process.
             from_server: self.refreshes > 0,
             device_only: self.local_only,
+            failure: self.failing.as_ref().map(|failing| failing.why.clone()),
         }
     }
 

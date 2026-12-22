@@ -20,7 +20,7 @@
 //! a query.
 //!
 //! A refused request is an [`ClientError::Http`] carrying the server's status
-//! and error type, which [`crate::WriteFailure::classify`] reads the same way
+//! and error type, which [`crate::Failure::classify`] reads the same way
 //! it reads a refused write: a permission rule, an invalid request, or a
 //! failure worth trying again.
 

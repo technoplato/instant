@@ -550,27 +550,6 @@ fn discarding_a_refusal_removes_its_row_body_and_slots() {
 }
 
 #[test]
-fn each_failed_attempt_is_counted_on_the_write() {
-    let mut store = Store::open_in_memory().unwrap();
-    enqueue(&mut store, "event-1", &[]);
-    assert_eq!(
-        store
-            .write(|tx| tx.record_attempt("event-1", "timed out"))
-            .unwrap(),
-        Some(1)
-    );
-    assert_eq!(
-        store
-            .write(|tx| tx.record_attempt("event-1", "500"))
-            .unwrap(),
-        Some(2)
-    );
-    let row = &store.read(|tx| tx.load_outbox()).unwrap()[0];
-    assert_eq!(row.attempts, 2);
-    assert_eq!(row.last_error.as_deref(), Some("500"));
-}
-
-#[test]
 fn a_store_belongs_to_one_app_on_one_server() {
     let dir = temp_dir("bind");
     let path = dir.join("store.sqlite");
@@ -947,7 +926,6 @@ fn a_write_put_where_another_was_says_nothing_of_it() {
     let path = temp_dir("nothing-of-it").join("store.sqlite");
     let mut store = Store::open(&path, OpenOptions::default()).unwrap();
     made(&mut store, "first", "what the first was made from", Some(1_000));
-    store.write(|tx| tx.record_attempt("first", "the server is busy")).unwrap();
     store.write(|tx| tx.mark_confirmed("first", Some(7))).unwrap();
     store.write(|tx| tx.remove_writes(&["first"])).unwrap();
     assert_eq!(store.read(|tx| tx.held_write("first")).unwrap(), None);
@@ -958,8 +936,7 @@ fn a_write_put_where_another_was_says_nothing_of_it() {
     let rows = store.read(|tx| tx.load_outbox()).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].event_id.as_str(), rows[0].state), ("second", WriteState::Pending));
-    assert_eq!((rows[0].tx_id, rows[0].confirmed_at_ms, rows[0].attempts), (None, None, 0));
-    assert_eq!((&rows[0].last_error, rows[0].offered), (&None, false));
+    assert_eq!((rows[0].tx_id, rows[0].confirmed_at_ms, rows[0].offered), (None, None, false));
     assert_eq!(host_body(&mut store, "second"), None);
 }
 

@@ -158,29 +158,38 @@ async fn a_copy_stopped_after_any_commit_goes_on_and_ends_with_the_same_rows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_sent_while_an_older_stores_rows_are_brought_waits_for_one_job_of_them() {
     let dir = temp_dir("meanwhile");
-    let (reactor, durable) = open(&waiting_in(&dir)).await;
-    let client = reactor.clone();
-    let bring = tokio::spawn(async move { client.bring_older_rows_once(4, A_RUN).await });
+    let waiting = waiting_in(&dir);
     let mut most = 0;
     let mut sent = 0;
-    while !bring.is_finished() {
-        // As a host's write goes in: one job, and the caller waits for it.
-        // Both counts are in the store's own order, so that a pause of this
-        // test's thread adds nothing: what was committed once the write was
-        // queued, and what was when it ran.
-        let store = durable.clone();
-        let write = durable.begin(move |tx| {
-            tx.set_device_note("a write", Some("in"))?;
-            Ok(store.metrics().commits)
-        });
-        let queued_at = durable.metrics().commits;
-        let ran_at = write.await.expect("a write");
-        most = most.max(ran_at.saturating_sub(queued_at));
-        sent += 1;
-        tokio::task::yield_now().await;
+    // A quick machine ends a copy within a few writes, so one copy follows
+    // another until enough of them were sent during one.
+    for copy in 0.. {
+        if sent > 20 {
+            break;
+        }
+        let path = dir.join(format!("copy-{copy}.sqlite"));
+        std::fs::copy(&waiting, &path).expect("a copy of the new store");
+        let (reactor, durable) = open(&path).await;
+        let client = reactor.clone();
+        let bring = tokio::spawn(async move { client.bring_older_rows_once(4, A_RUN).await });
+        while !bring.is_finished() {
+            // As a host's write goes in: one job, and the caller waits for
+            // it. Both counts are in the store's own order, so that a pause
+            // of this test's thread adds nothing: what was committed once the
+            // write was queued, and what was when it ran.
+            let store = durable.clone();
+            let write = durable.begin(move |tx| {
+                tx.set_device_note("a write", Some("in"))?;
+                Ok(store.metrics().commits)
+            });
+            let queued_at = durable.metrics().commits;
+            let ran_at = write.await.expect("a write");
+            most = most.max(ran_at.saturating_sub(queued_at));
+            sent += 1;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(bring.await.expect("the copy ran").expect("bring"), u64::from(NOTES));
     }
-    assert_eq!(bring.await.expect("the copy ran").expect("bring"), u64::from(NOTES));
-    assert!(sent > 20, "{sent} writes were sent meanwhile");
     // The job of the copy that ran when the write was queued, and no other.
     assert!(most <= 1, "a write waited for {most} commits");
     let _ = std::fs::remove_dir_all(&dir);
@@ -247,6 +256,11 @@ async fn a_copy_ends_while_another_client_never_stops_writing() {
             while !over.load(std::sync::atomic::Ordering::Relaxed) {
                 other.write(|tx| tx.set_device_note("another", Some(&n.to_string()))).expect("a write");
                 n += 1;
+                // SQLite has no line for its lock: whoever waits for it asks
+                // again every 100 ms at most, and finds it taken each time if
+                // the other takes it back within microseconds. No client
+                // writes with no pause at all.
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             other.write(|tx| tx.set_device_note("another", None)).expect("the last write");
             n

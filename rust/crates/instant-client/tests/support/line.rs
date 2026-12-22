@@ -92,7 +92,7 @@ impl Home {
         let mut options = ClientOptions::default()
             .with_local_answers(true)
             .with_backoff(Duration::from_millis(20), Duration::from_millis(60))
-            .with_write_retry(3, Duration::from_millis(10));
+            .with_retry(Duration::from_millis(10), Duration::from_millis(40));
         options.max_batch_writes = 1;
         let durable = Durable::open(&self.path, DurableOptions::default()).expect("open the store");
         let reactor = Reactor::open(self.config(), options, durable.clone()).await.expect("open the client");

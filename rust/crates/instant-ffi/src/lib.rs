@@ -49,9 +49,9 @@ use instant_client::persist::{
     FilePages, FileRecord, HeldAside, HeldWrite, PeerSegment, PeerView, SetAside, SwiftMigration,
 };
 use instant_client::{
-    ClientOptions, ConnectionConfig, ConnectionStatus, Durability, Durable, DurableOptions,
-    HostCommand, HostSocketDriver, HostSockets, PageLimit, PatchLog, QueryState, QueuedWrite,
-    Reactor, RefusedSummary, Retention, WhenFull,
+    Cause, ClientOptions, ConnectionConfig, ConnectionStatus, Durability, Durable, DurableOptions,
+    HostCommand, HostSocketDriver, HostSockets, PageLimit, PatchLog, QueryData, QueryState,
+    QueuedWrite, Reactor, RefusedSummary, Retention, WhenFull,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
@@ -441,13 +441,86 @@ pub enum FfiConnectionState {
     Errored,
 }
 
+/// What stands between the device and the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiCause {
+    /// The device has no network ([`FfiStore::network_route`]).
+    NoNetwork,
+    /// The connection was lost, or carries nothing.
+    Link,
+    /// The server is not there, or does not take the connection.
+    Server,
+    /// The server is asked too often.
+    RateLimited,
+    /// The server does not accept who the store is signed in as.
+    SignIn,
+    Other,
+}
+
+impl From<Cause> for FfiCause {
+    fn from(cause: Cause) -> FfiCause {
+        match cause {
+            Cause::NoNetwork => FfiCause::NoNetwork,
+            Cause::Link => FfiCause::Link,
+            Cause::Server => FfiCause::Server,
+            Cause::RateLimited => FfiCause::RateLimited,
+            Cause::SignIn => FfiCause::SignIn,
+            Cause::Other => FfiCause::Other,
+        }
+    }
+}
+
+impl From<FfiCause> for Cause {
+    fn from(cause: FfiCause) -> Cause {
+        match cause {
+            FfiCause::NoNetwork => Cause::NoNetwork,
+            FfiCause::Link => Cause::Link,
+            FfiCause::Server => Cause::Server,
+            FfiCause::RateLimited => Cause::RateLimited,
+            FfiCause::SignIn => Cause::SignIn,
+            FfiCause::Other => Cause::Other,
+        }
+    }
+}
+
+/// Why what this device writes and asks is not reaching the server.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiInterruption {
+    pub cause: FfiCause,
+    /// When it began (ms since 1970): at the first failure since the store
+    /// was last connected, however many have followed.
+    pub since_ms: i64,
+    /// When the server said to try again (ms since 1970).
+    pub retry_at_ms: Option<i64>,
+    /// The newest failure, in words.
+    pub detail: String,
+}
+
+/// Why a socket the host owns could not be opened, or failed.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSocketFailure {
+    pub cause: FfiCause,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiConnectionHealth {
     pub state: FfiConnectionState,
     /// The socket is open (`Opened` or `Authenticated`).
     pub is_open: bool,
-    /// Why the last connection ended or could not be made.
-    pub last_error: Option<String>,
+    /// Why nothing goes through, while nothing does: with `Errored`, and over
+    /// an open socket while the server says it is asked too often. The host
+    /// hears `connection_changed` when it begins, changes and ends.
+    pub interruption: Option<FfiInterruption>,
+    /// Messages that have arrived from the server, over every connection.
+    pub arrived: u64,
+    /// Those of them the store is done with. While they are fewer, it is at
+    /// work on one: whoever waits for an answer can tell a server that says
+    /// nothing from one whose answers are still being read.
+    pub handled: u64,
+    /// The newest transaction the server has said a result of this store's
+    /// includes.
+    pub processed_tx_id: Option<i64>,
 }
 
 /// A write the server refused, without its body.
@@ -850,8 +923,6 @@ impl HostSocketDriver for Signals {
 
 struct Subscription {
     log: PatchLog,
-    /// The server's refusal of the query, and the version the log gave it.
-    failure: Option<(u64, String)>,
     /// A patch the host's buffer was too small for, kept for its retry:
     /// the `since` it answers, and its bytes.
     held: Option<(u64, u64, Vec<u8>)>,
@@ -996,7 +1067,6 @@ impl FfiStore {
                 .as_ref()
                 .map(|results| results.borrow().clone());
             if let Some(QueryState::Data(data)) = shown {
-                held.failure = None;
                 held.log.advance(data);
             }
             if before
@@ -1333,23 +1403,35 @@ impl FfiStore {
             return FfiConnectionHealth {
                 state: FfiConnectionState::Idle,
                 is_open: false,
-                last_error: None,
+                interruption: None,
+                arrived: 0,
+                handled: 0,
+                processed_tx_id: None,
             };
         }
-        let (state, last_error) = match self.reactor.connection_status() {
-            ConnectionStatus::Connecting => (FfiConnectionState::Connecting, None),
-            ConnectionStatus::Opened => (FfiConnectionState::Opened, None),
-            ConnectionStatus::Authenticated => (FfiConnectionState::Authenticated, None),
-            ConnectionStatus::Closed => (FfiConnectionState::Closed, None),
-            ConnectionStatus::Errored(why) => (FfiConnectionState::Errored, Some(why)),
+        let state = match self.reactor.connection_status() {
+            ConnectionStatus::Connecting => FfiConnectionState::Connecting,
+            ConnectionStatus::Opened => FfiConnectionState::Opened,
+            ConnectionStatus::Authenticated => FfiConnectionState::Authenticated,
+            ConnectionStatus::Closed => FfiConnectionState::Closed,
+            ConnectionStatus::Errored(_) => FfiConnectionState::Errored,
         };
+        let progress = self.reactor.progress();
         FfiConnectionHealth {
             state,
             is_open: matches!(
                 state,
                 FfiConnectionState::Opened | FfiConnectionState::Authenticated
             ),
-            last_error,
+            interruption: self.reactor.interruption().map(|why| FfiInterruption {
+                cause: why.cause.into(),
+                since_ms: why.since_ms,
+                retry_at_ms: why.retry_at_ms,
+                detail: why.detail,
+            }),
+            arrived: progress.arrived,
+            handled: progress.handled,
+            processed_tx_id: progress.processed_tx_id,
         }
     }
 
@@ -1385,7 +1467,6 @@ impl FfiStore {
                     } else {
                         PatchLog::new()
                     },
-                    failure: None,
                     held: None,
                     stop: Some(stop),
                     results: None,
@@ -1418,18 +1499,8 @@ impl FfiStore {
                     };
                     match state {
                         QueryState::Loading => false,
-                        QueryState::Data(data) => {
-                            held.failure = None;
-                            held.log.advance(data)
-                        }
-                        QueryState::Error(why) => {
-                            let new = held.failure.as_ref().map_or(true, |(_, held)| *held != why);
-                            if new {
-                                held.failure = Some((held.log.fail(), why));
-                                held.held = None;
-                            }
-                            new
-                        }
+                        QueryState::Data(data) => held.log.advance(data),
+                        QueryState::Error(why) => held.log.advance(QueryData::failed(why)),
                     }
                 };
                 if changed {
@@ -2325,12 +2396,12 @@ impl FfiStore {
         }
     }
 
-    /// Host transport: the socket for `connection` is gone. `error` is why
+    /// Host transport: the socket for `connection` is gone. `failure` is why
     /// it failed; none when the server closed it.
-    pub fn host_closed(&self, connection: u64, error: Option<String>) {
+    pub fn host_closed(&self, connection: u64, failure: Option<FfiSocketFailure>) {
         self.called();
         if let Some(host) = &self.host {
-            host.closed(connection, error.as_deref());
+            host.closed(connection, failure.as_ref().map(|why| (why.cause.into(), why.detail.as_str())));
         }
     }
 
@@ -2475,33 +2546,24 @@ impl FfiStore {
             .filter(|(epoch, version, _)| (*epoch, *version) == (since_epoch, since_version))
             .map(|(_, _, bytes)| bytes);
         if kept.is_none() {
-            if let Some((at, why)) = &held.failure {
-                // A failure is told once: the host that names its version
-                // hears nothing more until there is a result.
-                if (since_epoch, since_version) == (held.log.epoch(), *at) {
-                    return 0;
-                }
-                wire::encode_failure(held.log.epoch(), *at, why, scratch);
+            let started = Instant::now();
+            let Some(patch) = held.log.pull(since_epoch, since_version) else {
+                return 0;
+            };
+            let encoded = wire::encode_patch(&patch, scratch);
+            let counters = &self.counters;
+            counters
+                .encode_ns
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            counters
+                .rows_encoded
+                .fetch_add(encoded.rows, Ordering::Relaxed);
+            let kind = if encoded.whole {
+                &counters.patches_whole
             } else {
-                let started = Instant::now();
-                let Some(patch) = held.log.pull(since_epoch, since_version) else {
-                    return 0;
-                };
-                let encoded = wire::encode_patch(&patch, scratch);
-                let counters = &self.counters;
-                counters
-                    .encode_ns
-                    .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                counters
-                    .rows_encoded
-                    .fetch_add(encoded.rows, Ordering::Relaxed);
-                let kind = if encoded.whole {
-                    &counters.patches_whole
-                } else {
-                    &counters.patches_delta
-                };
-                kind.fetch_add(1, Ordering::Relaxed);
-            }
+                &counters.patches_delta
+            };
+            kind.fetch_add(1, Ordering::Relaxed);
         }
         let bytes: &[u8] = kept.as_deref().unwrap_or(scratch.as_slice());
         let written = bytes.len();

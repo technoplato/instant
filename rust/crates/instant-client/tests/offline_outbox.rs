@@ -10,9 +10,8 @@ mod support;
 
 use instant_client::durable::{Durable, DurableOptions, PageLimit, RefusalKind};
 use instant_client::persist::{NewWrite, Refusal, Slot};
-use instant_client::reactor::WriteFailure;
 use instant_client::{
-    ClientError, ClientOptions, ConnectionConfig, ConnectionStatus, QueryState, Reactor,
+    ClientError, ClientOptions, ConnectionConfig, ConnectionStatus, Failure, QueryState, Reactor,
 };
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -35,7 +34,7 @@ fn url_of(addr: SocketAddr) -> String {
 fn quick() -> ClientOptions {
     ClientOptions::default()
         .with_backoff(Duration::from_millis(20), Duration::from_millis(60))
-        .with_write_retry(3, Duration::from_millis(10))
+        .with_retry(Duration::from_millis(10), Duration::from_millis(40))
 }
 
 async fn open(path: &PathBuf, url: &str, options: ClientOptions) -> (Reactor, Durable) {
@@ -239,7 +238,7 @@ async fn a_permission_refusal_is_kept_as_a_refusal_and_never_sent_again() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(error.failure, WriteFailure::PermissionDenied);
+    assert_eq!(error.failure, Failure::PermissionDenied);
     assert_eq!(error.client_event_id, refused_id);
     assert!(matches!(refused.confirmed().await, Err(ClientError::ServerError(_))));
 
@@ -316,7 +315,7 @@ async fn an_invalid_row_is_refused_as_invalid_and_the_writes_behind_it_go_on() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(error.failure, WriteFailure::Invalid);
+    assert_eq!(error.failure, Failure::Invalid);
     assert!(invalid.confirmed().await.is_err());
 
     // The write behind it goes on as soon as the refusal is in.
@@ -334,50 +333,6 @@ async fn an_invalid_row_is_refused_as_invalid_and_the_writes_behind_it_go_on() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].kind, RefusalKind::Invalid);
     assert_eq!(listed[0].server_type.as_deref(), Some("validation-failed"));
-    reactor.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failing_server_is_tried_again_a_set_number_of_times_and_no_more() {
-    let mock = Mock::start(Opts {
-        hold_transacts: true,
-        ..Opts::default()
-    })
-    .await;
-    let path = temp_store("transient");
-    // Three attempts in all (`quick`).
-    let (reactor, durable) = open(&path, &mock.url(), quick()).await;
-    reactor.wait_for_attrs(Duration::from_secs(5)).await.unwrap();
-
-    let queued = reactor.enqueue_write(todo("t1", "the server is failing")).await.unwrap();
-    let event_id = queued.event_id().to_string();
-    for attempt in 0..3 {
-        eventually("the attempt reaches the server", async || {
-            sent_transacts(&mock).len() == attempt + 1
-        })
-        .await;
-        mock.send(Ctl::ReplyTransactWith {
-            idx: attempt,
-            status: 500,
-            kind: "sql-exception".into(),
-            message: "the database is restarting".into(),
-        });
-    }
-
-    // After the third failure it stops: the write becomes a refusal that says
-    // how many times it was tried, and nothing more is sent.
-    assert!(queued.confirmed().await.is_err());
-    let listed = reactor
-        .refused_page(None, PageLimit::new(10).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].event_id, event_id);
-    assert_eq!(listed[0].kind, RefusalKind::Refused);
-    assert!(listed[0].message.contains("3 attempts"), "{}", listed[0].message);
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert_eq!(sent_transacts(&mock).len(), 3);
-    assert!(outbox_ids(&durable).await.is_empty());
     reactor.stop().await;
 }
 
@@ -818,7 +773,7 @@ async fn one_refused_write_among_twenty_is_found_and_the_other_nineteen_land() {
         // One refusal, and it is the refused write: told once, kept with the
         // server's words and its own steps.
         let error = errors.recv().await.unwrap();
-        assert_eq!((error.failure, error.client_event_id.as_str()), (WriteFailure::PermissionDenied, bad_id.as_str()));
+        assert_eq!((error.failure, error.client_event_id.as_str()), (Failure::PermissionDenied, bad_id.as_str()));
         assert!(errors.try_recv().is_err(), "no other write was refused");
         let counts = reactor.refused_counts().await.unwrap();
         assert_eq!(counts.total, 1);
@@ -998,7 +953,7 @@ async fn a_frame_the_server_fails_for_now_is_sent_again_one_write_at_a_time() {
     assert_eq!(frames_of_rows(&mock)[1], (1..=3).map(row).collect::<Vec<_>>());
 
     // The server cannot take the frame right now. That is no write's fault:
-    // none is counted against, none is refused.
+    // none is refused.
     mock.send(Ctl::ReplyTransactWith {
         idx: 1,
         status: 503,
@@ -1008,14 +963,7 @@ async fn a_frame_the_server_fails_for_now_is_sent_again_one_write_at_a_time() {
     eventually("the oldest of the three is sent alone", async || sent_transacts(&mock).len() == 3).await;
     assert_eq!(frames_of_rows(&mock)[2], vec![row(1)]);
     assert_eq!(sent_transacts(&mock)[2].1, later[0].event_id());
-    let attempts: Vec<u32> = durable
-        .run(|tx| tx.load_outbox())
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|row| row.attempts)
-        .collect();
-    assert_eq!(attempts, vec![0, 0, 0], "a frame's failure is counted against no write");
+    assert_eq!(outbox_ids(&durable).await.len(), 3, "a write was given up for a frame's failure");
 
     // It is taken, and the frames are full again.
     mock.send(Ctl::ReplyTransact { idx: 2, ok: true });

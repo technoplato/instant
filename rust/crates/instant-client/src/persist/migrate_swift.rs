@@ -53,7 +53,8 @@
 use super::inflate::Sha256;
 use super::older_rows::{way_back, Names, Source, Turn, SHOWN_AT_ONCE};
 use super::swift_body::{body_text, lower, Json, Why};
-use super::{optional, Error, OpenOptions, PageLimit, Refusal, RefusalKind, Result, Store, Tx};
+use super::{optional, Error, OpenOptions, PageLimit, Refusal, Result, Store, Tx};
+use crate::failing::{says_it_passes, ServerError};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -800,34 +801,7 @@ fn many_valued(source: &Connection) -> Result<HashSet<String>> {
 // ---------------------------------------------------------------------------
 
 /// The server's answer to a refused write, as its body and its row say it.
-struct Answer {
-    kind: RefusalKind,
-    status: Option<u16>,
-    server_type: Option<String>,
-    message: String,
-}
-
-/// How this client would class the server's error (`WriteFailure::classify`
-/// in the reactor, for an answer that is final).
-fn kind_of(server_type: Option<&str>) -> RefusalKind {
-    match server_type {
-        Some("permission-denied" | "permission-evaluation-failed") => RefusalKind::PermissionDenied,
-        Some(
-            "validation-failed"
-            | "record-not-unique"
-            | "record-not-found"
-            | "record-expired"
-            | "record-foreign-key-invalid"
-            | "record-check-violation"
-            | "sql-raise"
-            | "param-missing"
-            | "param-malformed",
-        ) => RefusalKind::Invalid,
-        _ => RefusalKind::Refused,
-    }
-}
-
-fn answer_of(body: &Json<'_>, found: &Found) -> Answer {
+fn answer_of(body: &Json<'_>, found: &Found) -> ServerError {
     let failure = body.get("failure");
     let server_type = failure
         .and_then(|f| f.get("type"))
@@ -852,28 +826,14 @@ fn answer_of(body: &Json<'_>, found: &Found) -> Answer {
                 .map(String::from)
         })
         .unwrap_or_else(|| "the Swift client kept no message for this refusal".to_string());
-    Answer {
-        kind: kind_of(server_type.as_deref()),
-        status,
-        server_type,
-        message,
-    }
+    ServerError::new(status.map(i64::from), server_type, Some(message), None, 0)
 }
 
 /// Whether the Swift client sends a write it holds as failed again by itself,
 /// and shows it until then: one whose answer never came, or that a server
 /// could not take just then.
-fn goes_again(body: &Json<'_>, answer: &Answer) -> bool {
-    const FOR_NOW: [&str; 5] = [
-        "operation timed out",
-        "transaction timed out",
-        "service unavailable",
-        "temporarily unavailable",
-        "could not resolve",
-    ];
-    let message = answer.message.to_lowercase();
-    body.get("optimisticOverlayState").and_then(Json::str) == Some("applied")
-        && FOR_NOW.iter().any(|why| message.contains(why))
+fn goes_again(body: &Json<'_>, answer: &ServerError) -> bool {
+    body.get("optimisticOverlayState").and_then(Json::str) == Some("applied") && says_it_passes(&answer.message)
 }
 
 /// Where a write went.
@@ -1069,15 +1029,7 @@ impl Tx<'_> {
             }
             None => Ok(Landed::Outbox),
             Some(answer) => {
-                self.refuse(
-                    &found.event_id,
-                    &Refusal {
-                        kind: answer.kind,
-                        status: answer.status,
-                        server_type: answer.server_type.as_deref(),
-                        message: &answer.message,
-                    },
-                )?;
+                self.refuse(&found.event_id, &Refusal::from(&answer))?;
                 Ok(Landed::Refused)
             }
         }

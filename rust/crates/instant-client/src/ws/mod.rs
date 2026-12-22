@@ -44,6 +44,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tungstenite::{Bytes, Utf8Bytes};
 
 use crate::connection::{SocketMeter, READ_BUFFER_SIZE, WRITE_BUFFER_SIZE};
+use crate::failing::Cause;
 use deflate::{Deflater, InflateError, Inflater};
 
 /// The longest frame header a client writes: two bytes, eight of length,
@@ -66,6 +67,18 @@ pub(crate) enum ReadError {
         size: usize,
         limit: usize,
     },
+}
+
+impl ReadError {
+    /// What it says of the way to the server.
+    pub(crate) fn cause(&self) -> Cause {
+        match self {
+            ReadError::Reset => Cause::Link,
+            ReadError::Io(error) => Cause::of_io(error.kind()),
+            ReadError::Protocol(_) => Cause::Server,
+            ReadError::TooLarge { .. } => Cause::Other,
+        }
+    }
 }
 
 impl std::fmt::Display for ReadError {

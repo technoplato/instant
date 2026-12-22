@@ -40,6 +40,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::connection::{CloseReason, Incoming};
 use crate::frames::Utf8Bytes;
 use crate::error::{ClientError, Result};
+use crate::failing::Cause;
 
 /// What the host does for the client. Each call comes from one of the
 /// client's threads and must return at once: start the work, do not wait
@@ -99,7 +100,7 @@ struct Live {
     connection: u64,
     incoming: mpsc::UnboundedSender<Incoming>,
     /// Held until the host says the socket is open.
-    opened: Option<oneshot::Sender<std::result::Result<(), String>>>,
+    opened: Option<oneshot::Sender<Result<()>>>,
     open: Arc<AtomicBool>,
 }
 
@@ -150,9 +151,10 @@ impl HostSockets {
         }
     }
 
-    /// The host's socket for `connection` is gone: it could not be opened,
-    /// it failed (`error`), or the server closed it (no error).
-    pub fn closed(&self, connection: u64, error: Option<&str>) {
+    /// The host's socket for `connection` is gone: it could not be opened or
+    /// it failed, for what `cause` and in what words `error` says, or the
+    /// server closed it (no error).
+    pub fn closed(&self, connection: u64, error: Option<(Cause, &str)>) {
         let live = {
             let mut state = self.state();
             if !state
@@ -170,13 +172,12 @@ impl HostSockets {
         live.open.store(false, Ordering::SeqCst);
         match live.opened {
             Some(opened) => {
-                let _ = opened.send(Err(error
-                    .unwrap_or("the socket closed before it opened")
-                    .to_owned()));
+                let (cause, detail) = error.unwrap_or((Cause::Link, "the socket closed before it opened"));
+                let _ = opened.send(Err(ClientError::Interrupted { cause, detail: detail.to_owned() }));
             }
             None => {
                 let reason = match error {
-                    Some(error) => CloseReason::Error(error.to_owned()),
+                    Some((cause, detail)) => CloseReason::Error { cause, detail: detail.to_owned() },
                     None => CloseReason::CloseFrame,
                 };
                 let _ = live.incoming.send(Incoming::Closed(reason));
@@ -297,13 +298,8 @@ impl HostSockets {
             open,
         };
         self.0.driver.open(connection, uri, max_message_size as u64);
-        match is_open.await {
-            Ok(Ok(())) => Ok((link, rx)),
-            Ok(Err(reason)) => Err(ClientError::WebSocket(tungstenite::Error::Io(
-                std::io::Error::other(reason),
-            ))),
-            Err(_) => Err(ClientError::ConnectionClosed),
-        }
+        is_open.await.unwrap_or(Err(ClientError::ConnectionClosed))?;
+        Ok((link, rx))
     }
 }
 
@@ -536,14 +532,14 @@ mod tests {
     async fn a_socket_the_host_lost_ends_the_connection_with_its_reason() {
         let (recorder, sockets, options) = host();
         let (transport, mut rx, connection) = connected(&recorder, &sockets, &options).await;
-        sockets.closed(connection, Some("the network connection was lost"));
+        sockets.closed(connection, Some((Cause::Link, "the network connection was lost")));
         assert!(!transport.is_open());
         let Some(Incoming::Closed(reason)) = rx.recv().await else {
             panic!("expected the end of the socket");
         };
         assert_eq!(
             reason,
-            CloseReason::Error("the network connection was lost".to_owned())
+            CloseReason::Error { cause: Cause::Link, detail: "the network connection was lost".to_owned() }
         );
         let refused = transport
             .send_with_id(
@@ -563,14 +559,10 @@ mod tests {
         tokio::pin!(connecting);
         assert!(futures_util::poll!(&mut connecting).is_pending());
         let connection = recorder.opens.lock().unwrap()[0].0;
-        sockets.closed(connection, Some("could not connect to the server"));
+        sockets.closed(connection, Some((Cause::Server, "could not connect to the server")));
         let error = connecting.await.err().expect("the connect fails");
-        assert!(
-            error
-                .to_string()
-                .contains("could not connect to the server"),
-            "{error}"
-        );
+        assert_eq!(error.to_string(), "could not connect to the server");
+        assert_eq!(Cause::of(&error), Cause::Server);
     }
 
     #[tokio::test]

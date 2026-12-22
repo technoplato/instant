@@ -15,15 +15,36 @@ public protocol PatchRowBuilder {
   func finish(_ draft: consuming Draft) -> Row
 }
 
-/// How a query's rows changed since the version the host named (`IQP1`, rust/crates/instant-ffi/src/wire.rs).
+/// Why the server has not answered a query. The rows the query had stand beside it until the server does.
+public struct QueryFailure: Sendable, Hashable {
+  public enum Meaning: UInt8, Sendable {
+    /// A permission rule refused the query.
+    case permissionDenied = 1
+    /// The query is not one the app's schema can answer.
+    case invalid = 2
+    /// The server refused it for another reason.
+    case refused = 3
+    /// The server could not answer it now. The client asks again by itself.
+    case passing = 4
+  }
+
+  public var meaning: Meaning
+  /// The server's words.
+  public var message: String
+
+  public init(_ meaning: Meaning, message: String) {
+    self.meaning = meaning
+    self.message = message
+  }
+}
+
+/// How a query's rows changed since the version the host named (`IQP2`, rust/crates/instant-ffi/src/wire.rs).
 public struct QueryPatch<Row> {
   public enum Kind: UInt8, Sendable {
     /// Every row.
     case whole = 1
     /// Only what changed.
     case delta = 2
-    /// The query failed; `failure` says why.
-    case failed = 3
   }
 
   public enum Change {
@@ -52,15 +73,15 @@ public struct QueryPatch<Row> {
   /// The version the delta starts from. 0 for every row.
   public var baseVersion: UInt64
   public var version: UInt64
-  /// Why the query failed, in the server's words, for `.failed`.
-  public var failure: String?
+  /// Why the server has not answered the query since these rows. Nil once it has.
+  public var failure: QueryFailure?
   public var collections: [Collection]
   /// How many rows were built from the buffer, nested rows included.
   public var rowsBuilt: Int
 }
 
 public enum PatchReader {
-  static let magic: UInt32 = 0x3150_5149  // "IQP1", little-endian
+  static let magic: UInt32 = 0x3250_5149  // "IQP2", little-endian
 
   /// Reads one patch from the bytes `pull_patch` wrote.
   public static func read<Builder: PatchRowBuilder>(
@@ -69,7 +90,7 @@ public enum PatchReader {
   ) throws -> QueryPatch<Builder.Row> {
     var reader = ByteReader(bytes)
     guard try reader.u32() == magic else {
-      throw EngineFormatError("not a patch: it does not start with IQP1")
+      throw EngineFormatError("not a patch: it does not start with IQP2")
     }
     let rawKind = try reader.u8()
     guard let kind = QueryPatch<Builder.Row>.Kind(rawValue: rawKind) else {
@@ -86,9 +107,12 @@ public enum PatchReader {
       baseVersion: baseVersion, version: version,
       failure: nil, collections: [], rowsBuilt: 0
     )
-    if kind == .failed {
-      patch.failure = try reader.text16()
-      return patch
+    if flags & 4 == 4 {
+      let rawMeaning = try reader.u8()
+      guard let meaning = QueryFailure.Meaning(rawValue: rawMeaning) else {
+        throw EngineFormatError("unknown failure \(rawMeaning)")
+      }
+      patch.failure = QueryFailure(meaning, message: try reader.text16())
     }
 
     // The names table sits after the rows; each row names its fields by index.

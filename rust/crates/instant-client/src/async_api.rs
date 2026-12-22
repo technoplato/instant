@@ -58,7 +58,9 @@ use crate::auth::Auth;
 use crate::connection::{ClientOptions, ConnectionConfig};
 use crate::durable::Durable;
 use crate::error::Result;
+use crate::failing::QueryFailure;
 use crate::paging::PageInfo;
+use crate::query_data::QueryData;
 use crate::reactor::{QueryState, Reactor};
 use crate::streams::Streams;
 use futures_util::stream::Stream;
@@ -321,6 +323,7 @@ impl InstantAsync {
         let rx = self.reactor.subscribe(query.clone()).await;
         InfiniteQueryStream {
             rx,
+            told: None,
             reactor: self.reactor.clone(),
             base: q.clone(),
             query,
@@ -385,11 +388,14 @@ impl InstantAsync {
 /// or refuses the query.
 ///
 /// Wraps a `watch::Receiver<QueryState>` and yields `Ok(Value)` on each new
-/// snapshot or `Err(ClientError::ServerError(..))` when the server refuses
-/// the query. Uses `watch::Receiver::changed()` to register the waker
-/// without busy-looping.
+/// snapshot, or `Err(ClientError::ServerError(..))` once when the server
+/// refuses or fails the query. The rows there are stand meanwhile, and are
+/// the next item after the error. Uses `watch::Receiver::changed()` to
+/// register the waker without busy-looping.
 pub struct QueryStream {
     rx: tokio::sync::watch::Receiver<QueryState>,
+    /// The failure last given as an item, while it lasts.
+    told: Option<Arc<QueryFailure>>,
     reactor: Arc<Reactor>,
     query: Value,
     handle: Option<tokio::runtime::Handle>,
@@ -413,6 +419,7 @@ impl QueryStream {
     ) -> Self {
         Self {
             rx,
+            told: None,
             reactor,
             query,
             handle: tokio::runtime::Handle::try_current().ok(),
@@ -429,13 +436,13 @@ impl QueryStream {
     /// The stream's `next()` gives each result as its own JSON value, which
     /// costs a copy of every row; this gives the same results as one pointer
     /// each. `None` when the client has stopped.
-    pub async fn next_rows(&mut self) -> Option<Result<crate::QueryData>> {
+    pub async fn next_rows(&mut self) -> Option<Result<QueryData>> {
         self.pending = None;
         loop {
             if !self.rx.has_changed().ok()? {
                 self.rx.changed().await.ok()?;
             }
-            if let Some(item) = self.rx.borrow_and_update().clone().into_shared_result() {
+            if let Some(item) = next_item(&mut self.rx, &mut self.told) {
                 return Some(item);
             }
         }
@@ -468,8 +475,8 @@ impl Stream for QueryStream {
             // Check if a result or error is already available.
             if this.rx.has_changed().unwrap_or(false) {
                 this.pending = None; // discard any pending future
-                if let Some(item) = this.rx.borrow_and_update().clone().into_result() {
-                    return Poll::Ready(Some(item));
+                if let Some(item) = next_item(&mut this.rx, &mut this.told) {
+                    return Poll::Ready(Some(item.map(QueryData::into_json)));
                 }
             }
 
@@ -482,8 +489,8 @@ impl Stream for QueryStream {
             match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(())) => {
                     this.pending = None;
-                    if let Some(item) = this.rx.borrow_and_update().clone().into_result() {
-                        return Poll::Ready(Some(item));
+                    if let Some(item) = next_item(&mut this.rx, &mut this.told) {
+                        return Poll::Ready(Some(item.map(QueryData::into_json)));
                     }
                     // Woke up while still Loading; loop to register the next waker.
                 }
@@ -495,6 +502,26 @@ impl Stream for QueryStream {
             }
         }
     }
+}
+
+/// What a stream gives for a query's newest state. A failure is an item once,
+/// when it begins (`told` keeps it while it lasts), and the rows that stand
+/// beside it are the next.
+fn next_item(
+    rx: &mut tokio::sync::watch::Receiver<QueryState>,
+    told: &mut Option<Arc<QueryFailure>>,
+) -> Option<Result<QueryData>> {
+    let state = rx.borrow_and_update().clone();
+    let failure = state.failure().cloned();
+    let begins = failure.is_some() && failure != *told;
+    *told = failure;
+    if begins {
+        if state.query_data().is_some() {
+            rx.mark_changed();
+        }
+        return state.into_shared_result();
+    }
+    state.query_data().cloned().map(Ok)
 }
 
 /// A stream of presence updates for a room.
@@ -595,6 +622,8 @@ fn windowed(q: &Value, rows: i64) -> Value {
 /// word ([`InfiniteQueryStream::page_info`]), not a guess from row counts.
 pub struct InfiniteQueryStream {
     rx: tokio::sync::watch::Receiver<QueryState>,
+    /// The failure last given as an item, while it lasts.
+    told: Option<Arc<QueryFailure>>,
     reactor: Arc<Reactor>,
     /// The query as the caller gave it.
     base: Value,
@@ -625,8 +654,8 @@ impl InfiniteQueryStream {
     /// Get the next page of results. Blocks until data or an error is available.
     pub async fn next_page(&mut self) -> Option<Result<Value>> {
         loop {
-            if let Some(res) = self.rx.borrow_and_update().clone().into_result() {
-                return Some(res);
+            if let Some(res) = next_item(&mut self.rx, &mut self.told) {
+                return Some(res.map(QueryData::into_json));
             }
             if self.rx.changed().await.is_err() {
                 return None;
@@ -656,6 +685,7 @@ impl InfiniteQueryStream {
         let rx = self.reactor.subscribe(query.clone()).await;
         let before = std::mem::replace(&mut self.query, query);
         self.rx = rx;
+        self.told = None;
         self.reactor.unsubscribe(&before).await;
         true
     }

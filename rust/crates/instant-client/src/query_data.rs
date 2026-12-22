@@ -18,8 +18,11 @@
 //! the server's transactions the result reaches
 //! ([`QueryData::processed_tx_id`], [`QueryData::processed_isn`]). The rows
 //! and those values are of one server result, so a caller that keeps a page
-//! and its cursor keeps a pair that belongs together.
+//! and its cursor keeps a pair that belongs together. And, when the server
+//! has failed the query since, why ([`QueryData::failure`]): the rows stand
+//! as they last were.
 
+use crate::failing::QueryFailure;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -59,6 +62,9 @@ pub struct ResultInfo {
     /// ([`crate::ClientOptions::local_answers`]). A host that holds the
     /// device's own copy of every entity has more to show than these.
     pub device_only: bool,
+    /// Why the server has not answered the query since it gave these rows.
+    /// `None` again with its next answer.
+    pub failure: Option<Arc<QueryFailure>>,
 }
 
 impl QueryData {
@@ -71,6 +77,28 @@ impl QueryData {
         QueryData(Arc::new(Inner {
             snapshot: Some(snapshot),
             json: OnceLock::new(),
+            info,
+        }))
+    }
+
+    /// No rows, and why the server, which never gave any, gave none.
+    pub fn failed(why: Arc<QueryFailure>) -> QueryData {
+        QueryData(Arc::new(Inner {
+            snapshot: None,
+            json: OnceLock::new(),
+            info: ResultInfo { failure: Some(why), device_only: true, ..ResultInfo::default() },
+        }))
+    }
+
+    /// The same rows, with `info` beside them.
+    pub(crate) fn with_info(&self, info: ResultInfo) -> QueryData {
+        QueryData(Arc::new(Inner {
+            snapshot: self.0.snapshot.clone(),
+            json: match self.0.snapshot {
+                // Built again if anyone asks for it.
+                Some(_) => OnceLock::new(),
+                None => self.0.json.clone(),
+            },
             info,
         }))
     }
@@ -137,14 +165,22 @@ impl QueryData {
         self.0.info.device_only
     }
 
+    /// Why the server has not answered the query since it gave these rows
+    /// ([`ResultInfo::failure`]).
+    pub fn failure(&self) -> Option<&Arc<QueryFailure>> {
+        self.0.info.failure.as_ref()
+    }
+
     /// Whether this result went out with what `info` says a subscriber
-    /// sees beside the rows: the aggregate, and whether the server sent the
-    /// rows in this session. (The transaction and the ISN a result reaches
-    /// move with every refresh and wake nobody; see `PartialEq`.)
+    /// sees beside the rows: the aggregate, whether the server sent the
+    /// rows in this session, and why it has failed the query since. (The
+    /// transaction and the ISN a result reaches move with every refresh and
+    /// wake nobody; see `PartialEq`.)
     pub(crate) fn shows_info(&self, info: &ResultInfo) -> bool {
         self.0.info.aggregate == info.aggregate
             && self.0.info.from_server == info.from_server
             && self.0.info.device_only == info.device_only
+            && self.0.info.failure == info.failure
     }
 
     /// Whether `other` is this very result: the same shared rows, not rows
@@ -206,7 +242,8 @@ impl QueryData {
 ///
 /// The page info and the aggregate are part of what a subscriber sees: a
 /// page whose cursors moved, or that gained a next page, is a new result.
-/// So is the server's first answer over rows read back from disk. The
+/// So is the server's first answer over rows read back from disk, and the
+/// same rows with a failure beside them, or without it again. The
 /// transaction and the ISN the result reaches are not: they move with every
 /// refresh of the session, and a result restated without a change wakes
 /// nobody.
@@ -215,10 +252,7 @@ impl PartialEq for QueryData {
         if Arc::ptr_eq(&self.0, &other.0) {
             return true;
         }
-        if self.0.info.aggregate != other.0.info.aggregate
-            || self.0.info.from_server != other.0.info.from_server
-            || self.0.info.device_only != other.0.info.device_only
-        {
+        if !self.shows_info(&other.0.info) {
             return false;
         }
         match (&self.0.snapshot, &other.0.snapshot) {

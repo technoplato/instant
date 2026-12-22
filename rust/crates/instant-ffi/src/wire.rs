@@ -16,21 +16,27 @@
 //!   text16 := u16 length, UTF-8
 //! ```
 //!
-//! **A patch** (`IQP1`): how a query's rows changed since a version.
+//! **A patch** (`IQP2`): how a query's rows changed since a version.
 //!
 //! ```text
-//!   u32 "IQP1"
-//!   u8  kind         1 every row, 2 a delta, 3 the query failed
+//!   u32 "IQP2"
+//!   u8  kind         1 every row, 2 a delta
 //!   u8  flags        bit 0: the server sent these rows in this session
 //!                    bit 1: no server ever answered the query: the rows are
 //!                           this device's unanswered writes over nothing
+//!                    bit 2: the server failed the query and has not answered
+//!                           it since: the rows are the ones from before, if
+//!                           there are any
 //!   u16 collections  how many top-level keys follow
 //!   u64 epoch
 //!   u64 base version (0 for every row)
 //!   u64 version
 //!   u32 names offset from the start of the buffer
-//!   then for kind 3: text16 message; nothing else
-//!   else each collection:
+//!   with bit 2: u8 what the failure means (1 a permission rule refused the
+//!               query, 2 the query is not valid, 3 refused for another
+//!               reason, 4 it passes and the query is asked again), then
+//!               text16 the server's words
+//!   then each collection:
 //!     text16 key
 //!     u8  change     0 unchanged, 1 every row, 2 a delta
 //!     u32 rows       how many rows the key holds at `version`
@@ -84,18 +90,29 @@
 
 use std::collections::BTreeMap;
 
-use instant_client::{HostCommand, QueryPatch, RowsChange};
+use instant_client::{Failure, HostCommand, QueryFailure, QueryPatch, RowsChange};
 use instant_core::compact::{Rows, SVal};
 use instant_core::instatx::{tx, TransactionChunk};
 use instant_core::value::{OrderedFloat, Value};
 
-pub const PATCH_MAGIC: [u8; 4] = *b"IQP1";
+pub const PATCH_MAGIC: [u8; 4] = *b"IQP2";
 pub const WRITE_MAGIC: [u8; 4] = *b"ITX1";
 pub const DEVICE_MAGIC: [u8; 4] = *b"IDR1";
 
 pub const PATCH_WHOLE: u8 = 1;
 pub const PATCH_DELTA: u8 = 2;
-pub const PATCH_FAILED: u8 = 3;
+
+const FROM_SERVER: u8 = 1;
+const DEVICE_ONLY: u8 = 1 << 1;
+const FAILED: u8 = 1 << 2;
+
+/// What a failure means, each at the place that is its byte less one.
+const FAILURES: [Failure; 4] = [
+    Failure::PermissionDenied,
+    Failure::Invalid,
+    Failure::Refused,
+    Failure::Transient,
+];
 
 const TAG_NULL: u8 = 0;
 const TAG_FALSE: u8 = 1;
@@ -325,12 +342,26 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
     let whole = patch.is_whole();
     out.extend_from_slice(&PATCH_MAGIC);
     out.push(if whole { PATCH_WHOLE } else { PATCH_DELTA });
-    out.push(u8::from(patch.result.from_server()) | u8::from(patch.result.device_only()) << 1);
+    let result = &patch.result;
+    let mut flags = 0;
+    for (flag, set) in [
+        (FROM_SERVER, result.from_server()),
+        (DEVICE_ONLY, result.device_only()),
+        (FAILED, result.failure().is_some()),
+    ] {
+        flags |= if set { flag } else { 0 };
+    }
+    out.push(flags);
     put_u16(out, patch.collections.len());
     out.extend_from_slice(&patch.epoch.to_le_bytes());
     out.extend_from_slice(&patch.base_version.to_le_bytes());
     out.extend_from_slice(&patch.version.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
+    if let Some(why) = result.failure() {
+        let means = FAILURES.iter().position(|failure| *failure == why.means);
+        out.push(means.expect("every failure is listed") as u8 + 1);
+        put_text16(out, &why.message);
+    }
 
     let mut writer = RowWriter {
         names: Names::default(),
@@ -386,20 +417,6 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
         rows: writer.rows,
         whole,
     }
-}
-
-/// A patch that says the query failed, in the server's words.
-pub fn encode_failure(epoch: u64, version: u64, message: &str, out: &mut Vec<u8>) {
-    out.clear();
-    out.extend_from_slice(&PATCH_MAGIC);
-    out.push(PATCH_FAILED);
-    out.push(0);
-    put_u16(out, 0);
-    out.extend_from_slice(&epoch.to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes());
-    out.extend_from_slice(&version.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    put_text16(out, message);
 }
 
 /// One host command as bytes, appended to `out`.
@@ -682,8 +699,9 @@ pub struct DecodedPatch {
     pub epoch: u64,
     pub base_version: u64,
     pub version: u64,
-    /// Why the query failed, for [`PATCH_FAILED`].
-    pub failure: Option<String>,
+    /// Why the server has not answered the query since it gave the rows, or
+    /// gave none.
+    pub failure: Option<QueryFailure>,
     pub collections: Vec<DecodedCollection>,
 }
 
@@ -729,33 +747,39 @@ fn read_row(reader: &mut Reader<'_>, names: &[String], depth: u32) -> Read<Decod
 pub fn decode_patch(bytes: &[u8]) -> Read<DecodedPatch> {
     let mut reader = Reader::new(bytes);
     if reader.take(4)? != PATCH_MAGIC {
-        return Err("not a patch: it does not start with IQP1".to_owned());
+        return Err("not a patch: it does not start with IQP2".to_owned());
     }
     let kind = reader.u8()?;
     let flags = reader.u8()?;
-    let (from_server, device_only) = (flags & 1 == 1, flags & 2 == 2);
     let collection_count = reader.u16()?;
     let epoch = reader.u64()?;
     let base_version = reader.u64()?;
     let version = reader.u64()?;
     let names_at = reader.u32()? as usize;
-    let mut patch = DecodedPatch {
-        kind,
-        from_server,
-        device_only,
-        epoch,
-        base_version,
-        version,
-        failure: None,
-        collections: Vec::new(),
-    };
-    if kind == PATCH_FAILED {
-        patch.failure = Some(reader.text16()?.to_owned());
-        return Ok(patch);
-    }
     if kind != PATCH_WHOLE && kind != PATCH_DELTA {
         return Err(format!("unknown patch kind {kind}"));
     }
+    let failure = if flags & FAILED == 0 {
+        None
+    } else {
+        let means = reader.u8()?;
+        Some(QueryFailure {
+            means: *FAILURES
+                .get(usize::from(means).wrapping_sub(1))
+                .ok_or_else(|| format!("unknown failure {means}"))?,
+            message: reader.text16()?.to_owned(),
+        })
+    };
+    let mut patch = DecodedPatch {
+        kind,
+        from_server: flags & FROM_SERVER != 0,
+        device_only: flags & DEVICE_ONLY != 0,
+        epoch,
+        base_version,
+        version,
+        failure,
+        collections: Vec::new(),
+    };
     let body_at = reader.at();
     reader.seek(names_at)?;
     let mut names = Vec::new();
@@ -923,12 +947,13 @@ pub fn decode_host_commands(bytes: &[u8]) -> Read<Vec<HostCommand>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use instant_client::QueryData;
+    use instant_client::{QueryData, ResultInfo};
     use instant_core::attrs::{AttrsStore, InstantDBAttr};
     use instant_core::compact::{self, CompactStore};
     use instant_core::value::OrderedFloat;
     use serde_json::json;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     /// A store of `lines`, and the query that lists them oldest first.
     struct World {
@@ -996,6 +1021,18 @@ mod tests {
                 &query,
             ))
         }
+    }
+
+    /// Where the header ends.
+    const HEADER: usize = NAMES_OFFSET_AT + 4;
+
+    /// `rows`, and why the server has not answered since.
+    fn failed(rows: &QueryData, why: &QueryFailure) -> QueryData {
+        let info = ResultInfo {
+            failure: Some(Arc::new(why.clone())),
+            ..ResultInfo::default()
+        };
+        QueryData::from_snapshot_with(rows.snapshot().unwrap().clone(), info)
     }
 
     fn field<'a>(row: &'a DecodedRow, name: &str) -> &'a Value {
@@ -1184,16 +1221,32 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_query_is_a_patch_with_the_servers_words() {
+    fn a_failure_goes_beside_the_rows_there_are() {
+        let mut world = World::new();
+        let rows = world.show(&[(1, "one")]);
         let mut bytes = Vec::new();
-        encode_failure(7, 4, "Permission denied: not perms-pass?", &mut bytes);
-        let read = decode_patch(&bytes).unwrap();
-        assert_eq!((read.kind, read.epoch, read.version), (PATCH_FAILED, 7, 4));
-        assert_eq!(
-            read.failure.as_deref(),
-            Some("Permission denied: not perms-pass?")
-        );
-        assert!(read.collections.is_empty());
+        for means in FAILURES {
+            let why = QueryFailure { means, message: "in the server's words".to_owned() };
+
+            // Before there was anything to show.
+            let none = QueryData::failed(Arc::new(why.clone()));
+            encode_patch(&QueryPatch::between(7, None, 1, none), &mut bytes);
+            let read = decode_patch(&bytes).unwrap();
+            assert_eq!((read.kind, read.epoch, read.version), (PATCH_WHOLE, 7, 1));
+            assert_eq!((read.failure.as_ref(), read.collections.len()), (Some(&why), 0));
+            assert!(read.device_only && !read.from_server, "no server ever answered it");
+
+            // Over rows: they stand.
+            encode_patch(&QueryPatch::between(7, Some((1, &rows)), 2, failed(&rows, &why)), &mut bytes);
+            let read = decode_patch(&bytes).unwrap();
+            assert_eq!((read.kind, read.base_version, read.version), (PATCH_DELTA, 1, 2));
+            assert_eq!(read.failure, Some(why));
+            assert_eq!(read.collections[0].rows, 1);
+            assert_eq!(read.collections[0].change, DecodedChange::Unchanged);
+        }
+        // A failure this reader has no name for is not passed over.
+        bytes[HEADER] = 9;
+        assert!(decode_patch(&bytes).unwrap_err().contains("unknown failure 9"));
     }
 
     #[test]
@@ -1336,8 +1389,14 @@ mod tests {
             encode_patch(&patch, &mut bytes);
             bytes
         };
-        let mut failed = Vec::new();
-        encode_failure(7, 5, "Permission denied: not perms-pass?", &mut failed);
+        let passes = QueryFailure {
+            means: Failure::Transient,
+            message: "the database is restarting".to_owned(),
+        };
+        let refused = QueryFailure {
+            means: Failure::PermissionDenied,
+            message: "Permission denied: not perms-pass?".to_owned(),
+        };
 
         let mut object = BTreeMap::new();
         object.insert(
@@ -1402,9 +1461,18 @@ mod tests {
             ),
             (
                 "whole-v4.iqp",
-                patch(QueryPatch::between(7, None, 4, fourth)),
+                patch(QueryPatch::between(7, None, 4, fourth.clone())),
             ),
-            ("failed-v5.iqp", failed),
+            // The server fails the query over the rows it gave, and refuses
+            // one that has none.
+            (
+                "failed-v4-v5.iqp",
+                patch(QueryPatch::between(7, Some((4, &fourth)), 5, failed(&fourth, &passes))),
+            ),
+            (
+                "failed-v1.iqp",
+                patch(QueryPatch::between(8, None, 1, QueryData::failed(Arc::new(refused)))),
+            ),
             ("write.itx", write),
             ("host.cmds", host),
         ]

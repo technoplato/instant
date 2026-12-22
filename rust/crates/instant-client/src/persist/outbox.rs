@@ -30,6 +30,7 @@
 
 use super::body::{pack, Body};
 use super::{Error, Result, Retention, Tx, WhenFull};
+use crate::failing::{Failure, ServerError};
 use rusqlite::params;
 
 /// How many places are kept for writes to come: a line of this many is a
@@ -135,8 +136,6 @@ pub struct OutboxRow {
     pub tx_id: Option<i64>,
     pub created_at_ms: i64,
     pub confirmed_at_ms: Option<i64>,
-    pub attempts: u32,
-    pub last_error: Option<String>,
     /// A server may have been given it, in this process or an earlier one.
     pub offered: bool,
 }
@@ -209,6 +208,21 @@ pub struct Refusal<'a> {
     pub status: Option<u16>,
     pub server_type: Option<&'a str>,
     pub message: &'a str,
+}
+
+impl<'a> From<&'a ServerError> for Refusal<'a> {
+    fn from(error: &'a ServerError) -> Refusal<'a> {
+        Refusal {
+            kind: match error.of_a_write() {
+                Failure::PermissionDenied => RefusalKind::PermissionDenied,
+                Failure::Invalid => RefusalKind::Invalid,
+                Failure::Refused | Failure::Transient => RefusalKind::Refused,
+            },
+            status: error.status.and_then(|status| u16::try_from(status).ok()),
+            server_type: error.kind.as_deref(),
+            message: &error.message,
+        }
+    }
 }
 
 /// A refused write, without its body.
@@ -341,7 +355,7 @@ impl Tx<'_> {
         let at = self.made_at(made.at_ms);
         let put = self.exec(
             "UPDATE main.outbox
-                SET seq = ?2, event_id = ?3, created_at_ms = ?4, attempts = 0, last_error = NULL, offered = ?5, body = ?6
+                SET seq = ?2, event_id = ?3, created_at_ms = ?4, offered = ?5, body = ?6
               WHERE place = ?1 AND state = 'pending'",
             params![place, seq, write.event_id, at, made.offered, pack(write.steps, write.slots, made.host_body)],
         )?;
@@ -401,7 +415,7 @@ impl Tx<'_> {
                 self.exec(
                     "UPDATE main.outbox
                         SET seq = ?2, event_id = ?3, state = 'pending', tx_id = NULL, created_at_ms = ?4,
-                            confirmed_at_ms = NULL, attempts = 0, last_error = NULL, offered = ?5, body = ?6
+                            confirmed_at_ms = NULL, offered = ?5, body = ?6
                       WHERE place = ?1",
                     params![place, seq, event_id, at, offered, body],
                 )?;
@@ -480,7 +494,7 @@ impl Tx<'_> {
     /// does not read has no steps here.
     pub fn load_outbox(&self) -> Result<Vec<OutboxRow>> {
         let mut select = self.tx.prepare_cached(
-            "SELECT seq, event_id, body, state, tx_id, created_at_ms, confirmed_at_ms, attempts, last_error,
+            "SELECT seq, event_id, body, state, tx_id, created_at_ms, confirmed_at_ms,
                     offered OR seq <= (SELECT value FROM counters WHERE name = 'offered')
                FROM main.outbox WHERE state IS NOT NULL",
         )?;
@@ -500,9 +514,7 @@ impl Tx<'_> {
                     tx_id: r.get(4)?,
                     created_at_ms: r.get(5)?,
                     confirmed_at_ms: r.get(6)?,
-                    attempts: r.get(7)?,
-                    last_error: r.get(8)?,
-                    offered: r.get(9)?,
+                    offered: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -605,17 +617,6 @@ impl Tx<'_> {
             }
         }
         Ok(confirmed)
-    }
-
-    /// Count a failed attempt to deliver a write. Returns how many it has had.
-    pub fn record_attempt(&mut self, event_id: &str, error: &str) -> Result<Option<u32>> {
-        let Some(place) = self.place_of(event_id)? else { return Ok(None) };
-        self.row(
-            "UPDATE main.outbox SET attempts = attempts + 1, last_error = ?2
-              WHERE place = ?1 RETURNING attempts",
-            params![place, error],
-            |r| r.get(0),
-        )
     }
 
     /// Remove writes from the outbox: accepted ones every query has passed,

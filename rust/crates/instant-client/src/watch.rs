@@ -25,6 +25,7 @@
 //! [`InvalidRow`] that names each field, what was expected and what was
 //! found, said once for as long as it stays that way.
 
+use crate::failing::QueryFailure;
 use crate::reactor::{QueryState, Reactor};
 use instant_core::typed::{EntityQueryBuilder, InstantEntity};
 use instant_core::typed_rows::{check_row, FieldProblem};
@@ -228,6 +229,8 @@ pub struct Watch<E: InstantEntity> {
     on_delete: Vec<Handler<Row<E>>>,
     on_invalid: Vec<Handler<InvalidRow>>,
     on_error: Vec<Handler<String>>,
+    /// The failure `on_error` was last told, while it lasts.
+    told: Option<Arc<QueryFailure>>,
     started: bool,
     _subscription: Subscription,
 }
@@ -262,6 +265,7 @@ impl Reactor {
             on_delete: Vec::new(),
             on_invalid: Vec::new(),
             on_error: Vec::new(),
+            told: None,
             started: false,
             _subscription: Subscription {
                 reactor: self.clone(),
@@ -300,7 +304,9 @@ where
         self
     }
 
-    /// Call `handler` with the server's words when it refuses the query.
+    /// Call `handler` with the server's words when it refuses or fails the
+    /// query. The rows stand meanwhile, and what this client writes still
+    /// changes them.
     pub fn on_error(mut self, handler: impl FnMut(String) + Send + 'static) -> Self {
         self.on_error.push(Box::new(handler));
         self
@@ -308,7 +314,7 @@ where
 
     /// Wait for the next result and return what changed in it. An empty list
     /// is a result that changed no row. `None` when the client has stopped.
-    /// A refused query is told to `on_error` and waited past.
+    /// A query the server fails is told to `on_error`, once for each time.
     pub async fn next(&mut self) -> Option<Vec<RowEvent<E>>> {
         loop {
             // The result already held when the watch began counts as the
@@ -318,15 +324,15 @@ where
             }
             self.started = true;
             let state = self.results.borrow_and_update().clone();
-            match state {
-                QueryState::Loading => continue,
-                QueryState::Error(message) => {
-                    for handler in &mut self.on_error {
-                        handler(message.clone());
-                    }
-                    continue;
+            let failure = state.failure().cloned();
+            if let Some(why) = failure.as_ref().filter(|_| failure != self.told) {
+                for handler in &mut self.on_error {
+                    handler(why.to_string());
                 }
-                QueryState::Data(result) => return Some(self.differ.diff(result.json())),
+            }
+            self.told = failure;
+            if let QueryState::Data(result) = state {
+                return Some(self.differ.diff(result.json()));
             }
         }
     }

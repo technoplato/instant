@@ -54,16 +54,30 @@ import Testing
     #expect(odd.fields["seq"] == .string("not-a-number-101"))
   }
 
-  @Test func aFailedQueryIsThePatchWithTheServersWords() throws {
-    let patch = try readPatch(try fixture("failed-v5.iqp"))
-    #expect(patch.kind == .failed)
-    #expect(patch.epoch == 7)
-    #expect(patch.version == 5)
-    #expect(patch.failure == "Permission denied: not perms-pass?")
-    #expect(patch.collections.isEmpty)
+  @Test func aFailureStandsBesideTheRowsThereAre() throws {
+    // Over rows: they are as they were.
+    let over = try readPatch(try fixture("failed-v4-v5.iqp"))
+    #expect((over.epoch, over.baseVersion, over.version) == (7, 4, 5))
+    #expect(over.failure == QueryFailure(.passing, message: "the database is restarting"))
+    let collection = try #require(over.collections.first)
+    #expect(collection.rowCount == 5)
+    guard case .unchanged = collection.change else {
+      Issue.record("the rows changed")
+      return
+    }
+
+    // Before there were any: there is nothing to show beside it.
+    let first = try readPatch(try fixture("failed-v1.iqp"))
+    #expect((first.kind, first.epoch, first.version) == (.whole, 8, 1))
+    #expect(first.failure == QueryFailure(.permissionDenied, message: "Permission denied: not perms-pass?"))
+    #expect(first.collections.isEmpty)
   }
 
-  @Test(arguments: ["whole-v1.iqp", "delta-v1-v2.iqp", "delta-v2-v3.iqp", "whole-v3.iqp", "failed-v5.iqp"])
+  @Test(
+    arguments: [
+      "whole-v1.iqp", "delta-v1-v2.iqp", "delta-v2-v3.iqp", "whole-v3.iqp", "failed-v4-v5.iqp", "failed-v1.iqp",
+    ]
+  )
   func everyCutOfAPatchIsRefused(_ name: String) throws {
     let whole = try fixture(name)
     #expect(throws: Never.self) { try readPatch(whole) }
@@ -80,6 +94,10 @@ import Testing
     var wild = try fixture("whole-v1.iqp")
     wild.replaceSubrange(32..<36, with: [0xFF, 0xFF, 0xFF, 0xFF])
     #expect(throws: EngineFormatError.self) { try readPatch(wild) }
+    // A failure that means nothing this reader knows.
+    var unknown = try fixture("failed-v1.iqp")
+    unknown[36] = 9
+    #expect(throws: EngineFormatError.self) { try readPatch(unknown) }
     // A row count the buffer could never hold reserves nothing and is refused.
     var greedy = try fixture("whole-v1.iqp")
     let key = 36 + 2 + "lines".utf8.count + 1

@@ -200,7 +200,7 @@ async fn mf1_r2_transact_ok_without_tx_id_recomputes_queries_immediately() {
 }
 
 /// MF1 Repro #3: Quiet query Q2 advancing `processed_tx_id` past a confirmed
-/// mutation while sibling Q3 lags (`missing_result_hashes`) must drop Q2's
+/// mutation while sibling Q3 lags (its new rows never came) must drop Q2's
 /// stale optimistic overlay without bumping Q2's `refreshes` count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mf1_r2_quiet_query_advancing_processed_tx_id_drops_stale_overlay_without_bumping_refreshes()
@@ -240,8 +240,8 @@ async fn mf1_r2_quiet_query_advancing_processed_tx_id_drops_stale_overlay_withou
     assert_eq!(n_opt["notes"][0]["title"], "stale-optimistic");
 
     // RefreshOk(102) updates Q1 (`todos`), reports `"instaql-result": null` for
-    // Q3 (putting Q3 into `missing_result_hashes` so Q3 stays at tx 1 and blocks
-    // global cleanup), and OMITS Q2 (`notes`) because Q2 is quiet.
+    // Q3 (so Q3 is not answered, stays at tx 1 and blocks global cleanup), and
+    // OMITS Q2 (`notes`) because Q2 is quiet.
     mock.put("todos", "t1", json!({"title": "t-102", "status": "active"}));
     let q1_result = {
         let s = mock.state.lock().unwrap();

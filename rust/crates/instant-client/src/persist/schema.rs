@@ -648,8 +648,6 @@ CREATE TABLE outbox (
   tx_id           INTEGER,
   created_at_ms   INTEGER,
   confirmed_at_ms INTEGER,
-  attempts        INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-  last_error      TEXT,
   offered         INTEGER NOT NULL DEFAULT 1 CHECK (offered IN (0, 1)),
   body            BLOB,
   CHECK (state IS NULL OR (seq IS NOT NULL AND event_id IS NOT NULL
@@ -679,16 +677,14 @@ fn one_row_a_write(tx: &Connection) -> Result<()> {
     tx.execute_batch(V13)?;
     {
         let mut writes = tx.prepare(
-            "SELECT o.seq, o.event_id, o.state, o.tx_id, o.created_at_ms, o.confirmed_at_ms,
-                    o.attempts, o.last_error, o.offered, o.steps,
+            "SELECT o.seq, o.event_id, o.state, o.tx_id, o.created_at_ms, o.confirmed_at_ms, o.offered, o.steps,
                     (SELECT body FROM host_bodies h WHERE h.event_id = o.event_id)
                FROM outbox_v12 o ORDER BY o.seq",
         )?;
         let mut slots = tx.prepare("SELECT entity, facet, said FROM outbox_slots WHERE seq = ?1")?;
         let mut put = tx.prepare(
-            "INSERT INTO outbox (seq, event_id, state, tx_id, created_at_ms, confirmed_at_ms,
-                                 attempts, last_error, offered, body)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO outbox (seq, event_id, state, tx_id, created_at_ms, confirmed_at_ms, offered, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         let mut rows = writes.query(())?;
         let mut last = 0;
@@ -699,8 +695,8 @@ fn one_row_a_write(tx: &Connection) -> Result<()> {
                     Ok(super::Slot { entity: r.get(0)?, facet: r.get(1)?, said: r.get(2)? })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let steps: String = row.get(9)?;
-            let host: Option<String> = row.get(10)?;
+            let steps: String = row.get(7)?;
+            let host: Option<String> = row.get(8)?;
             let made: i64 = row.get(4)?;
             last = made.max(last + 1);
             put.execute(rusqlite::params![
@@ -711,8 +707,6 @@ fn one_row_a_write(tx: &Connection) -> Result<()> {
                 last,
                 row.get::<_, Value>(5)?,
                 row.get::<_, Value>(6)?,
-                row.get::<_, Value>(7)?,
-                row.get::<_, Value>(8)?,
                 super::body::pack(&steps, &slots, host.as_deref()),
             ])?;
         }
@@ -969,7 +963,6 @@ mod tests {
             "each was made after the one before it"
         );
         assert_eq!(all("SELECT tx_id || ':' || confirmed_at_ms AS said FROM outbox WHERE event_id = 'w1'"), "41:12");
-        assert_eq!(all("SELECT attempts || ':' || last_error AS said FROM outbox WHERE event_id = 'w2'"), "3:timed out");
         let w2 = held(&conn, "w2");
         assert_eq!((w2.steps(), w2.host()), ("[2]", Some("as its host made it")));
         assert_eq!(

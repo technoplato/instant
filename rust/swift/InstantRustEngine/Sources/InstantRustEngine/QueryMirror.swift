@@ -59,8 +59,8 @@ public struct MirrorCounters: Sendable, Hashable {
 public struct QueryMirror<Row> {
   public private(set) var epoch: UInt64 = 0
   public private(set) var version: UInt64 = 0
-  /// Why the query failed, in the server's words; nil while it answers.
-  public private(set) var failure: String?
+  /// Why the server has not answered the query since ``rows``, which stand meanwhile. Nil while it answers.
+  public private(set) var failure: QueryFailure?
   /// The newest rows came from the server in this session, not from the store on disk.
   public private(set) var isFromServer = false
   /// No server ever answered the query: the newest rows are this device's unanswered writes over nothing.
@@ -115,21 +115,11 @@ public struct QueryMirror<Row> {
     counters.rowsBuilt += patch.rowsBuilt
     counters.patches += 1
 
-    if patch.kind == .failed {
-      failure = patch.failure ?? ""
-      storage = []
-      keepOneBlock()
-      (epoch, version, isFromServer, isDeviceOnly) = (patch.epoch, patch.version, false, false)
-      return .applied
-    }
     guard let collection = patch.collections.first else {
-      // A query with no top-level key shows no rows.
+      // A query with no top-level key shows no rows, nor does one that failed before it had any.
       storage = []
       keepOneBlock()
-      failure = nil
-      (epoch, version, isFromServer) = (patch.epoch, patch.version, patch.isFromServer)
-      isDeviceOnly = patch.isDeviceOnly
-      return .applied
+      return brought(to: patch)
     }
     switch collection.change {
     case .unchanged:
@@ -150,9 +140,13 @@ public struct QueryMirror<Row> {
       write(Splice(removed: removed, inserted: inserted, updated: updated, rowCount: collection.rowCount))
       counters.rowsSpliced += removed.count + inserted.count + updated.count
     }
-    failure = nil
-    (epoch, version, isFromServer) = (patch.epoch, patch.version, patch.isFromServer)
-    isDeviceOnly = patch.isDeviceOnly
+    return brought(to: patch)
+  }
+
+  /// The rows are `patch`'s now, and so is what it says of them.
+  private mutating func brought(to patch: QueryPatch<Row>) -> Outcome {
+    (epoch, version, failure) = (patch.epoch, patch.version, patch.failure)
+    (isFromServer, isDeviceOnly) = (patch.isFromServer, patch.isDeviceOnly)
     return .applied
   }
 

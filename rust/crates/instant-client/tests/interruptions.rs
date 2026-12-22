@@ -147,7 +147,9 @@ async fn a_session_the_server_does_not_accept_is_the_sign_in() {
     reaches(&reactor, ConnectionStatus::Opened).await;
     refuse_the_session(&mock, 401, "unauthorized", "who are you", Value::Null);
     let why = interrupted(&reactor, "the refused session", |now| now.cause == Cause::SignIn).await;
-    assert!(why.detail.contains("who are you"), "{why:?}");
+    // Its words, and the kind of answer it says it is: an app that waits for
+    // its user to be gone looks for that.
+    assert!(why.detail.contains("who are you (unauthorized)"), "{why:?}");
     reactor.stop().await;
 }
 

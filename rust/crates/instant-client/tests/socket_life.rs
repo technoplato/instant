@@ -251,7 +251,7 @@ async fn a_hung_peer_is_noticed_by_silence_and_the_status_says_so() {
     );
     match errored {
         Some(ConnectionStatus::Errored(reason)) => {
-            assert!(reason.contains("no frame"), "the reason should name the silence: {reason}")
+            assert!(reason.detail.contains("no frame"), "the reason should name the silence: {reason}")
         }
         other => panic!("a hung peer was not reported as Errored within 3 s: {other:?}"),
     }
@@ -293,7 +293,7 @@ async fn a_server_that_is_down_reads_errored_and_is_retried_until_it_is_up() {
     reactor.start().await.expect("start");
     let down = statuses_until(&mut status, 3000, |s| matches!(s, ConnectionStatus::Errored(_))).await;
     assert!(
-        matches!(down.last(), Some(ConnectionStatus::Errored(r)) if r.contains("connect failed")),
+        matches!(down.last(), Some(ConnectionStatus::Errored(r)) if r.detail.contains("connect failed")),
         "a refused connection should read Errored(connect failed ..): {down:?}"
     );
     tokio::time::sleep(ms(600)).await; // several failed attempts, 50 to 200 ms apart
@@ -331,7 +331,7 @@ async fn a_refused_init_reads_errored_and_is_retried_with_backoff() {
     reactor.start().await.expect("start");
     let seen = statuses_until(&mut status, 3000, |s| matches!(s, ConnectionStatus::Errored(_))).await;
     assert!(
-        matches!(seen.last(), Some(ConnectionStatus::Errored(r)) if r.contains("init refused") && r.contains("app-admin-token")),
+        matches!(seen.last(), Some(ConnectionStatus::Errored(r)) if r.detail.contains("init refused") && r.detail.contains("app-admin-token")),
         "{seen:?}"
     );
     tokio::time::sleep(ms(1000)).await;
@@ -392,7 +392,7 @@ async fn a_drop_reads_errored_then_authenticated_again() {
     mock.send(Ctl::DropAll);
     let seen = statuses_until(&mut status, 3000, |s| matches!(s, ConnectionStatus::Errored(_))).await;
     assert!(
-        matches!(seen.last(), Some(ConnectionStatus::Errored(r)) if r.contains("socket error")),
+        matches!(seen.last(), Some(ConnectionStatus::Errored(r)) if r.detail.contains("socket error")),
         "a dropped socket reads Errored(socket error ..): {seen:?}"
     );
     let back = statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Authenticated).await;

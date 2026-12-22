@@ -52,9 +52,10 @@
 pub use instant_core::paging::{Cursor, PageInfo};
 
 use crate::error::ClientError;
+use crate::failing::Failure;
 use crate::persist::Tx;
 use crate::query_data::QueryData;
-use crate::reactor::{QueryState, Reactor};
+use crate::reactor::Reactor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
@@ -393,19 +394,21 @@ pub fn page_rows(data: &QueryData, etype: &str) -> Vec<PageRow> {
 }
 
 /// Ask the server for `query` once and return its answer: a result the
-/// server sent in this session, never rows read back from disk.
+/// server sent in this session, never rows read back from disk. While the
+/// server fails it in passing, the client asks again.
 async fn ask(reactor: &Reactor, etype: &str, query: &Value, timeout: Duration) -> Result<QueryData, CatchUpError> {
     let mut results = reactor.subscribe(query.clone()).await;
     let answer = tokio::time::timeout(timeout, async {
         loop {
-            match &*results.borrow_and_update() {
-                QueryState::Data(data) if data.from_server() => return Ok(data.clone()),
-                QueryState::Error(message) => {
+            let state = results.borrow_and_update().clone();
+            match (state.failure(), state.query_data()) {
+                (Some(why), _) if why.means != Failure::Transient => {
                     return Err(CatchUpError::Refused {
                         etype: etype.to_string(),
-                        message: message.clone(),
+                        message: why.to_string(),
                     })
                 }
+                (None, Some(data)) if data.from_server() => return Ok(data.clone()),
                 _ => {}
             }
             if results.changed().await.is_err() {

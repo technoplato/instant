@@ -14,7 +14,7 @@ import Foundation
 /// It is what a Watch app has to do (a Watch may not open a BSD socket), and on every Apple platform it gives the
 /// connection URLSession's compression (permessage-deflate), the device's certificates and its route policy.
 /// Everything is sent from one serial queue, in the order the client queued it.
-public final class URLSessionHostSocket: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+public final class URLSessionHostSocket: NSObject, RustEngineHostSocket, URLSessionWebSocketDelegate, @unchecked Sendable {
   // SAFETY: `lock` guards `tasks` and `store`; `queue` runs every drain. URLSession calls the delegate on its own
   // serial queue.
   private let lock = NSLock()
@@ -27,8 +27,12 @@ public final class URLSessionHostSocket: NSObject, URLSessionWebSocketDelegate, 
   static let heldFrameMinimum = 64 * 1_024
   private var drainBuffer = Data(count: 64 * 1_024)
   private var session: URLSession!
+  private let cause: @Sendable (any Error) -> FfiCause
 
-  public override init() {
+  /// - Parameter cause: What stands in the way when URLSession gives a socket up with an error. A host that sorts
+  ///   such errors for itself gives its own answer, so that both say the same.
+  public init(cause: @escaping @Sendable (any Error) -> FfiCause = { URLSessionHostSocket.cause(of: $0) }) {
+    self.cause = cause
     super.init()
     // The same session the Swift client's own socket uses (InstantURLSessionLiveWebSocket).
     let configuration = URLSessionConfiguration.ephemeral
@@ -40,12 +44,24 @@ public final class URLSessionHostSocket: NSObject, URLSessionWebSocketDelegate, 
     session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
   }
 
-  /// The store whose frames this carries. Held weakly: the store's owner keeps it alive.
   public func attach(_ store: FfiStore) {
     lock.withLock { self.store = store }
   }
 
-  /// Stops every socket. The store is told nothing: it is closing.
+  /// What stands in the way when URLSession gives a socket up with `error`.
+  public static func cause(of error: any Error) -> FfiCause {
+    switch (error as? URLError)?.code {
+    case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff, .callIsActive: .noNetwork
+    case .userAuthenticationRequired: .signIn
+    case nil, .timedOut, .networkConnectionLost: .link
+    default: .server
+    }
+  }
+
+  private func failure(_ error: any Error) -> FfiSocketFailure {
+    FfiSocketFailure(cause: cause(error), detail: String(describing: error))
+  }
+
   public func invalidate() {
     let open = lock.withLock {
       defer { tasks = [:]; connections = [:]; store = nil }
@@ -59,7 +75,8 @@ public final class URLSessionHostSocket: NSObject, URLSessionWebSocketDelegate, 
 
   public func open(connection: UInt64, uri: String, maxMessageSize: UInt64) {
     guard let url = URL(string: uri) else {
-      current()?.hostClosed(connection: connection, error: "not a URL: \(uri)")
+      current()?.hostClosed(
+        connection: connection, failure: FfiSocketFailure(cause: .other, detail: "not a URL: \(uri)"))
       return
     }
     var request = URLRequest(url: url)
@@ -106,7 +123,7 @@ public final class URLSessionHostSocket: NSObject, URLSessionWebSocketDelegate, 
         _ = store.hostFeedFrame(connection: connection, frame: data)
       case let .failure(error):
         forget(connection, task: task)
-        store.hostClosed(connection: connection, error: String(describing: error))
+        store.hostClosed(connection: connection, failure: failure(error))
         return
       @unknown default:
         break
@@ -142,7 +159,7 @@ public final class URLSessionHostSocket: NSObject, URLSessionWebSocketDelegate, 
           task.send(.string(text)) { [weak self] error in
             guard let error, let self else { return }
             forget(connection, task: task)
-            current()?.hostClosed(connection: connection, error: String(describing: error))
+            current()?.hostClosed(connection: connection, failure: failure(error))
           }
         case let .ping(connection):
           task.sendPing { [weak self] error in
@@ -171,7 +188,7 @@ public final class URLSessionHostSocket: NSObject, URLSessionWebSocketDelegate, 
   ) {
     guard let connection = lock.withLock({ connections[webSocketTask.taskIdentifier] }) else { return }
     forget(connection, task: webSocketTask)
-    current()?.hostClosed(connection: connection, error: nil)
+    current()?.hostClosed(connection: connection, failure: nil)
   }
 
   public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
@@ -180,7 +197,7 @@ public final class URLSessionHostSocket: NSObject, URLSessionWebSocketDelegate, 
       tasks[connection] = nil
       connections[task.taskIdentifier] = nil
     }
-    current()?.hostClosed(connection: connection, error: error.map { String(describing: $0) })
+    current()?.hostClosed(connection: connection, failure: error.map(failure))
   }
 
   private func current() -> FfiStore? {

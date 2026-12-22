@@ -16,8 +16,7 @@ mod support;
 
 use instant_client::durable::{Durable, DurableOptions, PageLimit, RefusalKind};
 use instant_client::persist::migrate_from_swift_sqlite;
-use instant_client::reactor::WriteFailure;
-use instant_client::{ClientOptions, ConnectionConfig, Reactor};
+use instant_client::{ClientOptions, ConnectionConfig, Failure, Reactor};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -39,7 +38,7 @@ fn temp_dir(name: &str) -> PathBuf {
 fn one_at_a_time() -> ClientOptions {
     ClientOptions::default()
         .with_backoff(Duration::from_millis(20), Duration::from_millis(60))
-        .with_write_retry(3, Duration::from_millis(10))
+        .with_retry(Duration::from_millis(10), Duration::from_millis(40))
         .with_write_batching(1, 1000)
 }
 
@@ -241,7 +240,7 @@ async fn a_write_naming_what_the_server_lacks_is_refused_here_and_never_sent() {
         .expect("the write's owner is told")
         .unwrap();
     assert_eq!(error.client_event_id, "m-lost");
-    assert_eq!(error.failure, WriteFailure::Invalid);
+    assert_eq!(error.failure, Failure::Invalid);
     assert_eq!(error.server_type.as_deref(), Some("validation-failed"));
     assert_eq!(
         error.message,

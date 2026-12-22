@@ -8,8 +8,8 @@
 //!                │                            ├─ refused ─▶ a refusal: out of the
 //!                │                            │             line, kept to look at,
 //!                │                            │             send again or discard
-//!                │                            └─ failing ─▶ sent again, a set
-//!                │                                          number of times
+//!                │                            └─ failing ─▶ sent again, for as
+//!                │                                          long as it takes
 //!                └─ read back by the next process, sent under the same id
 //! ```
 //!
@@ -33,84 +33,20 @@ use super::{
 };
 use crate::connection::{ClientOptions, ConnectionConfig};
 use crate::named_attrs;
-use crate::durable::{Durable, PageLimit, RefusalKind, RefusedCounts, RefusedSummary};
+use crate::durable::{Durable, PageLimit, RefusedCounts, RefusedSummary};
 use crate::error::{ClientError, Result};
+use crate::failing::{self, Failure, ServerError};
 use crate::protocol::ClientMessage;
 use crate::reactor::{Clock, ConnectionStatus};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, CompactStore};
-use crate::persist::{EncodedDiff, EntityRows, Made, NewWrite, QueryMeta, Refusal, Slot, WriteState};
+use crate::persist::{now_ms, EncodedDiff, EntityRows, Made, NewWrite, QueryMeta, Refusal, Slot, WriteState};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, RwLock};
-
-/// The longest wait between two attempts to deliver a write.
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
-
-// ---------------------------------------------------------------------------
-// Why a write failed
-// ---------------------------------------------------------------------------
-
-/// What the server's answer to a write means for the write.
-///
-/// The first three are final: the same write sent again gets the same
-/// answer, so the client stops sending it. Only `Transient` is tried again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriteFailure {
-    /// A permission rule refused it.
-    PermissionDenied,
-    /// The write itself is not valid: a value of the wrong type, an attribute
-    /// the schema lacks, a row that breaks a uniqueness or a check rule.
-    Invalid,
-    /// Refused for another reason that trying again will not change.
-    Refused,
-    /// The server could not take it right now: a rate limit, a timeout, a
-    /// failure on its side.
-    Transient,
-}
-
-impl WriteFailure {
-    /// Read the server's error. The `type` decides before the status does:
-    /// the server sends a rate limit over the socket with status 400.
-    pub fn classify(status: Option<i64>, server_type: Option<&str>) -> WriteFailure {
-        match server_type {
-            Some("permission-denied" | "permission-evaluation-failed") => {
-                return WriteFailure::PermissionDenied
-            }
-            Some("rate-limited" | "timeout" | "operation-timed-out" | "app-read-only") => {
-                return WriteFailure::Transient
-            }
-            Some(
-                "validation-failed"
-                | "record-not-unique"
-                | "record-not-found"
-                | "record-expired"
-                | "record-foreign-key-invalid"
-                | "record-check-violation"
-                | "sql-raise"
-                | "param-missing"
-                | "param-malformed",
-            ) => return WriteFailure::Invalid,
-            _ => {}
-        }
-        match status {
-            Some(408 | 425 | 429) => WriteFailure::Transient,
-            Some(500..=599) => WriteFailure::Transient,
-            _ => WriteFailure::Refused,
-        }
-    }
-
-    fn refusal_kind(self) -> RefusalKind {
-        match self {
-            WriteFailure::PermissionDenied => RefusalKind::PermissionDenied,
-            WriteFailure::Invalid => RefusalKind::Invalid,
-            WriteFailure::Refused | WriteFailure::Transient => RefusalKind::Refused,
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // State
@@ -123,8 +59,6 @@ pub(super) struct Writes {
     pub(super) durable: Option<Durable>,
     /// The event ids the disk holds as outbox rows.
     held: HashSet<String>,
-    /// Failed attempts to deliver each write that is still being tried.
-    attempts: HashMap<String, u32>,
     /// A fingerprint of the catalog last written (or read back at launch),
     /// so that a session with the same catalog writes nothing.
     saved_attrs: Option<u64>,
@@ -1393,7 +1327,6 @@ impl Reactor {
                 super::device_rt::unwrote(s, &write.tx_steps);
                 touched.extend(&write.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref())));
                 s.writes.held.remove(&write.client_event_id);
-                s.writes.attempts.remove(&write.client_event_id);
                 s.writes.line.suspect.retain(|id| id != &write.client_event_id);
                 tell(&mut s.pending_txs, &s.writes, &write, || Err(ClientError::TakenBack));
                 done.discarded.push(write.client_event_id);
@@ -1502,11 +1435,16 @@ struct Line {
     suspect: Vec<String>,
     /// Refusals in a row, with no frame accepted between them.
     refused_in_a_row: u32,
-    /// The server failed a frame for now: one write at a time until it takes
-    /// one, so that a failure is counted against the write it is about.
-    careful: bool,
+    /// How many frames in a row the server could not take for now. After one
+    /// it is sent one write at a time until it takes one: a frame too large
+    /// for it then gets through, and a write it cannot do holds up only the
+    /// ones behind it.
+    failures: u32,
     /// The wait before the next frame after such a failure, by its turn.
     waiting: Option<u64>,
+    /// When the server said to try again, as Unix milliseconds, until it
+    /// takes a write: nothing is sent before, over whatever connection.
+    not_before: Option<i64>,
     /// The disk is being told that a server may be given the writes waiting:
     /// the next frame goes when it has been ([`say_given`]).
     saying: bool,
@@ -1536,7 +1474,7 @@ impl Line {
     }
 
     fn one_at_a_time(&self) -> bool {
-        self.careful || self.refused_in_a_row >= 2
+        self.failures > 0 || self.refused_in_a_row >= 2
     }
 
     /// Whether a frame the server has not answered holds this write.
@@ -1595,14 +1533,17 @@ impl Writes {
 
 /// A connection is authenticated. Nothing sent on an earlier one will be
 /// answered, so every unconfirmed write is in the line again, and the first
-/// frame goes now. What the answers taught about the writes still holds.
+/// frame goes now, or when the server said it may. What the answers taught
+/// about the writes still holds.
 pub(super) fn connection_ready(s: &mut ReactorState) {
     let line = &mut s.writes.line;
     if let Some(flight) = line.in_flight.take() {
         flight.answered();
     }
     line.late.clear();
-    line.waiting = None;
+    if line.not_before.is_none_or(|at| at <= now_ms()) {
+        line.waiting = None;
+    }
     line.wake();
 }
 
@@ -2046,7 +1987,6 @@ pub(super) fn transact_ok(
                 else {
                     continue;
                 };
-                s.writes.attempts.remove(id);
                 if s.writes.held.contains(id) {
                     on_disk.push(id.clone());
                 }
@@ -2088,7 +2028,8 @@ pub(super) fn transact_ok(
             let line = &mut s.writes.line;
             line.suspect.retain(|id| !members.contains(id));
             line.refused_in_a_row = 0;
-            line.careful = false;
+            line.failures = 0;
+            line.not_before = None;
             line.wake();
         }
         None => {
@@ -2138,18 +2079,11 @@ pub(super) fn transact_ok(
 ///   one of them is refused as written. None becomes a refusal on that: they
 ///   are suspects, and are sent again in halves until the refused one is
 ///   alone ("Sending", above).
-/// - **A passing failure.** The frame is sent again after a wait, one write
-///   at a time until the server takes one. A write sent alone that fails
-///   [`ClientOptions::max_write_attempts`] times in all is a refusal too. No
-///   write is tried for ever, and none is dropped unseen.
-pub(super) fn failed(
-    cx: &SessionCtx<'_>,
-    s: &mut ReactorState,
-    frame: &str,
-    status: Option<i64>,
-    server_type: Option<&str>,
-    message: &str,
-) -> bool {
+/// - **A passing failure.** Its writes are sent again after a wait
+///   ([`failing::pause`]), one at a time until the server takes one, for as
+///   long as it takes. A server in trouble refuses nothing: no write is given
+///   up for it, and none leaves the screen.
+pub(super) fn failed(cx: &SessionCtx<'_>, s: &mut ReactorState, frame: &str, error: &ServerError) -> bool {
     let Some(members) = answered(s, frame) else {
         return false;
     };
@@ -2162,50 +2096,22 @@ pub(super) fn failed(
         .into_iter()
         .filter(|id| s.pending_mutations.iter().any(|m| &m.client_event_id == id))
         .collect();
-    let failure = WriteFailure::classify(status, server_type);
+    let failure = error.of_a_write();
+    let message = &error.message;
 
     match (failure, alone, live.as_slice()) {
         (_, _, []) => {}
-        (WriteFailure::Transient, true, [id]) => {
-            let attempts = {
-                let n = s.writes.attempts.entry(id.clone()).or_insert(0);
-                *n += 1;
-                *n
-            };
-            if let (Some(durable), true) = (&s.writes.durable, s.writes.held.contains(id)) {
-                let (event, why) = (id.clone(), message.to_string());
-                durable.submit("count a failed attempt", move |tx| {
-                    tx.record_attempt(&event, &why).map(|_| ())
-                });
-            }
-            s.writes.line.careful = true;
-            if attempts < cx.options.max_write_attempts.max(1) {
-                let delay = cx
-                    .options
-                    .write_retry_base
-                    .saturating_mul(1u32.checked_shl(attempts - 1).unwrap_or(u32::MAX))
-                    .min(MAX_RETRY_DELAY);
-                tracing::warn!(
-                    attempt = attempts,
-                    "instant-client: the server could not take a write ({message}); sending it again in {delay:?}"
-                );
-                wait_before_sending(cx, s, delay);
-            } else {
-                let message = format!("gave up after {attempts} attempts: {message}");
-                refuse(cx.mutation_error_tx, s, id, failure, status, server_type, message);
-            }
-        }
-        (WriteFailure::Transient, _, several) => {
-            // The failure is the frame's, not any one write's: none is
-            // counted against. The writes go one at a time next, and a
-            // failure then is counted against the write it is about.
-            let delay = cx.options.write_retry_base.min(MAX_RETRY_DELAY);
+        (Failure::Transient, _, several) => {
+            let line = &mut s.writes.line;
+            line.failures = line.failures.saturating_add(1);
+            line.not_before = line.not_before.max(error.retry_at_ms);
+            let pause = failing::pause(cx.options, line.failures, line.not_before, now_ms());
             tracing::warn!(
                 writes = several.len(),
-                "instant-client: the server could not take a frame of writes ({message}); sending them one at a time in {delay:?}"
+                failures = line.failures,
+                "instant-client: the server could not take a frame of writes ({message}); sending them again, one at a time, in {pause:?}"
             );
-            s.writes.line.careful = true;
-            wait_before_sending(cx, s, delay);
+            wait_before_sending(cx, s, pause);
         }
         (_, true, [id]) => {
             let line = &mut s.writes.line;
@@ -2215,7 +2121,7 @@ pub(super) fn failed(
             if line.suspect.contains(id) {
                 line.suspect.clear();
             }
-            refuse(cx.mutation_error_tx, s, id, failure, status, server_type, message.to_string());
+            refuse(cx.mutation_error_tx, s, id, error);
         }
         (_, _, several) => {
             tracing::debug!(
@@ -2238,10 +2144,7 @@ fn refuse(
     errors: &mpsc::UnboundedSender<MutationError>,
     s: &mut ReactorState,
     id: &str,
-    failure: WriteFailure,
-    status: Option<i64>,
-    server_type: Option<&str>,
-    message: String,
+    error: &ServerError,
 ) {
     let Some(index) = s.pending_mutations.iter().position(|m| m.client_event_id == id) else {
         return;
@@ -2249,11 +2152,9 @@ fn refuse(
     let removed = s.pending_mutations.remove(index);
     super::device_rt::unwrote(s, &removed.tx_steps);
     count_unanswered(s);
-    s.writes.attempts.remove(id);
     s.writes.line.suspect.retain(|suspect| suspect != id);
     if let (Some(durable), true) = (&s.writes.durable, s.writes.held.remove(id)) {
-        let (event, why, kind) = (id.to_string(), message.clone(), server_type.map(String::from));
-        let status = status.and_then(|s| u16::try_from(s).ok());
+        let (event, why) = (id.to_string(), error.clone());
         // What the server itself stated of this write while it waited.
         let shown: Vec<Slot> = if removed.shown.is_empty() {
             Vec::new()
@@ -2265,32 +2166,22 @@ fn refuse(
                 .collect()
         };
         durable.submit("keep a refused write", move |tx| {
-            tx.refuse_shown(
-                &event,
-                &Refusal {
-                    kind: failure.refusal_kind(),
-                    status,
-                    server_type: kind.as_deref(),
-                    message: &why,
-                },
-                &shown,
-            )
-            .map(|_| ())
+            tx.refuse_shown(&event, &Refusal::from(&why), &shown).map(|_| ())
         });
     }
     let _ = errors.send(MutationError {
         event_id: removed.event_id,
         client_event_id: id.to_string(),
-        failure,
-        status,
-        server_type: server_type.map(String::from),
-        message: message.clone(),
+        failure: error.of_a_write(),
+        status: error.status,
+        server_type: error.kind.clone(),
+        message: error.message.clone(),
     });
     // Every query that showed the refused write, without it (#3468).
     let touched = removed.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
     Reactor::recompute_queries_touched(s, &touched, &[]);
     tell(&mut s.pending_txs, &s.writes, &removed, || {
-        Err(ClientError::ServerError(message.clone()))
+        Err(ClientError::ServerError(error.message.clone()))
     });
 }
 
@@ -2323,7 +2214,6 @@ pub(super) fn reconcile(s: &mut ReactorState) {
     }
     for id in &gone {
         s.writes.held.remove(id);
-        s.writes.attempts.remove(id);
     }
     durable.submit("remove writes that are done", move |tx| {
         let ids: Vec<&str> = gone.iter().map(String::as_str).collect();
@@ -2362,15 +2252,8 @@ pub(super) fn name_writes(cx: &SessionCtx<'_>, s: &mut ReactorState) {
             event_id = %id,
             "instant-client: a stored write names an attribute the server does not have ({why}); it is kept as a refusal and not sent"
         );
-        refuse(
-            cx.mutation_error_tx,
-            s,
-            &id,
-            WriteFailure::Invalid,
-            None,
-            Some("validation-failed"),
-            why,
-        );
+        let error = ServerError::new(None, Some("validation-failed".into()), Some(why), None, now_ms());
+        refuse(cx.mutation_error_tx, s, &id, &error);
     }
 }
 

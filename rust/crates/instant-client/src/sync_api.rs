@@ -84,11 +84,21 @@ impl Drop for Subscription {
     }
 }
 
-/// The result of a query, containing the data or an error.
+/// The result of a query: its rows, why the server has not answered it (or
+/// not since it gave them), or both.
 #[derive(Debug, Clone)]
 pub struct QueryResult {
     pub data: Option<Value>,
     pub error: Option<String>,
+}
+
+impl QueryResult {
+    /// What `state` shows. `None` while there is nothing to.
+    fn of(state: QueryState) -> Option<QueryResult> {
+        let error = state.failure().map(|why| why.to_string());
+        let data = state.into_data();
+        (data.is_some() || error.is_some()).then_some(QueryResult { data, error })
+    }
 }
 
 impl InstantSync {
@@ -119,22 +129,10 @@ impl InstantSync {
             let mut rx = reactor.subscribe(q.clone()).await;
             // Wait for first result or error
             loop {
-                match rx.borrow().clone() {
-                    QueryState::Data(data) => {
-                        reactor.unsubscribe(&q).await;
-                        return QueryResult {
-                            data: Some(data.into_json()),
-                            error: None,
-                        };
-                    }
-                    QueryState::Error(err) => {
-                        reactor.unsubscribe(&q).await;
-                        return QueryResult {
-                            data: None,
-                            error: Some(err),
-                        };
-                    }
-                    QueryState::Loading => {}
+                let shown = QueryResult::of(rx.borrow().clone());
+                if let Some(result) = shown {
+                    reactor.unsubscribe(&q).await;
+                    return result;
                 }
                 if rx.changed().await.is_err() {
                     reactor.unsubscribe(&q).await;
@@ -223,17 +221,8 @@ impl InstantSync {
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty)
             );
             if !cancelled {
-                match rx.borrow_and_update().clone() {
-                    QueryState::Loading => {}
-                    QueryState::Data(data) => cb(QueryResult {
-                        data: Some(data.into_json()),
-                        error: None,
-                    }),
-                    QueryState::Error(err) => cb(QueryResult {
-                        data: None,
-                        error: Some(err),
-                    }),
-                }
+                let shown = QueryResult::of(rx.borrow_and_update().clone());
+                shown.map(&cb);
                 loop {
                     tokio::select! {
                         biased;
@@ -242,17 +231,8 @@ impl InstantSync {
                             if res.is_err() {
                                 break;
                             }
-                            match rx.borrow_and_update().clone() {
-                                QueryState::Loading => {}
-                                QueryState::Data(data) => cb(QueryResult {
-                                    data: Some(data.into_json()),
-                                    error: None,
-                                }),
-                                QueryState::Error(err) => cb(QueryResult {
-                                    data: None,
-                                    error: Some(err),
-                                }),
-                            }
+                            let shown = QueryResult::of(rx.borrow_and_update().clone());
+                            shown.map(&cb);
                         }
                     }
                 }

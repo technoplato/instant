@@ -12,6 +12,7 @@
 //! │   ├── ServerError(String)                        │
 //! │   ├── Json(serde_json::Error)                    │
 //! │   ├── Timeout(String)                            │
+//! │   ├── Interrupted { cause, detail }              │
 //! │   └── Other(String)                              │
 //! │                                                  │
 //! ├─────────────────────────────────────────────────┤
@@ -63,6 +64,14 @@ pub enum ClientError {
 
     #[error("Timeout: {0}")]
     Timeout(String),
+
+    /// A socket that could not be opened, in the words of the host that owns
+    /// it ([`crate::host::HostSockets::closed`]).
+    #[error("{detail}")]
+    Interrupted {
+        cause: crate::failing::Cause,
+        detail: String,
+    },
 
     /// The write's host took it back before a server was given it
     /// ([`crate::Reactor::discard_waiting`]), or the one that had taken its

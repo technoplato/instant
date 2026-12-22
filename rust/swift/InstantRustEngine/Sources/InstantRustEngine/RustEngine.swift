@@ -1,5 +1,21 @@
 import Foundation
 
+/// Carries the client's socket for it. ``URLSessionHostSocket`` does under ``RustEngine/Transport/hostURLSession``; a
+/// host that reaches its server another way gives its own to ``RustEngine/init(options:events:socket:)``.
+///
+/// The client calls from its own threads: each call returns at once and does its work elsewhere.
+public protocol RustEngineHostSocket: AnyObject, Sendable {
+  /// The store whose frames this carries. Hold it weakly: the store's owner keeps it alive.
+  func attach(_ store: FfiStore)
+  /// Open `connection`, then tell the store with `hostOpened`, or with `hostClosed` and why it could not be opened,
+  /// which is what the client says stands in the way (``FfiConnectionHealth/interruption``).
+  func open(connection: UInt64, uri: String, maxMessageSize: UInt64)
+  /// The client has something to send, ping or close: `hostDrain` says what.
+  func wake()
+  /// Stop every connection. The store is closing, and is told nothing.
+  func invalidate()
+}
+
 /// The Instant Rust client, opened over a store on disk, for a Swift host.
 ///
 /// It owns the `FfiStore`, hears its signals, and, when the host owns the socket, carries it on URLSession. What a
@@ -96,11 +112,13 @@ public final class RustEngine: @unchecked Sendable {
 
   public let store: FfiStore
   public let options: Options
-  private let socket: URLSessionHostSocket?
+  private let socket: (any RustEngineHostSocket)?
 
-  public init(options: Options, events: Events) throws {
+  /// - Parameter socket: Carries the client's socket, whatever `options.transport` names. Without one, `options` says
+  ///   who does.
+  public init(options: Options, events: Events, socket: (any RustEngineHostSocket)? = nil) throws {
     self.options = options
-    let socket = options.transport == .hostURLSession ? URLSessionHostSocket() : nil
+    let socket = socket ?? (options.transport == .hostURLSession ? URLSessionHostSocket() : nil)
     self.socket = socket
     store = try FfiStore.open(
       options: FfiOpenOptions(
@@ -108,7 +126,7 @@ public final class RustEngine: @unchecked Sendable {
         wsUri: options.websocketURI.absoluteString,
         sqlitePath: options.sqlitePath,
         durability: .normal,
-        transport: options.transport == .hostURLSession ? .hostTransport : .rustSocket,
+        transport: socket == nil ? .rustSocket : .hostTransport,
         refreshDelta: options.refreshDelta,
         emitWholeResult: options.emitWholeResult,
         refreshToken: options.refreshToken,
@@ -143,9 +161,9 @@ public final class RustEngine: @unchecked Sendable {
 private final class Signals: FfiSignals, @unchecked Sendable {
   // SAFETY: immutable after init.
   private let events: RustEngine.Events
-  private let socket: URLSessionHostSocket?
+  private let socket: (any RustEngineHostSocket)?
 
-  init(events: RustEngine.Events, socket: URLSessionHostSocket?) {
+  init(events: RustEngine.Events, socket: (any RustEngineHostSocket)?) {
     self.events = events
     self.socket = socket
   }

@@ -31,12 +31,13 @@ mod swift_store;
 use deflate_relay::{Relay, Wire};
 use fake_server::{Ctl, Mock, Opts};
 use futures_util::{SinkExt, StreamExt};
-use instant_client::HostCommand;
+use instant_client::{Failure, HostCommand, QueryFailure};
 use instant_core::value::Value;
 use instant_ffi::wire::{self, DecodedChange, DecodedPatch, DecodedRow, WriteBuffer};
 use instant_ffi::{
-    FfiConnectionState, FfiDurability, FfiError, FfiHeldFrame, FfiMutationState, FfiOpenOptions,
-    FfiPageOrder, FfiSignals, FfiSocketTotals, FfiStore, FfiTransportMode,
+    FfiCause, FfiConnectionState, FfiDurability, FfiError, FfiHeldFrame, FfiMutationState,
+    FfiOpenOptions, FfiPageOrder, FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore,
+    FfiTransportMode,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -221,6 +222,10 @@ impl Drop for HeldFrame {
     }
 }
 
+fn broke(cause: FfiCause, error: impl std::fmt::Display) -> FfiSocketFailure {
+    FfiSocketFailure { cause, detail: error.to_string() }
+}
+
 impl Host {
     fn new(runtime: &tokio::runtime::Runtime) -> Arc<Host> {
         Arc::new(Host {
@@ -242,7 +247,7 @@ impl Host {
             let Some(store) = host.store() else { return };
             let socket = match tokio_tungstenite::connect_async(uri.as_str()).await {
                 Ok((socket, _)) => socket,
-                Err(e) => return store.host_closed(connection, Some(e.to_string())),
+                Err(e) => return store.host_closed(connection, Some(broke(FfiCause::Server, e))),
             };
             let (mut write, mut read) = socket.split();
             let (outgoing, mut to_send) = tokio::sync::mpsc::unbounded_channel();
@@ -266,7 +271,7 @@ impl Host {
                         }
                         Some(Ok(_)) => {}
                         Some(Err(e)) => {
-                            store.host_closed(connection, Some(e.to_string()));
+                            store.host_closed(connection, Some(broke(FfiCause::Link, e)));
                             break;
                         }
                     },
@@ -278,7 +283,7 @@ impl Host {
                         }
                         Some(message) => {
                             if let Err(e) = write.send(message).await {
-                                store.host_closed(connection, Some(e.to_string()));
+                                store.host_closed(connection, Some(broke(FfiCause::Link, e)));
                                 break;
                             }
                         }
@@ -335,7 +340,7 @@ struct Mirror {
     epoch: u64,
     version: u64,
     rows: Vec<DecodedRow>,
-    failure: Option<String>,
+    failure: Option<QueryFailure>,
     patches: Vec<DecodedPatch>,
     buffer: Vec<u8>,
 }
@@ -360,19 +365,13 @@ impl Mirror {
                 "a pull brought the version the host already holds"
             );
             (self.epoch, self.version) = (patch.epoch, patch.version);
-            match &patch.failure {
-                Some(why) => {
-                    self.failure = Some(why.clone());
-                    self.rows.clear();
-                }
-                None => {
-                    self.failure = None;
-                    let collection = &patch.collections[0];
-                    assert!(
-                        collection.change.apply(&mut self.rows, collection.rows),
-                        "a patch did not fit the rows it was made for: {patch:?}"
-                    );
-                }
+            self.failure = patch.failure.clone();
+            match patch.collections.first() {
+                Some(collection) => assert!(
+                    collection.change.apply(&mut self.rows, collection.rows),
+                    "a patch did not fit the rows it was made for: {patch:?}"
+                ),
+                None => self.rows.clear(),
             }
             self.patches.push(patch);
         }
@@ -882,7 +881,7 @@ fn the_foil_restates_every_row_on_every_pull() {
 
 #[cfg(feature = "rust-socket")]
 #[test]
-fn a_query_the_server_refuses_is_told_once_as_a_failed_patch() {
+fn a_query_the_server_refuses_is_told_once() {
     let rt = runtime();
     let mock = rt.block_on(Mock::start(Opts {
         error_for_ns: Some("notes".into()),
@@ -908,7 +907,10 @@ fn a_query_the_server_refuses_is_told_once_as_a_failed_patch() {
         mirror.pull(&store, refused);
         mirror.failure.is_some()
     });
-    assert_eq!(mirror.patches.last().unwrap().kind, wire::PATCH_FAILED);
+    assert_eq!(
+        mirror.failure,
+        Some(QueryFailure { means: Failure::Invalid, message: "bad query on notes".to_owned() })
+    );
     assert_eq!(
         store.pull_patch(refused, mirror.epoch, mirror.version, &mut [0u8; 512]),
         0,
@@ -923,6 +925,105 @@ fn a_query_the_server_refuses_is_told_once_as_a_failed_patch() {
         todos.pull(&store, fine);
         todos.titles() == pairs(&[("t1", "one")])
     });
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_query_the_server_fails_keeps_its_rows_and_says_so_until_it_is_answered() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let path = temp_store("failed-over-rows");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    let todos = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the server's row", || {
+        mirror.pull(&store, todos);
+        mirror.titles() == pairs(&[("t1", "one")])
+    });
+
+    let (_, asked) = mock.frames_with_op("add-query").remove(0);
+    mock.send(Ctl::SendRaw(json!({
+        "op": "error", "status": 503, "type": "sql-exception", "message": "the database is restarting",
+        "client-event-id": asked["client-event-id"], "original-event": asked,
+    })));
+    signals.until_true("the failure", || {
+        mirror.pull(&store, todos);
+        mirror.failure.is_some()
+    });
+    assert_eq!(
+        mirror.failure,
+        Some(QueryFailure { means: Failure::Transient, message: "the database is restarting".to_owned() })
+    );
+    assert_eq!(mirror.titles(), pairs(&[("t1", "one")]));
+    let told = mirror.patches.last().unwrap();
+    assert_eq!(told.collections[0].change, DecodedChange::Unchanged, "no row was sent again for it");
+
+    // The store asks again by itself.
+    signals.until_true("the answer", || {
+        mirror.pull(&store, todos);
+        mirror.failure.is_none()
+    });
+    assert_eq!(mirror.titles(), pairs(&[("t1", "one")]));
+    assert_eq!(mirror.patches.last().unwrap().collections[0].change, DecodedChange::Unchanged);
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_host_is_told_what_is_in_the_way_and_how_far_the_store_has_come() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let path = temp_store("in-the-way");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    assert_eq!(store.connection_health().interruption, None, "a store nobody connected is not interrupted");
+
+    store.network_route(false);
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Errored);
+    let health = store.connection_health();
+    assert!(!health.is_open);
+    assert_eq!(health.interruption.map(|why| why.cause), Some(FfiCause::NoNetwork));
+
+    store.network_route(true);
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    assert_eq!(store.connection_health().interruption, None);
+    let before = store.connection_health().arrived;
+    let todos = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the server's row", || {
+        mirror.pull(&store, todos);
+        mirror.titles() == pairs(&[("t1", "one")])
+    });
+    signals.until_true("the store is done with what came", || {
+        let now = store.connection_health();
+        now.arrived > before && now.handled == now.arrived && now.processed_tx_id == Some(1)
+    });
+    store.close();
+    assert_eq!(store.connection_health().interruption, None);
+}
+
+/// Only the host knows why its own socket failed.
+#[test]
+fn why_a_hosts_socket_failed_is_told_in_the_hosts_words() {
+    let path = temp_store("hosts-words");
+    let (store, signals) = open(options(&path, "ws://127.0.0.1:9/runtime/session", FfiTransportMode::HostTransport));
+    store.connect().unwrap();
+    let connection = signals.until("the host is asked for a socket", |seen| {
+        seen.iter().find_map(|signal| match signal {
+            Signal::HostOpen(connection, _) => Some(*connection),
+            _ => None,
+        })
+    });
+    let offline = broke(FfiCause::NoNetwork, "The Internet connection appears to be offline.");
+    store.host_closed(connection, Some(offline.clone()));
+    wait_for_state(&store, &signals, FfiConnectionState::Errored);
+    let why = store.connection_health().interruption.expect("what is in the way");
+    assert_eq!(why.cause, FfiCause::NoNetwork);
+    assert!(why.detail.contains(&offline.detail), "{why:?}");
     store.close();
 }
 

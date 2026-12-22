@@ -58,6 +58,7 @@ pub mod async_api;
 pub mod auth;
 pub mod connection;
 pub mod error;
+mod failing;
 pub mod durable;
 pub mod frames;
 pub mod host;
@@ -88,6 +89,7 @@ pub use auth::Auth;
 pub use connection::{ClientOptions, ConnectionConfig, SocketTotals};
 pub use durable::{Durable, DurableOptions};
 pub use error::{ClientError, Result};
+pub use failing::{Cause, Failure, Interruption, QueryFailure};
 pub use paging::{CatchUpError, CatchUpState, Cursor, PageInfo, SettledFence};
 pub use patch::{CollectionChange, PatchLog, QueryPatch, RowsChange};
 pub use host::{HostCommand, HostSocketDriver, HostSockets};
@@ -104,8 +106,8 @@ pub use presence::{
 pub use protocol::{ClientMessage, ServerMessage};
 pub use query_data::{QueryData, ResultInfo};
 pub use reactor::{
-    query_hash, Answer, Clock, ConnectionStatus, Counters, Liveness, QueryLiveness, QueryState,
-    QueuedWrite, Reactor, TakenBack, Waiting, WriteFailure,
+    query_hash, Answer, Clock, ConnectionStatus, Counters, Liveness, Progress, QueryLiveness,
+    QueryState, QueuedWrite, Reactor, TakenBack, Waiting,
 };
 #[cfg(feature = "native-socket")]
 pub use rooms::Room;

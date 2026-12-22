@@ -26,7 +26,7 @@ type Rows = watch::Receiver<QueryState>;
 fn quick() -> ClientOptions {
     ClientOptions::default()
         .with_backoff(Duration::from_millis(20), Duration::from_millis(60))
-        .with_write_retry(3, Duration::from_millis(10))
+        .with_retry(Duration::from_millis(10), Duration::from_millis(40))
 }
 
 /// A server that leaves writes and queries for the test to answer.

@@ -27,9 +27,9 @@
 //! │   │                    Ping -> Pong      │              │
 //! │   └──────────────────────────────────────┘              │
 //! │                                                         │
-//! │   Backoff (exponential, 500ms..30s)                      │
+//! │   Backoff (exponential, 500ms..10s)                      │
 //! │   ┌────┐ ┌─────┐ ┌──────┐ ┌──────┐ ... ┌───────┐       │
-//! │   │500 │ │1000 │ │ 2000 │ │ 4000 │     │ 30000 │       │
+//! │   │500 │ │1000 │ │ 2000 │ │ 4000 │     │ 10000 │       │
 //! │   └────┘ └─────┘ └──────┘ └──────┘     └───────┘       │
 //! │                                                         │
 //! ├─────────────────────────────────────────────────────────┤
@@ -49,7 +49,7 @@
 //! │    Pong included, counts as a sign of life               │
 //! │  • The client pings too: a peer that hangs without       │
 //! │    closing is found by silence, not by a TCP error       │
-//! │  • Backoff caps at 30s to prevent runaway delays        │
+//! │  • Backoff caps at 10s to prevent runaway delays        │
 //! │  • close() drains the write half to avoid panics        │
 //! │                                                         │
 //! │  CHANGELOG:                                             │
@@ -67,6 +67,7 @@
 #![cfg_attr(not(feature = "native-socket"), allow(dead_code, unused_imports))]
 
 use crate::error::{ClientError, Result};
+use crate::failing::Cause;
 use crate::protocol::{ClientMessage, Feature, ServerMessage};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
@@ -115,8 +116,16 @@ pub const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// The first wait between two failed attempts to connect; it doubles each time.
 pub const DEFAULT_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// The longest wait between two attempts to connect.
-pub const DEFAULT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+/// The longest wait between two attempts to connect: a server that is back
+/// is found within this long, by a device whose network never went away.
+pub const DEFAULT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The first wait before a request the server could not do right now is made
+/// again over the same connection ([`ClientOptions::retry_base`]).
+pub const DEFAULT_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The longest wait between two of those ([`ClientOptions::retry_max`]).
+pub const DEFAULT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A connection that stayed authenticated this long was healthy: when it ends,
 /// the client reconnects at once and the backoff starts over. A shorter one
@@ -275,12 +284,16 @@ pub struct ClientOptions {
     /// How long `transact` waits for the server's answer (30 s). `enqueue_write`
     /// does not wait at all.
     pub transact_timeout: std::time::Duration,
-    /// How many times in all a write is sent when the server answers that it
-    /// cannot take it right now (a rate limit, a timeout, a failure on its
-    /// side). After the last, the write is kept as a refusal.
-    pub max_write_attempts: u32,
-    /// The wait before a write is sent again; it doubles each time.
-    pub write_retry_base: std::time::Duration,
+    /// The first wait before a write or a query that the server could not do
+    /// right now (a rate limit, a timeout, a failure on its side) goes to it
+    /// again over the connection that is open ([`DEFAULT_RETRY_BASE`]). The
+    /// wait doubles each time it fails again, up to `retry_max`. Up to half
+    /// of each is left out at random, and none is shorter than the server
+    /// asked for.
+    pub retry_base: std::time::Duration,
+    /// The longest of those waits ([`DEFAULT_RETRY_MAX`]). There is no last
+    /// one: a write is offered, and a query asked, until the server answers.
+    pub retry_max: std::time::Duration,
     /// The most writes sent in one frame ([`MAX_BATCH_WRITES`]). One frame of
     /// writes is on the wire at a time; writes made meanwhile go together in
     /// the next. 1 sends every write in a frame of its own.
@@ -324,8 +337,8 @@ impl Default for ClientOptions {
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             refresh_delta: true,
             transact_timeout: std::time::Duration::from_secs(30),
-            max_write_attempts: 5,
-            write_retry_base: std::time::Duration::from_millis(500),
+            retry_base: DEFAULT_RETRY_BASE,
+            retry_max: DEFAULT_RETRY_MAX,
             max_batch_writes: MAX_BATCH_WRITES,
             max_batch_steps: MAX_BATCH_STEPS,
             write_answer_timeout: DEFAULT_WRITE_ANSWER_TIMEOUT,
@@ -391,11 +404,11 @@ impl ClientOptions {
         self
     }
 
-    /// Set how many times in all a write is sent while the server says it
-    /// cannot take it right now, and the first wait between two sends.
-    pub fn with_write_retry(mut self, attempts: u32, base: std::time::Duration) -> Self {
-        self.max_write_attempts = attempts;
-        self.write_retry_base = base;
+    /// Set the first and the longest wait before a request the server could
+    /// not do right now is made again.
+    pub fn with_retry(mut self, base: std::time::Duration, max: std::time::Duration) -> Self {
+        self.retry_base = base;
+        self.retry_max = max;
         self
     }
 
@@ -607,12 +620,23 @@ pub enum CloseReason {
     CloseFrame,
     /// The stream ended without a close frame (the TCP connection dropped).
     Eof,
-    /// The socket failed with this error.
-    Error(String),
+    /// The socket failed.
+    Error { cause: Cause, detail: String },
     /// The server sent a message of `size` bytes, over the `limit` this
     /// client was given ([`ClientOptions::max_message_size`]). The socket
     /// cannot go on after it, and asking again would bring the same message.
     TooLarge { size: usize, limit: usize },
+}
+
+impl CloseReason {
+    /// What it says of the way to the server.
+    pub(crate) fn cause(&self) -> Cause {
+        match self {
+            CloseReason::CloseFrame | CloseReason::Eof => Cause::Link,
+            CloseReason::Error { cause, .. } => *cause,
+            CloseReason::TooLarge { .. } => Cause::Other,
+        }
+    }
 }
 
 impl std::fmt::Display for CloseReason {
@@ -620,7 +644,7 @@ impl std::fmt::Display for CloseReason {
         match self {
             CloseReason::CloseFrame => write!(f, "the server closed the socket"),
             CloseReason::Eof => write!(f, "the socket dropped"),
-            CloseReason::Error(e) => write!(f, "socket error: {e}"),
+            CloseReason::Error { detail, .. } => write!(f, "socket error: {detail}"),
             CloseReason::TooLarge { size, limit } => write!(
                 f,
                 "the server sent a message of {size} bytes, over this client's limit of {limit} bytes (ClientOptions::max_message_size)"
@@ -830,7 +854,7 @@ impl NativeTransport {
                     Err(ReadError::TooLarge { size, limit }) => {
                         break CloseReason::TooLarge { size, limit }
                     }
-                    Err(e) => break CloseReason::Error(e.to_string()),
+                    Err(e) => break CloseReason::Error { cause: e.cause(), detail: e.to_string() },
                 }
             };
             open_clone.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1028,26 +1052,24 @@ impl ConnectionConfig {
 
 /// Exponential backoff state for reconnection.
 pub struct Backoff {
-    base_ms: u64,
-    max_ms: u64,
+    base: std::time::Duration,
+    max: std::time::Duration,
     attempt: u32,
 }
 
 impl Backoff {
-    /// Create a new backoff starting at 500ms with a 30s cap.
+    /// Create a new backoff from [`DEFAULT_BACKOFF_BASE`] to
+    /// [`DEFAULT_BACKOFF_MAX`].
     pub fn new() -> Self {
-        Self {
-            base_ms: 500,
-            max_ms: 30_000,
-            attempt: 0,
-        }
+        Self::with(DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_MAX)
     }
 
     /// Create a backoff with its own first wait and cap.
     pub fn with(base: std::time::Duration, max: std::time::Duration) -> Self {
+        let shortest = std::time::Duration::from_millis(1);
         Self {
-            base_ms: base.as_millis().max(1) as u64,
-            max_ms: max.as_millis().max(1) as u64,
+            base: base.max(shortest),
+            max: max.max(shortest),
             attempt: 0,
         }
     }
@@ -1059,12 +1081,9 @@ impl Backoff {
 
     /// Return the next exponential backoff delay and advance the attempt counter.
     pub fn next_delay(&mut self) -> std::time::Duration {
-        let delay_ms = self
-            .base_ms
-            .saturating_mul(2u64.saturating_pow(self.attempt))
-            .min(self.max_ms);
+        let delay = crate::failing::doubled(self.base, self.attempt, self.max);
         self.attempt = self.attempt.saturating_add(1);
-        std::time::Duration::from_millis(delay_ms)
+        delay
     }
 }
 
@@ -1095,7 +1114,7 @@ mod tests {
             b.next_delay();
         }
         let d = b.next_delay();
-        assert!(d <= std::time::Duration::from_millis(30_000));
+        assert_eq!(d, DEFAULT_BACKOFF_MAX);
     }
 
     #[test]
@@ -1192,7 +1211,8 @@ mod tests {
     fn close_reason_says_what_happened() {
         assert_eq!(CloseReason::Eof.to_string(), "the socket dropped");
         assert_eq!(CloseReason::CloseFrame.to_string(), "the server closed the socket");
-        assert!(CloseReason::Error("reset".into()).to_string().contains("reset"));
+        let failed = CloseReason::Error { cause: Cause::Link, detail: "reset".into() };
+        assert!(failed.to_string().contains("reset"));
     }
 
     #[test]

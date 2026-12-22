@@ -62,19 +62,32 @@ import Testing
     #expect(mirror.rows == (try wholeRows("whole-v3.iqp")))
   }
 
-  @Test func aFailedQueryShowsNoRowsAndItsReasonUntilItAnswersAgain() throws {
+  @Test func aFailedQueryKeepsItsRowsAndSaysWhyUntilItIsAnsweredAgain() throws {
     var mirror = QueryMirror<Line>()
     _ = try mirror.apply(try fixture("whole-v4.iqp"), with: LineBuilder())
     #expect(mirror.failure == nil)
+    let before = mirror.rows
 
-    #expect(try mirror.apply(try fixture("failed-v5.iqp"), with: LineBuilder()) == .applied)
-    #expect(mirror.failure == "Permission denied: not perms-pass?")
-    #expect(mirror.rows.isEmpty)
+    #expect(try mirror.apply(try fixture("failed-v4-v5.iqp"), with: LineBuilder()) == .applied)
+    #expect(mirror.failure == QueryFailure(.passing, message: "the database is restarting"))
+    #expect(mirror.rows == before)
     #expect(mirror.version == 5)
 
     _ = try mirror.apply(try fixture("whole-v1.iqp"), with: LineBuilder())
     #expect(mirror.failure == nil)
     #expect(mirror.count == 3)
+  }
+
+  @Test func aQueryThatNeverHadRowsSaysWhyItHasNone() throws {
+    var mirror = QueryMirror<Line>()
+    #expect(try mirror.apply(try fixture("failed-v1.iqp"), with: LineBuilder()) == .applied)
+    #expect(mirror.failure?.meaning == .permissionDenied)
+    #expect(mirror.rows.isEmpty)
+    #expect((mirror.epoch, mirror.version) == (8, 1))
+
+    // Said of other rows than the mirror holds, it is a misfit like any other.
+    #expect(try mirror.apply(try fixture("failed-v4-v5.iqp"), with: LineBuilder()) == .misfit)
+    #expect(mirror.failure?.meaning == .permissionDenied)
   }
 
   @Test func handingTheRowsOutCopiesNoRow() throws {
@@ -130,7 +143,7 @@ import Testing
     // positions: the patch's layout is the reader's test.
     var bytes = Data()
     func header(kind: UInt8, base: UInt64, version: UInt64) {
-      bytes = Data([0x49, 0x51, 0x50, 0x31, kind, 1, 1, 0])
+      bytes = Data([0x49, 0x51, 0x50, 0x32, kind, 1, 1, 0])
       for word in [UInt64(9), base, version] { withUnsafeBytes(of: word.littleEndian) { bytes.append(contentsOf: $0) } }
       bytes.append(contentsOf: [0, 0, 0, 0])
     }

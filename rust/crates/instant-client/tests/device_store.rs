@@ -35,7 +35,7 @@ fn temp_store(name: &str) -> PathBuf {
 fn quick() -> ClientOptions {
     ClientOptions::default()
         .with_backoff(Duration::from_millis(20), Duration::from_millis(60))
-        .with_write_retry(3, Duration::from_millis(10))
+        .with_retry(Duration::from_millis(10), Duration::from_millis(40))
 }
 
 async fn open(path: &PathBuf, url: &str) -> (Reactor, Durable) {

@@ -43,7 +43,7 @@
 //! │       ▲              │                                      │
 //! │       │              ▼ (disconnect)                          │
 //! │       └── Backoff ◀──┘                                      │
-//! │           (500ms..30s, re-subscribe queries + rooms)         │
+//! │           (500ms..10s, re-subscribe queries + rooms)         │
 //! │                                                             │
 //! │  Room State:                                                │
 //! │  • JoinRoom/LeaveRoom ──▶ presence watch channels           │
@@ -82,6 +82,7 @@ use crate::connection::{
 };
 use crate::frames::{ResultFrame, ResultKind};
 use crate::error::{ClientError, Result};
+use crate::failing::{self, Cause, Failure, Interruption, QueryFailure, ServerError};
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::query_data::QueryData;
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
@@ -120,7 +121,7 @@ mod writes;
 mod device_rt;
 pub use device_rt::DeviceChanged;
 pub(crate) use writes::core_steps;
-pub use writes::{Answer, QueuedWrite, TakenBack, Waiting, WriteFailure};
+pub use writes::{Answer, QueuedWrite, TakenBack, Waiting};
 
 /// Who waits for which stream frame. In its own file.
 #[path = "reactor_streams.rs"]
@@ -132,8 +133,8 @@ pub(crate) use stream_rt::{ReadUpdate, Started, WriterSignal};
 // Query subscription state
 // ---------------------------------------------------------------------------
 
-/// What a query's subscribers see: nothing yet, its rows, or the server's
-/// refusal of the query.
+/// What a query's subscribers see: nothing yet, its rows, or why the server
+/// gave none.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueryState {
     /// The server has not answered yet.
@@ -142,9 +143,10 @@ pub enum QueryState {
     /// ([`QueryData::snapshot`]), and on request the whole of it as JSON in
     /// user-facing shape, `{"todos": [{..}, ..]}` ([`QueryData::json`]).
     Data(QueryData),
-    /// The server refused or failed this query, in its words. A later result
-    /// (after a reconnect or a resubscribe) replaces it.
-    Error(String),
+    /// The server refused or failed this query, and there are no rows to show
+    /// meanwhile. (Where there are, they stay, and say why beside them:
+    /// [`QueryData::failure`].) Its next answer replaces it.
+    Error(Arc<QueryFailure>),
 }
 
 impl QueryState {
@@ -192,17 +194,30 @@ impl QueryState {
         self.query_data()?.processed_isn()
     }
 
-    /// As a caller's result: `None` while loading, then the rows or the error.
+    /// Why the server has not answered the query, or not since it gave the
+    /// rows there are.
+    pub fn failure(&self) -> Option<&Arc<QueryFailure>> {
+        match self {
+            QueryState::Loading => None,
+            QueryState::Data(data) => data.failure(),
+            QueryState::Error(why) => Some(why),
+        }
+    }
+
+    /// As the answer to a question asked once: `None` while loading, then the
+    /// rows, or why the server failed it, whatever rows there are from before.
     pub fn into_result(self) -> Option<Result<Value>> {
         self.into_shared_result().map(|r| r.map(QueryData::into_json))
     }
 
     /// The same, with the rows left shared.
     pub fn into_shared_result(self) -> Option<Result<QueryData>> {
+        if let Some(why) = self.failure() {
+            return Some(Err(ClientError::ServerError(why.to_string())));
+        }
         match self {
-            QueryState::Loading => None,
             QueryState::Data(data) => Some(Ok(data)),
-            QueryState::Error(e) => Some(Err(ClientError::ServerError(e))),
+            _ => None,
         }
     }
 }
@@ -279,6 +294,12 @@ struct QuerySub {
     resubscribe_attempts: u32,
     /// When the last missing-result recovery resubscribe was sent.
     last_resubscribe_at: Option<Instant>,
+    /// The server has answered this query over the connection that is open,
+    /// and so sends its rows again whenever they change. Only then does what
+    /// it says of the whole session hold for these rows too.
+    served: bool,
+    /// The server has failed or refused it since it last answered it.
+    failing: Option<Failing>,
     /// What the store on disk holds of this query's result
     /// (`reactor_writes.rs`).
     on_disk: writes::OnDisk,
@@ -299,6 +320,25 @@ struct QuerySub {
     /// A recompute was asked for while the store was out: it is done again
     /// when the store comes back.
     owed: bool,
+}
+
+/// A query the server has failed or refused since it last answered it.
+struct Failing {
+    why: Arc<QueryFailure>,
+    /// How many times in a row.
+    times: u32,
+    /// It is asked for again when this is over, if the server may yet answer
+    /// it as it is.
+    again: Option<Later>,
+}
+
+/// Something that happens later, unless this is dropped first.
+struct Later(tokio::task::JoinHandle<()>);
+
+impl Drop for Later {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Bring `store`'s confirmed base in step with a server result. With
@@ -344,6 +384,8 @@ impl QuerySub {
             resubscribe_in_flight: false,
             resubscribe_attempts: 0,
             last_resubscribe_at: None,
+            served: false,
+            failing: None,
             on_disk: writes::OnDisk::default(),
             answer: compact::IncrementalQuery::new(),
             local_only: false,
@@ -351,11 +393,6 @@ impl QuerySub {
             lent: None,
             owed: false,
         }
-    }
-
-    /// Whether the server, or the store on disk, has given this query rows.
-    fn has_result(&self) -> bool {
-        (self.server_store.is_some() || self.lent.is_some()) && !self.local_only
     }
 
     /// Start over from nothing: what was shown for want of the server's
@@ -420,13 +457,39 @@ impl QuerySub {
         });
     }
 
-    /// Tell this query's subscribers the server refused it.
-    fn publish_error(&self, message: String) {
-        let _ = self.result.send(QueryState::Error(message));
+    /// Tell this query's subscribers why the server failed it, beside the
+    /// rows they have, or in place of rows when they have none. The same
+    /// failure again wakes nobody.
+    fn publish_failure(&self, why: Arc<QueryFailure>) {
+        self.result.send_if_modified(|current| {
+            let now = match &*current {
+                QueryState::Data(rows) => QueryState::Data(rows.with_info(self.info())),
+                QueryState::Loading | QueryState::Error(_) => QueryState::Error(why),
+            };
+            let news = *current != now;
+            if news {
+                *current = now;
+            }
+            news
+        });
+    }
+
+    /// It is asked for over a new connection, on which nothing of the last
+    /// one's is still to come.
+    fn asked_anew(&mut self) {
+        self.served = false;
+        if let Some(failing) = &mut self.failing {
+            failing.again = None;
+        }
+        self.resubscribe_in_flight = false;
+        self.resubscribe_attempts = 0;
+        self.last_resubscribe_at = None;
     }
 
     /// Record that the server just sent a result for this query.
     fn mark_refreshed(&mut self, processed_tx_id: Option<i64>) {
+        self.served = true;
+        self.failing = None;
         if let Some(ptx) = processed_tx_id {
             if self.processed_tx_id.is_none_or(|cur| ptx > cur) {
                 self.processed_tx_id = Some(ptx);
@@ -723,6 +786,18 @@ impl ReactorState {
             device: device_rt::DeviceState::default(),
             streams: stream_rt::StreamState::default(),
         }
+    }
+
+    /// The question to send for the query with this hash, so that its answer,
+    /// or its refusal, comes back to it. An older one it still waits for is
+    /// nobody's from here.
+    fn ask_for(&mut self, hash: &str) -> Option<Outgoing> {
+        let q = self.queries.get(hash)?.query.clone();
+        self.requests
+            .retain(|_, r| !matches!(r, Request::AddQuery(asked) if asked == hash));
+        let id = new_event_id();
+        self.requests.insert(id.clone(), Request::AddQuery(hash.to_owned()));
+        Some(Outgoing { id, msg: ClientMessage::AddQuery { q, return_type: None } })
     }
 
     fn query_hash(q: &Value) -> String {
@@ -1048,7 +1123,9 @@ pub enum ConnectionStatus {
     Opened,
     Authenticated,
     Closed,
-    Errored(String),
+    /// No session since this began, and why, by the newest failure. It
+    /// stands from the first attempt that fails until a session is there.
+    Errored(Interruption),
 }
 
 /// What the socket has done lately, for a caller that must know whether its
@@ -1101,6 +1178,20 @@ pub struct Counters {
     pub deltas_applied: u64,
 }
 
+/// How far the client has come with what the server sends it
+/// ([`Reactor::progress`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// Messages that have arrived, over every connection.
+    pub arrived: u64,
+    /// Those of them the client is done with. While they are fewer, it is at
+    /// work on one.
+    pub handled: u64,
+    /// The newest transaction the server has said a result of this client's
+    /// includes.
+    pub processed_tx_id: Option<i64>,
+}
+
 /// One subscribed query's liveness. A socket can answer pings while a query
 /// has stopped refreshing, so each query is reported on its own.
 #[derive(Debug, Clone)]
@@ -1142,6 +1233,9 @@ struct LinkStats {
     /// stays healthy does.
     last_error_is_size_refusal: bool,
     counters: Counters,
+    progress: Progress,
+    /// The server asks to be asked less, until it does what it is asked again.
+    limited: Option<Interruption>,
     /// The `isn` of the last `transact-ok`: where this client's last accepted
     /// write landed in the database's commit order.
     last_transact_isn: Option<String>,
@@ -1152,6 +1246,13 @@ struct LinkStats {
 }
 
 impl LinkStats {
+    /// A connection ended, or could not be made. `too_large`: for a message
+    /// over the size limit.
+    fn ended(&mut self, why: &Interruption, too_large: bool) {
+        self.last_error = Some(why.detail.clone());
+        self.last_error_is_size_refusal = too_large;
+    }
+
     /// A new connection is open: what the last one carried is kept, and
     /// this one's is counted from here.
     fn connected(&mut self, meter: Arc<crate::connection::SocketMeter>) {
@@ -1174,16 +1275,51 @@ impl LinkStats {
 enum SessionEnd {
     /// `stop()` was called: publish `Closed` and end the task.
     Shutdown,
-    /// `change_current_user` asked for a new session: reconnect at once.
+    /// The client itself wants another session (a new user, a better route)
+    /// or none (a pause): nothing went wrong, and nothing is waited for.
     Forced,
+    /// The network went and came back while the socket was being made: it is
+    /// made again at once.
+    Rerouted,
     /// The socket ended without an error (a close frame, or it dropped).
-    Closed { reason: String, stable: bool },
+    Closed { why: Interruption, stable: bool },
     /// The socket failed, went silent, or the server refused the init.
-    Failed { reason: String, stable: bool },
+    Failed { why: Interruption, stable: bool },
     /// The server sent a message over the client's size limit. Asking again
     /// brings the same message, so this end is kept as the last error across
     /// the sessions that follow, and the next attempt always waits.
-    TooLarge { reason: String },
+    TooLarge { why: Interruption },
+}
+
+impl SessionEnd {
+    fn failed(cause: Cause, detail: String, stable: bool) -> SessionEnd {
+        SessionEnd::Failed { why: Interruption::new(cause, detail), stable }
+    }
+}
+
+/// What has stood between the client and a session since it last had one.
+#[derive(Default)]
+struct Trouble {
+    /// The newest failure, since when the first was.
+    why: Option<Interruption>,
+    /// The status reads `Errored`, and does until there is a session: no
+    /// `Connecting`, `Opened` or `Closed` between.
+    told: bool,
+}
+
+impl Trouble {
+    /// One more end, or attempt, without a session. A socket that only ended
+    /// (`failed` is false) reads `Closed`, unless the status told of trouble
+    /// before it.
+    fn add(&mut self, why: Interruption, failed: bool, status: &watch::Sender<ConnectionStatus>) {
+        let why = why.continuing(self.why.as_ref());
+        self.told |= failed;
+        let _ = status.send(match self.told {
+            true => ConnectionStatus::Errored(why.clone()),
+            false => ConnectionStatus::Closed,
+        });
+        self.why = Some(why);
+    }
 }
 
 /// What handling one server message means for the connection.
@@ -1192,8 +1328,8 @@ enum Handled {
     Continue,
     /// The server accepted the init: the session is authenticated.
     InitOk,
-    /// The server refused the init, in these words.
-    InitRefused(String),
+    /// The server refused the init.
+    InitRefused(ServerError),
 }
 
 /// Mutation error reported to subscribers.
@@ -1203,7 +1339,7 @@ pub struct MutationError {
     /// The id the write carried on the wire, and carries on disk.
     pub client_event_id: String,
     /// What the server's answer means for the write.
-    pub failure: WriteFailure,
+    pub failure: Failure,
     /// The server's status and error type, as it sent them.
     pub status: Option<i64>,
     pub server_type: Option<String>,
@@ -1327,14 +1463,12 @@ impl Reactor {
         let mut route = self.route_tx.subscribe();
         tokio::spawn(async move {
             let mut backoff = Backoff::with(options.backoff_base, options.backoff_max);
-            // Once a connection has failed, the status reads `Errored` until a
-            // later one is authenticated: no `Connecting` or `Opened` between.
-            let mut errored = false;
+            let mut trouble = Trouble::default();
             loop {
                 // Paused: no socket is held, and none is made until the
                 // client is resumed.
                 if !*online.borrow_and_update() {
-                    errored = false;
+                    trouble = Trouble::default();
                     backoff.reset();
                     let _ = status_tx.send(ConnectionStatus::Closed);
                     loop {
@@ -1361,6 +1495,11 @@ impl Reactor {
                 // there is one, and then it is made at once.
                 if !route.borrow_and_update().there {
                     backoff.reset();
+                    let why = Interruption::new(Cause::NoNetwork, "the device has no network");
+                    if let Ok(mut l) = link.lock() {
+                        l.ended(&why, false);
+                    }
+                    trouble.add(why, true, &status_tx);
                     tokio::select! {
                         changed = route.changed() => {
                             if changed.is_err() {
@@ -1377,7 +1516,7 @@ impl Reactor {
                     continue;
                 }
                 let returns = route.borrow().returns;
-                if !errored {
+                if !trouble.told {
                     let _ = status_tx.send(ConnectionStatus::Connecting);
                 }
                 let config = {
@@ -1411,21 +1550,18 @@ impl Reactor {
                                 &mut outgoing_rx,
                                 &mut reconnect_rx,
                                 &mut shutdown_rx,
-                                &mut errored,
+                                &mut trouble,
                             )
                             .await
                         }
-                        Ok(Err(e)) => SessionEnd::Failed {
-                            reason: format!("connect failed: {e}"),
-                            stable: false,
-                        },
-                        Err(_) => SessionEnd::Failed {
-                            reason: format!(
-                                "connect timed out after {:?}",
-                                options.connect_timeout
-                            ),
-                            stable: false,
-                        },
+                        Ok(Err(e)) => {
+                            SessionEnd::failed(Cause::of(&e), format!("connect failed: {e}"), false)
+                        }
+                        Err(_) => SessionEnd::failed(
+                            Cause::Link,
+                            format!("connect timed out after {:?}", options.connect_timeout),
+                            false,
+                        ),
                     },
                     _ = shutdown_rx.recv() => SessionEnd::Shutdown,
                     // Paused while the socket was being made: it is let go
@@ -1433,7 +1569,7 @@ impl Reactor {
                     _ = paused(&mut online) => SessionEnd::Forced,
                     // The network went and came back meanwhile: the socket is
                     // made again, over what is there now.
-                    _ = returned(&mut route, returns) => SessionEnd::Forced,
+                    _ = returned(&mut route, returns) => SessionEnd::Rerouted,
                 };
 
                 // The socket is gone, however it went: no room is joined
@@ -1447,68 +1583,55 @@ impl Reactor {
                 }
 
                 // What the end means for the status and for the next attempt.
-                let delay = match end {
+                let too_large = matches!(end, SessionEnd::TooLarge { .. });
+                let (why, failed, stable) = match end {
                     SessionEnd::Shutdown => {
                         let _ = status_tx.send(ConnectionStatus::Closed);
                         return;
                     }
                     SessionEnd::Forced => {
                         backoff.reset();
-                        errored = false;
-                        Duration::ZERO
+                        trouble = Trouble::default();
+                        continue;
                     }
-                    SessionEnd::Closed { reason, stable } => {
-                        if let Ok(mut l) = link.lock() {
-                            l.last_error = Some(reason);
-                            l.last_error_is_size_refusal = false;
-                        }
-                        if !errored {
-                            let _ = status_tx.send(ConnectionStatus::Closed);
-                        }
-                        if stable {
-                            backoff.reset();
-                            Duration::ZERO
-                        } else {
-                            backoff.next_delay()
-                        }
+                    SessionEnd::Rerouted => {
+                        backoff.reset();
+                        continue;
                     }
-                    SessionEnd::Failed { reason, stable } => {
-                        if let Ok(mut l) = link.lock() {
-                            l.last_error = Some(reason.clone());
-                            l.last_error_is_size_refusal = false;
-                        }
-                        errored = true;
-                        let _ = status_tx.send(ConnectionStatus::Errored(reason));
-                        if stable {
-                            backoff.reset();
-                            Duration::ZERO
-                        } else {
-                            backoff.next_delay()
-                        }
-                    }
-                    SessionEnd::TooLarge { reason, .. } => {
-                        if let Ok(mut l) = link.lock() {
-                            l.last_error = Some(reason.clone());
-                            l.last_error_is_size_refusal = true;
-                        }
-                        errored = true;
-                        let _ = status_tx.send(ConnectionStatus::Errored(reason));
-                        // However healthy the session was, the next one will
-                        // be sent the same message: always wait, and longer
-                        // each time, up to the backoff's cap.
-                        backoff.next_delay()
-                    }
+                    SessionEnd::Closed { why, stable } => (why, false, stable),
+                    SessionEnd::Failed { why, stable } => (why, true, stable),
+                    // However healthy the session was, the next one will be
+                    // sent the same message: always wait, and longer each
+                    // time, up to the backoff's cap.
+                    SessionEnd::TooLarge { why } => (why, true, false),
                 };
+                if let Ok(mut l) = link.lock() {
+                    l.ended(&why, too_large);
+                }
+                // The time the server set for the next attempt, if it did.
+                let told = why.retry_in();
+                trouble.add(why, failed, &status_tx);
+                let delay = if stable {
+                    backoff.reset();
+                    Duration::ZERO
+                } else {
+                    backoff.next_delay()
+                }
+                .max(told);
 
                 if !delay.is_zero() {
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
-                        // A forced reconnect cuts the wait short.
-                        Some(()) = reconnect_rx.recv() => {}
+                        // A forced reconnect cuts the wait short, and what
+                        // went wrong before it was another session's.
+                        Some(()) = reconnect_rx.recv() => {
+                            backoff.reset();
+                            trouble = Trouble::default();
+                        }
                         // So does a network that came back since the socket
                         // was asked for: what failed without it says nothing
-                        // of what is there now.
-                        _ = returned(&mut route, returns) => backoff.reset(),
+                        // of what is there now. A time the server set stands.
+                        _ = returned(&mut route, returns), if told.is_zero() => backoff.reset(),
                         _ = shutdown_rx.recv() => {
                             let _ = status_tx.send(ConnectionStatus::Closed);
                             return;
@@ -1537,7 +1660,7 @@ impl Reactor {
         outgoing_rx: &mut mpsc::UnboundedReceiver<Outgoing>,
         reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
         shutdown_rx: &mut mpsc::Receiver<()>,
-        errored: &mut bool,
+        trouble: &mut Trouble,
     ) -> SessionEnd {
         let end = Self::run_session_inner(
             &cx,
@@ -1547,7 +1670,7 @@ impl Reactor {
             outgoing_rx,
             reconnect_rx,
             shutdown_rx,
-            errored,
+            trouble,
         )
         .await;
         {
@@ -1556,6 +1679,10 @@ impl Reactor {
             s.pending_leaves.clear();
             s.pending_presence_acks.clear();
             stream_rt::disconnected(&mut s);
+        }
+        // Nothing that arrived over it is still being read.
+        if let Ok(mut l) = cx.link.lock() {
+            l.progress.handled = l.progress.arrived;
         }
         end
     }
@@ -1569,9 +1696,9 @@ impl Reactor {
         outgoing_rx: &mut mpsc::UnboundedReceiver<Outgoing>,
         reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
         shutdown_rx: &mut mpsc::Receiver<()>,
-        errored: &mut bool,
+        trouble: &mut Trouble,
     ) -> SessionEnd {
-        if !*errored {
+        if !trouble.told {
             let _ = cx.status_tx.send(ConnectionStatus::Opened);
         }
 
@@ -1613,20 +1740,18 @@ impl Reactor {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 let _ = transport.close().await;
-                return SessionEnd::Failed {
-                    reason: format!("could not send init: {e}"),
-                    stable: false,
-                };
+                return SessionEnd::failed(Cause::of(&e), format!("could not send init: {e}"), false);
             }
             Err(_) => {
                 let _ = transport.close().await;
-                return SessionEnd::Failed {
-                    reason: format!(
+                return SessionEnd::failed(
+                    Cause::Link,
+                    format!(
                         "the server took nothing for {:?} after the socket opened",
                         cx.options.connect_timeout
                     ),
-                    stable: false,
-                };
+                    false,
+                );
             }
         }
 
@@ -1661,14 +1786,16 @@ impl Reactor {
                         None => {
                             let _ = transport.close().await;
                             return SessionEnd::Closed {
-                                reason: "the socket ended".to_string(),
+                                why: Interruption::new(Cause::Link, "the socket ended"),
                                 stable: stable(authenticated_at),
                             };
                         }
                     };
                     last_frame = Instant::now();
+                    let is_message = matches!(incoming, Incoming::Message(_) | Incoming::Results(_));
                     if let Ok(mut l) = cx.link.lock() {
                         l.last_frame_at = Some(last_frame);
+                        l.progress.arrived += u64::from(is_message);
                     }
                     match incoming {
                         Incoming::Alive => {}
@@ -1698,6 +1825,7 @@ impl Reactor {
                         Incoming::Closed(reason) => {
                             let _ = transport.close().await;
                             let stable = stable(authenticated_at);
+                            let why = Interruption::new(reason.cause(), reason.to_string());
                             return match reason {
                                 crate::connection::CloseReason::TooLarge { size, limit } => {
                                     if let Ok(mut l) = cx.link.lock() {
@@ -1708,18 +1836,12 @@ impl Reactor {
                                         limit = limit,
                                         "instant-client: the server sent a message over the size limit; the socket ended"
                                     );
-                                    SessionEnd::TooLarge {
-                                        reason: reason.to_string(),
-                                    }
+                                    SessionEnd::TooLarge { why }
                                 }
-                                crate::connection::CloseReason::Error(_) => SessionEnd::Failed {
-                                    reason: reason.to_string(),
-                                    stable,
-                                },
-                                _ => SessionEnd::Closed {
-                                    reason: reason.to_string(),
-                                    stable,
-                                },
+                                crate::connection::CloseReason::Error { .. } => {
+                                    SessionEnd::Failed { why, stable }
+                                }
+                                _ => SessionEnd::Closed { why, stable },
                             };
                         }
                         Incoming::Results(frame) => {
@@ -1768,25 +1890,13 @@ impl Reactor {
                                             }
                                             queued.push(out);
                                         }
-                                        // Remove any stale AddQuery entries before registering
-                                        // fresh ids for the resumed session.
-                                        s.requests.retain(|_, r| !matches!(r, Request::AddQuery(_)));
-
                                         let mut frames: Vec<Outgoing> = Vec::new();
-                                        for (hash, sub) in s.queries.iter_mut() {
-                                            sub.resubscribe_in_flight = false;
-                                            sub.resubscribe_attempts = 0;
-                                            sub.last_resubscribe_at = None;
-                                            let id = new_event_id();
-                                            s.requests
-                                                .insert(id.clone(), Request::AddQuery(hash.clone()));
-                                            frames.push(Outgoing {
-                                                id,
-                                                msg: ClientMessage::AddQuery {
-                                                    q: sub.query.clone(),
-                                                    return_type: None,
-                                                },
-                                            });
+                                        let hashes: Vec<String> = s.queries.keys().cloned().collect();
+                                        for hash in &hashes {
+                                            if let Some(sub) = s.queries.get_mut(hash) {
+                                                sub.asked_anew();
+                                            }
+                                            frames.extend(s.ask_for(hash));
                                         }
                                         for room in s.rooms.values() {
                                             frames.push(Outgoing {
@@ -1825,10 +1935,11 @@ impl Reactor {
                                                     .send_with_id(&out.id, out.msg)
                                                     .await
                                                     .map_err(|e| {
-                                                        format!("could not send resume frame: {e}")
+                                                        let detail = format!("could not send resume frame: {e}");
+                                                        (Cause::of(&e), detail)
                                                     })?;
                                             }
-                                            Ok::<(), String>(())
+                                            Ok::<(), (Cause, String)>(())
                                         },
                                     );
                                     let resumed = tokio::select! {
@@ -1845,7 +1956,7 @@ impl Reactor {
                                     match resumed {
                                         Ok(Ok(())) => {
                                             authenticated_at = Some(Instant::now());
-                                            *errored = false;
+                                            *trouble = Trouble::default();
                                             if let Ok(mut l) = cx.link.lock() {
                                                 // A message over the size
                                                 // limit is on its way again:
@@ -1861,34 +1972,36 @@ impl Reactor {
                                             stream_rt::reconnected(&mut s);
                                             writes::connection_ready(&mut s);
                                         }
-                                        Ok(Err(reason)) => {
+                                        Ok(Err((cause, detail))) => {
                                             let _ = transport.close().await;
-                                            return SessionEnd::Failed {
-                                                reason,
-                                                stable: false,
-                                            };
+                                            return SessionEnd::failed(cause, detail, false);
                                         }
                                         Err(_) => {
                                             let _ = transport.close().await;
-                                            return SessionEnd::Failed {
-                                                reason: format!(
+                                            return SessionEnd::failed(
+                                                Cause::Link,
+                                                format!(
                                                     "session resume did not finish in {:?}",
                                                     cx.options.connect_timeout
                                                 ),
-                                                stable: false,
-                                            };
+                                                false,
+                                            );
                                         }
                                     }
                                 }
-                                Handled::InitRefused(message) => {
+                                Handled::InitRefused(error) => {
                                     let _ = transport.close().await;
+                                    let detail = format!("init refused: {error}");
                                     return SessionEnd::Failed {
-                                        reason: format!("init refused: {message}"),
+                                        why: Interruption::by_server(&error, detail),
                                         stable: false,
                                     };
                                 }
                             }
                         }
+                    }
+                    if let Ok(mut l) = cx.link.lock() {
+                        l.progress.handled += u64::from(is_message);
                     }
                 }
                 Some(out) = outgoing_rx.recv(), if authenticated_at.is_some() => {
@@ -1932,38 +2045,30 @@ impl Reactor {
                     // cannot hang the session loop; treat failure/timeout as dead.
                     let ping_timeout = cx.options.silence_timeout.max(Duration::from_millis(1));
                     let pinged = tokio::time::timeout(ping_timeout, transport.ping()).await;
-                    let failure = match pinged {
-                        Ok(Ok(())) => None,
-                        Ok(Err(e)) => Some(format!("could not send ping: {e}")),
-                        Err(_) => Some(format!("ping did not finish in {ping_timeout:?}")),
+                    let (cause, detail) = match pinged {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(e)) => (Cause::of(&e), format!("could not send ping: {e}")),
+                        Err(_) => (Cause::Link, format!("ping did not finish in {ping_timeout:?}")),
                     };
-                    if let Some(reason) = failure {
-                        let _ = transport.close().await;
-                        return SessionEnd::Failed {
-                            reason,
-                            stable: stable(authenticated_at),
-                        };
-                    }
+                    let _ = transport.close().await;
+                    return SessionEnd::failed(cause, detail, stable(authenticated_at));
                 }
                 _ = tokio::time::sleep_until(init_deadline), if authenticated_at.is_none() => {
+                    // It took the socket, and answers nothing over it.
                     let _ = transport.close().await;
-                    return SessionEnd::Failed {
-                        reason: format!(
-                            "no init-ok from the server for {:?}",
-                            cx.options.connect_timeout
-                        ),
-                        stable: false,
-                    };
+                    return SessionEnd::failed(
+                        Cause::Server,
+                        format!("no init-ok from the server for {:?}", cx.options.connect_timeout),
+                        false,
+                    );
                 }
                 _ = tokio::time::sleep_until(silence_deadline) => {
                     let _ = transport.close().await;
-                    return SessionEnd::Failed {
-                        reason: format!(
-                            "no frame from the server for {:?}",
-                            cx.options.silence_timeout
-                        ),
-                        stable: stable(authenticated_at),
-                    };
+                    return SessionEnd::failed(
+                        Cause::Link,
+                        format!("no frame from the server for {:?}", cx.options.silence_timeout),
+                        stable(authenticated_at),
+                    );
                 }
             }
         }
@@ -1983,13 +2088,13 @@ impl Reactor {
             transport.send_with_id(&out.id, out.msg),
         )
         .await;
-        let reason = match sent {
+        let (cause, detail) = match sent {
             Ok(Ok(())) => return None,
-            Ok(Err(e)) => format!("could not send: {e}"),
-            Err(_) => format!("a send did not finish in {:?}", cx.options.silence_timeout),
+            Ok(Err(e)) => (Cause::of(&e), format!("could not send: {e}")),
+            Err(_) => (Cause::Link, format!("a send did not finish in {:?}", cx.options.silence_timeout)),
         };
         let _ = transport.close().await;
-        Some(SessionEnd::Failed { reason, stable })
+        Some(SessionEnd::failed(cause, detail, stable))
     }
 
     /// Close the socket and make no other until [`Reactor::resume`].
@@ -2207,24 +2312,17 @@ impl Reactor {
         stored: Option<writes::Stored>,
     ) -> watch::Receiver<QueryState> {
         let (tx, rx) = watch::channel(QueryState::Loading);
-        s.queries.insert(hash.clone(), QuerySub::new(query.clone(), tx));
+        s.queries.insert(hash.clone(), QuerySub::new(query, tx));
         if let Some(stored) = stored {
             writes::show_stored(s, &hash, stored);
         }
         Self::show_local(s, &hash);
 
         // Tell the server we want results for this query. Queued under the
-        // state lock (see `run_session`), with an id so its answer, or its
-        // refusal, comes back to this query.
-        let id = new_event_id();
-        s.requests.insert(id.clone(), Request::AddQuery(hash));
-        let _ = self.outgoing_tx.send(Outgoing {
-            id,
-            msg: ClientMessage::AddQuery {
-                q: query,
-                return_type: None,
-            },
-        });
+        // state lock (see `run_session`).
+        if let Some(question) = s.ask_for(&hash) {
+            let _ = self.outgoing_tx.send(question);
+        }
         rx
     }
 
@@ -2650,6 +2748,29 @@ impl Reactor {
         }
     }
 
+    /// Why what this device writes and asks is not reaching the server, and
+    /// since when. `None` while it does, while the first connection is being
+    /// made, and after [`Reactor::pause`].
+    ///
+    /// Whoever watches the status ([`Reactor::subscribe_connection_status`])
+    /// is woken when it changes.
+    pub fn interruption(&self) -> Option<Interruption> {
+        match &*self.status_rx.borrow() {
+            ConnectionStatus::Errored(why) => Some(why.clone()),
+            ConnectionStatus::Opened | ConnectionStatus::Authenticated => {
+                self.link.lock().ok().and_then(|l| l.limited.clone())
+            }
+            ConnectionStatus::Connecting | ConnectionStatus::Closed => None,
+        }
+    }
+
+    /// How far the client has come with what the server sends it: whoever
+    /// waits for an answer can tell a server that says nothing from one whose
+    /// answers are still being read.
+    pub fn progress(&self) -> Progress {
+        self.link.lock().map(|l| l.progress).unwrap_or_default()
+    }
+
     /// Where this client's last accepted write landed in the database's
     /// commit order: the `isn` of the last `transact-ok`,
     /// `"<slot>/<log position>"`. A result whose `processed_isn` is at or
@@ -2762,9 +2883,6 @@ impl Reactor {
     // Optimistic update helpers
     // -----------------------------------------------------------------------
 
-    /// Re-evaluate every query against its own store with the pending
-    /// mutations applied on top. Called after a local mutation is added or
-    /// removed, which can change any query's optimistic result.
     /// Show a query that has no rows (none from the server, none from the
     /// store) as nothing with this client's unconfirmed writes on top, when
     /// the client was asked to ([`ClientOptions::local_answers`]) and holds
@@ -2782,10 +2900,7 @@ impl Reactor {
         let Some(sub) = s.queries.get_mut(hash) else {
             return;
         };
-        if sub.server_store.is_some()
-            || sub.lent.is_some()
-            || matches!(*sub.result.borrow(), QueryState::Error(_))
-        {
+        if sub.server_store.is_some() || sub.lent.is_some() {
             return;
         }
         sub.server_store = Some(CompactStore::new());
@@ -3300,6 +3415,7 @@ impl Reactor {
         processed_isn: Option<String>,
     ) {
         let state = cx.state;
+        Self::did_as_asked(cx, processed_tx_id);
         let mut guard = state.write().await;
         let s = &mut *guard;
         // The queries to compute once the lock is given up (#3468).
@@ -3371,6 +3487,7 @@ impl Reactor {
             link,
             ..
         } = cx;
+        Self::did_as_asked(cx, processed_tx_id);
         let mut guard = state.write().await;
         let s = &mut *guard;
 
@@ -3386,8 +3503,6 @@ impl Reactor {
         // query's store in step, and only that query is recomputed.
         let mut updated: Vec<String> = Vec::new();
         let mut resubscribe: Vec<(String, Value)> = Vec::new();
-        let mut missing_result_hashes: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
         let now = Instant::now();
         for comp in &comps {
             let query = comp.query;
@@ -3415,8 +3530,9 @@ impl Reactor {
                         l.counters.computations_without_result += 1;
                     }
                     if let Some(h) = hash {
-                        missing_result_hashes.insert(h.clone());
                         if let Some(sub) = s.queries.get_mut(&h) {
+                            // Its rows changed, and not here.
+                            sub.served = false;
                             let should_resub = if sub.resubscribe_in_flight {
                                 tracing::debug!(
                                     query = %sub.query,
@@ -3431,9 +3547,10 @@ impl Reactor {
                                 );
                                 false
                             } else if sub.resubscribe_attempts > 0 {
-                                let backoff = RESUBSCRIBE_BACKOFF_BASE.saturating_mul(
-                                    1u32.checked_shl(sub.resubscribe_attempts - 1)
-                                        .unwrap_or(u32::MAX),
+                                let backoff = failing::doubled(
+                                    RESUBSCRIBE_BACKOFF_BASE,
+                                    sub.resubscribe_attempts - 1,
+                                    Duration::MAX,
                                 );
                                 let ready = sub
                                     .last_resubscribe_at
@@ -3505,17 +3622,20 @@ impl Reactor {
         // Instant's `refresh-ok` carries a session-wide `processed-tx-id`
         // covering every active subscription (session.clj:560-611).
         // Advance `processed_tx_id` monotonically on unchanged queries
-        // that already have a server store (without touching `refreshes`
+        // the server answers in this session (without touching `refreshes`
         // or `last_refresh_at`) so confirmed mutations are freed
         // promptly even when a second query stays quiet. If any pending
         // mutations exist, include advancing quiet queries in `updated`
         // so stale optimistic overlays drop even while another query lags.
         // The frame's ISN covers the same queries, for the same reason.
+        //
+        // It covers no query the server has yet to answer over this
+        // connection, or has failed: such a one's rows are an earlier
+        // session's, and a write the server has taken since is on them only
+        // while it stays in the line.
         if let Some(isn) = processed_isn.map(Arc::<str>::from) {
-            for (hash, sub) in s.queries.iter_mut() {
-                if !missing_result_hashes.contains(hash) && sub.has_result() {
-                    sub.note_isn(Some(&isn));
-                }
+            for sub in s.queries.values_mut().filter(|sub| sub.served) {
+                sub.note_isn(Some(&isn));
             }
         }
         if let Some(ptx) = processed_tx_id {
@@ -3529,10 +3649,7 @@ impl Reactor {
                 .filter(|m| m.tx_id.is_some_and(|tx| tx <= ptx))
                 .map(|m| m.event_id)
                 .collect();
-            for (hash, sub) in s.queries.iter_mut() {
-                if missing_result_hashes.contains(hash) || !sub.has_result() {
-                    continue;
-                }
+            for (hash, sub) in s.queries.iter_mut().filter(|(_, sub)| sub.served) {
                 if sub.processed_tx_id.is_none_or(|cur| ptx > cur) {
                     sub.processed_tx_id = Some(ptx);
                     let holds_a_passed_write = sub
@@ -3547,21 +3664,13 @@ impl Reactor {
         }
 
         for (hash, q) in resubscribe {
-            s.requests
-                .retain(|_, r| !matches!(r, Request::AddQuery(existing) if existing == &hash));
             let _ = outgoing_tx.send(Outgoing {
                 id: new_event_id(),
-                msg: ClientMessage::RemoveQuery { q: q.clone() },
+                msg: ClientMessage::RemoveQuery { q },
             });
-            let add_id = new_event_id();
-            s.requests.insert(add_id.clone(), Request::AddQuery(hash));
-            let _ = outgoing_tx.send(Outgoing {
-                id: add_id,
-                msg: ClientMessage::AddQuery {
-                    q,
-                    return_type: None,
-                },
-            });
+            if let Some(question) = s.ask_for(&hash) {
+                let _ = outgoing_tx.send(question);
+            }
         }
 
         // Clean up confirmed mutations and recompute what changed: the
@@ -3577,6 +3686,53 @@ impl Reactor {
         };
         drop(guard);
         Self::finish_lent(state, lent).await;
+    }
+
+    /// The server did something it was asked for: a limit it set before is
+    /// over, and whoever watches the connection is told. An answer to a query
+    /// also says how far the rows have come.
+    fn did_as_asked(cx: &SessionCtx<'_>, processed_tx_id: Option<i64>) {
+        let Ok(mut l) = cx.link.lock() else { return };
+        l.progress.processed_tx_id = l.progress.processed_tx_id.max(processed_tx_id);
+        let limited = l.limited.take();
+        drop(l);
+        if limited.is_some() {
+            cx.status_tx.send_modify(|_| {});
+        }
+    }
+
+    /// The server failed or refused the query with this hash. Whoever watches
+    /// it is told why, beside the rows there are, and one that may yet be
+    /// answered as it is is asked for again over this connection, for as long
+    /// as it takes. One refused for good waits for the next connection, whose
+    /// user or rules may be others.
+    fn query_failed(cx: &SessionCtx<'_>, s: &mut ReactorState, hash: &str, error: &ServerError) {
+        let Some(sub) = s.queries.get_mut(hash) else { return };
+        let means = error.of_a_query();
+        let times = sub.failing.as_ref().map_or(0, |failing| failing.times).saturating_add(1);
+        let pause = failing::pause(cx.options, times, error.retry_at_ms, crate::persist::now_ms());
+        tracing::warn!(
+            query = %sub.query,
+            again = ?(means == Failure::Transient).then_some(pause),
+            "instant-client: the server failed a query: {}",
+            error.message
+        );
+        let again = (means == Failure::Transient).then(|| {
+            let (state, outgoing_tx, hash) = (Arc::downgrade(cx.state), cx.outgoing_tx.clone(), hash.to_owned());
+            Later(tokio::spawn(async move {
+                tokio::time::sleep(pause).await;
+                let Some(state) = state.upgrade() else { return };
+                let question = state.write().await.ask_for(&hash);
+                if let Some(question) = question {
+                    let _ = outgoing_tx.send(question);
+                }
+            }))
+        });
+        let why = Arc::new(QueryFailure { means, message: error.message.clone() });
+        sub.served = false;
+        sub.resubscribe_in_flight = false;
+        sub.failing = Some(Failing { why: why.clone(), times, again });
+        sub.publish_failure(why);
     }
 
     /// A frame of query results whose rows were left in its text
@@ -3764,6 +3920,7 @@ impl Reactor {
 
             ServerMessage::TransactOk { tx_id, .. } => {
                 // Every write of the frame this answers: `reactor_writes.rs`.
+                Self::did_as_asked(cx, None);
                 let mut s = state.write().await;
                 writes::transact_ok(cx, &mut s, client_event_id.as_deref(), tx_id);
             }
@@ -3972,18 +4129,14 @@ impl Reactor {
 
             ServerMessage::Error {
                 message,
+                hint,
                 original_event,
                 status,
                 kind,
-                ..
             } => {
+                let error = ServerError::new(status, kind, message, hint.as_ref(), crate::persist::now_ms());
                 let mut s = state.write().await;
                 let s = &mut *s;
-                let message = message.unwrap_or_else(|| {
-                    format!(
-                        "the server sent an error without a message (status {status:?}, type {kind:?})"
-                    )
-                });
                 // The request this error answers: the id on the frame, or the
                 // one inside the request the server sent back.
                 let event_id = client_event_id.or_else(|| {
@@ -4006,20 +4159,33 @@ impl Reactor {
                     || original_op.as_deref() == Some("init")
                     || (!authenticated && request.is_none() && original_op.is_none());
                 if is_init {
-                    s.init_refused = Some(message.clone());
-                    return Handled::InitRefused(message);
+                    // A server in trouble has not refused the client: it is
+                    // asked again, and whoever waits for a session waits on.
+                    if !matches!(error.cause(), Cause::Server | Cause::RateLimited) {
+                        s.init_refused = Some(error.message.clone());
+                    }
+                    return Handled::InitRefused(error);
+                }
+
+                // The client is asked to ask less, whatever the request was.
+                if error.is_rate_limit() {
+                    if let Ok(mut l) = link.lock() {
+                        let limit = Interruption::by_server(&error, error.message.clone());
+                        l.limited = Some(limit.continuing(l.limited.as_ref()));
+                    }
+                    cx.status_tx.send_modify(|_| {});
                 }
 
                 // 2. A write, or a frame of them: only what was sent with
                 //    this id. Refused for good, or failing for now:
                 //    `reactor_writes.rs`.
                 if let Some(id) = event_id.as_deref() {
-                    if writes::failed(cx, s, id, status, kind.as_deref(), &message) {
+                    if writes::failed(cx, s, id, &error) {
                         return Handled::Continue;
                     }
                 }
 
-                // 3. A query: its subscribers get the error as an item.
+                // 3. A query: its subscribers are told.
                 let query_hash = match request {
                     Some(Request::AddQuery(hash)) => Some(hash),
                     _ if original_op.as_deref() == Some("add-query") => original_event
@@ -4028,14 +4194,11 @@ impl Reactor {
                         .map(ReactorState::query_hash),
                     _ => None,
                 };
-                if let Some(sub) = query_hash.as_ref().and_then(|h| s.queries.get(h)) {
-                    tracing::warn!(
-                        query = %sub.query,
-                        "instant-client: the server refused a query: {message}"
-                    );
-                    sub.publish_error(message);
+                if let Some(hash) = query_hash.filter(|hash| s.queries.contains_key(hash)) {
+                    Self::query_failed(cx, s, &hash, &error);
                     return Handled::Continue;
                 }
+                let ServerError { status, kind, message, .. } = error;
 
                 // 4. A room presence or leave request: unblock its waiter
                 //    immediately with `false` instead of stalling for timeout.
@@ -4476,6 +4639,7 @@ mod tests {
                     QuerySub {
                         processed_tx_id: Some(0),
                         server_store: Some(CompactStore::new()),
+                        served: true,
                         ..QuerySub::new(q, tx)
                     },
                 );
@@ -5472,7 +5636,7 @@ mod tests {
         let err = MutationError {
             event_id: 42,
             client_event_id: "event-42".to_string(),
-            failure: WriteFailure::PermissionDenied,
+            failure: Failure::PermissionDenied,
             status: Some(400),
             server_type: Some("permission-denied".to_string()),
             message: "forbidden".to_string(),
@@ -5787,6 +5951,7 @@ mod tests {
             QuerySub {
                 processed_tx_id: Some(0),
                 server_store: Some(server_store),
+                served: true,
                 ..QuerySub::new(q, result_tx)
             },
         );
@@ -5875,7 +6040,7 @@ mod tests {
         assert_eq!(published_joe(&state, &hash)["handle"], "written here");
         let sub = &state.queries[&hash];
         assert!(
-            !sub.has_result(),
+            sub.local_only && !sub.served,
             "what a session says it has processed is not said of this query"
         );
         assert!(!sub.info().from_server);

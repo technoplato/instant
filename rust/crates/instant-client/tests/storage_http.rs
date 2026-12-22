@@ -4,7 +4,7 @@
 //! (`client/packages/core/src/StorageAPI.ts`).
 
 use instant_client::storage::{Storage, UploadOpts, UploadProgress};
-use instant_client::{ClientError, ConnectionConfig, WriteFailure};
+use instant_client::{ClientError, ConnectionConfig, Failure};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -191,8 +191,8 @@ async fn an_upload_a_permission_rule_refuses_says_which_kind_of_failure_it_is() 
             assert_eq!(server_type.as_deref(), Some("permission-denied"));
             assert!(message.contains("Permission denied"));
             assert_eq!(
-                WriteFailure::classify(Some(status as i64), server_type.as_deref()),
-                WriteFailure::PermissionDenied
+                Failure::classify(Some(status as i64), server_type.as_deref()),
+                Failure::PermissionDenied
             );
         }
         other => panic!("not an HTTP refusal: {other:?}"),
