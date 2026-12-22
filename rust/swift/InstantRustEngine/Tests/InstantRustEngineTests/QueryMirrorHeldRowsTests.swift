@@ -6,7 +6,7 @@ import Testing
 /// and the patch's layout is the reader's test.
 enum IDPatch {
   private static func header(kind: UInt8, base: UInt64, version: UInt64) -> Data {
-    var bytes = Data([0x49, 0x51, 0x50, 0x31, kind, 1, 1, 0])
+    var bytes = Data([0x49, 0x51, 0x50, 0x32, kind, 1, 1, 0])
     for word in [UInt64(9), base, version] { withUnsafeBytes(of: word.littleEndian) { bytes.append(contentsOf: $0) } }
     bytes.append(contentsOf: [0, 0, 0, 0])
     return bytes
