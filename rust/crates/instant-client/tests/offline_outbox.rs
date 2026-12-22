@@ -669,12 +669,12 @@ async fn a_hundred_writes_made_offline_go_out_in_a_few_frames_not_a_hundred() {
     tx_ids.dedup();
     assert_eq!(tx_ids.len(), frames.len(), "one transaction id a frame: {tx_ids:?}");
 
-    // On disk, a frame's writes were marked accepted in one commit, and left
-    // in one more.
+    // On disk, one commit said of all of them that a server may be given them.
+    // Then a frame's writes were marked accepted in one, and left in one more.
     let disk = durable.metrics().since(&before);
     assert_eq!((disk.outbox_confirms, disk.outbox_removals), (100, 100));
     assert!(
-        disk.commits <= 2 * frames.len() as u64,
+        disk.commits <= 1 + 2 * frames.len() as u64,
         "{} commits for {} frames",
         disk.commits,
         frames.len()

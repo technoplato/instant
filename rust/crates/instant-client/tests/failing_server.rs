@@ -158,7 +158,9 @@ async fn a_write_the_server_cannot_take_now_is_offered_until_it_takes_it() {
     let mock = Mock::start(waiting_for_the_test()).await;
     let (reactor, durable) = open("offered", &mock, quick()).await;
     let mut todos = reactor.subscribe(json!({"todos": {}})).await;
+    // The answer is kept on disk too: its commit stands before the write's.
     answer(&mock, &asking(&mock, "todos", 0).await, 1);
+    sees(&mut todos, "the server's answer", |state| state.data().is_some()).await;
 
     let write = reactor.enqueue_write(todo("t1", "kept")).await.expect("held");
     sees(&mut todos, "the write shows", |state| rows_of(state, "todos") == ["t1"]).await;

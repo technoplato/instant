@@ -55,12 +55,17 @@ async fn next_rows(stream: &mut instant_client::async_api::QueryStream, ms: u64)
 /// Results until one holds `rows` rows, or panic after `ms`.
 async fn rows_until(stream: &mut instant_client::async_api::QueryStream, rows: usize, ms: u64) -> QueryData {
     let deadline = Instant::now() + Duration::from_millis(ms);
+    let mut seen = Vec::new();
     loop {
         let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
         match next_rows(stream, left.max(1)).await {
             Some(data) if data.row_count() == rows => return data,
-            Some(_) => {}
-            None => panic!("no result of {rows} rows within {ms} ms"),
+            Some(data) => seen.push(data.row_count()),
+            None => panic!(
+                "no result of {rows} rows within {ms} ms: {} others came, the last of {:?} rows",
+                seen.len(),
+                seen.last()
+            ),
         }
     }
 }

@@ -334,10 +334,22 @@ async fn ten_thousand_rows_cross_in_at_most_15_percent_of_their_json() {
     assert!(text > 2 << 20, "the result is megabytes of JSON: {text}");
     assert!(wire * 100 <= text * 15, "{wire} bytes on the wire is over 15% of {text}");
 
-    // The whole session, as the client counts it.
-    let socket = client.liveness().await.socket;
-    assert_eq!(socket.wire_bytes_in, relay.seen.wire_to_client.load(Ordering::SeqCst));
-    assert_eq!(socket.text_bytes_in, relay.seen.text_to_client.load(Ordering::SeqCst));
+    // The whole session, as the client counts it: once it has heard the last
+    // of what was sent to it, for the server also answers that the query is
+    // let go of.
+    let sent_to_it = || {
+        let (wire, text) = (&relay.seen.wire_to_client, &relay.seen.text_to_client);
+        (wire.load(Ordering::SeqCst), text.load(Ordering::SeqCst))
+    };
+    let mut socket = client.liveness().await.socket;
+    for _ in 0..500 {
+        if (socket.wire_bytes_in, socket.text_bytes_in) == sent_to_it() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        socket = client.liveness().await.socket;
+    }
+    assert_eq!((socket.wire_bytes_in, socket.text_bytes_in), sent_to_it());
     assert!(socket.wire_bytes_in * 100 <= socket.text_bytes_in * 15);
     assert_eq!(relay.seen.faults(), Vec::<String>::new());
     assert_eq!(client.liveness().await.status, ConnectionStatus::Authenticated);
