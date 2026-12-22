@@ -460,6 +460,13 @@ impl Reactor {
         self.state.read().await.device.changes.take()
     }
 
+    /// [`Reactor::take_device_changes`], with what the client has shown and
+    /// the store is still to write: a host that was shown a query's rows and
+    /// reads the device next finds them there.
+    pub async fn settled_device_changes(&self) -> Result<DeviceChanged> {
+        Ok(self.take_device_changes().await)
+    }
+
     /// Bring entities an older store held into the device's copy: each is
     /// written only if the device holds nothing of it. Returns how many
     /// were written.

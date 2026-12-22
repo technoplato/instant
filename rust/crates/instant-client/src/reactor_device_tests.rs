@@ -729,3 +729,39 @@ async fn what_waits_is_told_and_shown_once_the_first_session_says_the_attributes
     assert_eq!(said(&now, &note(1), "notes/text"), Some(json!("by name")));
     assert_eq!(said(&now, &note(2), "notes/mood"), Some(json!("by id")));
 }
+
+/// A query's rows are shown before the store has written them. A host that
+/// was shown them, and asks what changed on the device next, is told of them
+/// whatever else the store is still at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_a_host_was_shown_are_among_the_changes_it_waits_for() {
+    let (reactor, durable) = with_a_board_in_a_folder().await;
+    deliver(&reactor, hello(of_folders())).await;
+    let every_note = json!({"notes": {}});
+    let shown = reactor.subscribe(every_note.clone()).await;
+    changed(&reactor, &durable).await;
+
+    let (let_go, busy) = std::sync::mpsc::channel::<()>();
+    let at_something_else = durable.begin_read(move |_| {
+        let _ = busy.recv();
+        Ok(())
+    });
+    let rows = json!([{"data": {"datalog-result": {"join-rows": [[
+        [note(2), "notes/id", note(2), 9], [note(2), "notes/text", "the server's", 9],
+    ]]}}}]);
+    let answer = ServerMessage::AddQueryOk {
+        q: every_note,
+        result: rows,
+        processed_tx_id: Some(9),
+        version: None,
+        processed_isn: None,
+    };
+    deliver(&reactor, answer).await;
+    let texts = shown.borrow().clone().into_data().expect("rows")["notes"][0]["text"].clone();
+    assert_eq!(texts, json!("the server's"), "the host is shown them");
+    assert!(reactor.take_device_changes().await.ids.is_empty(), "and the store has written nothing yet");
+
+    let (told, _) = tokio::join!(reactor.settled_device_changes(), async { let_go.send(()) });
+    assert_eq!(told.expect("told").ids, [Eid::of(&note(2))]);
+    at_something_else.await.expect("the store goes on");
+}
