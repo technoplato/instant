@@ -1435,8 +1435,25 @@ enum Handled {
     InitRefused(ServerError),
 }
 
-/// Mutation error reported to subscribers.
-#[derive(Debug, Clone)]
+/// One thing the connection did ([`Reactor::connection_events`]). The status
+/// ([`ConnectionStatus`]) says how things stand, and whoever watches it may
+/// never see what was soon over; each of these is told.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnectionEvent {
+    /// A connection is asked for. `again`: not the first since the client
+    /// was started, or was resumed after a pause.
+    Opening { again: bool },
+    /// The server took the session, `after` this long.
+    Opened { after: Duration },
+    /// No session came of it: there was no socket, or the server took no
+    /// session over it.
+    Failed { after: Duration, again: bool, why: Interruption },
+    /// The session ended, and nobody here asked for that.
+    Ended { why: Interruption },
+}
+
+/// The server's refusal of a write.
+#[derive(Debug, Clone, PartialEq)]
 pub struct MutationError {
     pub event_id: u64,
     /// The id the write carried on the wire, and carries on disk.
@@ -1447,6 +1464,14 @@ pub struct MutationError {
     pub status: Option<i64>,
     pub server_type: Option<String>,
     pub message: String,
+    /// What the server says of the cause: the check it failed, and the
+    /// record as it was written. It is told once, and not kept on disk.
+    pub hint: Option<Value>,
+    /// What the server's own records name its answer by.
+    pub trace_id: Option<String>,
+    /// The write had been offered before, and whether the server took it
+    /// then was not known.
+    pub offered_before: bool,
 }
 
 /// Central coordinator that owns the WebSocket connection, query subscriptions,
@@ -2932,6 +2957,13 @@ impl Reactor {
         self.auth_rx.clone()
     }
 
+    /// What the connection does from here on, each thing once and in its
+    /// order. Ask before [`Reactor::start`] to hear all of it. `None` while
+    /// another listens.
+    pub fn connection_events(&self) -> Option<mpsc::UnboundedReceiver<ConnectionEvent>> {
+        Some(mpsc::unbounded_channel().1)
+    }
+
     /// Subscribe to mutation errors.
     pub async fn subscribe_mutation_errors(
         &self,
@@ -4279,8 +4311,9 @@ impl Reactor {
                 original_event,
                 status,
                 kind,
+                trace_id: _,
             } => {
-                let error = ServerError::new(status, kind, message, hint.as_ref(), crate::persist::now_ms());
+                let error = ServerError::new(status, kind, message, hint, crate::persist::now_ms());
                 let mut s = state.write().await;
                 let s = &mut *s;
                 // The request this error answers: the id on the frame, or the
@@ -5792,6 +5825,9 @@ mod tests {
             status: Some(400),
             server_type: Some("permission-denied".to_string()),
             message: "forbidden".to_string(),
+            hint: None,
+            trace_id: None,
+            offered_before: false,
         };
         assert_eq!(err.event_id, 42);
         assert_eq!(err.message, "forbidden");
@@ -6548,6 +6584,44 @@ mod tests {
         assert_eq!(read(&unnumbered), [0], "the server took it and named no transaction");
     }
 
+    /// A host may never ask for refusals: the store keeps each of them, and
+    /// none is kept in memory for a listener that may not come.
+    #[tokio::test]
+    async fn a_listener_hears_of_refusals_from_when_it_asks() {
+        async fn refused(reactor: &Reactor, session: &SessionCtx<'_>, why: &str) {
+            let steps = serde_json::json!([["add-triple", "n1", "a-text", "said"]]);
+            let _write = reactor.enqueue_write(steps).await.expect("held");
+            let sent = writes::next_frame(session, &mut *reactor.state.write().await).expect("it goes out");
+            let error = ServerMessage::Error {
+                message: Some(why.into()),
+                hint: None,
+                original_event: None,
+                status: Some(400),
+                kind: Some("permission-denied".into()),
+                trace_id: None,
+            };
+            deliver_over(session, Some(&sent.id), error).await;
+        }
+        let text = serde_json::json!({"id": "a-text", "value-type": "blob", "cardinality": "one",
+                                      "forward-identity": ["f-text", "notes", "text"]});
+        let hello = ServerMessage::InitOk {
+            session_id: "s1".into(),
+            client_id: None,
+            user: None,
+            auth: None,
+            attrs: Some(serde_json::json!([text])),
+        };
+        let reactor = dummy_reactor();
+        let session = session_of(&reactor);
+        deliver_over(&session, None, hello).await;
+
+        refused(&reactor, &session, "nobody listens").await;
+        let mut told = reactor.subscribe_mutation_errors().await.expect("nobody listens yet");
+        refused(&reactor, &session, "somebody listens").await;
+        assert_eq!(told.try_recv().expect("it is told at once").message, "somebody listens");
+        assert!(told.try_recv().is_err(), "and once");
+    }
+
     /// The client becomes another user while the last one's connection is
     /// still open. Nothing of the new user's goes out over it, and what still
     /// comes over it is not theirs: not its rows, not who is in a room or
@@ -6573,6 +6647,7 @@ mod tests {
             original_event: Some(serde_json::json!({"op": op})),
             status: Some(403),
             kind: Some("permission-denied".into()),
+            trace_id: None,
         };
         let q = serde_json::json!({"notes": {}});
         let reactor = dummy_reactor();

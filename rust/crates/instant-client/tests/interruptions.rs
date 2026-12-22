@@ -1,5 +1,7 @@
 //! Why what a client writes and asks is not reaching the server, and since
-//! when: `Reactor::interruption`, for a host that tells its user.
+//! when: `Reactor::interruption`, for a host that tells its user. And each
+//! try to connect and each end, once: `Reactor::connection_events`, for a
+//! host that keeps a log.
 //!
 //! Every test makes the trouble itself, on this machine: a port nobody
 //! listens on, a server that goes silent, one that answers HTTP and no
@@ -8,7 +10,7 @@
 
 mod support;
 
-use instant_client::{Cause, ClientOptions, ConnectionConfig, Interruption, Reactor};
+use instant_client::{Cause, ClientOptions, ConnectionConfig, ConnectionEvent, Interruption, Reactor};
 use instant_client::reactor::ConnectionStatus;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -188,6 +190,79 @@ async fn a_device_with_no_network_says_so_until_it_is_connected_again() {
     reactor.pause().await;
     assert_eq!(reactor.interruption(), None);
     reactor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_try_to_connect_and_each_end_is_told_once() {
+    use ConnectionEvent::{Ended, Failed, Opened, Opening};
+    let addr = Mock::free_addr().await;
+    let config = ConnectionConfig::admin("app", "tok").with_ws_uri(&format!("ws://{addr}/runtime/session"));
+    let reactor = Reactor::with_options(config, quick());
+    let mut told = reactor.connection_events().expect("nobody listens yet");
+    let mut next = async || {
+        let next = tokio::time::timeout(Duration::from_secs(5), told.recv()).await;
+        next.expect("something more is told in time").expect("the client goes on telling")
+    };
+    reactor.start().await.expect("start");
+
+    // Nobody is there: the first try, and the next one.
+    assert_eq!(next().await, Opening { again: false });
+    let first = next().await;
+    assert!(matches!(&first, Failed { again: false, why, .. } if why.cause == Cause::Server), "{first:?}");
+    assert_eq!(next().await, Opening { again: true });
+    let second = next().await;
+    assert!(matches!(&second, Failed { again: true, why, .. } if why.cause == Cause::Server), "{second:?}");
+
+    // Somebody is: after some more tries, a session.
+    let mock = Mock::start_at(addr, Opts::default()).await;
+    loop {
+        assert_eq!(next().await, Opening { again: true });
+        match next().await {
+            Failed { again: true, .. } => {}
+            Opened { .. } => break,
+            other => panic!("{other:?} after a try"),
+        }
+    }
+
+    // It ends by itself, and is made again.
+    mock.send(Ctl::DropAll);
+    let ended = next().await;
+    assert!(matches!(&ended, Ended { why } if why.cause == Cause::Link), "{ended:?}");
+    assert_eq!(next().await, Opening { again: true });
+    assert!(matches!(next().await, Opened { .. }));
+
+    // The host ends it, which is no news to it, and has it made anew.
+    reactor.pause().await;
+    reactor.resume();
+    assert_eq!(next().await, Opening { again: false });
+    assert!(matches!(next().await, Opened { .. }));
+
+    // The host wants another in its place.
+    reactor.reconnect();
+    assert_eq!(next().await, Opening { again: true });
+    assert!(matches!(next().await, Opened { .. }));
+
+    // With no network none is tried, and so none fails.
+    reactor.set_route(false);
+    mock.send(Ctl::DropAll);
+    assert!(matches!(next().await, Ended { .. }));
+    interrupted(&reactor, "no network after the drop", |now| now.cause == Cause::NoNetwork).await;
+    reactor.set_route(true);
+    assert_eq!(next().await, Opening { again: true });
+    assert!(matches!(next().await, Opened { .. }));
+
+    // Paused with no network: what the host ended is not said to have ended
+    // for the want of one.
+    reactor.pause().await;
+    reactor.set_route(false);
+    reactor.resume();
+    interrupted(&reactor, "no network after the pause", |now| now.cause == Cause::NoNetwork).await;
+    reactor.set_route(true);
+    assert_eq!(next().await, Opening { again: false });
+    assert!(matches!(next().await, Opened { .. }));
+    reactor.stop().await;
+    tokio::time::sleep(ms(100)).await;
+    assert!(told.try_recv().is_err(), "nor is what ends because the host stops the client");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

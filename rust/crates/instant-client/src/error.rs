@@ -10,6 +10,7 @@
 //! │   ├── AttrsNotReady                              │
 //! │   ├── AuthFailed(String)                         │
 //! │   ├── ServerError(String)                        │
+//! │   ├── Refused(Box<MutationError>)                │
 //! │   ├── Json(serde_json::Error)                    │
 //! │   ├── Timeout(String)                            │
 //! │   ├── Interrupted { cause, detail }              │
@@ -58,6 +59,10 @@ pub enum ClientError {
 
     #[error("Server error: {0}")]
     ServerError(String),
+
+    /// The server refused a write for good, in all its words.
+    #[error("Server error: {}", .0.message)]
+    Refused(Box<crate::reactor::MutationError>),
 
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),

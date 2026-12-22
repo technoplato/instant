@@ -49,9 +49,9 @@ use instant_client::persist::{
     self, FilePages, FileRecord, HeldAside, HeldWrite, PeerSegment, PeerView, SetAside, SwiftMigration,
 };
 use instant_client::{
-    Cause, ClientOptions, ConnectionConfig, ConnectionStatus, Durability, Durable, DurableOptions,
-    HostCommand, HostSocketDriver, HostSockets, PageLimit, PatchLog, QueryData, QueryState,
-    QueuedWrite, Reactor, RefusedSummary, Retention, WhenFull,
+    Cause, ClientOptions, ConnectionConfig, ConnectionEvent, ConnectionStatus, Durability, Durable,
+    DurableOptions, HostCommand, HostSocketDriver, HostSockets, Interruption, MutationError, PageLimit,
+    PatchLog, QueryData, QueryState, QueuedWrite, Reactor, RefusedSummary, Retention, WhenFull,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
@@ -187,6 +187,9 @@ pub trait FfiSignals: Send + Sync {
     fn query_changed(&self, subscription: u64);
     /// The connection's state changed: read [`FfiStore::connection_health`].
     fn connection_changed(&self);
+    /// The connection did this: for a host that keeps a log. Each is told
+    /// once and in its order, however soon the next one comes.
+    fn connection_event(&self, event: FfiConnectionEvent);
     /// How many writes the server has not answered, now.
     fn outbox_changed(&self, unanswered: u64);
     /// The server answered the write made under `mutation_id`, in this
@@ -431,15 +434,46 @@ impl AsRef<[u8]> for HeldBytes {
 pub enum FfiMutationState {
     /// Taken, as this transaction when the server said which.
     Accepted { tx_id: Option<i64> },
-    /// Refused for good, in the server's words. The write is kept among
-    /// the refusals.
-    Refused { message: String },
+    /// Refused for good. The write is kept among the refusals.
+    Refused { refusal: FfiRefusal },
     /// The client stopped before the server answered. The write is still
     /// in the outbox and is sent by the next process.
     Unanswered,
     /// The host took the write back before it was sent
     /// ([`FfiStore::discard_pending`]).
     TakenBack,
+}
+
+/// Why the server refused a write, in all its words. The hint and the trace
+/// are told here and nowhere again: the refusal the store keeps
+/// ([`FfiRefusedWrite`]) is without them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRefusal {
+    pub message: String,
+    pub status: Option<i64>,
+    /// Its `type`: `permission-denied`, `validation-failed`…
+    pub server_type: Option<String>,
+    /// What it says of the cause, as JSON: the check that failed, and the
+    /// record as it was written.
+    pub hint: Option<String>,
+    /// What the server's own records name its answer by.
+    pub trace_id: Option<String>,
+    /// The write had been offered before, and whether the server took it
+    /// then was not known.
+    pub offered_before: bool,
+}
+
+impl From<MutationError> for FfiRefusal {
+    fn from(refusal: MutationError) -> FfiRefusal {
+        FfiRefusal {
+            message: refusal.message,
+            status: refusal.status,
+            server_type: refusal.server_type,
+            hint: refusal.hint.map(|hint| hint.to_string()),
+            trace_id: refusal.trace_id,
+            offered_before: refusal.offered_before,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -509,6 +543,45 @@ pub struct FfiInterruption {
     pub retry_at_ms: Option<i64>,
     /// The newest failure, in words.
     pub detail: String,
+}
+
+impl From<Interruption> for FfiInterruption {
+    fn from(why: Interruption) -> FfiInterruption {
+        FfiInterruption {
+            cause: why.cause.into(),
+            since_ms: why.since_ms,
+            retry_at_ms: why.retry_at_ms,
+            detail: why.detail,
+        }
+    }
+}
+
+/// One thing the connection did.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiConnectionEvent {
+    /// A connection is asked for. `again`: not the first since `connect`.
+    Opening { again: bool },
+    /// The server took the session, this long after it was asked for.
+    Opened { after_ms: u64 },
+    /// No session came of it: there was no socket, or the server took no
+    /// session over it.
+    Failed { after_ms: u64, again: bool, why: FfiInterruption },
+    /// The session ended, and the host did not ask for that.
+    Ended { why: FfiInterruption },
+}
+
+impl From<ConnectionEvent> for FfiConnectionEvent {
+    fn from(event: ConnectionEvent) -> FfiConnectionEvent {
+        let ms = |time: Duration| time.as_millis() as u64;
+        match event {
+            ConnectionEvent::Opening { again } => FfiConnectionEvent::Opening { again },
+            ConnectionEvent::Opened { after } => FfiConnectionEvent::Opened { after_ms: ms(after) },
+            ConnectionEvent::Failed { after, again, why } => {
+                FfiConnectionEvent::Failed { after_ms: ms(after), again, why: why.into() }
+            }
+            ConnectionEvent::Ended { why } => FfiConnectionEvent::Ended { why: why.into() },
+        }
+    }
 }
 
 /// Why a socket the host owns could not be opened, or failed.
@@ -1195,10 +1268,16 @@ impl FfiMutationState {
             Ok(tx_id) => FfiMutationState::Accepted { tx_id },
             Err(instant_client::ClientError::ConnectionClosed) => FfiMutationState::Unanswered,
             Err(instant_client::ClientError::TakenBack) => FfiMutationState::TakenBack,
-            Err(error) => FfiMutationState::Refused {
-                message: match error {
-                    instant_client::ClientError::ServerError(message) => message,
-                    other => other.to_string(),
+            Err(instant_client::ClientError::Refused(refusal)) => {
+                FfiMutationState::Refused { refusal: (*refusal).into() }
+            }
+            Err(other) => FfiMutationState::Refused {
+                refusal: FfiRefusal {
+                    message: match other {
+                        instant_client::ClientError::ServerError(message) => message,
+                        other => other.to_string(),
+                    },
+                    ..FfiRefusal::default()
                 },
             },
         }
@@ -1322,7 +1401,16 @@ impl FfiStore {
             }
         });
 
-        // The connection's state and the outbox's size, as signals.
+        // What the connection does, its state and the outbox's size, as
+        // signals.
+        if let Some(mut events) = reactor.connection_events() {
+            let on_event = signals.clone();
+            runtime.spawn(async move {
+                while let Some(event) = events.recv().await {
+                    on_event.out().connection_event(event.into());
+                }
+            });
+        }
         let mut status = reactor.subscribe_connection_status();
         let on_status = signals.clone();
         runtime.spawn(async move {
@@ -1467,12 +1555,7 @@ impl FfiStore {
                 state,
                 FfiConnectionState::Opened | FfiConnectionState::Authenticated
             ),
-            interruption: self.reactor.interruption().map(|why| FfiInterruption {
-                cause: why.cause.into(),
-                since_ms: why.since_ms,
-                retry_at_ms: why.retry_at_ms,
-                detail: why.detail,
-            }),
+            interruption: self.reactor.interruption().map(FfiInterruption::from),
             arrived: progress.arrived,
             handled: progress.handled,
             processed_tx_id: progress.processed_tx_id,

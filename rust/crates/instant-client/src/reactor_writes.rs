@@ -2258,6 +2258,9 @@ fn refuse(
         status: error.status,
         server_type: error.kind.clone(),
         message: error.message.clone(),
+        hint: None,
+        trace_id: None,
+        offered_before: false,
     });
     // Every query that showed the refused write, without it (#3468).
     let touched = removed.touches(s.catalogs.all());

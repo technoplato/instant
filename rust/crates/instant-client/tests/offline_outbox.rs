@@ -240,7 +240,7 @@ async fn a_permission_refusal_is_kept_as_a_refusal_and_never_sent_again() {
         .unwrap();
     assert_eq!(error.failure, Failure::PermissionDenied);
     assert_eq!(error.client_event_id, refused_id);
-    assert!(matches!(refused.confirmed().await, Err(ClientError::ServerError(_))));
+    assert!(matches!(refused.confirmed().await, Err(ClientError::Refused(_))));
 
     // It is a refusal now: counted, listed with the server's words, its body
     // there for whoever asks, and out of the outbox.
@@ -764,7 +764,7 @@ async fn one_refused_write_among_twenty_is_found_and_the_other_nineteen_land() {
                 .await
                 .expect("answered in time");
             if n == bad_at {
-                assert!(matches!(answer, Err(ClientError::ServerError(_))), "{answer:?}");
+                assert!(matches!(answer, Err(ClientError::Refused(_))), "{answer:?}");
             } else {
                 assert!(matches!(answer, Ok(Some(_))), "write {n} of a frame with a refused one: {answer:?}");
             }

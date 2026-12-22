@@ -15,7 +15,7 @@ mod by_hand;
 mod support;
 
 use by_hand::*;
-use instant_client::Reactor;
+use instant_client::{ClientError, Failure, MutationError, Reactor};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use support::*;
@@ -79,6 +79,59 @@ async fn a_write_waits_as_long_as_the_server_says_also_over_a_new_connection() {
     let waited = again_at - limited_at;
     assert_eq!(conn, 1);
     assert!(waited >= Duration::from_millis(990), "sent again {waited:?} after a limit of a second");
+    reactor.stop().await;
+}
+
+/// Which rule, which record, and what to look for in the server's own
+/// records: a refusal says it once, and an app's log is where it is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_is_told_in_all_the_servers_words() {
+    let mock = Mock::start(waiting_for_the_test()).await;
+    let (reactor, _durable) = open("all-its-words", &mock, quick()).await;
+    let mut listens = reactor.subscribe_mutation_errors().await.expect("nobody listens yet");
+    let hint = json!({"expected": "perms-pass?", "input": ["add-triple", "t1", "a-todos-title", "no"]});
+    let mut offers = 0;
+    // The first time it is offered, and after the server failed it once and
+    // may have had it in.
+    for offered_before in [false, true] {
+        let write = reactor.enqueue_write(todo("t1", "no")).await.expect("held");
+        let id = write.event_id().to_string();
+        if offered_before {
+            let (_, _, sent) = request(&mock, "transact", offers).await;
+            fail(&mock, &sent, 500, "sql-exception", "the database is restarting", Value::Null);
+            offers += 1;
+        }
+        let (_, _, sent) = request(&mock, "transact", offers).await;
+        offers += 1;
+        mock.send(Ctl::SendRaw(json!({
+            "op": "error",
+            "client-event-id": sent["client-event-id"],
+            "original-event": sent,
+            "status": 400,
+            "type": "permission-denied",
+            "message": "Permission denied: not perms-pass?",
+            "hint": hint,
+            "trace-id": "4bf92f3577b34da6a3ce929d0e0e4736",
+        })));
+
+        let limit = Duration::from_secs(5);
+        let heard = tokio::time::timeout(limit, listens.recv()).await.expect("told in time").expect("a refusal");
+        let told = tokio::time::timeout(limit, write.confirmed()).await.expect("answered in time");
+        let all_of_it = MutationError {
+            event_id: heard.event_id,
+            client_event_id: id,
+            failure: Failure::PermissionDenied,
+            status: Some(400),
+            server_type: Some("permission-denied".into()),
+            message: "Permission denied: not perms-pass?".into(),
+            hint: Some(hint.clone()),
+            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
+            offered_before,
+        };
+        assert_eq!(heard, all_of_it);
+        let Err(ClientError::Refused(refusal)) = told else { panic!("its maker is told {told:?}") };
+        assert_eq!(*refusal, all_of_it, "its maker is told the same");
+    }
     reactor.stop().await;
 }
 

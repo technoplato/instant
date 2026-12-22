@@ -1,3 +1,4 @@
+import com.instantdb.client.ffi.FfiConnectionEvent
 import com.instantdb.client.ffi.FfiDurability
 import com.instantdb.client.ffi.FfiException
 import com.instantdb.client.ffi.FfiMutationState
@@ -16,6 +17,7 @@ fun main(args: Array<String>) {
     val signals = object : FfiSignals {
         override fun queryChanged(subscription: ULong) {}
         override fun connectionChanged() {}
+        override fun connectionEvent(event: FfiConnectionEvent) {}
         override fun outboxChanged(unanswered: ULong) {}
         override fun mutationChanged(mutationId: String, state: FfiMutationState) {}
         override fun hostOpen(connection: ULong, uri: String, maxMessageSize: ULong) {}

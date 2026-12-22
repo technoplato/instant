@@ -97,17 +97,21 @@ public final class RustEngine: @unchecked Sendable {
     public var connectionChanged: @Sendable () -> Void
     public var outboxChanged: @Sendable (_ unanswered: UInt64) -> Void
     public var mutationChanged: @Sendable (_ mutationID: String, _ state: FfiMutationState) -> Void
+    /// The connection did this, each thing once and in its order: for a host that keeps a log.
+    public var connectionEvent: @Sendable (_ event: FfiConnectionEvent) -> Void
 
     public init(
       queryChanged: @escaping @Sendable (UInt64) -> Void,
       connectionChanged: @escaping @Sendable () -> Void,
       outboxChanged: @escaping @Sendable (UInt64) -> Void,
-      mutationChanged: @escaping @Sendable (String, FfiMutationState) -> Void
+      mutationChanged: @escaping @Sendable (String, FfiMutationState) -> Void,
+      connectionEvent: @escaping @Sendable (FfiConnectionEvent) -> Void = { _ in }
     ) {
       self.queryChanged = queryChanged
       self.connectionChanged = connectionChanged
       self.outboxChanged = outboxChanged
       self.mutationChanged = mutationChanged
+      self.connectionEvent = connectionEvent
     }
   }
 
@@ -171,6 +175,7 @@ private final class Signals: FfiSignals, @unchecked Sendable {
 
   func queryChanged(subscription: UInt64) { events.queryChanged(subscription) }
   func connectionChanged() { events.connectionChanged() }
+  func connectionEvent(event: FfiConnectionEvent) { events.connectionEvent(event) }
   func outboxChanged(unanswered: UInt64) { events.outboxChanged(unanswered) }
   func mutationChanged(mutationId: String, state: FfiMutationState) { events.mutationChanged(mutationId, state) }
   func hostOpen(connection: UInt64, uri: String, maxMessageSize: UInt64) {

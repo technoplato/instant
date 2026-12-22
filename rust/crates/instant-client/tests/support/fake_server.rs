@@ -390,6 +390,8 @@ impl Mock {
                                             "op": "error", "status": 400, "type": "permission-denied",
                                             "original-event": v.clone(),
                                             "message": "Permission denied: not perms-pass?",
+                                            "hint": {"expected": "perms-pass?"},
+                                            "trace-id": "a-trace",
                                         }));
                                     } else if opts.hold_transacts {
                                         held_transacts.push(v.clone());

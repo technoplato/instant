@@ -98,7 +98,7 @@ impl ServerError {
         status: Option<i64>,
         kind: Option<String>,
         message: Option<String>,
-        hint: Option<&Value>,
+        hint: Option<Value>,
         now_ms: i64,
     ) -> ServerError {
         let at = |hint: &Value| coerce_to_date_ms(hint.get("retry-at")?.as_str()?).ok();
@@ -107,7 +107,7 @@ impl ServerError {
             Some(now_ms.saturating_add((seconds * 1_000.0).round() as i64))
         };
         ServerError {
-            retry_at_ms: hint.and_then(|hint| at(hint).or_else(|| after(hint))),
+            retry_at_ms: hint.as_ref().and_then(|hint| at(hint).or_else(|| after(hint))),
             message: message.unwrap_or_else(|| {
                 format!("the server sent an error without a message (status {status:?}, type {kind:?})")
             }),
@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn when_the_server_said_to_try_again() {
-        let told = |hint: Value| ServerError::new(Some(400), None, None, Some(&hint), 1_000).retry_at_ms;
+        let told = |hint: Value| ServerError::new(Some(400), None, None, Some(hint), 1_000).retry_at_ms;
         assert_eq!(told(json!({"retry-after": 2})), Some(3_000));
         assert_eq!(told(json!({"retry-after": 0.25})), Some(1_250));
         assert_eq!(told(json!({"retry-after": -1})), None);

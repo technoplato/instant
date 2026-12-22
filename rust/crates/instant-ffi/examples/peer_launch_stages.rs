@@ -18,7 +18,8 @@ use std::time::Instant;
 
 use instant_client::{ClientOptions, ConnectionConfig, Durable, DurableOptions, Reactor};
 use instant_ffi::{
-    FfiDurability, FfiMutationState, FfiOpenOptions, FfiSignals, FfiStore, FfiTransportMode,
+    FfiConnectionEvent, FfiDurability, FfiMutationState, FfiOpenOptions, FfiSignals, FfiStore,
+    FfiTransportMode,
 };
 
 struct Quiet;
@@ -26,6 +27,7 @@ struct Quiet;
 impl FfiSignals for Quiet {
     fn query_changed(&self, _: u64) {}
     fn connection_changed(&self) {}
+    fn connection_event(&self, _: FfiConnectionEvent) {}
     fn outbox_changed(&self, _: u64) {}
     fn mutation_changed(&self, _: String, _: FfiMutationState) {}
     fn host_open(&self, _: u64, _: String, _: u64) {}

@@ -479,6 +479,9 @@ pub enum ServerMessage {
         /// The error's kind, for example `validation-failed`.
         #[serde(rename = "type", default)]
         kind: Option<String>,
+        /// What the server's own records name this answer by.
+        #[serde(rename = "trace-id", default)]
+        trace_id: Option<String>,
     },
 }
 
@@ -834,6 +837,7 @@ impl std::fmt::Debug for ServerMessage {
                 original_event,
                 status,
                 kind,
+                trace_id,
             } => f
                 .debug_struct("Error")
                 .field("message", message)
@@ -844,6 +848,7 @@ impl std::fmt::Debug for ServerMessage {
                 )
                 .field("status", status)
                 .field("kind", kind)
+                .field("trace_id", trace_id)
                 .finish(),
         }
     }
@@ -1490,6 +1495,7 @@ mod tests {
             })),
             status: Some(400),
             kind: Some("validation-failed".into()),
+            trace_id: None,
         };
         let err_dbg = format!("{err_msg:?}");
         assert!(
@@ -1540,6 +1546,7 @@ mod tests {
             original_event: None,
             status: Some(400),
             kind: Some("validation-failed".into()),
+            trace_id: None,
         };
         let err_dbg = format!("{err_msg:?}");
         assert!(

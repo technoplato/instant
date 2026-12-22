@@ -35,9 +35,9 @@ use instant_client::{Failure, HostCommand, QueryFailure};
 use instant_core::value::Value;
 use instant_ffi::wire::{self, DecodedChange, DecodedPatch, DecodedRow, WriteBuffer};
 use instant_ffi::{
-    FfiCause, FfiConnectionState, FfiDurability, FfiError, FfiHeldFrame, FfiMutationState,
-    FfiOpenOptions, FfiPageOrder, FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore,
-    FfiTransportMode,
+    FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiHeldFrame,
+    FfiMutationState, FfiOpenOptions, FfiPageOrder, FfiRefusal, FfiSignals, FfiSocketFailure,
+    FfiSocketTotals, FfiStore, FfiTransportMode,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -55,6 +55,7 @@ use tokio_tungstenite::tungstenite::Message;
 enum Signal {
     Query(u64),
     Connection,
+    Did(FfiConnectionEvent),
     Outbox(u64),
     Mutation(String, FfiMutationState),
     HostOpen(u64, String),
@@ -136,6 +137,10 @@ impl FfiSignals for Recorder {
 
     fn connection_changed(&self) {
         self.note(Signal::Connection);
+    }
+
+    fn connection_event(&self, event: FfiConnectionEvent) {
+        self.note(Signal::Did(event));
     }
 
     fn outbox_changed(&self, unanswered: u64) {
@@ -1317,6 +1322,34 @@ fn a_write_made_offline_waits_on_disk_and_the_next_process_sends_it() {
 
 #[cfg(feature = "rust-socket")]
 #[test]
+fn what_the_connection_does_reaches_its_host_each_thing_once() {
+    use FfiConnectionEvent::{Ended, Opened, Opening};
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("connection-events");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let did = |seen: &[Signal]| -> Vec<FfiConnectionEvent> {
+        let event = |signal: &Signal| match signal {
+            Signal::Did(event) => Some(event.clone()),
+            _ => None,
+        };
+        seen.iter().filter_map(event).collect()
+    };
+    store.connect().unwrap();
+    signals.until("a session", |seen| {
+        matches!(&did(seen)[..], [Opening { again: false }, Opened { .. }]).then_some(())
+    });
+    mock.send(Ctl::DropAll);
+    let ended = signals.until("its end, and another", |seen| match &did(seen)[..] {
+        [_, _, Ended { why }, Opening { again: true }, Opened { .. }] => Some(why.clone()),
+        _ => None,
+    });
+    assert_eq!(ended.cause, FfiCause::Link);
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
 fn a_refused_write_is_kept_listed_sent_again_and_discarded() {
     let rt = runtime();
     let mock = rt.block_on(Mock::start(Opts {
@@ -1340,18 +1373,26 @@ fn a_refused_write_is_kept_listed_sent_again_and_discarded() {
         .update("todos", "bad-1", &[("title", Value::from("refused"))])
         .finish();
     store.transact(mutation.clone(), &write).unwrap();
-    let refusals = |seen: &[Signal]| -> Vec<String> {
+    let refusals = |seen: &[Signal]| -> Vec<FfiRefusal> {
         seen.iter()
             .filter_map(|signal| match signal {
-                Signal::Mutation(id, FfiMutationState::Refused { message }) if *id == mutation => {
-                    Some(message.clone())
+                Signal::Mutation(id, FfiMutationState::Refused { refusal }) if *id == mutation => {
+                    Some(refusal.clone())
                 }
                 _ => None,
             })
             .collect()
     };
     let told = signals.until("the refusal", |seen| refusals(seen).first().cloned());
-    assert!(told.contains("Permission denied"), "{told}");
+    let all_of_it = FfiRefusal {
+        message: "Permission denied: not perms-pass?".to_owned(),
+        status: Some(400),
+        server_type: Some("permission-denied".to_owned()),
+        hint: Some(r#"{"expected":"perms-pass?"}"#.to_owned()),
+        trace_id: Some("a-trace".to_owned()),
+        offered_before: false,
+    };
+    assert_eq!(told, all_of_it);
     signals.until_true("the refusal is kept", || store.failed_count().unwrap() == 1);
     signals.until_true("the outbox lets it go", || store.pending_count() == 0);
 
