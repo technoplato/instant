@@ -30,8 +30,9 @@
 //!   with a character past ASCII may be, to it, another text of different
 //!   bytes. Whether two such are one text is the host's to say: the entity
 //!   is kept, and not counted.
-//! - An unanswered write's entity is read as the write leaves it. It is
-//!   kept when it passes, and not counted.
+//!
+//! An unanswered write's entity passes, is placed and is counted as the
+//! write leaves it.
 //!
 //! So the page is exact where the store can be sure, and wider where it
 //! cannot. A filter of only `any` with no order reads as the scope did
@@ -68,7 +69,8 @@ use std::sync::Arc;
 use instant_core::compact::{Eid, SVal};
 use rusqlite::params;
 
-use super::device::{namespace_of, Fact, Follow, Met, Over, Reading, Rows, Scope, Seen};
+use super::device::{namespace_of, Fact, Facts, Follow, Met, Reading, Rows, Scope, Seen};
+use super::laid::Laid;
 use super::{found, Result, Tx};
 
 /// Past this many candidates a way of finding them is not the narrow one.
@@ -508,6 +510,12 @@ fn among(values: &[Cow<'_, SVal>], asked: &[Scalar]) -> Passes {
     found
 }
 
+impl Page {
+    fn passes(&self, id: &Eid, facts: &[Fact]) -> Passes {
+        self.pred.as_ref().map_or(Passes::Yes, |pred| passes(pred, id, facts))
+    }
+}
+
 fn passes(pred: &Pred, id: &Eid, facts: &[Fact]) -> Passes {
     let say = |holds: bool| if holds { Passes::Yes } else { Passes::No };
     match pred {
@@ -725,6 +733,14 @@ impl Tx<'_> {
         Ok(self.indexed()?.iter().any(|(_, name)| &**name == attr))
     }
 
+    /// The entities whose rows may say `value` of `attr`, by its index.
+    /// `None` when it has none.
+    pub(super) fn device_indexed(&mut self, attr: &str, value: &SVal) -> Result<Option<Vec<Met>>> {
+        let Some(attr) = self.indexed_number(attr)? else { return Ok(None) };
+        let sql = "SELECT n FROM found_index WHERE attr = ?1 AND k = ?2";
+        self.rows_met(sql, params![attr, value_key(value)]).map(Some)
+    }
+
     /// Which of `attrs` have no index yet.
     pub(crate) fn device_unindexed(&mut self, attrs: &[String]) -> Result<Vec<String>> {
         let mut missing = Vec::new();
@@ -768,7 +784,7 @@ impl Tx<'_> {
             let mut numbers = self.numbers("SELECT n FROM found_scopes WHERE ns = ?1 ORDER BY n", params![ns])?;
             numbers.dedup();
             for n in numbers {
-                let Some((_, entity)) = self.device_row(n)? else {
+                let Some((_, Some(entity))) = self.device_row(n, |_| true)? else {
                     continue;
                 };
                 read += 1;
@@ -960,38 +976,68 @@ impl Tx<'_> {
         })
     }
 
-    fn found(&mut self, way: &Way, into: &mut Vec<Met>) -> Result<()> {
-        match way {
-            Way::Id { attr, uuid } => {
-                if let Some(attr) = attr {
-                    into.extend(self.rows_met(
-                        "SELECT n FROM found_values WHERE attr = ?1 AND v = ?2",
-                        params![attr, &uuid[..]],
-                    )?);
+    /// The entities of `ns` that may be where `way` leads: by their rows, or
+    /// by a write.
+    fn found(&mut self, way: &Way, ns: &str, laid: &Laid) -> Result<Vec<Met>> {
+        let mut found = Vec::new();
+        let mut by_key = false;
+        let mut ways = vec![way];
+        while let Some(way) = ways.pop() {
+            by_key |= matches!(way, Way::Point { .. } | Way::Range { .. });
+            match way {
+                Way::Id { attr, uuid } => {
+                    if let Some(attr) = attr {
+                        found.extend(self.rows_met(
+                            "SELECT n FROM found_values WHERE attr = ?1 AND v = ?2",
+                            params![attr, &uuid[..]],
+                        )?);
+                    }
+                    let id = Eid::Uuid(instant_core::compact::Uuid(*uuid));
+                    found.extend(laid.valued(&id).cloned().map(Met::Id));
+                    found.push(Met::Id(id));
                 }
-                into.push(Met::Id(Eid::Uuid(instant_core::compact::Uuid(*uuid))));
-            }
-            Way::Point { attr, k } => into.extend(self.rows_met(
-                "SELECT n FROM found_index WHERE attr = ?1 AND k = ?2",
-                params![attr, k],
-            )?),
-            Way::Range { attr, from, to } => into.extend(self.rows_met(
-                "SELECT n FROM found_index WHERE attr = ?1 AND k >= ?2 AND k <= ?3",
-                params![attr, from, to],
-            )?),
-            Way::Either(ways) => {
-                for way in ways {
-                    self.found(way, into)?;
-                }
+                Way::Point { attr, k } => found.extend(self.rows_met(
+                    "SELECT n FROM found_index WHERE attr = ?1 AND k = ?2",
+                    params![attr, k],
+                )?),
+                Way::Range { attr, from, to } => found.extend(self.rows_met(
+                    "SELECT n FROM found_index WHERE attr = ?1 AND k >= ?2 AND k <= ?3",
+                    params![attr, from, to],
+                )?),
+                Way::Either(either) => ways.extend(either),
             }
         }
-        Ok(())
+        if by_key {
+            found.extend(laid.within(ns).cloned().map(Met::Id));
+        }
+        Ok(found)
     }
 }
 
 // ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------
+
+/// How far a walk has filled a page.
+struct Full {
+    keep: usize,
+    counted: usize,
+    /// The key of the last one counted.
+    last: Option<Vec<u8>>,
+}
+
+impl Full {
+    /// Whether an entity at `k` is past the page: it is full, and `k` does
+    /// not tie with the last one kept.
+    fn at(&self, k: &[u8]) -> bool {
+        self.counted >= self.keep && self.last.as_deref() != Some(k)
+    }
+
+    fn count(&mut self, k: Vec<u8>) {
+        self.counted += 1;
+        self.last = Some(k);
+    }
+}
 
 /// What must hold of a candidate beside the page's filter.
 enum Also<'a> {
@@ -1030,7 +1076,7 @@ impl Also<'_> {
 impl Tx<'_> {
     /// [`Tx::device_read`] for a scope that carries a page, at its root or
     /// on a link.
-    pub(super) fn device_read_paged(&mut self, scope: &Scope, over: &Over) -> Result<Rows> {
+    pub(super) fn device_read_paged(&mut self, scope: &Scope, laid: &mut Laid) -> Result<Rows> {
         let mut reading = Reading::default();
         let all = Page::default();
         let page = scope.page.as_ref().unwrap_or(&all);
@@ -1066,26 +1112,22 @@ impl Tx<'_> {
         }
 
         let narrow = best.as_ref().is_some_and(|(_, found)| *found <= NARROW);
-        let mut kept: Option<Vec<(Eid, Vec<Fact>)>> = None;
+        let mut kept: Option<Vec<(Eid, Facts)>> = None;
         if !narrow {
-            kept = self.walk(page, &also, over)?;
+            kept = self.walk(page, &also, laid)?;
         }
         let kept = match kept {
             Some(kept) => kept,
             None => {
-                let mut candidates = Vec::new();
-                match &best {
-                    Some((way, _)) => self.found(way, &mut candidates)?,
+                let candidates = match &best {
+                    Some((way, _)) => self.found(way, &scope.ns, laid)?,
                     None => {
-                        if let Some(ns) = self.known_name(&scope.ns)? {
-                            candidates =
-                                self.rows_met("SELECT n FROM found_scopes WHERE ns = ?1", params![ns])?;
-                        }
+                        let mut found = self.device_of(&scope.ns)?;
+                        found.extend(laid.within(&scope.ns).cloned().map(Met::Id));
+                        found
                     }
-                }
-                // And what an unanswered write may have put in it.
-                candidates.extend(over.touched().cloned().map(Met::Id));
-                self.keep(candidates, page, &also, over)?
+                };
+                self.keep(candidates, page, &also, laid)?
             }
         };
         let mut roots = Vec::with_capacity(kept.len());
@@ -1095,7 +1137,7 @@ impl Tx<'_> {
                 None => roots.push(reading.take(id, facts)),
             }
         }
-        self.follow_paged(&roots, &scope.follow, over, &mut reading)?;
+        self.follow_paged(&roots, &scope.follow, laid, &mut reading)?;
         Ok(Rows {
             entities: reading.entities,
             gone: Vec::new(),
@@ -1108,30 +1150,27 @@ impl Tx<'_> {
         candidates: Vec<Met>,
         page: &Page,
         also: &Also<'_>,
-        over: &Over,
-    ) -> Result<Vec<(Eid, Vec<Fact>)>> {
+        laid: &mut Laid,
+    ) -> Result<Vec<(Eid, Facts)>> {
         let bound = match (&page.order, page.keep) {
             (Some(order), Some(keep)) => Some((order, keep)),
             _ => None,
         };
         let mut seen = Seen::default();
-        let mut kept: Vec<(Eid, Vec<Fact>)> = Vec::new();
+        let mut kept: Vec<(Eid, Facts)> = Vec::new();
         // Those a bound may cut: where each stands, and how to read it again.
         let mut placed: Vec<(Place, Met)> = Vec::new();
         for met in candidates {
             if !seen.new(&met) {
                 continue;
             }
-            let Some((id, facts)) = self.met(&met, over)? else {
+            let Some((id, facts)) = laid.met(self, &met)? else {
                 continue;
             };
             if !seen.read(&met, &id) || !also.holds(&facts) {
                 continue;
             }
-            let passed = match &page.pred {
-                Some(pred) => passes(pred, &id, &facts),
-                None => Passes::Yes,
-            };
+            let passed = page.passes(&id, &facts);
             if passed == Passes::No {
                 continue;
             }
@@ -1139,12 +1178,10 @@ impl Tx<'_> {
                 kept.push((id, facts));
                 continue;
             };
-            // What only the host can decide or place, and what a write of
-            // this device touches, is kept whatever the bound.
+            // What only the host can decide or place is kept whatever the
+            // bound.
             match place(order, &id, &facts) {
-                Some(place) if passed == Passes::Yes && !over.touches(&id) => {
-                    placed.push((place, met))
-                }
+                Some(place) if passed == Passes::Yes => placed.push((place, met)),
                 _ => kept.push((id, facts)),
             }
         }
@@ -1163,7 +1200,7 @@ impl Tx<'_> {
                     break;
                 }
                 last = Some(place);
-                kept.extend(self.met(&met, over)?);
+                kept.extend(laid.met(self, &met)?);
             }
         }
         Ok(kept)
@@ -1177,8 +1214,8 @@ impl Tx<'_> {
         &mut self,
         page: &Page,
         also: &Also<'_>,
-        over: &Over,
-    ) -> Result<Option<Vec<(Eid, Vec<Fact>)>>> {
+        laid: &mut Laid,
+    ) -> Result<Option<Vec<(Eid, Facts)>>> {
         let (Some(order), Some(keep)) = (&page.order, page.keep) else {
             return Ok(None);
         };
@@ -1198,7 +1235,7 @@ impl Tx<'_> {
         };
 
         // What the walk does not place: the entities whose value is a text,
-        // an array, an object or no number, and those a write touches.
+        // an array, an object or no number.
         let unplaced: i64 = self
             .row(
                 "SELECT COUNT(*) FROM (SELECT 1 FROM found_index WHERE attr = ?1 AND k >= ?2 AND k < ?3 LIMIT ?4)",
@@ -1234,7 +1271,6 @@ impl Tx<'_> {
                 params![text, &[K_WIDE][..]],
             )?);
         }
-        aside.extend(over.touched().cloned().map(Met::Id));
         // Of those set aside, the ones the bound does not count are kept
         // here. One that surely passes and has a place is left to the walk,
         // which comes to it where it stands and counts it.
@@ -1243,15 +1279,33 @@ impl Tx<'_> {
             order: page.order.clone(),
             keep: Some(0),
         };
-        let mut kept = self.keep(aside, &uncounted, also, over)?;
+        let mut kept = self.keep(aside, &uncounted, also, laid)?;
         let mut taken: HashSet<Eid> = kept.iter().map(|(id, _)| id.clone()).collect();
 
-        let mut counted = 0usize;
+        // An entity a write gives or takes a fact of the namespace stands
+        // where the write puts it, not where its row does.
+        let ns = namespace_of(&order.attr);
+        let written: Vec<Eid> = laid.within(ns).filter(|id| !taken.contains(*id)).cloned().collect();
+        let mut placed: Vec<(Vec<u8>, Eid, Facts)> = Vec::new();
+        for id in written {
+            let Some(facts) = laid.state(self, &id)?.filter(|facts| also.holds(facts)) else { continue };
+            match (page.passes(&id, &facts), place(order, &id, &facts)) {
+                (Passes::No, _) => {}
+                (Passes::Yes, Some(place)) => placed.push((place.key(), id, facts)),
+                _ => kept.push((id, facts)),
+            }
+        }
+        // The next to come to is the last.
+        placed.sort_by(|x, y| match order.descending {
+            true => x.0.cmp(&y.0),
+            false => y.0.cmp(&x.0),
+        });
+
+        let mut full = Full { keep, counted: 0, last: None };
         let mut read = 0usize;
-        let mut last: Option<Vec<u8>> = None;
         let mut after: Option<(Vec<u8>, i64)> = None;
         loop {
-            let rows: Vec<(Vec<u8>, i64)> = {
+            let mut rows: Vec<(Vec<u8>, i64)> = {
                 let sql = match (order.descending, after.is_some()) {
                     (false, false) => {
                         "SELECT k, n FROM found_index WHERE attr = ?1 AND k < ?2 ORDER BY k, n LIMIT ?3"
@@ -1283,23 +1337,29 @@ impl Tx<'_> {
                 }
                 rows
             };
-            if rows.is_empty() {
-                return Ok(Some(kept));
-            }
             for (k, n) in &rows {
-                // Full, and past what ties with the last one kept.
-                if counted >= keep && last.as_ref() != Some(k) {
+                // What a write placed before it or beside it.
+                while let Some((key, id, facts)) = placed.pop_if(|(key, ..)| match order.descending {
+                    true => *key >= *k,
+                    false => *key <= *k,
+                }) {
+                    if full.at(&key) {
+                        return Ok(Some(kept));
+                    }
+                    full.count(key);
+                    kept.push((id, facts));
+                }
+                if full.at(k) {
                     return Ok(Some(kept));
                 }
                 read += 1;
                 if read > WALK {
                     return Ok(None);
                 }
-                let Some((id, entity)) = self.device_row(*n)? else { continue };
-                if over.touches(&id) || taken.contains(&id) {
+                let Some((id, facts)) = laid.met(self, &Met::Row(*n))? else { continue };
+                if laid.is_within(ns, &id) || taken.contains(&id) {
                     continue;
                 }
-                let facts = entity.facts;
                 // An entity under several keys is read at the one its value in effect has.
                 if place(order, &id, &facts).map(|place| place.key()).as_ref() != Some(k) {
                     continue;
@@ -1307,21 +1367,25 @@ impl Tx<'_> {
                 if !also.holds(&facts) {
                     continue;
                 }
-                let passed = match &page.pred {
-                    Some(pred) => passes(pred, &id, &facts),
-                    None => Passes::Yes,
-                };
-                if passed == Passes::No {
-                    continue;
-                }
-                if passed == Passes::Yes {
-                    counted += 1;
-                    last = Some(k.clone());
+                match page.passes(&id, &facts) {
+                    Passes::No => continue,
+                    Passes::Yes => full.count(k.clone()),
+                    Passes::Maybe => {}
                 }
                 taken.insert(id.clone());
                 kept.push((id, facts));
             }
-            after = rows.last().cloned();
+            let Some(last) = rows.pop() else {
+                while let Some((key, id, facts)) = placed.pop() {
+                    if full.at(&key) {
+                        break;
+                    }
+                    full.count(key);
+                    kept.push((id, facts));
+                }
+                return Ok(Some(kept));
+            };
+            after = Some(last);
         }
     }
 
@@ -1330,42 +1394,26 @@ impl Tx<'_> {
         &mut self,
         parents: &[usize],
         follows: &[Follow],
-        over: &Over,
+        laid: &mut Laid,
         reading: &mut Reading,
     ) -> Result<()> {
         for follow in follows {
             let Some(page) = &follow.page else {
                 // Every entity across the link, as before.
-                let children = self.across(parents, follow, over, reading)?;
-                self.follow_paged(&children, &follow.follow, over, reading)?;
+                let children = self.across(parents, follow, laid, reading)?;
+                self.follow_paged(&children, &follow.follow, laid, reading)?;
                 continue;
-            };
-            let attr = if follow.reverse {
-                self.known_name(&follow.attr)?
-            } else {
-                None
             };
             let mut children: Vec<usize> = Vec::new();
             let mut among: HashSet<usize> = HashSet::new();
             for parent in parents {
                 let parent_id = reading.entities[*parent].0.clone();
-                let mut candidates: Vec<Met> = Vec::new();
-                if follow.reverse {
-                    if let (Some(attr), Eid::Uuid(uuid)) = (attr, &parent_id) {
-                        candidates.extend(self.rows_met(
-                            "SELECT n FROM found_values WHERE attr = ?1 AND v = ?2",
-                            params![attr, &uuid.0[..]],
-                        )?);
-                    }
-                    // An unanswered write may have made the link.
-                    candidates.extend(over.touched().cloned().map(Met::Id));
+                let candidates: Vec<Met> = if follow.reverse {
+                    self.linking(&follow.attr, &parent_id, laid)?
                 } else {
-                    for fact in &reading.entities[*parent].1 {
-                        if *fact.attr == *follow.attr {
-                            candidates.push(Met::Id(fact.value.to_eid()));
-                        }
-                    }
-                }
+                    let links = reading.entities[*parent].1.iter().filter(|fact| *fact.attr == *follow.attr);
+                    links.map(|fact| Met::Id(fact.value.to_eid())).collect()
+                };
                 let also = if follow.reverse {
                     Also::Reverse {
                         attr: &follow.attr,
@@ -1374,7 +1422,7 @@ impl Tx<'_> {
                 } else {
                     Also::Nothing
                 };
-                for (id, facts) in self.keep(candidates, page, &also, over)? {
+                for (id, facts) in self.keep(candidates, page, &also, laid)? {
                     let at = match reading.at.get(&id) {
                         Some(at) => *at,
                         None => reading.take(id, facts),
@@ -1384,7 +1432,7 @@ impl Tx<'_> {
                     }
                 }
             }
-            self.follow_paged(&children, &follow.follow, over, reading)?;
+            self.follow_paged(&children, &follow.follow, laid, reading)?;
         }
         Ok(())
     }

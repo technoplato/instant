@@ -243,41 +243,50 @@ async fn a_copy_ends_with_the_same_rows_whenever_another_client_writes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_ends_while_another_client_never_stops_writing() {
     let dir = temp_dir("never-stops");
-    let path = waiting_in(&dir);
-    let (reactor, durable) = open(&path).await;
-    // The page is asked for, so what it is found by is kept.
-    reactor.device_read(newest()).await.expect("read");
-    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writing = {
-        let (path, over) = (path.clone(), over.clone());
-        std::thread::spawn(move || {
-            let mut other = crate::persist::Store::open(&path, Default::default()).expect("open it too");
-            let mut n = 0;
-            while !over.load(std::sync::atomic::Ordering::Relaxed) {
-                other.write(|tx| tx.set_device_note("another", Some(&n.to_string()))).expect("a write");
-                n += 1;
-                // SQLite has no line for its lock: whoever waits for it asks
-                // again every 100 ms at most, and finds it taken each time if
-                // the other takes it back within microseconds. No client
-                // writes with no pause at all.
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            other.write(|tx| tx.set_device_note("another", None)).expect("the last write");
-            n
-        })
-    };
-    let brought = tokio::time::timeout(std::time::Duration::from_secs(120), reactor.bring_older_rows_once(4, A_RUN));
-    let brought = brought.await;
-    over.store(true, std::sync::atomic::Ordering::Relaxed);
-    let wrote = writing.join().expect("the other client");
-    assert_eq!(brought.expect("the copy ends").expect("bring"), u64::from(NOTES));
-    assert!(wrote > 20, "the other wrote {wrote} times");
-    drop((reactor, durable));
-    let found = tables(&path);
-    for table in ["entity ", "id ", "scope ", "value ", "index "] {
-        assert_eq!(found.iter().filter(|row| row.starts_with(table)).count(), NOTES as usize, "{table}");
+    let waiting = waiting_in(&dir);
+    let mut wrote = 0;
+    // On a busy machine the other gets few turns before a copy ends, so one
+    // copy follows another until it wrote often enough.
+    for copy in 0.. {
+        if wrote > 20 {
+            break;
+        }
+        let path = dir.join(format!("copy-{copy}.sqlite"));
+        std::fs::copy(&waiting, &path).expect("a copy of the new store");
+        let (reactor, durable) = open(&path).await;
+        // The page is asked for, so what it is found by is kept.
+        reactor.device_read(newest()).await.expect("read");
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writing = {
+            let (path, over) = (path.clone(), over.clone());
+            std::thread::spawn(move || {
+                let mut other = crate::persist::Store::open(&path, Default::default()).expect("open it too");
+                let mut n = 0;
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    other.write(|tx| tx.set_device_note("another", Some(&n.to_string()))).expect("a write");
+                    n += 1;
+                    // SQLite has no line for its lock: whoever waits for it
+                    // asks again every 100 ms at most, and finds it taken
+                    // each time if the other takes it back within
+                    // microseconds. No client writes with no pause at all.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                other.write(|tx| tx.set_device_note("another", None)).expect("the last write");
+                n
+            })
+        };
+        let bring = reactor.bring_older_rows_once(4, A_RUN);
+        let brought = tokio::time::timeout(std::time::Duration::from_secs(120), bring).await;
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+        wrote += writing.join().expect("the other client");
+        assert_eq!(brought.expect("the copy ends").expect("bring"), u64::from(NOTES));
+        drop((reactor, durable));
+        let found = tables(&path);
+        for table in ["entity ", "id ", "scope ", "value ", "index "] {
+            assert_eq!(found.iter().filter(|row| row.starts_with(table)).count(), NOTES as usize, "{table}");
+        }
+        assert!(!found.iter().any(|row| row.starts_with("note ")), "the copy is over");
     }
-    assert!(!found.iter().any(|row| row.starts_with("note ")), "the copy is over");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -308,16 +317,32 @@ fn a_note_finished(n: u32) -> serde_json::Value {
     ])
 }
 
-/// A client with no server: a board of `LINKED` notes in its rows, and
-/// `WAITING` writes no server has answered.
-async fn with_many_waiting() -> (Reactor, Durable, Vec<String>) {
+/// An attribute as a catalog states it, by the id `space/name`.
+fn attribute(space: &str, name: &str, kind: &str, holds: &str) -> serde_json::Value {
+    json!({"id": format!("{space}/{name}"), "value-type": kind, "cardinality": holds,
+           "forward-identity": [format!("f-{space}-{name}"), space, name]})
+}
+
+fn fact(attr: &str, value: serde_json::Value) -> crate::persist::device::Fact {
+    crate::persist::device::Fact {
+        attr: Arc::from(attr),
+        value: instant_core::compact::SVal::from_value(&CoreValue::from_json(&value)),
+        time: 7,
+    }
+}
+
+/// A client with no server, whose host declared this catalog, and its store.
+async fn with_no_server(catalog: Vec<serde_json::Value>) -> (Reactor, Durable) {
     let durable = Durable::in_memory(DurableOptions::default()).expect("open a store");
     let nowhere = ConnectionConfig::admin("app", "tok").with_ws_uri("ws://127.0.0.1:9/runtime/session");
     let reactor = Reactor::open(nowhere, ClientOptions::default(), durable.clone()).await.expect("open the client");
-    let attribute = |space: &str, name: &str, kind: &str, holds: &str| {
-        json!({"id": format!("{space}/{name}"), "value-type": kind, "cardinality": holds,
-               "forward-identity": [format!("f-{space}-{name}"), space, name]})
-    };
+    reactor.declare_attrs(serde_json::from_value(json!(catalog)).expect("a catalog")).await;
+    (reactor, durable)
+}
+
+/// A client with no server: a board of `LINKED` notes in its rows, and
+/// `WAITING` writes no server has answered.
+async fn with_many_waiting() -> (Reactor, Durable, Vec<String>) {
     let mut catalog: Vec<serde_json::Value> = Vec::new();
     for (space, names) in [("boards", ["id", "count"]), ("notes", ["id", "at"]), ("drafts", ["id", "text"])] {
         catalog.extend(names.map(|name| attribute(space, name, "blob", "one")));
@@ -326,13 +351,8 @@ async fn with_many_waiting() -> (Reactor, Durable, Vec<String>) {
     let mut link = attribute("boards", "notes", "ref", "many");
     link["reverse-identity"] = json!(["r-boards-notes", "notes", "boards"]);
     catalog.push(link);
-    reactor.declare_attrs(serde_json::from_value(json!(catalog)).expect("a catalog")).await;
+    let (reactor, durable) = with_no_server(catalog).await;
 
-    let fact = |attr: &str, value: serde_json::Value| crate::persist::device::Fact {
-        attr: Arc::from(attr),
-        value: instant_core::compact::SVal::from_value(&CoreValue::from_json(&value)),
-        time: 7,
-    };
     let mut board = vec![fact("boards/id", json!(BOARD)), fact("boards/count", json!(0))];
     board.extend((0..LINKED).map(|n| fact("boards/notes", json!(note(n)))));
     let mut entities = vec![(Eid::of(BOARD), board)];
@@ -430,4 +450,133 @@ async fn reading_again_with_nothing_changed_lays_nothing() {
     assert_eq!(read, 0, "nothing changed, and {read} triples were read to lay the writes again");
     // And a write's own values keep the times they were first shown with.
     assert_eq!(first.entities, again.entities);
+}
+
+// ---------------------------------------------------------------------------
+// What a host is told when a write no server has answered comes, or goes
+// ---------------------------------------------------------------------------
+
+const FOLDER: &str = "00000000-0000-4000-b000-000000000001";
+
+/// ```text
+///   folder ──boards──▶ board ◀──board── note 1     goes when its board does
+///                                       note 2     stands alone
+/// ```
+async fn with_a_board_in_a_folder() -> (Reactor, Durable) {
+    let link = |space: &str, name: &str, holds: &str, back: &str| {
+        let mut link = attribute(space, name, "ref", holds);
+        link["reverse-identity"] = json!([format!("r-{space}-{name}"), "boards", back]);
+        link
+    };
+    let mut owner = link("notes", "board", "one", "notes");
+    owner["on-delete"] = json!("cascade");
+    let mut catalog = vec![owner, link("folders", "boards", "many", "folders")];
+    catalog.extend(
+        [("folders", "id"), ("boards", "id"), ("notes", "id"), ("notes", "text"), ("notes", "key")]
+            .map(|(space, name)| attribute(space, name, "blob", "one")),
+    );
+    let (reactor, durable) = with_no_server(catalog).await;
+    let of_note = |n: u32| {
+        let id = note(n);
+        vec![
+            fact("notes/id", json!(id)),
+            fact("notes/text", json!("held")),
+            fact("notes/key", json!(format!("k-{n}"))),
+        ]
+    };
+    let mut pinned = of_note(1);
+    pinned.push(fact("notes/board", json!(BOARD)));
+    let rows = vec![
+        (Eid::of(FOLDER), vec![fact("folders/id", json!(FOLDER)), fact("folders/boards", json!(BOARD))]),
+        (Eid::of(BOARD), vec![fact("boards/id", json!(BOARD))]),
+        (Eid::of(&note(1)), pinned),
+        (Eid::of(&note(2)), of_note(2)),
+    ];
+    reactor.device_import(rows).await.expect("the device's rows");
+    reactor.take_device_changes().await;
+    (reactor, durable)
+}
+
+/// The entities said to have changed since this was last asked, once the
+/// store has done all it was sent.
+async fn changed(reactor: &Reactor, durable: &Durable) -> Vec<String> {
+    durable.read(|_| Ok(())).await.expect("the store's thread");
+    let changed = reactor.take_device_changes().await;
+    assert!(!changed.all, "so few are named");
+    let named: std::collections::BTreeSet<String> = changed.ids.iter().filter_map(Eid::to_text).collect();
+    named.into_iter().collect()
+}
+
+/// The folder, the board and both notes, as the device holds them.
+async fn all_of_it(reactor: &Reactor) -> Rows {
+    let ids = vec![FOLDER.to_string(), BOARD.to_string(), note(1), note(2)];
+    reactor.device_entities(ids).await.expect("read by ids")
+}
+
+/// What `attr` says of an entity, when it is held and says something.
+fn said(rows: &Rows, id: &str, attr: &str) -> Option<serde_json::Value> {
+    let (_, facts) = rows.entities.iter().find(|(held, _)| *held == Eid::of(id))?;
+    Some(facts.iter().find(|fact| &*fact.attr == attr)?.value.to_json())
+}
+
+fn sorted(ids: &[&str]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    ids.sort();
+    ids
+}
+
+/// A host draws again what it is told has changed. A delete names the board
+/// alone, and takes the note on it and the folder's link with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_is_told_at_once_of_all_that_an_unanswered_delete_changes() {
+    let (reactor, durable) = with_a_board_in_a_folder().await;
+    let before = all_of_it(&reactor).await;
+    let touched = sorted(&[FOLDER, BOARD, &note(1)]);
+
+    let delete = json!([["delete-entity", BOARD, "boards"]]);
+    let gone = reactor.enqueue_write(delete).await.expect("held").event_id().to_string();
+    assert_eq!(changed(&reactor, &durable).await, touched);
+    let now = all_of_it(&reactor).await;
+    assert_eq!(now.gone, [Eid::of(BOARD), Eid::of(&note(1))]);
+    assert_eq!(said(&now, FOLDER, "folders/boards"), None, "the folder no longer lists it");
+    assert_eq!(said(&now, &note(2), "notes/text"), Some(json!("held")));
+
+    // Taken back, it is all as it was, and the host is told of the same.
+    reactor.discard_waiting(&[gone]).await.expect("taken back");
+    assert_eq!(changed(&reactor, &durable).await, touched);
+    let after = all_of_it(&reactor).await;
+    assert_eq!((after.entities, after.gone), (before.entities, before.gone));
+}
+
+/// A step may find its entity by a value it holds, and names no id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_finds_its_entity_by_a_value_is_told_and_shown_at_once() {
+    let (reactor, durable) = with_a_board_in_a_folder().await;
+    let typed = json!([["add-triple", ["notes/key", "k-2"], "notes/text", "typed"]]);
+    let write = reactor.enqueue_write(typed).await.expect("held").event_id().to_string();
+    assert_eq!(changed(&reactor, &durable).await, [note(2)]);
+    let now = all_of_it(&reactor).await;
+    assert_eq!(said(&now, &note(2), "notes/text"), Some(json!("typed")));
+    assert_eq!(said(&now, &note(1), "notes/text"), Some(json!("held")));
+
+    reactor.discard_waiting(&[write]).await.expect("taken back");
+    assert_eq!(changed(&reactor, &durable).await, [note(2)]);
+    assert_eq!(said(&all_of_it(&reactor).await, &note(2), "notes/text"), Some(json!("held")));
+}
+
+/// A value of an attribute the catalog does not have is shown nowhere. The
+/// write that makes the attribute brings it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_that_waits_for_its_attribute_is_told_and_shown_when_a_write_makes_it() {
+    let (reactor, durable) = with_a_board_in_a_folder().await;
+    let mood = "0d0d0d0d-0000-4000-8000-000000000001";
+    reactor.enqueue_write(json!([["add-triple", note(2), mood, "calm"]])).await.expect("held");
+    changed(&reactor, &durable).await;
+    assert_eq!(said(&all_of_it(&reactor).await, &note(2), "notes/mood"), None);
+
+    let mut made = attribute("notes", "mood", "blob", "one");
+    made["id"] = json!(mood);
+    reactor.enqueue_write(json!([["add-attr", made]])).await.expect("held");
+    assert_eq!(changed(&reactor, &durable).await, [note(2)]);
+    assert_eq!(said(&all_of_it(&reactor).await, &note(2), "notes/mood"), Some(json!("calm")));
 }

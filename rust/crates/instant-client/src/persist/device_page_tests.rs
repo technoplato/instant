@@ -6,6 +6,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::persist::laid::Waiting;
 use crate::persist::Store;
 
 fn item(n: u32) -> String {
@@ -295,34 +296,31 @@ fn what_only_the_host_can_place_or_decide_is_kept_and_not_counted() {
 #[test]
 fn an_unanswered_write_is_read_as_it_leaves_the_row() {
     let mut store = seeded();
-    let mut attrs = catalog();
-    let page = scope(paged(json!({
-        "pred": {"null": "items/file", "one": true},
-        "order": {"attr": "items/at", "one": true},
-        "keep": 2,
-    })));
+    let page = |down: bool| {
+        scope(paged(json!({
+            "pred": {"null": "items/file", "one": true},
+            "order": {"attr": "items/at", "one": true, "desc": down},
+            "keep": 2,
+        })))
+    };
     assert_eq!(
-        ids(&store.device_read(&page).expect("read")),
+        ids(&store.device_read(&page(false)).expect("read")),
         items(&[3, 13])
     );
 
     // Unanswered: item 3 is given a file, item 20 loses its own and is made
     // the newest, and item 60 is made with none.
-    let waiting = writes(&[
+    let waiting = Waiting::of(&catalog(), &writes(&[
         json!(["add-triple", item(3), "a-item-file", "file-3"]),
         json!(["retract-triple", item(20), "a-item-file", "file-20"]),
         json!(["add-triple", item(20), "a-item-at", 5000]),
         json!(["add-triple", item(60), "a-item-id", item(60)]),
         json!(["add-triple", item(60), "a-item-at", 6000]),
-    ]);
-    let rows = store
-        .read(|tx| {
-            let over = tx.lay_over(&mut attrs, &waiting, &[])?;
-            tx.device_read(&page, &over)
-        })
-        .expect("read");
-    // The two first of the rows, and each written entity that passes.
-    assert_eq!(ids(&rows), items(&[13, 23, 20, 60]));
+    ]));
+    let mut read = |down: bool| store.read(|tx| tx.device_read(&page(down), &waiting)).expect("read");
+    assert_eq!(ids(&read(false)), items(&[13, 23]));
+    let rows = read(true);
+    assert_eq!(ids(&rows), items(&[20, 60]));
     let at = |id: &str| {
         rows.entities
             .iter()
@@ -336,7 +334,7 @@ fn an_unanswered_write_is_read_as_it_leaves_the_row() {
 
     // Nothing was written: with no write the rows read as before.
     assert_eq!(
-        ids(&store.device_read(&page).expect("read")),
+        ids(&store.device_read(&page(false)).expect("read")),
         items(&[3, 13])
     );
 }
@@ -344,7 +342,6 @@ fn an_unanswered_write_is_read_as_it_leaves_the_row() {
 #[test]
 fn a_page_follows_the_rows_as_they_change() {
     let mut store = seeded();
-    let mut attrs = catalog();
     let oldest = paged(json!({"order": {"attr": "items/at", "one": true}, "keep": 3}));
     let no_file = paged(json!({"pred": {"null": "items/file", "one": true}}));
     assert_eq!(read(&mut store, oldest.clone()), items(&[0, 1, 2]));
@@ -369,7 +366,7 @@ fn a_page_follows_the_rows_as_they_change() {
         json!(["delete-entity", item(1), "items"]),
     ]);
     store
-        .write(|tx| tx.device_apply(&mut attrs, &taken))
+        .write(|tx| tx.device_apply(&Waiting::of(&catalog(), &taken)))
         .expect("apply");
     assert_eq!(read(&mut store, oldest.clone()), items(&[73, 2, 3]));
     assert_eq!(

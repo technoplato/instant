@@ -625,7 +625,7 @@ impl Reactor {
                 s.pending_mutations.push(PendingMutation {
                     event_id,
                     client_event_id: row.event_id,
-                    tx_steps: core_steps(&steps),
+                    tx_steps: core_steps(&steps).into(),
                     tx_steps_json: steps,
                     tx_id: if confirmed { row.tx_id } else { None },
                     confirmed_at: confirmed.then(|| s.clock.now()),
@@ -958,7 +958,7 @@ impl Reactor {
         let mut write = PendingMutation {
             event_id,
             client_event_id: client_event_id.clone(),
-            tx_steps: core_steps(&entering.tx_steps),
+            tx_steps: core_steps(&entering.tx_steps).into(),
             tx_steps_json: entering.tx_steps,
             created_at_ms: entering.created_at_ms,
             given: entering.given,
@@ -979,10 +979,11 @@ impl Reactor {
             write.replaced = gone.replaced;
             write.replaced.push(gone.event_id);
         }
-        super::device_rt::wrote(s, &write.tx_steps);
         let touched = write.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
+        let steps = write.tx_steps.clone();
         let place = place_in(&s.pending_mutations, write.created_at_ms, &client_event_id);
         s.pending_mutations.insert(place, write);
+        super::device_rt::wrote(s, &steps);
         s.pending_txs.insert(
             event_id,
             PendingTx {
@@ -1272,7 +1273,7 @@ impl Withdrawn {
         };
         let gone = s.pending_mutations.remove(index);
         tell(&mut s.pending_txs, &s.writes, &gone, || Err(ClientError::TakenBack));
-        super::device_rt::unwrote(s, &gone.tx_steps);
+        super::device_rt::wrote(s, &gone.tx_steps);
         s.writes.line.forget(&gone.client_event_id, &s.pending_mutations);
         let touched = gone.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
         Reactor::recompute_queries_touched(s, &touched, &[]);
@@ -1322,7 +1323,7 @@ impl Reactor {
             let mut s = self.state.write().await;
             let s = &mut *s;
             let mut gone = Vec::new();
-            for write in std::mem::take(&mut s.pending_mutations) {
+            for write in std::mem::take(&mut *s.pending_mutations) {
                 let waits = write.tx_id.is_none() && write.confirmed_at.is_none();
                 if !waits || !named.contains(write.client_event_id.as_str()) {
                     s.pending_mutations.push(write);
@@ -1338,7 +1339,7 @@ impl Reactor {
             }
             let mut touched = super::touch::Touched::default();
             for write in gone {
-                super::device_rt::unwrote(s, &write.tx_steps);
+                super::device_rt::wrote(s, &write.tx_steps);
                 touched.extend(&write.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref())));
                 s.writes.held.remove(&write.client_event_id);
                 s.writes.line.suspect.retain(|id| id != &write.client_event_id);
@@ -2212,7 +2213,7 @@ fn refuse(
     let waits = |m: &PendingMutation| m.client_event_id == id && m.tx_id.is_none();
     let Some(index) = s.pending_mutations.iter().position(waits) else { return };
     let removed = s.pending_mutations.remove(index);
-    super::device_rt::unwrote(s, &removed.tx_steps);
+    super::device_rt::wrote(s, &removed.tx_steps);
     count_unanswered(s);
     s.writes.line.suspect.retain(|suspect| suspect != id);
     if let (Some(durable), true) = (&s.writes.durable, s.writes.held.remove(id)) {
@@ -2338,7 +2339,7 @@ fn name_write(
             tx.replace_steps(&id, &text, &slots).map(|_| ())
         });
     }
-    write.tx_steps = core_steps(&steps);
+    write.tx_steps = core_steps(&steps).into();
     write.tx_steps_json = steps;
     write.shown.clear();
     write.facts = Default::default();
@@ -2575,7 +2576,8 @@ fn note_shown(
     if touched.as_ref().is_some_and(HashSet::is_empty) {
         return;
     }
-    for write in pending_mutations.iter_mut().filter(|write| about(write)) {
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for (at, write) in pending_mutations.iter().enumerate().filter(|(_, write)| about(write)) {
         for (place, step) in write.tx_steps.iter().enumerate() {
             if step.len() < 4 || step[0].as_str() != Some("add-triple") || step[1].as_str().is_none() {
                 continue;
@@ -2589,9 +2591,12 @@ fn note_shown(
                 }
             }
             if store.has_triple(&step[1], &step[2], &step[3]) {
-                write.shown.push(place);
+                found.push((at, place));
             }
         }
+    }
+    for (at, place) in found {
+        pending_mutations[at].shown.push(place);
     }
 }
 

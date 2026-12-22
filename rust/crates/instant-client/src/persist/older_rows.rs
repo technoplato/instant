@@ -50,8 +50,9 @@ use instant_core::value::Value;
 use rusqlite::{params, Connection, OpenFlags};
 
 use super::codec::{decode_eid, put_sval, put_varint, read_sval, unzigzag, zigzag, Reader};
-use super::device::{key_of, sort, Entity, Fact, IMPORTING};
+use super::device::{key_of, namespace_of, sort, Entity, Fact, IMPORTING};
 use super::files::{FileKey, FileRecord, FilesTurn};
+use super::laid::{Wait, Waiting};
 use super::swift_body::{case_of, held, member, text_of, value_text, Json, Why};
 use super::{Result, Store, Tx};
 
@@ -800,10 +801,10 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Keep the deletes among `writes`, which the server took: an entity
-    /// that has not come yet may link to what they deleted.
-    pub(super) fn remember_deletes(&mut self, writes: &[Vec<Vec<Value>>]) -> Result<()> {
-        for step in writes.iter().flatten() {
+    /// Keep the deletes among `steps`, which the server took: an entity that
+    /// has not come yet may link to what they deleted.
+    pub(super) fn remember_deletes<'s>(&mut self, steps: impl Iterator<Item = &'s [Value]>) -> Result<()> {
+        for step in steps {
             let text = |at: usize| step.get(at).and_then(Value::as_str);
             if let (Some("delete-entity"), Some(id)) = (text(0), text(1)) {
                 self.set_device_note(&format!("{DELETED}{id}"), Some(text(2).unwrap_or_default()))?;
@@ -814,9 +815,9 @@ impl Tx<'_> {
 
     /// With every row in, do again the deletes the server took while they
     /// were coming: a link to what was deleted goes, and so does what the
-    /// catalog `attrs` says the delete takes with it. Returns the entities
-    /// whose rows changed.
-    pub(crate) fn delete_again(&mut self, attrs: &mut AttrsStore) -> Result<Vec<Eid>> {
+    /// catalog `attrs` says the delete takes with it. One that is back is not
+    /// deleted again. Returns the entities whose rows changed.
+    pub(crate) fn delete_again(&mut self, attrs: &AttrsStore) -> Result<Vec<Eid>> {
         let kept = self
             .tx
             .prepare_cached("SELECT key, value FROM device_notes WHERE key >= ?1 AND key < ?2")?
@@ -824,17 +825,23 @@ impl Tx<'_> {
             .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
         let mut steps = Vec::new();
         for (key, etype) in kept {
-            let mut step = vec!["delete-entity".into(), key[DELETED.len()..].into()];
+            self.set_device_note(&key, None)?;
+            let id = &key[DELETED.len()..];
+            let held = self.device_held(&key_of(&Eid::of(id)))?.and_then(|held| held.entity);
+            let is_of_it = |fact: &Fact| etype.is_empty() || namespace_of(&fact.attr) == etype;
+            if held.is_some_and(|held| held.facts.iter().any(is_of_it)) {
+                continue;
+            }
+            let mut step = vec!["delete-entity".into(), id.into()];
             if !etype.is_empty() {
                 step.push(etype.as_str().into());
             }
             steps.push(step);
-            self.set_device_note(&key, None)?;
         }
         if steps.is_empty() {
             return Ok(Vec::new());
         }
-        self.device_apply(attrs, &[steps])
+        self.device_apply(&Arc::new(Waiting { attrs: attrs.clone(), writes: vec![Wait::of(steps, self.now)] }))
     }
 
     /// Every row the older store's unanswered writes changed is in.
@@ -889,8 +896,8 @@ pub(crate) fn bring_a_turn(store: &mut Store, facts: usize, attrs: Option<AttrsS
         let (entities, _) = tx.older_rows_take(entities)?;
         tx.settle_whole_run()?;
         tx.older_rows_reached(last.as_deref(), done)?;
-        if let Some(mut attrs) = attrs.filter(|_| done) {
-            tx.delete_again(&mut attrs)?;
+        if let Some(attrs) = attrs.filter(|_| done) {
+            tx.delete_again(&attrs)?;
         }
         Ok(OlderRows { entities, waiting: !done })
     })

@@ -451,7 +451,7 @@ impl Tx<'_> {
             let Some(last) = numbers.last() else { return Ok(()) };
             after = *last;
             for n in numbers {
-                if let Some((id, entity)) = self.device_row(n)? {
+                if let Some((id, Some(entity))) = self.device_row(n, |_| true)? {
                     let places = self.finds(&id, &entity)?;
                     self.put_in_run(n, &places)?;
                 }

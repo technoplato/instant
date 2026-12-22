@@ -106,7 +106,7 @@ fn held(rows: &Rows) -> BTreeMap<String, BTreeMap<String, Vec<Value>>> {
     let mut all = BTreeMap::new();
     for (id, facts) in &rows.entities {
         let entity: &mut BTreeMap<String, Vec<Value>> = all.entry(id.to_text().unwrap_or_default()).or_default();
-        for fact in facts {
+        for fact in facts.iter() {
             entity.entry(fact.attr.to_string()).or_default().push(fact.value.to_json());
         }
     }
@@ -509,6 +509,36 @@ async fn what_is_still_behind_does_not_come_back_to_an_entity_deleted_meanwhile(
     assert!(!notes[&note(35)].contains_key("notes/links"), "the link to it goes: {:?}", notes[&note(35)]);
     assert!(!notes.contains_key(&note(36)), "what it owned goes with it");
     assert_eq!(notes.len(), 38);
+    reactor.stop().await;
+}
+
+/// A delete the server took is done again when the last older row is in, for
+/// the links that came with them. The note it deleted may be back by then: it
+/// is another note, and stays, with nothing the older store held of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entity_made_again_since_it_was_deleted_stays_when_the_last_row_is_in() {
+    let dir = temp_dir("made-again");
+    let rust = copied_with_its_rows_behind(&dir, 40);
+    let mock = Mock::start(Opts::default()).await;
+    let reactor = client(&rust, &mock).await;
+    connected(&reactor).await;
+    let again = json!([
+        ["add-triple", note(3), "notes/id", note(3)],
+        ["add-triple", note(3), "notes/title", "made again"],
+    ]);
+    for (event, steps) in [("w-gone", json!([["delete-entity", note(3), "notes"]])), ("w-again", again)] {
+        reactor.enqueue_named_as(event.to_string(), steps, None, None).await.expect("held");
+        eventually("it is taken", async || reactor.waiting(&[]).await.is_empty()).await;
+    }
+
+    assert_eq!(reactor.bring_older_rows(30).await.expect("bring the rest"), 39);
+    let notes = notes_of(&reactor).await;
+    assert_eq!(notes.len(), 40);
+    let made = BTreeMap::from([
+        ("notes/id".to_string(), vec![json!(note(3))]),
+        ("notes/title".to_string(), vec![json!("made again")]),
+    ]);
+    assert_eq!(notes[&note(3)], made);
     reactor.stop().await;
 }
 

@@ -197,7 +197,7 @@ fn keep_only(s: &mut ReactorState, place: usize, steps: &[usize]) {
     s.next_event_id += 1;
     let attrs = s.attrs_store.as_ref();
     let write = &mut s.pending_mutations[place];
-    write.tx_steps = steps.iter().map(|step| write.tx_steps[*step].clone()).collect();
+    write.tx_steps = Arc::new(steps.iter().map(|step| write.tx_steps[*step].clone()).collect());
     write.tx_steps_json = steps.iter().map(|step| write.tx_steps_json[*step].clone()).collect();
     write.shown = still_at(&write.shown, steps);
     write.facts = Default::default();

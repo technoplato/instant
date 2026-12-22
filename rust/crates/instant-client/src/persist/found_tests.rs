@@ -12,6 +12,7 @@ use serde_json::{json, Value as Json};
 use super::*;
 use crate::durable::{Durable, DurableOptions};
 use crate::persist::device::{eid, key_of, Fact, Held, Scope};
+use crate::persist::laid::Waiting;
 use crate::persist::{Error, NewWrite, OpenOptions};
 
 /// Every row that finds an entity the store holds is in the tables or in the
@@ -21,7 +22,8 @@ pub(in crate::persist) fn in_step(store: &mut Store, when: &str) {
         .read(|tx| {
             let mut want = BTreeSet::new();
             for n in tx.numbers("SELECT n FROM device_entities", ())? {
-                let (id, entity) = tx.device_row(n)?.expect("a row this build can read");
+                let (id, entity) = tx.device_row(n, |_| true)?.expect("a row this build can read");
+                let entity = entity.expect("it was wanted");
                 want.extend(tx.finds(&id, &entity)?.into_iter().map(|place| (place, n)));
             }
             let mut have = BTreeSet::new();
@@ -103,9 +105,9 @@ fn take(tx: &mut Tx<'_>, steps: Vec<Json>) -> crate::persist::Result<()> {
     let attrs: Vec<InstantDBAttr> =
         serde_json::from_value(json!([attribute("id", "blob"), attribute("at", "blob"), attribute("list", "blob")]))
             .expect("a catalog");
-    let mut attrs = AttrsStore::new(attrs.into_iter().map(|attr| (attr.id.clone(), attr)).collect(), None);
+    let attrs = AttrsStore::new(attrs.into_iter().map(|attr| (attr.id.clone(), attr)).collect(), None);
     let steps = steps.iter().map(|step| step.as_array().expect("a step").iter().map(Value::from_json).collect());
-    tx.device_apply(&mut attrs, &[steps.collect()]).map(|_| ())
+    tx.device_apply(&Waiting::of(&attrs, &[steps.collect()])).map(|_| ())
 }
 
 fn taken(store: &mut Store, steps: Vec<Json>) {

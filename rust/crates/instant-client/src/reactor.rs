@@ -551,7 +551,7 @@ struct PendingMutation {
     /// error names it, so the answer reaches this write and no other.
     client_event_id: String,
     /// The low-level tx steps (add-triple, retract-triple, etc.) in core Value format.
-    tx_steps: Vec<Vec<instant_core::value::Value>>,
+    tx_steps: Steps,
     /// The JSON tx steps sent to the server (for re-sending on reconnect).
     tx_steps_json: Value,
     /// Server-assigned tx-id, set when TransactOk arrives.
@@ -606,6 +606,9 @@ struct Lent {
     core_query: instant_core::value::Value,
 }
 
+/// A write's steps, shared with whoever reads them later.
+type Steps = Arc<Vec<Vec<instant_core::value::Value>>>;
+
 /// What is found once about a write's steps, the first time it is asked.
 #[derive(Default)]
 struct WriteFacts {
@@ -614,6 +617,11 @@ struct WriteFacts {
     /// The namespaces the steps touch ([`touch`]), under the catalog they
     /// were last read by (its identity): a new catalog reads them again.
     touches: std::sync::Mutex<Option<(usize, Arc<touch::Touched>)>>,
+    /// The steps that change the attribute catalog, alone.
+    catalog_steps: std::sync::OnceLock<Steps>,
+    /// The steps as the catalog the host declared reads them, and that
+    /// catalog. `None` when it lacks an attribute they name.
+    declared: std::sync::Mutex<Option<(AttrsStore, Option<Steps>)>>,
 }
 
 impl PendingMutation {
@@ -638,6 +646,78 @@ impl PendingMutation {
                 touched
             }
         }
+    }
+
+    /// The steps that change the attribute catalog, alone.
+    fn catalog_steps(&self) -> Steps {
+        let changes = |step: &&Vec<_>| store::step_changes_attrs(step);
+        self.facts
+            .catalog_steps
+            .get_or_init(|| Arc::new(self.tx_steps.iter().filter(changes).cloned().collect()))
+            .clone()
+    }
+
+    /// The steps, for a client that has only the catalog its host declared:
+    /// held as written, each attribute by what it is called
+    /// ([`crate::named_attrs`]), they are read by that one. `None` for a
+    /// write that names what the host did not declare: it shows nothing.
+    fn declared_steps(&self, attrs: &AttrsStore) -> Option<Steps> {
+        let mut kept = self.facts.declared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((read_by, steps)) = &*kept {
+            if Arc::ptr_eq(&read_by.attrs, &attrs.attrs) {
+                return steps.clone();
+            }
+        }
+        let steps = match crate::named_attrs::resolve(&self.tx_steps_json, attrs) {
+            Ok(Some(named)) => Some(Arc::new(writes::core_steps(&named))),
+            Ok(None) => Some(self.tx_steps.clone()),
+            Err(_) => None,
+        };
+        *kept = Some((attrs.clone(), steps.clone()));
+        steps
+    }
+}
+
+/// This client's writes, oldest first: those the server has not answered,
+/// and those it took that a query's answer may not show yet.
+///
+/// What is worked out from them is kept with the turn it was worked out at:
+/// [`Pending::turn`] is another number whenever they may have changed.
+struct Pending {
+    writes: Vec<PendingMutation>,
+    turn: u64,
+}
+
+impl Pending {
+    fn turn(&self) -> u64 {
+        self.turn
+    }
+
+    /// No two lists of this process are ever at the same turn.
+    fn next_turn() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Default for Pending {
+    fn default() -> Pending {
+        Pending { writes: Vec::new(), turn: Pending::next_turn() }
+    }
+}
+
+impl std::ops::Deref for Pending {
+    type Target = Vec<PendingMutation>;
+
+    fn deref(&self) -> &Vec<PendingMutation> {
+        &self.writes
+    }
+}
+
+impl std::ops::DerefMut for Pending {
+    fn deref_mut(&mut self) -> &mut Vec<PendingMutation> {
+        self.turn = Pending::next_turn();
+        &mut self.writes
     }
 }
 
@@ -672,7 +752,7 @@ pub struct ReactorState {
     /// Callers waiting for `set-presence-ok` (e.g. graceful shutdown or panic flush).
     pending_presence_acks: Vec<PendingRoomAck>,
     /// Pending mutations applied optimistically but not yet confirmed.
-    pending_mutations: Vec<PendingMutation>,
+    pending_mutations: Pending,
     /// Counter for assigning unique event IDs and ordering.
     next_event_id: u64,
     /// Active write streams awaiting start-stream-ok.
@@ -783,7 +863,7 @@ impl ReactorState {
             rooms: HashMap::new(),
             pending_leaves: Vec::new(),
             pending_presence_acks: Vec::new(),
-            pending_mutations: Vec::new(),
+            pending_mutations: Pending::default(),
             next_event_id: 1,
             pending_streams: HashMap::new(),
             stream_subs: HashMap::new(),
@@ -3183,13 +3263,8 @@ impl Reactor {
                     store.transact_in_place(attrs, &mutation.tx_steps);
                     continue;
                 }
-                // Held as written, each attribute by what it is called
-                // (`named_attrs`): read by the declared catalog. A write
-                // that names what the host did not declare shows nothing.
-                match crate::named_attrs::resolve(&mutation.tx_steps_json, &*attrs) {
-                    Ok(Some(named)) => store.transact_in_place(attrs, &writes::core_steps(&named)),
-                    Ok(None) => store.transact_in_place(attrs, &mutation.tx_steps),
-                    Err(_) => {}
+                if let Some(steps) = mutation.declared_steps(attrs) {
+                    store.transact_in_place(attrs, &steps);
                 }
             }
             if lend {
@@ -3329,7 +3404,7 @@ impl Reactor {
                 }
             }
 
-            mutation.tx_steps = steps_to_keep;
+            mutation.tx_steps = Arc::new(steps_to_keep);
             mutation.shown = writes::twice::still_at(&mutation.shown, &kept);
 
             // Also rewrite the JSON version for re-sending on reconnect.
@@ -3377,10 +3452,13 @@ impl Reactor {
             return gone;
         }
         let mut leave_if = |s: &mut ReactorState, done: &dyn Fn(&PendingMutation) -> bool| {
-            let (left, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut s.pending_mutations)
-                .into_iter()
-                .partition(|m| done(m));
-            s.pending_mutations = kept;
+            // Most refreshes let go of none, and then the line stays as it is.
+            if !s.pending_mutations.iter().any(done) {
+                return;
+            }
+            let (left, kept): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut *s.pending_mutations).into_iter().partition(|m| done(m));
+            *s.pending_mutations = kept;
             gone.extend(left);
         };
 
@@ -4726,7 +4804,7 @@ mod tests {
             s.pending_mutations.push(PendingMutation {
                 event_id,
                 client_event_id: format!("e-{event_id}"),
-                tx_steps: writes::core_steps(&steps),
+                tx_steps: writes::core_steps(&steps).into(),
                 tx_steps_json: steps,
                 tx_id: Some(101),
                 confirmed_at: None,
@@ -5351,7 +5429,7 @@ mod tests {
         let mut mutations = vec![PendingMutation {
             event_id: 1,
             client_event_id: "e-1".to_string(),
-            tx_steps: optimistic_steps.clone(),
+            tx_steps: optimistic_steps.clone().into(),
             tx_steps_json: Value::Null, // Not used in this test.
             tx_id: None,
             confirmed_at: None,
@@ -5457,7 +5535,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             event_id: state.next_event_id,
             client_event_id: "e-1".to_string(),
-            tx_steps: steps,
+            tx_steps: steps.into(),
             tx_steps_json: Value::Null,
             tx_id: None,
             confirmed_at: None,
@@ -5562,7 +5640,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             event_id: 1,
             client_event_id: "e-1".to_string(),
-            tx_steps: vec![],
+            tx_steps: Steps::default(),
             tx_steps_json: Value::Null,
             tx_id: Some(100),
             confirmed_at: None,
@@ -5573,7 +5651,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             event_id: 2,
             client_event_id: "e-2".to_string(),
-            tx_steps: vec![],
+            tx_steps: Steps::default(),
             tx_steps_json: Value::Null,
             tx_id: None,
             confirmed_at: None,
@@ -5919,7 +5997,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             event_id: 1,
             client_event_id: "e-1".to_string(),
-            tx_steps: steps,
+            tx_steps: steps.into(),
             tx_steps_json: Value::Null,
             tx_id: Some(10),
             confirmed_at: None,
@@ -6003,7 +6081,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             event_id,
             client_event_id: format!("e-{event_id}"),
-            tx_steps: steps,
+            tx_steps: steps.into(),
             tx_steps_json: Value::Null,
             tx_id,
             confirmed_at: None,
@@ -6242,7 +6320,7 @@ mod tests {
         state.pending_mutations.push(PendingMutation {
             event_id,
             client_event_id: format!("e-{event_id}"),
-            tx_steps: vec![],
+            tx_steps: Steps::default(),
             tx_steps_json: Value::Null,
             tx_id: confirmed_tx,
             confirmed_at,

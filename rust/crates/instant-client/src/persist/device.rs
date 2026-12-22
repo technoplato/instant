@@ -22,7 +22,7 @@
 //! host declared before any session, and under an older store's.
 //!
 //! What is kept is what the server said and what it took. A write it has not
-//! answered is not in these rows: a read lays it over them ([`Tx::lay_over`])
+//! answered is not in these rows: a read lays it over them ([`super::laid`])
 //! from the list the client holds, so a refused write leaves nothing to undo.
 //!
 //! When an entity goes:
@@ -41,7 +41,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use instant_core::attrs::AttrsStore;
-use instant_core::compact::{CompactDiff, CompactStore, Eid, SVal};
+use instant_core::compact::{CompactDiff, Eid, SVal};
 use instant_core::value::Value;
 use rusqlite::params;
 
@@ -49,6 +49,7 @@ use super::codec::{
     decode_eid, encode_eid, put_sval, put_varint, read_sval, unzigzag, zigzag, Reader, SortedKeys,
 };
 use super::found;
+use super::laid::{Laid, Waiting};
 use super::page::Page;
 use super::{Result, Tx};
 
@@ -79,6 +80,10 @@ pub struct Fact {
     pub time: i64,
 }
 
+/// An entity's facts, sorted by attribute, then by value, and shared by
+/// whoever reads them.
+pub type Facts = Arc<Vec<Fact>>;
+
 /// An entity as the device keeps it.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Entity {
@@ -91,7 +96,7 @@ pub struct Entity {
 /// What a read gives back.
 #[derive(Clone, Debug, Default)]
 pub struct Rows {
-    pub entities: Vec<(Eid, Vec<Fact>)>,
+    pub entities: Vec<(Eid, Facts)>,
     /// Of the ids a read by ids named: those the device holds nothing of.
     pub gone: Vec<Eid>,
 }
@@ -493,16 +498,24 @@ impl Tx<'_> {
         }
     }
 
-    /// The entity numbered `n`, with its id.
-    pub(super) fn device_row(&mut self, n: i64) -> Result<Option<(Eid, Entity)>> {
+    /// The id of the entity numbered `n`, and the entity when `wanted` says
+    /// so of the id: what is not wanted is not read.
+    pub(super) fn device_row(
+        &mut self,
+        n: i64,
+        wanted: impl FnOnce(&Eid) -> bool,
+    ) -> Result<Option<(Eid, Option<Entity>)>> {
         self.load_names()?;
         let names = &*self.names;
         let found = self.tx.prepare_cached("SELECT e, local, data FROM device_entities WHERE n = ?1")?.query_row(
             params![n],
             |r| {
-                let id = decode_eid(r.get_ref(0)?.as_blob().unwrap_or_default());
+                let Some(id) = decode_eid(r.get_ref(0)?.as_blob().unwrap_or_default()) else { return Ok(None) };
+                if !wanted(&id) {
+                    return Ok(Some((id, None)));
+                }
                 let entity = decode(r.get_ref(2)?.as_blob().unwrap_or_default(), r.get(1)?, names);
-                Ok(id.zip(entity))
+                Ok(entity.map(|entity| (id, Some(entity))))
             },
         );
         Ok(super::optional(found)?.flatten())
@@ -517,9 +530,11 @@ impl Tx<'_> {
         held: Option<i64>,
         new: fn(&mut Self) -> Result<i64>,
         key: &[u8],
+        id: &Eid,
         entity: &Entity,
         since: i64,
     ) -> Result<i64> {
+        self.laid.row_changed(id, &entity.facts);
         let mut data = Vec::with_capacity(8 + entity.facts.len() * 24);
         data.push(FORMAT);
         put_varint(&mut data, entity.facts.len() as u64);
@@ -568,7 +583,7 @@ impl Tx<'_> {
         new: &Entity,
         rows: &mut found::Rows,
     ) -> Result<()> {
-        let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, new, SINCE_THE_COPY)?;
+        let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, id, new, SINCE_THE_COPY)?;
         let was = match old.and_then(|old| old.entity.as_ref()) {
             Some(old) => self.finds(id, old)?,
             None => Default::default(),
@@ -576,6 +591,20 @@ impl Tx<'_> {
         let is = self.finds(id, new)?;
         rows.moved(n, was, is);
         Ok(())
+    }
+
+    /// The row of `id` holds these facts from here on; with none it goes.
+    #[cfg(test)]
+    pub(super) fn device_row_is(&mut self, id: &Eid, mut facts: Vec<Fact>) -> Result<()> {
+        sort(&mut facts);
+        let key = key_of(id);
+        let old = self.device_held(&key)?;
+        let mut rows = found::Rows::default();
+        match facts.is_empty() {
+            true => self.device_drop(&key, id, old.as_ref(), &mut rows)?,
+            false => self.device_put(&key, id, old.as_ref(), &Entity { facts, local: false }, &mut rows)?,
+        }
+        self.write_rows(&mut rows)
     }
 
     /// Whether any entity that goes is written down, so that an older
@@ -600,6 +629,7 @@ impl Tx<'_> {
     /// One an older store held is written down for good: that store holds it
     /// still, and is told should it be used again ([`super::hand_back`]).
     fn device_drop(&mut self, key: &[u8], id: &Eid, old: Option<&Held>, rows: &mut found::Rows) -> Result<()> {
+        self.laid.row_changed(id, &[]);
         if let Some(Held { n, entity }) = old {
             self.exec("DELETE FROM device_entities WHERE n = ?1", params![n])?;
             let was = self.finds(id, entity.as_ref().unwrap_or(&Entity::default()))?;
@@ -678,7 +708,7 @@ impl Tx<'_> {
                 let entity = decode(row.get_ref(3)?.as_blob().unwrap_or_default(), row.get(2)?, names);
                 let Some((id, entity)) = id.zip(entity) else { continue };
                 taken += entity.facts.len().max(1);
-                rows.entities.push((id, entity.facts));
+                rows.entities.push((id, Arc::new(entity.facts)));
                 if taken >= facts {
                     return Ok((rows, Some(row.get(0)?)));
                 }
@@ -693,7 +723,7 @@ impl Tx<'_> {
         let mut rows = Rows::default();
         for id in ids {
             match self.device_entity(id)?.filter(|entity| !entity.facts.is_empty()) {
-                Some(entity) => rows.entities.push((id.clone(), entity.facts)),
+                Some(entity) => rows.entities.push((id.clone(), Arc::new(entity.facts))),
                 None => rows.gone.push(id.clone()),
             }
         }
@@ -764,7 +794,7 @@ impl Tx<'_> {
                 if behind.is_some() {
                     // It comes now, as it is: whoever reads the rows finds
                     // what the server just stated.
-                    let n = self.write_entity(None, Tx::next_older, key, &entity, 0)?;
+                    let n = self.write_entity(None, Tx::next_older, key, id, &entity, 0)?;
                     rows.put_all(n, self.finds(id, &entity)?);
                     changed.push(id.clone());
                 }
@@ -800,26 +830,34 @@ impl Tx<'_> {
         Ok(changed)
     }
 
-    /// Take writes the server accepted, oldest first, each its steps by the
-    /// catalog `attrs`. Returns the entities whose rows changed.
-    pub(crate) fn device_apply(&mut self, attrs: &mut AttrsStore, writes: &[Vec<Vec<Value>>]) -> Result<Vec<Eid>> {
-        let over = self.lay_over(attrs, writes, &[])?;
+    /// Take writes the server accepted. Returns the entities whose rows
+    /// changed.
+    pub(crate) fn device_apply(&mut self, taken: &Arc<Waiting>) -> Result<Vec<Eid>> {
+        // Apart from the kept one, which these writes have not left yet.
+        let mut laid = Laid::default();
+        laid.follow(self, taken)?;
+        let touched = laid.touched();
         let mut changed = Vec::new();
         let mut rows = found::Rows::default();
-        for (id, state) in &over.states {
-            let key = key_of(id);
-            let old = self.device_held(&key)?;
-            match state {
+        let keys = SortedKeys::of(touched.iter());
+        for (at, key) in keys.iter() {
+            let id = &touched[at];
+            let old = self.device_held(key)?;
+            let held = match &old {
+                Some(old) => old.entity.as_ref().map(|entity| entity.facts.clone()),
+                None => self.still_behind(key, id)?.map(|entity| entity.facts),
+            };
+            match laid.lay(id, held.map(Arc::new), 0) {
                 Some(facts) => {
-                    let entity = Entity { facts: facts.clone(), local: true };
+                    let entity = Entity { facts: Arc::unwrap_or_clone(facts), local: true };
                     if old.as_ref().and_then(|old| old.entity.as_ref()) != Some(&entity) {
-                        self.device_put(&key, id, old.as_ref(), &entity, &mut rows)?;
+                        self.device_put(key, id, old.as_ref(), &entity, &mut rows)?;
                         changed.push(id.clone());
                     }
-                    self.device_back(&key)?;
+                    self.device_back(key)?;
                 }
                 None => {
-                    self.device_drop(&key, id, old.as_ref(), &mut rows)?;
+                    self.device_drop(key, id, old.as_ref(), &mut rows)?;
                     if old.is_some() {
                         changed.push(id.clone());
                     }
@@ -828,7 +866,7 @@ impl Tx<'_> {
         }
         self.write_rows(&mut rows)?;
         if self.gone_is_kept()? {
-            self.remember_deletes(writes)?;
+            self.remember_deletes(laid.steps())?;
         }
         Ok(changed)
     }
@@ -844,7 +882,7 @@ impl Tx<'_> {
             if self.device_held(&key)?.is_some() {
                 continue;
             }
-            if let Some(Held { n, entity: Some(entity) }) = self.import(None, &key, facts)? {
+            if let Some(Held { n, entity: Some(entity) }) = self.import(None, &key, &id, facts)? {
                 rows.put_all(n, self.finds(&id, &entity)?);
                 written += 1;
             }
@@ -872,7 +910,7 @@ impl Tx<'_> {
             let held = match self.device_held(&key)? {
                 Some(held) if held.entity.is_some() => Some(held),
                 unread => {
-                    let brought = self.import(unread.map(|held| held.n), &key, facts)?;
+                    let brought = self.import(unread.map(|held| held.n), &key, &id, facts)?;
                     if let Some(brought) = &brought {
                         self.put_in_table(brought.n, &(found::Table::Id, 0, key))?;
                         written += 1;
@@ -892,249 +930,19 @@ impl Tx<'_> {
     /// Write the row of an entity the device holds nothing of (`unread`: but
     /// a row it cannot read), and not what finds it. `None` for one that
     /// says nothing, or that went meanwhile.
-    fn import(&mut self, unread: Option<i64>, key: &[u8], mut facts: Vec<Fact>) -> Result<Option<Held>> {
+    fn import(&mut self, unread: Option<i64>, key: &[u8], id: &Eid, mut facts: Vec<Fact>) -> Result<Option<Held>> {
         if facts.is_empty() || self.is_gone(key)? {
             return Ok(None);
         }
         sort(&mut facts);
         let entity = Entity { facts, local: false };
-        let n = self.write_entity(unread, Tx::next_older, key, &entity, 0)?;
+        let n = self.write_entity(unread, Tx::next_older, key, id, &entity, 0)?;
         Ok(Some(Held { n, entity: Some(entity) }))
-    }
-
-    // -----------------------------------------------------------------------
-    // Unanswered writes
-    // -----------------------------------------------------------------------
-
-    /// What the entities `writes` touch, and those of `also`, are with the
-    /// writes applied in order to what the device holds of them.
-    ///
-    /// The writes' own rule applies them ([`CompactStore::transact_in_place`]),
-    /// over a store that holds only those entities ([`Tx::touched_by`]): the
-    /// cost follows what the writes touch, never what the device holds.
-    pub(crate) fn lay_over(
-        &mut self,
-        attrs: &mut AttrsStore,
-        writes: &[Vec<Vec<Value>>],
-        also: &[Eid],
-    ) -> Result<Over> {
-        let (touched, deleted) = self.touched_by(attrs, writes, also)?;
-
-        // What the device holds of each, into a store the writes can read.
-        let mut store = CompactStore::new();
-        let mut beside: HashMap<Eid, Vec<Fact>> = HashMap::new();
-        let mut held: Vec<(Eid, Entity)> = Vec::new();
-        for id in &touched {
-            if let Some(entity) = self.device_entity(id)? {
-                held.push((id.clone(), entity));
-            }
-        }
-        {
-            let mut loader = store.load_entities(&*attrs);
-            for (id, entity) in held {
-                for fact in entity.facts {
-                    let known = fact
-                        .attr
-                        .split_once('/')
-                        .and_then(|(ns, label)| attrs.fwd_ident(ns, label))
-                        .map(|attr| attr.id.clone())
-                        .and_then(|attr| loader.attr(&attr));
-                    match known {
-                        Some(sym) => loader.triple(sym, fact.value, SVal::Int(fact.time)),
-                        // The catalog does not have it: no write can name
-                        // it, and it is carried beside the store.
-                        None => beside.entry(id.clone()).or_default().push(fact),
-                    }
-                }
-                loader.entity(id);
-            }
-        }
-        for steps in writes {
-            store.transact_in_place(attrs, steps);
-        }
-
-        let mut names: HashMap<u32, Option<Arc<str>>> = HashMap::new();
-        let mut states = Vec::with_capacity(touched.len());
-        for id in touched {
-            let mut facts: Vec<Fact> = Vec::new();
-            if let Some(datoms) = store.entity(&id) {
-                for datom in datoms.iter() {
-                    let name = names
-                        .entry(datom.a)
-                        .or_insert_with(|| {
-                            attrs
-                                .get_attr(store.attr_id(datom.a))
-                                .map(|attr| Arc::from(format!("{}/{}", attr.fwd_etype(), attr.fwd_label())))
-                        })
-                        .clone();
-                    if let Some(attr) = name {
-                        facts.push(Fact { attr, value: datom.v.clone(), time: datom.time().unwrap_or(0) });
-                    }
-                }
-            }
-            if !deleted.contains(&id) || !facts.is_empty() {
-                facts.extend(beside.remove(&id).unwrap_or_default());
-            }
-            sort(&mut facts);
-            states.push((id, (!facts.is_empty()).then_some(facts)));
-        }
-        let at = states.iter().enumerate().map(|(at, (id, _))| (id.clone(), at)).collect();
-        Ok(Over { states, at })
-    }
-
-    /// The entities `writes` touch, and those of `also`; with them, the ones
-    /// a delete takes.
-    ///
-    /// A delete touches more than the entity it names: every link that
-    /// points at it goes, and so does what the catalog says it takes with
-    /// it. Those entities are named by no write, so they are found in the
-    /// device's rows ([`Tx::reached_by_deletes`]), and the delete's own rule
-    /// finds them where it is applied.
-    pub(super) fn touched_by(
-        &mut self,
-        attrs: &AttrsStore,
-        writes: &[Vec<Vec<Value>>],
-        also: &[Eid],
-    ) -> Result<(Vec<Eid>, HashSet<Eid>)> {
-        let mut touched: Vec<Eid> = Vec::new();
-        let mut seen: HashSet<Eid> = HashSet::new();
-        let mut deleted: HashSet<Eid> = HashSet::new();
-        for step in writes.iter().flatten() {
-            let Some(Value::String(id)) = step.get(1) else { continue };
-            let id = Eid::of(id);
-            if step.first().and_then(Value::as_str) == Some("delete-entity") {
-                deleted.insert(id.clone());
-            }
-            if seen.insert(id.clone()) {
-                touched.push(id);
-            }
-        }
-        for id in also {
-            if seen.insert(id.clone()) {
-                touched.push(id.clone());
-            }
-        }
-        if !deleted.is_empty() {
-            let reached = self.reached_by_deletes(attrs, writes)?;
-            for id in reached.read {
-                if seen.insert(id.clone()) {
-                    touched.push(id);
-                }
-            }
-            deleted.extend(reached.taken);
-        }
-        Ok((touched, deleted))
-    }
-
-    /// What the deletes among `writes` reach in the device's rows beyond the
-    /// entities they name, as [`CompactStore::delete_entity`] walks them:
-    ///
-    /// ```text
-    ///   the deleted entity ──▶ what it owns (on-delete-reverse) ── taken, and walked on from
-    ///          ▲
-    ///          └── a link points at it ── its holder is read: the link goes
-    ///                                     and, with on-delete, the holder is taken and walked on from
-    /// ```
-    ///
-    /// A link a write of this device made and the server has not answered is
-    /// not in the rows; its holder is one the writes name, and is read anyway.
-    fn reached_by_deletes(&mut self, attrs: &AttrsStore, writes: &[Vec<Vec<Value>>]) -> Result<Reached> {
-        struct Link {
-            name: String,
-            holder: String,
-            target: Option<String>,
-            /// The holder goes when what it points at does.
-            cascades: bool,
-            /// What it points at goes when the holder does.
-            owns: bool,
-        }
-        let links: Vec<Link> = attrs
-            .attrs
-            .values()
-            .filter(|attr| attr.is_ref())
-            .map(|attr| Link {
-                name: format!("{}/{}", attr.fwd_etype(), attr.fwd_label()),
-                holder: attr.fwd_etype().to_string(),
-                target: attr.rev_etype().map(str::to_string),
-                cascades: attr.on_delete.as_deref() == Some("cascade"),
-                owns: attr.on_delete_reverse.as_deref() == Some("cascade"),
-            })
-            .collect();
-        let mut walk: Vec<(Eid, Option<String>)> = Vec::new();
-        for step in writes.iter().flatten() {
-            if step.first().and_then(Value::as_str) != Some("delete-entity") {
-                continue;
-            }
-            if let Some(Value::String(id)) = step.get(1) {
-                walk.push((Eid::of(id), step.get(2).and_then(Value::as_str).map(str::to_string)));
-            }
-        }
-        let mut reached = Reached::default();
-        let mut walked: HashSet<Eid> = HashSet::new();
-        while let Some((id, etype)) = walk.pop() {
-            if !walked.insert(id.clone()) {
-                continue;
-            }
-            if links.iter().any(|link| link.owns) {
-                if let Some(entity) = self.device_entity(&id)? {
-                    for fact in &entity.facts {
-                        for link in links.iter().filter(|link| link.owns && link.name == *fact.attr) {
-                            let owned = fact.value.to_eid();
-                            reached.read.push(owned.clone());
-                            reached.taken.push(owned.clone());
-                            walk.push((owned, link.target.clone()));
-                        }
-                    }
-                }
-            }
-            let Eid::Uuid(uuid) = &id else { continue };
-            for link in &links {
-                // A delete that names its entity's type leaves the links
-                // that point at another type's entity of the same id.
-                if let (Some(etype), Some(target)) = (&etype, &link.target) {
-                    if etype != target {
-                        continue;
-                    }
-                }
-                let Some(attr) = self.known_name(&link.name)? else { continue };
-                let holders =
-                    self.numbers("SELECT n FROM found_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?;
-                for holder in self.ids_of(&holders)? {
-                    reached.read.push(holder.clone());
-                    if link.cascades && link.target.is_some() && link.target == etype {
-                        reached.taken.push(holder.clone());
-                        walk.push((holder, Some(link.holder.clone())));
-                    }
-                }
-            }
-        }
-        Ok(reached)
     }
 
     // -----------------------------------------------------------------------
     // Reading
     // -----------------------------------------------------------------------
-
-    fn state(&mut self, id: &Eid, over: &Over) -> Result<Option<Vec<Fact>>> {
-        if let Some(state) = over.state(id) {
-            return Ok(state.clone());
-        }
-        Ok(self.device_entity(id)?.map(|entity| entity.facts))
-    }
-
-    /// The entity a read met, as the device holds it under `over`.
-    pub(super) fn met(&mut self, met: &Met, over: &Over) -> Result<Option<(Eid, Vec<Fact>)>> {
-        match met {
-            Met::Id(id) => Ok(self.state(id, over)?.map(|facts| (id.clone(), facts))),
-            Met::Row(n) => {
-                let Some((id, entity)) = self.device_row(*n)? else { return Ok(None) };
-                match over.state(&id) {
-                    Some(state) => Ok(state.clone().map(|facts| (id, facts))),
-                    None => Ok(Some((id, entity.facts))),
-                }
-            }
-        }
-    }
 
     /// The numbers `sql` finds: its first column.
     pub(super) fn numbers(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<i64>> {
@@ -1148,71 +956,101 @@ impl Tx<'_> {
         Ok(self.numbers(sql, params)?.into_iter().map(Met::Row).collect())
     }
 
-    /// The entities `ids` name, as the device holds them under `over`.
-    pub(crate) fn device_entities(&mut self, ids: &[Eid], over: &Over) -> Result<Rows> {
-        let mut rows = Rows::default();
-        let mut seen: HashSet<&Eid> = HashSet::new();
-        for id in ids {
-            if !seen.insert(id) {
-                continue;
-            }
-            match self.state(id, over)? {
-                Some(facts) => rows.entities.push((id.clone(), facts)),
-                None => rows.gone.push(id.clone()),
-            }
+    /// The entities whose rows may say `value` of the attribute `name`: they
+    /// are to be asked.
+    pub(super) fn device_holding(&mut self, name: &str, value: &SVal) -> Result<Vec<Met>> {
+        if let SVal::Uuid(uuid) = value {
+            let mut found = match self.known_name(name)? {
+                Some(attr) => self
+                    .rows_met("SELECT n FROM found_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?,
+                None => Vec::new(),
+            };
+            // An entity's own id is not kept among the values that find it:
+            // the entity of that id is asked for itself.
+            found.push(Met::Id(Eid::Uuid(*uuid)));
+            return Ok(found);
         }
-        Ok(rows)
+        match self.device_indexed(name, value)? {
+            Some(found) => Ok(found),
+            None => self.device_of(namespace_of(name)),
+        }
+    }
+
+    /// The entities whose rows are in a namespace.
+    pub(super) fn device_of(&mut self, ns: &str) -> Result<Vec<Met>> {
+        match self.known_name(ns)? {
+            Some(ns) => self.rows_met("SELECT n FROM found_scopes WHERE ns = ?1", params![ns]),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The entities whose rows hold the link `name` to `target`.
+    pub(super) fn device_linking(&mut self, name: &str, target: &Eid) -> Result<Vec<Eid>> {
+        let (Eid::Uuid(uuid), Some(attr)) = (target, self.known_name(name)?) else { return Ok(Vec::new()) };
+        let holders =
+            self.numbers("SELECT n FROM found_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?;
+        self.ids_of(&holders)
+    }
+
+    /// The entities `ids` name, as the device holds them under the writes of
+    /// `waiting`.
+    pub(crate) fn device_entities(&mut self, ids: &[Eid], waiting: &Arc<Waiting>) -> Result<Rows> {
+        self.under(waiting, |tx, laid| {
+            let mut rows = Rows::default();
+            let mut seen: HashSet<&Eid> = HashSet::new();
+            for id in ids {
+                if !seen.insert(id) {
+                    continue;
+                }
+                match laid.state(tx, id)? {
+                    Some(facts) => rows.entities.push((id.clone(), facts)),
+                    None => rows.gone.push(id.clone()),
+                }
+            }
+            Ok(rows)
+        })
     }
 
     /// The entities of `scope`, and those its links lead to, as the device
-    /// holds them under `over`.
-    pub(crate) fn device_read(&mut self, scope: &Scope, over: &Over) -> Result<Rows> {
-        let mut rows = if scope.is_paged() {
-            self.device_read_paged(scope, over)?
-        } else {
-            self.device_read_whole(scope, over)?
-        };
+    /// holds them under the writes of `waiting`.
+    pub(crate) fn device_read(&mut self, scope: &Scope, waiting: &Arc<Waiting>) -> Result<Rows> {
+        let mut rows = self.under(waiting, |tx, laid| match scope.is_paged() {
+            true => tx.device_read_paged(scope, laid),
+            false => tx.device_read_whole(scope, laid),
+        })?;
         if scope.only_ids {
+            let nothing = Facts::default();
             for (_, facts) in &mut rows.entities {
-                *facts = Vec::new();
+                *facts = nothing.clone();
             }
         }
         Ok(rows)
     }
 
     /// [`Tx::device_read`] of a scope with no page: every entity of it.
-    fn device_read_whole(&mut self, scope: &Scope, over: &Over) -> Result<Rows> {
+    fn device_read_whole(&mut self, scope: &Scope, laid: &mut Laid) -> Result<Rows> {
         let mut reading = Reading::default();
-        // What the rows say is in the namespace, by the shortest way to it.
-        let by_value = scope.filter.as_ref().and_then(|(attr, value)| match SVal::from_value(value) {
-            SVal::Uuid(uuid) => Some((attr.as_str(), uuid)),
-            _ => None,
-        });
-        let mut candidates = match by_value {
-            Some((attr, uuid)) => {
-                let mut found = match self.known_name(attr)? {
-                    Some(attr) => self
-                        .rows_met("SELECT n FROM found_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?,
-                    None => Vec::new(),
-                };
-                // An entity's own id is not kept among the values that find
-                // it: the entity of that id is asked for itself.
-                found.push(Met::Id(Eid::Uuid(uuid)));
+        // What the rows say is in the scope, by the shortest way to it, and
+        // what a write may have put in it.
+        let candidates = match &scope.filter {
+            Some((attr, value)) if matches!(SVal::from_value(value), SVal::Uuid(_)) => {
+                let value = SVal::from_value(value);
+                let mut found = self.device_holding(attr, &value)?;
+                found.extend(laid.valued(&value.to_eid()).cloned().map(Met::Id));
                 found
             }
-            None => match self.known_name(&scope.ns)? {
-                Some(ns) => self.rows_met("SELECT n FROM found_scopes WHERE ns = ?1", params![ns])?,
-                None => Vec::new(),
-            },
+            _ => {
+                let mut found = self.device_of(&scope.ns)?;
+                found.extend(laid.within(&scope.ns).cloned().map(Met::Id));
+                found
+            }
         };
-        // And what an unanswered write may have put in it.
-        candidates.extend(over.touched().cloned().map(Met::Id));
         let mut roots = Vec::new();
         for met in candidates {
             if matches!(&met, Met::Id(id) if reading.at.contains_key(id)) {
                 continue;
             }
-            let Some((id, facts)) = self.met(&met, over)? else { continue };
+            let Some((id, facts)) = laid.met(self, &met)? else { continue };
             if reading.at.contains_key(&id) {
                 continue;
             }
@@ -1226,88 +1064,86 @@ impl Tx<'_> {
             }
             roots.push(reading.take(id, facts));
         }
-        self.follow(&roots, &scope.follow, over, &mut reading)?;
+        self.follow(&roots, &scope.follow, laid, &mut reading)?;
         Ok(Rows { entities: reading.entities, gone: Vec::new() })
     }
 
-    fn follow(&mut self, parents: &[usize], follows: &[Follow], over: &Over, reading: &mut Reading) -> Result<()> {
+    fn follow(&mut self, parents: &[usize], follows: &[Follow], laid: &mut Laid, reading: &mut Reading) -> Result<()> {
         for follow in follows {
-            let children = self.across(parents, follow, over, reading)?;
-            self.follow(&children, &follow.follow, over, reading)?;
+            let children = self.across(parents, follow, laid, reading)?;
+            self.follow(&children, &follow.follow, laid, reading)?;
         }
         Ok(())
     }
 
     /// Every entity across one link from `parents`, as the device holds it
-    /// under `over`: where each is in `reading`.
+    /// under the writes: where each is in `reading`.
     pub(super) fn across(
         &mut self,
         parents: &[usize],
         follow: &Follow,
-        over: &Over,
+        laid: &mut Laid,
         reading: &mut Reading,
     ) -> Result<Vec<usize>> {
         let mut next: Vec<Met> = Vec::new();
         let mut parent_ids: HashSet<Eid> = HashSet::new();
-        if follow.reverse {
-            let attr = self.known_name(&follow.attr)?;
-            for parent in parents {
-                let id = reading.entities[*parent].0.clone();
-                if let (Some(attr), Eid::Uuid(uuid)) = (attr, &id) {
-                    next.extend(self.rows_met(
-                        "SELECT n FROM found_values WHERE attr = ?1 AND v = ?2",
-                        params![attr, &uuid.0[..]],
-                    )?);
-                }
-                parent_ids.insert(id);
-            }
-            // An unanswered write may have made the link.
-            for (id, state) in &over.states {
-                let links = state.as_ref().is_some_and(|facts| {
-                    facts.iter().any(|fact| *fact.attr == *follow.attr && parent_ids.contains(&fact.value.to_eid()))
-                });
-                if links {
-                    next.push(Met::Id(id.clone()));
-                }
-            }
-        } else {
-            for parent in parents {
-                for fact in &reading.entities[*parent].1 {
-                    if *fact.attr == *follow.attr {
-                        next.push(Met::Id(fact.value.to_eid()));
-                    }
-                }
+        for parent in parents {
+            let (id, facts) = &reading.entities[*parent];
+            if follow.reverse {
+                next.extend(self.linking(&follow.attr, id, laid)?);
+                parent_ids.insert(id.clone());
+            } else {
+                let links = facts.iter().filter(|fact| *fact.attr == *follow.attr);
+                next.extend(links.map(|fact| Met::Id(fact.value.to_eid())));
             }
         }
+        // Under the writes, what linked here may do so no longer.
+        let links = |facts: &[Fact]| {
+            !follow.reverse
+                || facts.iter().any(|fact| *fact.attr == *follow.attr && parent_ids.contains(&fact.value.to_eid()))
+        };
         let mut children = Vec::new();
         let mut seen = Seen::default();
         for met in next {
             if !seen.new(&met) {
                 continue;
             }
-            if let Met::Id(id) = &met {
-                if let Some(at) = reading.at.get(id) {
-                    children.push(*at);
-                    continue;
+            let read = match &met {
+                Met::Id(id) => reading.at.get(id).copied(),
+                Met::Row(_) => None,
+            };
+            let at = match read {
+                Some(at) => at,
+                None => {
+                    let Some((id, facts)) = laid.met(self, &met)? else { continue };
+                    if !seen.read(&met, &id) {
+                        continue;
+                    }
+                    match reading.at.get(&id) {
+                        Some(at) => *at,
+                        None if links(&facts) => reading.take(id, facts),
+                        None => continue,
+                    }
                 }
+            };
+            if links(&reading.entities[at].1) {
+                children.push(at);
             }
-            let Some((id, facts)) = self.met(&met, over)? else { continue };
-            if !seen.read(&met, &id) {
-                continue;
-            }
-            if let Some(at) = reading.at.get(&id) {
-                children.push(*at);
-                continue;
-            }
-            // Under the writes, the entity may no longer link here.
-            if follow.reverse
-                && !facts.iter().any(|fact| *fact.attr == *follow.attr && parent_ids.contains(&fact.value.to_eid()))
-            {
-                continue;
-            }
-            children.push(reading.take(id, facts));
         }
         Ok(children)
+    }
+
+    /// The entities that may hold the link `name` to `target`: by their rows,
+    /// or by a write.
+    pub(super) fn linking(&mut self, name: &str, target: &Eid, laid: &Laid) -> Result<Vec<Met>> {
+        let mut found = match (self.known_name(name)?, target) {
+            (Some(attr), Eid::Uuid(uuid)) => {
+                self.rows_met("SELECT n FROM found_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?
+            }
+            _ => Vec::new(),
+        };
+        found.extend(laid.valued(target).cloned().map(Met::Id));
+        Ok(found)
     }
 }
 
@@ -1349,52 +1185,14 @@ impl Seen {
     }
 }
 
-/// The entities unanswered writes touch, as they are with the writes
-/// applied: `None` for one the writes leave nothing of.
-#[derive(Default)]
-pub(crate) struct Over {
-    states: Vec<(Eid, Option<Vec<Fact>>)>,
-    /// Where each entity's state is in `states`.
-    at: HashMap<Eid, usize>,
-}
-
-/// What deletes reach in the device's rows ([`Tx::reached_by_deletes`]).
-#[derive(Default)]
-struct Reached {
-    /// Entities to read with the ones the writes name.
-    read: Vec<Eid>,
-    /// Of those, the ones a delete takes whole.
-    taken: Vec<Eid>,
-}
-
-impl Over {
-    /// No write is unanswered.
-    pub(crate) fn nothing() -> Over {
-        Over::default()
-    }
-
-    fn state(&self, id: &Eid) -> Option<&Option<Vec<Fact>>> {
-        self.at.get(id).map(|at| &self.states[*at].1)
-    }
-
-    /// The entities the unanswered writes touch.
-    pub(super) fn touched(&self) -> impl Iterator<Item = &Eid> {
-        self.states.iter().map(|(id, _)| id)
-    }
-
-    pub(super) fn touches(&self, id: &Eid) -> bool {
-        self.at.contains_key(id)
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Reading {
-    pub(super) entities: Vec<(Eid, Vec<Fact>)>,
+    pub(super) entities: Vec<(Eid, Facts)>,
     pub(super) at: HashMap<Eid, usize>,
 }
 
 impl Reading {
-    pub(super) fn take(&mut self, id: Eid, facts: Vec<Fact>) -> usize {
+    pub(super) fn take(&mut self, id: Eid, facts: Facts) -> usize {
         let at = self.entities.len();
         self.at.insert(id.clone(), at);
         self.entities.push((id, facts));
@@ -1407,12 +1205,18 @@ impl super::Store {
     /// say: no write is laid over them. A client's read
     /// ([`crate::Reactor::device_read`]) lays its unanswered writes over.
     pub fn device_read(&mut self, scope: &Scope) -> Result<Rows> {
+        self.device_read_under(scope, &Waiting::none())
+    }
+
+    /// [`Store::device_read`](super::Store::device_read) with the writes of
+    /// `waiting` laid over the rows.
+    pub(crate) fn device_read_under(&mut self, scope: &Scope, waiting: &Arc<Waiting>) -> Result<Rows> {
         // A page's indexes are made the first time one is read by them.
         let wanted = scope.indexes();
         if !wanted.is_empty() && !self.read(|tx| tx.device_unindexed(&wanted))?.is_empty() {
             self.write(|tx| tx.device_index(&wanted))?;
         }
-        self.read(|tx| tx.device_read(scope, &Over::nothing()))
+        self.read(|tx| tx.device_read(scope, waiting))
     }
 }
 
@@ -1478,13 +1282,13 @@ mod tests {
     #[test]
     fn a_namespace_is_read_whole_and_by_an_id_it_holds() {
         let mut store = seeded();
-        let all = store.read(|tx| tx.device_read(&Scope::of("segments"), &Over::nothing())).unwrap();
+        let all = store.read(|tx| tx.device_read(&Scope::of("segments"), &Waiting::none())).unwrap();
         assert_eq!(ids(&all), [SEG_A, SEG_B]);
         let of_one = store
             .read(|tx| {
                 tx.device_read(
                     &Scope::of("segments").with("segments/recording", serde_json::json!(REC)),
-                    &Over::nothing(),
+                    &Waiting::none(),
                 )
             })
             .unwrap();
@@ -1492,7 +1296,7 @@ mod tests {
         // A value that is no id is found by reading the namespace.
         let by_text = store
             .read(|tx| {
-                tx.device_read(&Scope::of("segments").with("segments/text", serde_json::json!("there")), &Over::nothing())
+                tx.device_read(&Scope::of("segments").with("segments/text", serde_json::json!("there")), &Waiting::none())
             })
             .unwrap();
         assert_eq!(ids(&by_text), [SEG_B]);
@@ -1505,7 +1309,7 @@ mod tests {
             .read(|tx| {
                 tx.device_read(
                     &Scope::of("recordings").following(Follow::reverse("segments/recording")),
-                    &Over::nothing(),
+                    &Waiting::none(),
                 )
             })
             .unwrap();
@@ -1516,7 +1320,7 @@ mod tests {
                     &Scope::of("segments")
                         .with("segments/text", serde_json::json!("hello"))
                         .following(Follow::forward("segments/recording")),
-                    &Over::nothing(),
+                    &Waiting::none(),
                 )
             })
             .unwrap();
@@ -1568,58 +1372,41 @@ mod tests {
     #[test]
     fn an_unanswered_delete_takes_the_links_to_what_it_deleted_from_rows_no_write_names() {
         let mut store = seeded();
-        let mut attrs = catalog(false);
-        let writes = the_recording_deleted();
+        let waiting = Waiting::of(&catalog(false), &the_recording_deleted());
         // The segments are named by no write: only the device's rows hold
         // their links to the recording.
-        let rows = store
-            .read(|tx| {
-                let over = tx.lay_over(&mut attrs, &writes, &[])?;
-                tx.device_read(&Scope::of("segments"), &over)
-            })
-            .unwrap();
+        let rows = store.read(|tx| tx.device_read(&Scope::of("segments"), &waiting)).unwrap();
         assert_eq!(ids(&rows), [SEG_A, SEG_B], "no segment goes with the recording");
         assert!(links(&rows, SEG_A).is_empty(), "its link to the deleted recording is gone");
         assert_eq!(links(&rows, SEG_B), [serde_json::json!(OTHER)], "a link elsewhere stays");
-        let one = store
-            .read(|tx| {
-                let over = tx.lay_over(&mut attrs, &writes, &[eid(SEG_A)])?;
-                tx.device_entities(&[eid(SEG_A), eid(REC)], &over)
-            })
-            .unwrap();
+        let one = store.read(|tx| tx.device_entities(&[eid(SEG_A), eid(REC)], &waiting)).unwrap();
         assert_eq!(ids(&one), [SEG_A]);
         assert!(links(&one, SEG_A).is_empty());
         assert_eq!(one.gone, [eid(REC)]);
         // And nothing was written: with no write the rows read as before.
-        let before = store.read(|tx| tx.device_read(&Scope::of("segments"), &Over::nothing())).unwrap();
+        let before = store.read(|tx| tx.device_read(&Scope::of("segments"), &Waiting::none())).unwrap();
         assert_eq!(links(&before, SEG_A), [serde_json::json!(REC)]);
     }
 
     #[test]
     fn a_delete_takes_what_it_cascades_to_unanswered_and_once_the_server_took_it() {
         let mut store = seeded();
-        let mut attrs = catalog(true);
-        let writes = the_recording_deleted();
-        let rows = store
-            .read(|tx| {
-                let over = tx.lay_over(&mut attrs, &writes, &[])?;
-                tx.device_read(&Scope::of("segments"), &over)
-            })
-            .unwrap();
+        let waiting = Waiting::of(&catalog(true), &the_recording_deleted());
+        let rows = store.read(|tx| tx.device_read(&Scope::of("segments"), &waiting)).unwrap();
         assert_eq!(ids(&rows), [SEG_B], "the recording's segment goes with it");
 
         // The server took the delete: the device's rows lose both, and say so.
         let mut changed: Vec<String> = store
-            .write(|tx| tx.device_apply(&mut attrs, &writes))
+            .write(|tx| tx.device_apply(&waiting))
             .unwrap()
             .iter()
             .filter_map(|id| id.to_text())
             .collect();
         changed.sort();
         assert_eq!(changed, [REC, SEG_A]);
-        let left = store.read(|tx| tx.device_read(&Scope::of("segments"), &Over::nothing())).unwrap();
+        let left = store.read(|tx| tx.device_read(&Scope::of("segments"), &Waiting::none())).unwrap();
         assert_eq!(ids(&left), [SEG_B]);
-        let recordings = store.read(|tx| tx.device_read(&Scope::of("recordings"), &Over::nothing())).unwrap();
+        let recordings = store.read(|tx| tx.device_read(&Scope::of("recordings"), &Waiting::none())).unwrap();
         assert!(recordings.entities.is_empty());
     }
 
@@ -1666,7 +1453,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(written, 1, "only the entity the device held nothing of");
-        let all = store.read(|tx| tx.device_read(&Scope::of("segments"), &Over::nothing())).unwrap();
+        let all = store.read(|tx| tx.device_read(&Scope::of("segments"), &Waiting::none())).unwrap();
         assert_eq!(ids(&all), [SEG_A]);
         let text = all.entities[0].1.iter().find(|f| &*f.attr == "segments/text").unwrap();
         assert_eq!(text.value.to_json(), serde_json::json!("hello"));

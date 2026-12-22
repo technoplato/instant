@@ -1,12 +1,15 @@
 //! The page's own parts, and every way a page is read checked against a
 //! plain reading of the namespace.
 //!
-//! The check ([`check`]) reads a scope twice: with its page, and without.
-//! What the page must hand over is worked out from the second reading alone,
-//! by rules written here over the values as a host sees them, and the two
-//! are compared: no index, no way in and no walk has a part in the second.
+//! The check ([`check`]) reads a scope with its pages, and the whole
+//! namespace without any. What the pages must hand over is worked out from
+//! the second reading alone, by rules written here over the values as a host
+//! sees them, and the two are compared: no index, no way in and no walk has
+//! a part in the second. Both are read under the same waiting writes; what
+//! those make of a row is held to a plain reading of its own
+//! (`laid_tests.rs`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use instant_core::attrs::AttrsStore;
 use instant_core::value::Value;
@@ -15,6 +18,7 @@ use serde_json::{json, Value as Json};
 use super::*;
 use crate::persist::device::eid;
 use crate::persist::found::tests::{in_step, opened_again};
+use crate::persist::laid::{Wait, Waiting};
 use crate::persist::Store;
 
 // ---------------------------------------------------------------------------
@@ -275,6 +279,9 @@ fn an_item(rng: &mut Rng, n: u32) -> (Eid, Vec<Fact>) {
     if !rng.one_in(4) {
         facts.push(fact("items/owner", json!(owner(rng.below(3))), 7));
     }
+    if !rng.one_in(3) {
+        facts.push(fact("items/under", json!(item(rng.below(4) as u32)), 7));
+    }
     (eid(&id), facts)
 }
 
@@ -287,6 +294,8 @@ fn catalog() -> AttrsStore {
         {"id": "a-tags", "value-type": "blob", "cardinality": "many", "forward-identity": ["f5", "items", "tags"]},
         {"id": "a-owner", "value-type": "blob", "cardinality": "one", "forward-identity": ["f6", "items", "owner"]},
         {"id": "a-file", "value-type": "blob", "cardinality": "one", "forward-identity": ["f7", "items", "file"]},
+        {"id": "a-under", "value-type": "ref", "cardinality": "one", "forward-identity": ["f8", "items", "under"],
+         "reverse-identity": ["r8", "items", "over"]},
     ]))
     .unwrap();
     AttrsStore::new(
@@ -443,11 +452,11 @@ fn place_of(row: &Row, attr: &str, one: bool) -> Option<(u8, f64)> {
     }
 }
 
-/// The ids `page` must hand over of `rows`, and no other: every row that
+/// The rows `page` must hand over of `rows`, and no other: every row that
 /// may pass and that the bound does not cut. The bound counts the rows that
 /// pass whatever the unknown parts say and that have a place; it keeps the
 /// first so many and those that tie with the last of them.
-fn expected(rows: &[Row], page: &Json) -> Vec<String> {
+fn expected<'a>(rows: &[&'a Row], page: &Json) -> Vec<&'a Row> {
     let pred = page.get("pred").filter(|pred| !pred.is_null());
     let may_pass = |row: &Row| pred.is_none_or(|pred| holds(pred, row, true));
     let surely = |row: &Row| pred.is_none_or(|pred| holds(pred, row, false));
@@ -455,9 +464,9 @@ fn expected(rows: &[Row], page: &Json) -> Vec<String> {
         .get("order")
         .filter(|order| order.get("attr").is_some());
     let keep = order.and(page.get("keep")).and_then(Json::as_u64);
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<&Row> = Vec::new();
     let mut placed: Vec<((u8, f64), &Row)> = Vec::new();
-    for row in rows.iter().filter(|row| may_pass(row)) {
+    for row in rows.iter().copied().filter(|row| may_pass(row)) {
         let place = match (order, keep) {
             (Some(order), Some(_)) => {
                 let one = order.get("one").and_then(Json::as_bool).unwrap_or(false);
@@ -467,7 +476,7 @@ fn expected(rows: &[Row], page: &Json) -> Vec<String> {
         };
         match place {
             Some(place) => placed.push((place, row)),
-            None => out.push(row.id.clone()),
+            None => out.push(row),
         }
     }
     if let (Some(order), Some(keep)) = (order, keep) {
@@ -486,39 +495,58 @@ fn expected(rows: &[Row], page: &Json) -> Vec<String> {
                 break;
             }
             last = Some(*place);
-            out.push(row.id.clone());
+            out.push(row);
         }
     }
-    out.sort();
     out
 }
 
-/// Read `scope` with its page and without, and hold the first to what the
-/// second says it must be.
+/// The ids a scope of the items, and its links, must hand over of `all`.
+fn reached(all: &[Row], scope: &Json) -> BTreeSet<String> {
+    fn across(all: &[Row], from: &[&Row], scope: &Json, into: &mut BTreeSet<String>) {
+        into.extend(from.iter().map(|row| row.id.clone()));
+        for follow in scope["follow"].as_array().into_iter().flatten() {
+            let link = follow["attr"].as_str().expect("a link");
+            let points = |row: &Row, to: &Row| values_of(row, link, false).contains(&json!(to.id));
+            // The page is of each one's own.
+            for row in from {
+                let next: Vec<&Row> = match follow["reverse"] == json!(true) {
+                    true => all.iter().filter(|other| points(other, row)).collect(),
+                    false => all.iter().filter(|other| points(row, other)).collect(),
+                };
+                across(all, &expected(&next, &follow["page"]), follow, into);
+            }
+        }
+    }
+    let of_it = |row: &&Row| match scope.get("where") {
+        Some(pair) => values_of(row, pair[0].as_str().expect("a name"), false).contains(&pair[1]),
+        None => true,
+    };
+    let roots: Vec<&Row> = all.iter().filter(of_it).collect();
+    let mut into = BTreeSet::new();
+    across(all, &expected(&roots, &scope["page"]), scope, &mut into);
+    into
+}
+
+/// Read `scope`, and hold what comes to what the whole namespace says it
+/// must be.
 fn check(store: &mut Store, scope: &Json, when: &str) {
-    let mut plain = scope.clone();
-    let page = plain
-        .as_object_mut()
-        .expect("a scope")
-        .remove("page")
-        .expect("a page");
-    let whole = store
-        .device_read(&Scope::from_json(&plain).expect("a scope"))
-        .expect("read");
-    let want = expected(&rows_of(&whole), &page);
+    check_under(store, scope, &Waiting::none(), when);
+}
+
+/// [`check`], with the writes of `waiting` over the rows.
+fn check_under(store: &mut Store, scope: &Json, waiting: &Arc<Waiting>, when: &str) {
+    let whole = store.device_read_under(&Scope::of("items"), waiting).expect("read");
+    let want = reached(&rows_of(&whole), scope);
 
     let paged = Scope::from_json(scope).expect("a scope");
     assert!(paged.page.is_some(), "{scope}");
-    let got = store.device_read(&paged).expect("read");
-    let mut have: Vec<String> = got
-        .entities
-        .iter()
-        .filter_map(|(id, _)| id.to_text())
-        .collect();
-    have.sort();
+    let got = store.device_read_under(&paged, waiting).expect("read");
+    let have: BTreeSet<String> = got.entities.iter().filter_map(|(id, _)| id.to_text()).collect();
     assert_eq!(have, want, "{when}: {scope}");
+    assert_eq!(have.len(), got.entities.len(), "{when}, each once: {scope}");
     // Each entity as the plain reading has it.
-    let held: HashMap<&Eid, &Vec<Fact>> = whole
+    let held: HashMap<&Eid, &Facts> = whole
         .entities
         .iter()
         .map(|(id, facts)| (id, facts))
@@ -572,8 +600,8 @@ fn a_filter(rng: &mut Rng, items: u32, depth: u32) -> Json {
     }
 }
 
-/// A read of the items with a page, the bound up to `most`.
-fn a_scope(rng: &mut Rng, items: u32, most: u64) -> Json {
+/// A page of the items, the bound up to `most`.
+fn a_page(rng: &mut Rng, items: u32, most: u64) -> Json {
     let mut page = serde_json::Map::new();
     if !rng.one_in(4) {
         page.insert("pred".into(), a_filter(rng, items, 2));
@@ -594,9 +622,20 @@ fn a_scope(rng: &mut Rng, items: u32, most: u64) -> Json {
             page.insert("keep".into(), json!(rng.below(most)));
         }
     }
-    let mut scope = json!({"ns": "items", "page": page});
+    json!(page)
+}
+
+/// A read of the items with a page, and now and then of those under each, or
+/// of the one each is under, with a page of their own.
+fn a_scope(rng: &mut Rng, items: u32, most: u64) -> Json {
+    let mut scope = json!({"ns": "items", "page": a_page(rng, items, most)});
     if rng.one_in(6) {
         scope["where"] = json!(["items/owner", owner(rng.below(4))]);
+    }
+    if rng.one_in(3) {
+        scope["follow"] = json!([
+            {"attr": "items/under", "reverse": !rng.one_in(3), "page": a_page(rng, items, 4)},
+        ]);
     }
     scope
 }
@@ -607,7 +646,7 @@ fn a_scope(rng: &mut Rng, items: u32, most: u64) -> Json {
 ///
 /// In a world whose process may end (`ends`) no part of an older store's
 /// comes: what is lost of one is its copy's to bring again.
-fn arrive(rng: &mut Rng, store: &mut Store, attrs: &mut AttrsStore, fresh: Vec<(Eid, Vec<Fact>)>, ends: bool) {
+fn arrive(rng: &mut Rng, store: &mut Store, attrs: &AttrsStore, fresh: Vec<(Eid, Vec<Fact>)>, ends: bool) {
     if rng.one_in(2) {
         store.write(|tx| tx.device_import(fresh)).expect("import");
     } else if !ends {
@@ -621,34 +660,41 @@ fn arrive(rng: &mut Rng, store: &mut Store, attrs: &mut AttrsStore, fresh: Vec<(
                 json!(["add-triple", id, format!("a-{label}"), fact.value.to_json()])
             })
             .collect();
-        store.write(|tx| tx.device_apply(attrs, &writes(&steps))).expect("made here");
+        store.write(|tx| tx.device_apply(&Waiting::of(attrs, &writes(&steps)))).expect("made here");
     }
+}
+
+/// What a write says of a few of the items, and of one there is not.
+fn a_few_steps(rng: &mut Rng, items: u32) -> Vec<Json> {
+    let step = |rng: &mut Rng| {
+        let id = item(rng.below(u64::from(items) + 1) as u32);
+        match rng.below(8) {
+            0 => json!(["delete-entity", id, "items"]),
+            1 | 2 => json!(["add-triple", id, "a-at", a_number(rng)]),
+            3 => json!(["add-triple", id, "a-at", "later"]),
+            4 => json!(["add-triple", id, "a-kind", rng.pick(&KINDS)]),
+            5 => json!(["add-triple", id, "a-tags", rng.pick(&TAGS)]),
+            6 => json!(["add-triple", id, "a-under", item(rng.below(4) as u32)]),
+            _ => json!(["add-triple", id, "a-owner", owner(rng.below(4))]),
+        }
+    };
+    (0..rng.below(6)).map(|_| step(rng)).collect()
 }
 
 /// New rows arrive, the server takes writes of others, some of the run goes
 /// into its tables, and with `ends` the process may end and another open the
 /// store.
-fn change(rng: &mut Rng, store: &mut Store, attrs: &mut AttrsStore, items: &mut u32, ends: bool) {
+fn change(rng: &mut Rng, store: &mut Store, attrs: &AttrsStore, items: &mut u32, ends: bool) {
     let mut fresh = Vec::new();
     for _ in 0..rng.below(4) {
         fresh.push(an_item(rng, *items));
         *items += 1;
     }
     arrive(rng, store, attrs, fresh, ends);
-    let mut steps = Vec::new();
-    for _ in 0..rng.below(6) {
-        let id = item(rng.below(u64::from(*items)) as u32);
-        steps.push(match rng.below(5) {
-            0 => json!(["delete-entity", id, "items"]),
-            1 => json!(["add-triple", id, "a-at", a_number(rng)]),
-            2 => json!(["add-triple", id, "a-at", "later"]),
-            3 => json!(["add-triple", id, "a-kind", rng.pick(&KINDS)]),
-            _ => json!(["add-triple", id, "a-tags", rng.pick(&TAGS)]),
-        });
-    }
+    let steps = a_few_steps(rng, *items);
     if !steps.is_empty() {
         store
-            .write(|tx| tx.device_apply(attrs, &writes(&steps)))
+            .write(|tx| tx.device_apply(&Waiting::of(attrs, &writes(&steps))))
             .expect("apply");
     }
     if rng.one_in(2) {
@@ -672,21 +718,33 @@ fn every_page_is_what_a_plain_reading_of_the_namespace_says_it_must_be() {
         };
         let ends = world % 2 == 1;
         let mut store = Store::open_in_memory().expect("open");
-        let mut attrs = catalog();
+        let attrs = catalog();
         let mut items = first;
         let rows: Vec<(Eid, Vec<Fact>)> = (0..first).map(|n| an_item(&mut rng, n)).collect();
-        arrive(&mut rng, &mut store, &mut attrs, rows, ends);
+        arrive(&mut rng, &mut store, &attrs, rows, ends);
+        // In half of the worlds writes wait all the while: they come and go
+        // between the reads, and the rows change under them.
+        let waits = world % 4 > 1;
+        let mut line: Vec<Wait> = Vec::new();
         for turn in 0..5 {
             for read in 0..5 {
                 let scope = a_scope(&mut rng, items, most);
-                check(
+                if waits && line.len() < 6 && !rng.one_in(3) {
+                    let steps = writes(&a_few_steps(&mut rng, items)).remove(0);
+                    line.push(Wait::of(steps, i64::from(world) * 100 + turn * 10 + read));
+                } else if !line.is_empty() && rng.one_in(2) {
+                    line.remove(rng.below(line.len() as u64) as usize);
+                }
+                let waiting = Arc::new(Waiting { attrs: attrs.clone(), writes: line.clone() });
+                check_under(
                     &mut store,
                     &scope,
-                    &format!("world {world}, turn {turn}, read {read}"),
+                    &waiting,
+                    &format!("world {world}, turn {turn}, read {read}, {} writes wait", line.len()),
                 );
             }
             // The indexes the reads made are kept in step from here on.
-            change(&mut rng, &mut store, &mut attrs, &mut items, ends);
+            change(&mut rng, &mut store, &attrs, &mut items, ends);
             in_step(&mut store, &format!("world {world}, turn {turn}"));
         }
     }
@@ -809,10 +867,9 @@ fn an_index_is_made_when_a_page_first_reads_by_it_and_not_before() {
     )];
     store.write(|tx| tx.device_import(comes)).expect("import");
     assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_index"), 62);
-    let mut attrs = catalog();
     let goes = writes(&[json!(["delete-entity", item(99), "items"])]);
     store
-        .write(|tx| tx.device_apply(&mut attrs, &goes))
+        .write(|tx| tx.device_apply(&Waiting::of(&catalog(), &goes)))
         .expect("apply");
     assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_index"), 60);
     assert_eq!(read(&mut store, json!({"ns": "items"})), 30);
@@ -821,7 +878,6 @@ fn an_index_is_made_when_a_page_first_reads_by_it_and_not_before() {
 #[test]
 fn a_walk_reads_an_unanswered_write_as_it_leaves_the_row() {
     let mut store = many(400);
-    let mut attrs = catalog();
     let oldest = Scope::from_json(
         &json!({"ns": "items", "page": {"order": {"attr": "items/at", "one": true}, "keep": 2}}),
     )
@@ -848,15 +904,9 @@ fn a_walk_reads_an_unanswered_write_as_it_leaves_the_row() {
         json!(["add-triple", item(900), "a-id", item(900)]),
         json!(["add-triple", item(900), "a-at", -5]),
     ]);
-    let rows = store
-        .read(|tx| {
-            let over = tx.lay_over(&mut attrs, &waiting, &[])?;
-            tx.device_read(&oldest, &over)
-        })
-        .expect("read");
-    // The first two of the rows the writes do not touch, and each written
-    // entity that is still an item.
-    let mut want = vec![item(1), item(2), item(0), item(900)];
+    let waiting = Waiting::of(&catalog(), &waiting);
+    let rows = store.read(|tx| tx.device_read(&oldest, &waiting)).expect("read");
+    let mut want = vec![item(900), item(1)];
     want.sort();
     assert_eq!(ids(&rows), want);
 }

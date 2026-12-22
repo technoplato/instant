@@ -29,7 +29,7 @@
 //! A device that never had a Swift file, or has it no more, or has one the
 //! Swift client was ended right after making, hands back all its store holds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -39,6 +39,7 @@ use instant_core::compact::{Eid, SVal};
 use super::codec::{decode_eid, read_datoms, AttrId};
 use super::device::{sort, Fact, Rows};
 use super::files::FileRecord;
+use super::laid::{Laid, Wait, Waiting};
 use super::migrate_swift::{taken, Copy, Since, ALL_OF_IT};
 use super::{
     read_steps, HeldWrite, OpenOptions, RefusedSummary, Result, Store, SwiftMigration, Tx, WriteState,
@@ -253,12 +254,18 @@ impl HandBack {
             }
             let attrs = AttrsStore::new(attrs.into_iter().map(|attr| (attr.id.clone(), attr)).collect(), None);
             let line = tx.load_outbox()?;
-            let writes: Vec<_> = line
+            let writes: Vec<Wait> = line
                 .iter()
                 .filter(|write| write.state == WriteState::Pending)
-                .filter_map(|write| Some(core_steps(&read_steps(&write.steps)?)))
+                .filter_map(|write| Some(Wait::of(core_steps(&read_steps(&write.steps)?), write.created_at_ms)))
                 .collect();
-            Ok(tx.touched_by(&attrs, &writes, &[])?.0)
+            // Whatever they name, though the catalog may not know as what.
+            let named = writes.iter().flat_map(|write| write.steps.iter()).filter_map(|step| step.get(1)?.as_str());
+            let named: Vec<Eid> = named.map(Eid::of).collect();
+            let mut laid = Laid::default();
+            laid.follow(tx, &Arc::new(Waiting { attrs, writes }))?;
+            let mut seen: HashSet<Eid> = HashSet::new();
+            Ok(named.into_iter().chain(laid.touched()).filter(|id| seen.insert(id.clone())).collect())
         })
     }
 
@@ -316,7 +323,7 @@ impl HandBack {
                 });
                 let Some((id, ())) = decode_eid(e).zip(read) else { return Ok(None) };
                 sort(&mut facts);
-                rows.entities.push((id, facts));
+                rows.entities.push((id, Arc::new(facts)));
             }
             Ok(Some(rows))
         })

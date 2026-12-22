@@ -56,6 +56,7 @@ mod found;
 mod hand_back;
 mod head;
 mod inflate;
+pub(crate) mod laid;
 mod migrate_swift;
 pub(crate) mod older_rows;
 mod outbox;
@@ -396,6 +397,8 @@ pub struct Store {
     durability: Durability,
     /// The names the device's rows use ([`device`]), read once.
     names: device::Names,
+    /// The unanswered writes, laid over those rows as they were last read.
+    laid: laid::Laid,
     /// The older store whose rows are being brought, for an entity of it
     /// that has not come ([`older_rows`]).
     behind: older_rows::Behind,
@@ -501,6 +504,7 @@ impl Store {
             peer_dir,
             durability: options.durability,
             names: device::Names::default(),
+            laid: laid::Laid::default(),
             behind: older_rows::Behind::default(),
             run_is_long_at: found::LONG_AT_FIRST,
         };
@@ -576,6 +580,7 @@ impl Store {
                 self.durability == Durability::Full,
             ),
             names: &mut self.names,
+            laid: &mut self.laid,
             behind: &mut self.behind,
         };
         if stale {
@@ -591,6 +596,7 @@ impl Store {
             mut counts,
             files,
             names,
+            laid,
             behind,
             ..
         } = tx;
@@ -618,6 +624,7 @@ impl Store {
         files.undone();
         if writes {
             names.forget();
+            laid.forget();
             behind.undone();
         }
         match ended {
@@ -692,6 +699,7 @@ pub struct Tx<'a> {
     pub(crate) files: peer::PeerFiles<'a>,
     /// The names the device's rows use, kept between transactions.
     pub(crate) names: &'a mut device::Names,
+    pub(crate) laid: &'a mut laid::Laid,
     pub(crate) behind: &'a mut older_rows::Behind,
 }
 
@@ -720,6 +728,7 @@ impl Tx<'_> {
         // A newer build may have the file open as well.
         schema::version(&self.tx)?;
         self.names.forget();
+        self.laid.forget();
         self.behind.undone();
         self.gather_again()?;
         let (newest, last_made) = self.find_writes()?;
@@ -841,6 +850,7 @@ impl Tx<'_> {
                 self.counts = counts;
                 // A name the step added is undone with it.
                 self.names.forget();
+                self.laid.forget();
                 self.behind.undone();
                 self.exec("ROLLBACK TO step", ())?;
                 self.exec("RELEASE step", ())?;

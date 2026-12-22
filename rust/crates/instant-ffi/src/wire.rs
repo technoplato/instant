@@ -232,7 +232,7 @@ pub fn encode_device_rows(rows: &instant_client::persist::device::Rows, out: &mu
             put_text16(&mut body, "");
         }
         put_u32(&mut body, facts.len());
-        for fact in facts {
+        for fact in facts.iter() {
             let at = *index.entry(&fact.attr).or_insert_with(|| {
                 names.push(&fact.attr);
                 names.len() - 1

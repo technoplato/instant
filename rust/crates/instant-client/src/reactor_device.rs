@@ -5,6 +5,7 @@
 //! ```text
 //!   a query's base changed ─▶ gather (names, coverage, who else holds) ─▶ job
 //!   the server took writes ─▶ their steps and the catalog ─────────────▶ job
+//!   a write came or went ───▶ what it changes and does not name ───────▶ read
 //!   a host reads ───────────▶ the unanswered writes and the catalog ───▶ read
 //!                                                                         │
 //!   the host ◀── which entities changed ◀─────────────────────────────────┘
@@ -20,12 +21,14 @@ use std::sync::{Arc, Mutex};
 
 use instant_core::attrs::AttrsStore;
 use instant_core::compact::{CompactDiff, Eid};
+use instant_core::store::step_changes_attrs;
 use instant_core::value::Value as CoreValue;
 use tokio::sync::watch;
 
-use super::{writes, PendingMutation, Reactor, ReactorState};
+use super::{Reactor, ReactorState};
 use crate::error::{ClientError, Result};
-use crate::persist::device::{Brought, Coverage, Kept, Over, Rows, Scope};
+use crate::persist::device::{Brought, Coverage, Kept, Rows, Scope};
+use crate::persist::laid::{Wait, Waiting};
 use crate::persist::Tx;
 
 /// How many changed entities are named. Past it, the answer is that any may
@@ -111,6 +114,28 @@ pub(super) struct DeviceState {
     /// The attributes a page's read has had an index made of: a later read
     /// by them sends the store nothing to make.
     indexed: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// What [`waiting`] last worked out, and what it was worked out from.
+    waiting: Mutex<Option<Worked>>,
+    not_kept: Arc<Mutex<NotKept>>,
+}
+
+/// The writes the server took and the store could not keep, by their event
+/// ids: their values are nowhere but in the line.
+#[derive(Default)]
+struct NotKept {
+    writes: HashSet<String>,
+    /// Another number each time one is added.
+    turn: u64,
+}
+
+struct Worked {
+    line: u64,
+    not_kept: u64,
+    waiting: Arc<Waiting>,
+}
+
+fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// What one change of a query's base needs beside the change, gathered
@@ -119,17 +144,23 @@ pub(super) struct Gathered {
     kept: Vec<Option<Kept>>,
     coverage: Arc<Coverage>,
     removable: Vec<Eid>,
+    /// What a write names is not removed, whoever lets go of it.
+    waiting: Arc<Waiting>,
     changes: Arc<Changes>,
 }
 
 impl Gathered {
     /// Write the change into the device's copy, and say what changed.
     pub(super) fn take(&self, tx: &mut Tx<'_>, diff: &CompactDiff) -> crate::persist::Result<()> {
+        let removable = match self.removable.as_slice() {
+            [] => Vec::new(),
+            some => tx.unwritten(some, &self.waiting)?,
+        };
         let changed = tx.device_merge(&Brought {
             diff,
             kept: &self.kept,
             coverage: &self.coverage,
-            removable: &self.removable,
+            removable: &removable,
         })?;
         self.changes.note(changed);
         Ok(())
@@ -149,11 +180,11 @@ fn entity_of(step: &[CoreValue]) -> Option<&str> {
 /// since whose last copy on disk `removed` left the result. One that came
 /// back is not removed.
 pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Option<Gathered> {
+    let waiting = if removed.is_empty() { Waiting::none() } else { waiting(s) };
     let ReactorState {
         attrs_store,
         declared_attrs,
         queries,
-        pending_mutations,
         device,
         ..
     } = s;
@@ -189,102 +220,147 @@ pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Optio
             coverage
         }
     };
-    let removable = if removed.is_empty() {
-        Vec::new()
-    } else {
-        let written: HashSet<&str> = pending_mutations
-            .iter()
-            .flat_map(|m| m.tx_steps.iter())
-            .filter_map(|step| entity_of(step))
-            .collect();
-        removed
-            .iter()
-            .filter(|id| {
-                let held_elsewhere = queries.iter().any(|(other, sub)| {
-                    other != hash && sub.server_store.as_ref().is_some_and(|store| store.has_entity(id))
-                });
-                let being_written = id.with_str(|text| written.contains(text)).unwrap_or(false);
-                !held_elsewhere && !being_written && !store.has_entity(id)
-            })
-            .cloned()
-            .collect()
-    };
+    let removable = removed
+        .iter()
+        .filter(|id| {
+            let held_elsewhere = queries.iter().any(|(other, sub)| {
+                other != hash && sub.server_store.as_ref().is_some_and(|store| store.has_entity(id))
+            });
+            !held_elsewhere && !store.has_entity(id)
+        })
+        .cloned()
+        .collect();
     Some(Gathered {
         kept,
         coverage,
         removable,
+        waiting,
         changes: device.changes.clone(),
     })
 }
 
-/// The catalog the unanswered writes are read by, and the steps of each
-/// that `which` picks, oldest first: read as a query's answer reads them
-/// ([`Reactor::recompute_queries`]).
-fn pending_steps(
-    s: &ReactorState,
-    mut which: impl FnMut(&PendingMutation) -> bool,
-) -> Option<(AttrsStore, Vec<Vec<Vec<CoreValue>>>)> {
-    let declared = s.attrs_store.is_none();
-    let attrs = s.attrs_store.as_ref().or(s.declared_attrs.as_ref())?.clone();
-    let mut steps = Vec::new();
-    for mutation in s.pending_mutations.iter().filter(|m| which(m)) {
-        if !declared {
-            steps.push(mutation.tx_steps.clone());
-            continue;
-        }
-        match crate::named_attrs::resolve(&mutation.tx_steps_json, &attrs) {
-            Ok(Some(named)) => steps.push(writes::core_steps(&named)),
-            Ok(None) => steps.push(mutation.tx_steps.clone()),
-            Err(_) => {}
+/// The catalog the device's rows are read by: the server's, or while there
+/// is none the one the host declared.
+fn catalog(s: &ReactorState) -> Option<&AttrsStore> {
+    s.attrs_store.as_ref().or(s.declared_attrs.as_ref())
+}
+
+/// The writes a read lays over the device's rows, oldest first, and the
+/// catalog they are read by.
+///
+/// They are the ones the server has not answered. What it took is in the
+/// rows ([`took`]), where a newer word of the server's may be over it since:
+/// laid once more, the older one would hide it. So of a write the server
+/// took, only the attributes it made are read here, for as long as the
+/// catalog may lack them; and all of it when the store could not keep it.
+fn waiting(s: &ReactorState) -> Arc<Waiting> {
+    let Some(attrs) = catalog(s) else { return Waiting::none() };
+    let not_kept = lock(&s.device.not_kept);
+    let mut held = lock(&s.device.waiting);
+    let line = s.pending_mutations.turn();
+    if let Some(worked) = &*held {
+        if (worked.line, worked.not_kept) == (line, not_kept.turn) && Arc::ptr_eq(&worked.waiting.attrs.attrs, &attrs.attrs)
+        {
+            return worked.waiting.clone();
         }
     }
-    Some((attrs, steps))
+    let declared = s.attrs_store.is_none();
+    let writes = s
+        .pending_mutations
+        .iter()
+        .filter_map(|m| {
+            let steps = if m.tx_id.is_some() && !not_kept.writes.contains(&m.client_event_id) {
+                m.changes_attrs().then(|| m.catalog_steps())?
+            } else if declared {
+                m.declared_steps(attrs)?
+            } else {
+                m.tx_steps.clone()
+            };
+            Some(Wait { steps, made_at_ms: m.created_at_ms, changes_catalog: m.changes_attrs() })
+        })
+        .collect();
+    let waiting = Arc::new(Waiting { attrs: attrs.clone(), writes });
+    *held = Some(Worked { line, not_kept: not_kept.turn, waiting: waiting.clone() });
+    waiting
 }
 
 /// The server took the writes `members` names: they go into the device's
-/// copy. Called while they are still in the line.
+/// copy. Called while they are still in the line, unanswered.
 pub(super) fn took(s: &mut ReactorState, members: &[String]) {
     let Some(durable) = s.writes.durable.clone() else { return };
-    let Some((mut attrs, steps)) = pending_steps(s, |m| members.contains(&m.client_event_id)) else {
-        return;
-    };
-    if steps.is_empty() {
+    let Some(attrs) = catalog(s).cloned() else { return };
+    let declared = s.attrs_store.is_none();
+    let members: HashSet<&str> = members.iter().map(String::as_str).collect();
+    let mut taken = Vec::new();
+    let mut names = Vec::new();
+    for m in s.pending_mutations.iter() {
+        let steps = if members.contains(m.client_event_id.as_str()) {
+            names.push(m.client_event_id.clone());
+            if declared { m.declared_steps(&attrs) } else { Some(m.tx_steps.clone()) }
+        } else {
+            // One taken before may have made the attributes these set.
+            (m.tx_id.is_some() && m.changes_attrs()).then(|| m.catalog_steps())
+        };
+        taken.extend(steps.map(|steps| Wait {
+            steps,
+            made_at_ms: m.created_at_ms,
+            changes_catalog: m.changes_attrs(),
+        }));
+    }
+    if names.is_empty() {
         return;
     }
-    let changes = s.device.changes.clone();
-    durable.submit("keep what the server took", move |tx| {
-        let changed = tx.device_apply(&mut attrs, &steps)?;
-        changes.note(changed);
-        Ok(())
-    });
-}
-
-/// A write entered the line or left it unanswered: the entities it names
-/// read differently now.
-pub(super) fn wrote(s: &ReactorState, steps: &[Vec<CoreValue>]) {
-    let mut ids: Vec<Eid> = Vec::new();
-    for step in steps {
-        if let Some(id) = entity_of(step) {
-            let id = Eid::of(id);
-            if !ids.contains(&id) {
-                ids.push(id);
+    let named = named_by(taken.iter().flat_map(|write| write.steps.iter()));
+    let taken = Arc::new(Waiting { attrs, writes: taken });
+    let (changes, lost_changes) = (s.device.changes.clone(), s.device.changes.clone());
+    let not_kept = s.device.not_kept.clone();
+    durable.submit_or(
+        "keep what the server took",
+        move |tx| {
+            changes.note(tx.device_apply(&taken)?);
+            Ok(())
+        },
+        move || {
+            {
+                let mut not_kept = lock(&not_kept);
+                not_kept.writes.extend(names);
+                not_kept.turn += 1;
             }
-        }
-    }
-    s.device.changes.note(ids);
+            lost_changes.note(named);
+        },
+    );
 }
 
-/// A write left the line with no answer the device's rows took (refused,
-/// discarded): the entities it names read as they did before it. A delete
-/// reached entities it did not name, the holders of links to what it deleted
-/// and what it took with it, and those read differently too: the host is
-/// told that any entity may have changed.
-pub(super) fn unwrote(s: &ReactorState, steps: &[Vec<CoreValue>]) {
-    if steps.iter().any(|step| step.first().and_then(CoreValue::as_str) == Some("delete-entity")) {
-        s.device.changes.note_any();
-    } else {
-        wrote(s, steps);
-    }
+/// The entities `steps` name.
+fn named_by<'s>(steps: impl Iterator<Item = &'s Vec<CoreValue>>) -> Vec<Eid> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    steps.filter_map(|step| entity_of(step)).filter(|id| seen.insert(id)).map(Eid::of).collect()
+}
+
+/// A write of these steps entered the line, or left it with no answer that
+/// the device's rows took (refused, taken back). Called once the line is as
+/// it is now.
+///
+/// What it names reads differently from here on, and the host is told at
+/// once. A delete changes more than it names: the holders of links to what
+/// it deletes, and what goes with it. So does a step that finds its entity
+/// by a value, and one that changes the catalog the other writes are read
+/// by. The store works those out, and they are told right after.
+pub(super) fn wrote(s: &ReactorState, steps: &[Vec<CoreValue>]) {
+    s.device.changes.note(named_by(steps.iter()));
+    let reaches = |step: &Vec<CoreValue>| {
+        step.first().and_then(CoreValue::as_str) == Some("delete-entity")
+            || step.get(1).is_some_and(CoreValue::is_array)
+            || step_changes_attrs(step)
+    };
+    let Some(durable) = s.writes.durable.as_ref().filter(|_| steps.iter().any(reaches)) else { return };
+    let waiting = waiting(s);
+    let changes = s.device.changes.clone();
+    // Sent here, and nobody waits for it.
+    drop(durable.begin_read(move |tx| {
+        changes.note(tx.reached(&waiting)?);
+        Ok(())
+    }));
 }
 
 impl Reactor {
@@ -310,21 +386,8 @@ impl Reactor {
                 .durable
                 .as_ref()
                 .ok_or_else(|| ClientError::Persistence("this client keeps no store to read".to_string()))?;
-            // A read by ids is laid over by the writes that name one of
-            // them, a delete (which may take what links to it) and a write
-            // that finds its entity by a value; a read of a scope by all.
-            let wanted: Option<HashSet<&str>> = ids.as_ref().map(|ids| ids.iter().map(String::as_str).collect());
-            let pending = pending_steps(&s, |m| match &wanted {
-                None => true,
-                Some(wanted) => m.tx_steps.iter().any(|step| match step.get(1) {
-                    Some(CoreValue::String(id)) => {
-                        wanted.contains(id.as_str())
-                            || step.first().and_then(CoreValue::as_str) == Some("delete-entity")
-                    }
-                    Some(_) => true,
-                    None => false,
-                }),
-            });
+            let waiting = waiting(&s);
+            let changes = s.device.changes.clone();
             let ids: Option<Vec<Eid>> = ids.as_ref().map(|ids| ids.iter().map(|id| Eid::of(id)).collect());
             // A page is read by an index, made the first time one is read by
             // it: the making is sent here, before the read, so the read
@@ -351,16 +414,14 @@ impl Reactor {
                 }
             }
             durable.begin_read(move |tx| {
-                let also: &[Eid] = ids.as_deref().unwrap_or(&[]);
-                let over = match pending {
-                    Some((mut attrs, steps)) if !steps.is_empty() => tx.lay_over(&mut attrs, &steps, also)?,
-                    _ => Over::nothing(),
+                let rows = match (&ids, &scope) {
+                    (Some(ids), _) => tx.device_entities(ids, &waiting)?,
+                    (None, Some(scope)) => tx.device_read(scope, &waiting)?,
+                    (None, None) => Rows::default(),
                 };
-                match (&ids, &scope) {
-                    (Some(ids), _) => tx.device_entities(ids, &over),
-                    (None, Some(scope)) => tx.device_read(scope, &over),
-                    (None, None) => Ok(Rows::default()),
-                }
+                // Rows that came since the write did may be ones it changes.
+                changes.note(tx.laid.reached());
+                Ok(rows)
             })
         };
         wait.await
@@ -588,8 +649,8 @@ impl Reactor {
                         return Ok(false);
                     }
                     tx.older_rows_reached(last.as_deref(), done)?;
-                    if let Some(mut attrs) = attrs {
-                        tx.delete_again(&mut attrs)?;
+                    if let Some(attrs) = attrs {
+                        tx.delete_again(&attrs)?;
                     }
                     Ok(true)
                 });
