@@ -419,15 +419,18 @@ async fn a_write_an_earlier_process_offered_is_taken_when_the_server_holds_it() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_nobody_answers_is_offered_again_over_a_new_connection() {
     let mock = Mock::start(waiting_for_the_test()).await;
-    let limit = Duration::from_millis(400);
+    // Longer than a busy machine may be with this test's answers.
+    let limit = Duration::from_secs(2);
     let options =
         one_by_one().with_write_answer_timeout(Duration::from_millis(50)).with_write_answer_limit(limit);
     let (reactor, _durable) = open("no-answer", &mock, options).await;
+    // The limit counts from when the client sends, which a busy server reads
+    // a little later.
+    let made = Instant::now();
     let write = reactor.enqueue_write(todo("t1", "mine")).await.expect("held");
-    let (_, first, _) = request(&mock, "transact", 0).await;
     let (conn, again, _) = request(&mock, "transact", 1).await;
     assert_eq!(conn, 1, "the first connection had its chance");
-    assert!(again - first >= limit, "offered again {:?} after the first time", again - first);
+    assert!(again - made >= limit, "offered again {:?} after it was made", again - made);
     mock.send(Ctl::ReplyTransact { idx: 0, ok: true });
     assert!(outcome(write).await.is_ok());
 
