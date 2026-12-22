@@ -2048,10 +2048,28 @@ pub(super) fn transact_ok(
     twice::a_later_write_ended(cx.state, cx.mutation_error_tx, s);
 }
 
+/// The attributes these writes made are in the server's catalog, now that it
+/// took them: they join the one held here, as in the TypeScript client. The
+/// server says them itself with a query's next answer, which may never come,
+/// and a write that waits may use them.
+fn learn_attributes(s: &mut ReactorState, members: &[String]) {
+    let Some(attrs) = &s.attrs_store else { return };
+    let mut learned = attrs.clone();
+    let makes = |m: &&PendingMutation| m.changes_attrs() && members.contains(&m.client_event_id);
+    for maker in s.pending_mutations.iter().filter(makes) {
+        super::absorb_add_attr_steps(&mut learned, &maker.tx_steps);
+    }
+    if !Arc::ptr_eq(&learned.attrs, &attrs.attrs) {
+        s.attrs_store = Some(learned);
+        save_attrs(s);
+    }
+}
+
 /// The server has these writes, all there is to them as of transaction
 /// `tx_id`: they are marked accepted on disk in one commit, each caller that
 /// waits is told, and the queries are brought up to date once for all of them.
 fn accept(s: &mut ReactorState, members: &[String], tx_id: Option<i64>) {
+    learn_attributes(s, members);
     let line = &mut s.writes.line;
     line.suspect.retain(|id| !members.contains(id));
     line.doubts.retain(|doubt| !members.contains(&doubt.write));
