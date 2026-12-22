@@ -280,3 +280,154 @@ async fn a_copy_ends_while_another_client_never_stops_writing() {
     assert!(!found.iter().any(|row| row.starts_with("note ")), "the copy is over");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// What a read costs while many writes wait
+// ---------------------------------------------------------------------------
+
+/// The board every write below names.
+const BOARD: &str = "00000000-0000-4000-a000-000000000001";
+/// Notes the board links to in the device's rows.
+const LINKED: u32 = 300;
+/// Writes that wait: each a note finished on the board, its draft deleted.
+const WAITING: u32 = 200;
+
+fn note(n: u32) -> String {
+    format!("00000000-0000-4000-8000-{n:012}")
+}
+
+fn a_note_finished(n: u32) -> serde_json::Value {
+    let (note, draft) = (note(n), format!("00000000-0000-4000-9000-{n:012}"));
+    json!([
+        ["add-triple", note, "notes/id", note],
+        ["add-triple", note, "notes/text", format!("note {n}")],
+        ["add-triple", note, "notes/at", n],
+        ["add-triple", BOARD, "boards/notes", note],
+        ["add-triple", BOARD, "boards/count", n],
+        ["delete-entity", draft, "drafts"],
+    ])
+}
+
+/// A client with no server: a board of `LINKED` notes in its rows, and
+/// `WAITING` writes no server has answered.
+async fn with_many_waiting() -> (Reactor, Durable, Vec<String>) {
+    let durable = Durable::in_memory(DurableOptions::default()).expect("open a store");
+    let nowhere = ConnectionConfig::admin("app", "tok").with_ws_uri("ws://127.0.0.1:9/runtime/session");
+    let reactor = Reactor::open(nowhere, ClientOptions::default(), durable.clone()).await.expect("open the client");
+    let attribute = |space: &str, name: &str, kind: &str, holds: &str| {
+        json!({"id": format!("{space}/{name}"), "value-type": kind, "cardinality": holds,
+               "forward-identity": [format!("f-{space}-{name}"), space, name]})
+    };
+    let mut catalog: Vec<serde_json::Value> = Vec::new();
+    for (space, names) in [("boards", ["id", "count"]), ("notes", ["id", "at"]), ("drafts", ["id", "text"])] {
+        catalog.extend(names.map(|name| attribute(space, name, "blob", "one")));
+    }
+    catalog.push(attribute("notes", "text", "blob", "one"));
+    let mut link = attribute("boards", "notes", "ref", "many");
+    link["reverse-identity"] = json!(["r-boards-notes", "notes", "boards"]);
+    catalog.push(link);
+    reactor.declare_attrs(serde_json::from_value(json!(catalog)).expect("a catalog")).await;
+
+    let fact = |attr: &str, value: serde_json::Value| crate::persist::device::Fact {
+        attr: Arc::from(attr),
+        value: instant_core::compact::SVal::from_value(&CoreValue::from_json(&value)),
+        time: 7,
+    };
+    let mut board = vec![fact("boards/id", json!(BOARD)), fact("boards/count", json!(0))];
+    board.extend((0..LINKED).map(|n| fact("boards/notes", json!(note(n)))));
+    let mut entities = vec![(Eid::of(BOARD), board)];
+    entities.extend((0..LINKED).map(|n| {
+        let id = note(n);
+        (Eid::of(&id), vec![fact("notes/id", json!(id)), fact("notes/text", json!("held")), fact("notes/at", json!(n))])
+    }));
+    reactor.device_import(entities).await.expect("the device's rows");
+    let mut waiting = Vec::new();
+    for n in LINKED..LINKED + WAITING {
+        let write = reactor.enqueue_write(a_note_finished(n)).await.expect("a write that waits");
+        waiting.push(write.event_id().to_string());
+    }
+    (reactor, durable, waiting)
+}
+
+/// The scopes a host keeps in step with, as it asks which entities each
+/// holds now: pages of notes, the board with its notes, the drafts.
+fn scopes() -> Vec<Scope> {
+    use crate::persist::device::Follow;
+    let mut all: Vec<Scope> = (1..=20)
+        .map(|keep| {
+            let order = Order { attr: "notes/at".to_string(), descending: true, one: true };
+            Scope::of("notes").paged(Page { order: Some(order), keep: Some(keep), ..Page::default() })
+        })
+        .collect();
+    all.push(Scope::of("boards"));
+    all.push(Scope::of("boards").following(Follow::forward("boards/notes")));
+    all.push(Scope::of("notes").following(Follow::reverse("boards/notes")));
+    all.push(Scope::of("drafts"));
+    all.into_iter().map(|scope| Scope { only_ids: true, ..scope }).collect()
+}
+
+/// What a host reads after a change: the entities it named, and which each
+/// of its scopes holds now. With what the store's thread read for it, in
+/// triples of the entities the writes are laid over.
+async fn read_after(reactor: &Reactor, durable: &Durable, named: &[String]) -> (Rows, Vec<Rows>, u64) {
+    durable.read(|_| Ok(instant_core::probe::reset())).await.expect("the store's thread");
+    let entities = reactor.device_entities(named.to_vec()).await.expect("read by ids");
+    let mut held = Vec::new();
+    for scope in scopes() {
+        held.push(reactor.device_read(scope).await.expect("read a scope"));
+    }
+    let read = durable.read(|_| Ok(instant_core::probe::triples_read())).await.expect("the store's thread");
+    (entities, held, read)
+}
+
+fn count_of(rows: &Rows, attr: &str) -> usize {
+    rows.entities.iter().flat_map(|(_, facts)| facts.iter()).filter(|fact| &*fact.attr == attr).count()
+}
+
+/// The board's own triples, all told: what one look at it costs.
+const THE_BOARD: u64 = (LINKED + WAITING + 3) as u64;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_write_is_laid_once_whatever_waits_and_however_many_scopes_are_read() {
+    let (reactor, durable, _) = with_many_waiting().await;
+    read_after(&reactor, &durable, &[BOARD.to_string()]).await;
+
+    let last = LINKED + WAITING;
+    reactor.enqueue_write(a_note_finished(last)).await.expect("one write more");
+    let (named, held, read) = read_after(&reactor, &durable, &[BOARD.to_string(), note(last)]).await;
+    assert_eq!(count_of(&named, "boards/notes") as u32, last + 1, "the board links to every note");
+    assert!(held[0].entities.iter().any(|(id, _)| *id == Eid::of(&note(last))), "the newest note is in the page");
+    assert!(
+        read <= 10 * THE_BOARD,
+        "one write more on a board of {THE_BOARD} triples, read by 24 scopes, cost {read} triples"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_leaves_is_taken_off_what_it_named_and_nothing_else() {
+    let (reactor, durable, waiting) = with_many_waiting().await;
+    read_after(&reactor, &durable, &[BOARD.to_string()]).await;
+
+    let one = &waiting[WAITING as usize / 2];
+    let gone = note(LINKED + WAITING / 2);
+    reactor.discard_waiting(std::slice::from_ref(one)).await.expect("taken back");
+    let (named, held, read) = read_after(&reactor, &durable, &[BOARD.to_string(), gone.clone()]).await;
+    assert_eq!(count_of(&named, "boards/notes") as u32, LINKED + WAITING - 1, "the board links to every other note");
+    assert_eq!(named.gone, [Eid::of(&gone)]);
+    assert!(held.iter().all(|rows| rows.entities.iter().all(|(id, _)| *id != Eid::of(&gone))), "no scope holds it");
+    assert!(
+        read <= 10 * THE_BOARD,
+        "one write fewer on a board of {THE_BOARD} triples, read by 24 scopes, cost {read} triples"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reading_again_with_nothing_changed_lays_nothing() {
+    let (reactor, durable, _) = with_many_waiting().await;
+    let named = [BOARD.to_string(), note(LINKED)];
+    let (first, ..) = read_after(&reactor, &durable, &named).await;
+    let (again, _, read) = read_after(&reactor, &durable, &named).await;
+    assert_eq!(read, 0, "nothing changed, and {read} triples were read to lay the writes again");
+    // And a write's own values keep the times they were first shown with.
+    assert_eq!(first.entities, again.entities);
+}
