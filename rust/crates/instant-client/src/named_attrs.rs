@@ -24,9 +24,9 @@
 //! - a name some link is seen under from its far end (its reverse identity)
 //!   becomes that link's id, and a step that sets or removes it is turned to
 //!   point forward;
-//! - any other name is an error, in the Swift client's words. Nothing is
-//!   sent for it and no attribute is made for it: the write is one the
-//!   server would not take as written.
+//! - any other name is one the catalog does not have ([`Unread`]). The step
+//!   that uses it stays as it is written, and no attribute is made for it.
+//!   A write is never sent in part: with such a step, it is not sent.
 //!
 //! Only a text with a `/` in it is taken for a name. An id is a UUID and has
 //! none, so a write of this client's own is never changed here.
@@ -34,8 +34,47 @@
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use serde_json::Value;
 
-/// Why a write cannot be sent: a name no attribute of the server's answers to.
-pub(crate) type Unknown = String;
+/// Why a catalog cannot read a step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// It has no attribute of this name. It may have one another time.
+    NoAttribute(String),
+    /// A link is named from its far end, by this name, and points at no
+    /// entity there: there is nothing to turn round, and never will be.
+    NoEntity(String),
+}
+
+/// A write's steps, read by a catalog.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Named {
+    /// The steps, with the catalog's id for every attribute it could read.
+    /// `None` when none needed a change.
+    pub(crate) steps: Option<Value>,
+    /// The steps it could not read, by their place. They are as written.
+    pub(crate) unread: Vec<(usize, Unread)>,
+}
+
+impl Named {
+    /// The first name the catalog has no attribute for.
+    pub(crate) fn lacks(&self) -> Option<&str> {
+        self.unread.iter().find_map(|(_, why)| match why {
+            Unread::NoAttribute(name) => Some(name.as_str()),
+            Unread::NoEntity(_) => None,
+        })
+    }
+
+    /// The steps the catalog could read, of those that were `written`.
+    /// `None` when that is all of them, as they are.
+    pub(crate) fn readable(self, written: &Value) -> Option<Value> {
+        if self.unread.is_empty() {
+            return self.steps;
+        }
+        let steps = self.steps.as_ref().unwrap_or(written).as_array()?;
+        let is_read = |place: usize| self.unread.iter().all(|(unread, _)| *unread != place);
+        let read = steps.iter().enumerate().filter(|(place, _)| is_read(*place));
+        Some(read.map(|(_, step)| step.clone()).collect())
+    }
+}
 
 fn looks_named(id: &str) -> bool {
     id.contains('/')
@@ -60,7 +99,7 @@ impl<'a> Attr<'a> {
     }
 }
 
-fn attribute<'a>(written: &'a str, attrs: &'a AttrsStore) -> Result<Attr<'a>, Unknown> {
+fn attribute<'a>(written: &'a str, attrs: &'a AttrsStore) -> Result<Attr<'a>, Unread> {
     if !looks_named(written) || attrs.get_attr(written).is_some() {
         return Ok(Attr::AsWritten);
     }
@@ -77,9 +116,7 @@ fn attribute<'a>(written: &'a str, attrs: &'a AttrsStore) -> Result<Attr<'a>, Un
     if let Some(attr) = cuts().find_map(|(namespace, label)| attrs.rev_ident(namespace, label)) {
         return Ok(Attr::Reverse(&attr.id));
     }
-    Err(format!(
-        "Could not resolve '{written}' from the attrs returned by init-ok."
-    ))
+    Err(Unread::NoAttribute(written.to_string()))
 }
 
 /// The attribute a step means by `written`: its id, or the name it declares.
@@ -94,7 +131,7 @@ pub(crate) fn attribute_of<'a>(written: &str, attrs: &'a AttrsStore) -> Option<&
 
 /// A lookup, `[attribute, value]`, with its attribute named by the server's
 /// id. `None` when `value` is not a lookup or needs no change.
-fn lookup(value: &Value, attrs: &AttrsStore) -> Result<Option<Value>, Unknown> {
+fn lookup(value: &Value, attrs: &AttrsStore) -> Result<Option<Value>, Unread> {
     let Some([Value::String(written), of]) = value.as_array().map(Vec::as_slice) else {
         return Ok(None);
     };
@@ -108,7 +145,7 @@ fn lookup(value: &Value, attrs: &AttrsStore) -> Result<Option<Value>, Unknown> {
 }
 
 /// One step as the server reads it, or `None` when it already is.
-fn step(parts: &[Value], attrs: &AttrsStore) -> Result<Option<Vec<Value>>, Unknown> {
+fn step(parts: &[Value], attrs: &AttrsStore) -> Result<Option<Vec<Value>>, Unread> {
     let action = parts.first().and_then(Value::as_str);
     match (action, parts) {
         (
@@ -136,9 +173,7 @@ fn step(parts: &[Value], attrs: &AttrsStore) -> Result<Option<Vec<Value>>, Unkno
                         _ => false,
                     };
                     if !points_at_an_entity {
-                        return Err(format!(
-                            "Reverse relation '{written}' does not point to an entity id or lookup ref."
-                        ));
+                        return Err(Unread::NoEntity(written.clone()));
                     }
                     vec![kind.clone(), value, attribute, entity]
                 }
@@ -200,25 +235,23 @@ pub(crate) fn may_be_named(steps: &Value) -> bool {
     })
 }
 
-/// `steps` with every attribute named by the server's id for it, by the
-/// catalog `attrs`. `Ok(None)` when no step needed a change.
-///
-/// An error names the first attribute no id was found for. The write is then
-/// not changed at all: it is never sent in part.
-pub(crate) fn resolve(steps: &Value, attrs: &AttrsStore) -> Result<Option<Value>, Unknown> {
-    let Some(list) = steps.as_array() else {
-        return Ok(None);
-    };
+/// `steps` as the catalog `attrs` reads them: a step is given its ids whole
+/// or not at all.
+pub(crate) fn resolve(steps: &Value, attrs: &AttrsStore) -> Named {
     let mut changed: Option<Vec<Value>> = None;
-    for (at, one) in list.iter().enumerate() {
+    let mut unread = Vec::new();
+    let list = steps.as_array().map(Vec::as_slice).unwrap_or_default();
+    for (place, one) in list.iter().enumerate() {
         let Some(parts) = one.as_array() else {
             continue;
         };
-        if let Some(now) = step(parts, attrs)? {
-            changed.get_or_insert_with(|| list.clone())[at] = Value::Array(now);
+        match step(parts, attrs) {
+            Ok(None) => {}
+            Ok(Some(now)) => changed.get_or_insert_with(|| list.to_vec())[place] = Value::Array(now),
+            Err(why) => unread.push((place, why)),
         }
     }
-    Ok(changed.map(Value::Array))
+    Named { steps: changed.map(Value::Array), unread }
 }
 
 /// `steps` with every attribute the catalog holds named by what it is called
@@ -311,8 +344,10 @@ mod tests {
         )
     }
 
-    fn resolved(steps: Value) -> Result<Option<Value>, Unknown> {
-        resolve(&steps, &catalog())
+    /// The steps when all of them can be read, or the first reason one cannot.
+    fn resolved(steps: Value) -> Result<Option<Value>, Unread> {
+        let named = resolve(&steps, &catalog());
+        named.unread.into_iter().next().map_or(Ok(named.steps), |(_, why)| Err(why))
     }
 
     #[test]
@@ -400,33 +435,46 @@ mod tests {
         );
         assert_eq!(
             resolved(json!([["add-triple", "u1", "users/todos", 7]])),
-            Err(
-                "Reverse relation 'users/todos' does not point to an entity id or lookup ref."
-                    .to_string()
-            )
+            Err(Unread::NoEntity("users/todos".into()))
         );
     }
 
     #[test]
-    fn a_name_nothing_answers_to_is_an_error_and_the_write_is_not_changed_in_part() {
+    fn a_name_nothing_answers_to_is_said_wherever_it_stands() {
         for steps in [
-            json!([
-                ["add-triple", "e1", "todos/title", "one"],
-                ["add-triple", "e1", "todos/missing", "x"]
-            ]),
+            json!([["add-triple", "e1", "todos/missing", "x"]]),
             json!([["add-triple", ["todos/missing", "t"], "id-title", "x"]]),
             json!([["add-triple", "e1", "id-owner", ["todos/missing", "t"]]]),
             json!([["delete-entity", ["todos/missing", "t"]]]),
         ] {
             assert!(may_be_named(&steps));
-            assert_eq!(
-                resolved(steps),
-                Err(
-                    "Could not resolve 'todos/missing' from the attrs returned by init-ok."
-                        .to_string()
-                )
-            );
+            assert_eq!(resolved(steps), Err(Unread::NoAttribute("todos/missing".into())));
         }
+    }
+
+    /// What can be read is named and shown beside what cannot, which stays
+    /// as it was written.
+    #[test]
+    fn a_step_that_cannot_be_read_hides_no_other() {
+        let written = json!([
+            ["add-triple", "e1", "todos/title", "one"],
+            ["add-triple", "e1", "todos/missing", "x"],
+            ["add-triple", "u1", "users/todos", 7],
+            ["add-triple", "e1", "id-tags", "a"],
+        ]);
+        let title = json!(["add-triple", "e1", "id-title", "one"]);
+        let named = resolve(&written, &catalog());
+        assert_eq!(named.lacks(), Some("todos/missing"));
+        let unread = [(1, Unread::NoAttribute("todos/missing".into())), (2, Unread::NoEntity("users/todos".into()))];
+        assert_eq!(named.unread, unread);
+        assert_eq!(named.steps, Some(json!([title, written[1], written[2], written[3]])));
+        assert_eq!(named.readable(&written), Some(json!([title, written[3]])));
+
+        // Read once more, nothing is left to name.
+        let again = json!([title, written[1]]);
+        assert_eq!(resolve(&again, &catalog()).steps, None);
+        assert_eq!(resolve(&again, &catalog()).readable(&again), Some(json!([title])));
+        assert_eq!(resolve(&json!([title]), &catalog()).readable(&json!([title])), None);
     }
 
     #[test]
@@ -455,8 +503,8 @@ mod tests {
         // And back again is where it started.
         let named = name_steps(&own, &catalog());
         assert_eq!(
-            resolve(&named, &catalog()).unwrap(),
-            Some(json!([
+            resolved(named),
+            Ok(Some(json!([
                 ["add-triple", "e1", "id-title", "t", {"mode": "create"}],
                 ["add-triple", ["id-title", "t"], "id-owner", ["id-title", "u"]],
                 ["deep-merge-triple", "e1", "id-tags", {"a": 1}],
@@ -464,7 +512,7 @@ mod tests {
                 ["delete-entity", ["id-title", "t"], "todos"],
                 ["rule-params", "e1", "todos", {"k": "v"}],
                 ["add-attr", {"id": "id-title"}],
-            ]))
+            ])))
         );
     }
 }

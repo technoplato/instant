@@ -1580,8 +1580,10 @@ impl FfiStore {
     /// ([`migrate_from_swift_sqlite`]), so it is sent as that client would
     /// send it. It needs no catalog: made before the first connection, it
     /// waits on disk naming its attributes as the host does, and is given the
-    /// server's ids when a session opens. The text is kept beside the write
-    /// until the write is done with ([`FfiStore::write_body`]).
+    /// server's ids when a session opens. One that names an attribute the
+    /// server does not have yet waits, shown, until it has. The text is kept
+    /// beside the write until the write is done with
+    /// ([`FfiStore::write_body`]).
     ///
     /// Fails with `BadInput`, keeping nothing, when the text is not such a
     /// list in full.

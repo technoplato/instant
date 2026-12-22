@@ -36,7 +36,9 @@ fn left(earlier: Value, later: Value) -> Vec<Value> {
     let mut said = Said::default();
     said.add(&later, &attrs);
     let steps = earlier.as_array().expect("steps");
-    match said.leaves(&earlier, &attrs) {
+    let leaves = said.leaves(&earlier, &attrs);
+    assert!(leaves.is_none() || said.is_about(&subjects(&earlier, &attrs)), "the quick look sees nothing of it");
+    match leaves {
         None => steps.clone(),
         Some(places) => places.into_iter().map(|place| steps[place].clone()).collect(),
     }

@@ -29,6 +29,7 @@
 
 use super::*;
 use crate::reactor::Later;
+use std::hash::{Hash, Hasher};
 
 /// How long a refusal waits for the rows that may show there is nothing to
 /// refuse. The server answers a query within seconds, or fails it.
@@ -48,6 +49,27 @@ struct Said {
     steps: HashSet<(String, String, String, String)>,
     /// The entities removed, each with the namespace it was removed from.
     removed: HashSet<(String, Option<String>)>,
+    /// What all of it is about, as [`subjects`] numbers it: an attribute of
+    /// an entity, or the whole of one that was removed.
+    about: HashSet<u64>,
+}
+
+/// What a step may be about: an attribute of an entity, or one value of an
+/// attribute that holds many; or, with no facet, the entity.
+fn subject(entity: &str, facet: Option<&str>) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    (entity, facet).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// All that `steps` are about, and the entities it is of. Later steps that
+/// are about none of it leave them as they are, and that is quicker to see
+/// than to read what both say.
+fn subjects(steps: &Value, attrs: &AttrsStore) -> Arc<[u64]> {
+    let slots = slots_by_step(steps, attrs);
+    let of = |(_, slot): &(usize, Slot)| [subject(&slot.entity, None), subject(&slot.entity, Some(&slot.facet))];
+    let all: BTreeSet<u64> = slots.iter().flat_map(of).collect();
+    all.into_iter().collect()
 }
 
 impl Said {
@@ -56,6 +78,8 @@ impl Said {
             let step = &steps[place];
             // An entity named by a lookup may be another one by now.
             let (Some(kind), true) = (step[0].as_str(), step[1].is_string()) else { continue };
+            let facet = (kind != "delete-entity").then_some(slot.facet.as_str());
+            self.about.insert(subject(&slot.entity, facet));
             if kind == "delete-entity" {
                 self.removed.insert((slot.entity, step[2].as_str().map(String::from)));
                 continue;
@@ -68,6 +92,11 @@ impl Said {
             }
             self.steps.insert((kind.to_string(), slot.entity, slot.facet, canonical_json(&step[3])));
         }
+    }
+
+    /// Whether any of this is about one of these [`subjects`].
+    fn is_about(&self, subjects: &[u64]) -> bool {
+        subjects.iter().any(|subject| self.about.contains(subject))
     }
 
     /// Whether what is said here, after `step`, leaves nothing of it: the
@@ -153,7 +182,10 @@ pub(super) fn said_again(s: &mut ReactorState, mut taken: Vec<String>) -> Vec<St
         if is_one(write) {
             said.add(&write.tx_steps_json, attrs);
         } else if waits(write) {
-            left.extend(said.leaves(&write.tx_steps_json, attrs).map(|steps| (place, steps)));
+            let about = write.facts.subjects.get(attrs, || subjects(&write.tx_steps_json, attrs));
+            if said.is_about(&about) {
+                left.extend(said.leaves(&write.tx_steps_json, attrs).map(|steps| (place, steps)));
+            }
         }
     }
     for (place, steps) in left {

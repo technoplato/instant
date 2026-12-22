@@ -268,7 +268,7 @@ fn waiting(s: &ReactorState) -> Arc<Waiting> {
             let steps = if m.tx_id.is_some() && !not_kept.writes.contains(&m.client_event_id) {
                 m.changes_attrs().then(|| m.catalog_steps())?
             } else {
-                m.steps_by(attrs)?
+                m.steps_by(attrs)
             };
             Some(Wait { steps, made_at_ms: m.created_at_ms, changes_catalog: m.changes_attrs() })
         })
@@ -289,7 +289,7 @@ pub(super) fn took(s: &mut ReactorState, members: &[String]) {
     for m in s.pending_mutations.iter() {
         let steps = if members.contains(m.client_event_id.as_str()) {
             names.push(m.client_event_id.clone());
-            m.steps_by(&attrs)
+            Some(m.steps_by(&attrs))
         } else {
             // One taken before may have made the attributes these set.
             (m.tx_id.is_some() && m.changes_attrs()).then(|| m.catalog_steps())
@@ -339,7 +339,7 @@ fn named_by<'s>(steps: impl Iterator<Item = &'s Vec<CoreValue>>) -> Vec<Eid> {
 /// by a value, and one that changes the catalog the other writes are read
 /// by.
 pub(super) fn wrote(s: &ReactorState, write: &PendingMutation) {
-    let steps = write.steps_or_as_written(s.catalogs.all());
+    let steps = write.steps_by(s.catalogs.all());
     s.device.changes.note(named_by(steps.iter()));
     let reaches = |step: &Vec<CoreValue>| {
         step.first().and_then(CoreValue::as_str) == Some("delete-entity")
@@ -360,14 +360,15 @@ pub(super) fn catalog_changed(s: &ReactorState) {
         steps.iter().map(|step| entity_of(step)).collect()
     }
     // A write that calls its attributes by name may name another row than it
-    // did: a link may be held at its other end now. Or it names one only
-    // since now, or no more. One that nobody read has nothing to differ from.
+    // did: a link may be held at its other end now. Or one of its steps does
+    // something only since now, or no more. One that nobody read has nothing
+    // to differ from.
     let mut named: Vec<Steps> = Vec::new();
     for write in s.pending_mutations.iter() {
         let Some(before) = write.facts.steps.last() else { continue };
         let now = write.steps_by(attrs);
-        if before.as_ref().map(rows) != now.as_ref().map(rows) {
-            named.extend(before.into_iter().chain(now));
+        if rows(&before) != rows(&now) {
+            named.extend([before, now]);
         }
     }
     s.device.changes.note(named_by(named.iter().flat_map(|steps| steps.iter())));

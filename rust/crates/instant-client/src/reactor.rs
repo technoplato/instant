@@ -590,6 +590,9 @@ struct PendingMutation {
     /// An earlier process made it, so nobody here waits for its answer: the
     /// host is told by its id ([`Reactor::earlier_answers`]).
     earlier: bool,
+    /// The server's attributes when their ids were last looked up for the
+    /// names in the steps ([`writes::name_writes`]).
+    named_by: Option<Attributes>,
 }
 
 /// The number of the next query store lent out of the state (#3468).
@@ -623,9 +626,13 @@ struct WriteFacts {
     /// The steps that change the attribute catalog, alone.
     catalog_steps: std::sync::OnceLock<Steps>,
     /// [`PendingMutation::steps_by`].
-    steps: ReadBy<Option<Steps>>,
+    steps: ReadBy<Steps>,
+    /// [`PendingMutation::lacks`].
+    lacks: ReadBy<Option<Arc<str>>>,
     /// The namespaces the steps touch ([`touch`]).
     touches: ReadBy<Arc<touch::Touched>>,
+    /// What the steps say something of ([`writes::twice`]).
+    subjects: ReadBy<Arc<[u64]>>,
 }
 
 impl PendingMutation {
@@ -648,28 +655,31 @@ impl PendingMutation {
     }
 
     /// The steps as `attrs` reads them: a name in them is the attribute it
-    /// names there. `None` for a write with a name that is nothing's there:
-    /// it shows nothing.
-    fn steps_by(&self, attrs: &AttrsStore) -> Option<Steps> {
+    /// names there. One with a name that is nothing's there does nothing, and
+    /// is left out.
+    fn steps_by(&self, attrs: &AttrsStore) -> Steps {
         if !self.holds_names() {
-            return Some(self.tx_steps.clone());
+            return self.tx_steps.clone();
         }
-        self.facts.steps.get(attrs, || match crate::named_attrs::resolve(&self.tx_steps_json, attrs) {
-            Ok(Some(named)) => Some(Arc::new(writes::core_steps(&named))),
-            Ok(None) => Some(self.tx_steps.clone()),
-            Err(_) => None,
+        self.facts.steps.get(attrs, || {
+            let read = crate::named_attrs::resolve(&self.tx_steps_json, attrs).readable(&self.tx_steps_json);
+            read.map_or_else(|| self.tx_steps.clone(), |read| writes::core_steps(&read).into())
         })
     }
 
-    /// The steps as `attrs` reads them, or as written when it cannot.
-    fn steps_or_as_written(&self, attrs: &AttrsStore) -> Steps {
-        self.steps_by(attrs).unwrap_or_else(|| self.tx_steps.clone())
+    /// An attribute this write names that the server does not have, as far
+    /// as it last said: until it has, the write waits, and no server was
+    /// given it ([`writes::name_writes`]).
+    fn lacks(&self, server: Option<&AttrsStore>) -> Option<Arc<str>> {
+        let server = server.filter(|_| self.holds_names())?;
+        let lacks = || crate::named_attrs::resolve(&self.tx_steps_json, server).lacks().map(Arc::from);
+        self.facts.lacks.get(server, lacks)
     }
 
     /// The namespaces this write touches, as `attrs` reads it.
     fn touches(&self, attrs: &AttrsStore) -> Arc<touch::Touched> {
         self.facts.touches.get(attrs, || {
-            Arc::new(touch::Touched::of_steps(attrs, &self.steps_or_as_written(attrs)))
+            Arc::new(touch::Touched::of_steps(attrs, &self.steps_by(attrs)))
         })
     }
 
@@ -3289,9 +3299,7 @@ impl Reactor {
             let on = store.pending_writes().count();
             for mutation in &pending[on..] {
                 store.begin_write(mutation.event_id);
-                if let Some(steps) = mutation.steps_by(attrs) {
-                    store.transact_in_place(attrs, &steps);
-                }
+                store.transact_in_place(attrs, &mutation.steps_by(attrs));
             }
             if lend {
                 // The rebase is done; the answer is computed outside the
@@ -3618,11 +3626,11 @@ impl Reactor {
         Self::did_as_asked(cx, processed_tx_id);
 
         // Update attrs if the server sent new ones.
-        if let Some(said) = attrs.as_ref().and_then(parse_attrs) {
-            if s.catalogs.server_says(said) {
-                writes::save_attrs(s);
-                device_rt::catalog_changed(s);
-            }
+        let said = attrs.as_ref().and_then(parse_attrs);
+        let reads_differently = said.is_some_and(|said| s.catalogs.server_says(said));
+        if reads_differently {
+            writes::attributes_came(s);
+            device_rt::catalog_changed(s);
         }
 
         // Each computation is one query's new result: it brings that
@@ -3802,12 +3810,17 @@ impl Reactor {
         writes::twice::the_rows_came(cx, s);
 
         // Clean up confirmed mutations and recompute what changed: the
-        // queries refreshed, and those the cleaned-up writes can change
-        // (#3468), never every query.
+        // queries refreshed, and those the cleaned-up writes can change,
+        // never every query. Only where the attributes are others than they
+        // were is every query: the same rows may say more by them, and the
+        // server names none of those queries.
         //
         // Each is rebased under the lock, and its answer computed with the
         // lock free (#3468): subscribe, transact and liveness never wait on
         // a query being run.
+        if reads_differently {
+            updated = s.queries.keys().cloned().collect();
+        }
         let lent = match Self::cleanup_confirmed_mutations(s) {
             Some(touched) => Self::lend_queries_touched(s, &touched, &updated),
             None => Self::lend_queries(s, &updated),
@@ -3986,8 +3999,7 @@ impl Reactor {
                     }
                 }
                 // A write that names its attributes by what they are called
-                // is given the server's ids, or kept as a refusal when the
-                // server has no such attribute.
+                // is given the server's ids.
                 writes::name_writes(cx, s);
 
                 s.init_refused = None;

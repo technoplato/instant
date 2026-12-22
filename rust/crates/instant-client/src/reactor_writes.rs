@@ -15,7 +15,9 @@
 //!
 //! Sent means one frame at a time, with as many of the waiting writes in it
 //! as may share one: see "Sending" below. In which order, and when a write
-//! takes the place of one before it: see "The order of the line".
+//! takes the place of one before it: see "The order of the line". One that
+//! names an attribute the server does not have yet is passed over until it
+//! has: see "Writes that name their attributes".
 //!
 //! This file is a child of the reactor's module, so it reaches the reactor's
 //! state. It holds everything about writes and about the client's store: the
@@ -32,7 +34,7 @@ use super::{
     PendingTx, Reactor, ReactorState, SessionCtx,
 };
 use crate::connection::{ClientOptions, ConnectionConfig};
-use crate::named_attrs;
+use crate::named_attrs::{self, Unread};
 use crate::durable::{Durable, PageLimit, RefusedCounts, RefusedSummary};
 use crate::error::{ClientError, Result};
 use crate::failing::{self, Failure, ServerError};
@@ -42,7 +44,7 @@ use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, CompactStore, Eid};
 use crate::persist::{now_ms, EncodedDiff, EntityRows, Made, NewWrite, QueryMeta, Refusal, Slot, WriteState};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch, RwLock};
@@ -80,6 +82,8 @@ pub(super) struct Writes {
     /// Who hears what came of the writes an earlier process made
     /// ([`Reactor::earlier_answers`]).
     earlier: Option<mpsc::UnboundedSender<Answer>>,
+    /// The attributes a write waited for that the log has named already.
+    said_lacking: HashSet<Arc<str>>,
 }
 
 /// Whether a server was ever given a write, which decides whether its host
@@ -726,13 +730,11 @@ impl Reactor {
     /// made, in milliseconds since 1970, and decides its place among the
     /// writes no server was given; without it, it is made now.
     ///
-    /// It needs no catalog. With one, each name becomes the server's id here,
-    /// in the same hold of the state lock that fixes the write's place in the
-    /// line. With none, or with a name the catalog held does not have (it may
-    /// be older than the server's), the write waits as written and is named
-    /// when a session opens ([`name_writes`]): one the server's catalog still
-    /// has no attribute for becomes a refusal there, and is never sent in
-    /// part.
+    /// It needs no catalog. With one, each name it has becomes the server's id
+    /// here, in the same hold of the state lock that fixes the write's place
+    /// in the line. The others stay as written, and are given their ids once
+    /// the server says them ([`name_writes`]). Until then the write waits,
+    /// shown, and is never sent in part.
     pub async fn enqueue_named_as(
         &self,
         event_id: String,
@@ -742,10 +744,9 @@ impl Reactor {
     ) -> Result<QueuedWrite> {
         self.make(event_id, host_body, made_at_ms, |s| {
             Ok(match s.catalogs.server() {
-                Some(attrs) if named_attrs::may_be_named(&steps) => match named_attrs::resolve(&steps, attrs) {
-                    Ok(Some(named)) => named,
-                    Ok(None) | Err(_) => steps,
-                },
+                Some(attrs) if named_attrs::may_be_named(&steps) => {
+                    named_attrs::resolve(&steps, attrs).steps.unwrap_or(steps)
+                }
                 _ => steps,
             })
         })
@@ -862,17 +863,15 @@ impl Reactor {
     /// writes to or as a value.
     pub async fn waiting(&self, naming: &[String]) -> Vec<Waiting> {
         let named: HashSet<&str> = naming.iter().map(String::as_str).collect();
-        self.state
-            .read()
-            .await
-            .pending_mutations
+        let s = self.state.read().await;
+        s.pending_mutations
             .iter()
             .filter(|m| m.tx_id.is_none() && m.confirmed_at.is_none())
             .filter(|m| named.is_empty() || names_any(&m.tx_steps_json, &named))
             .map(|m| Waiting {
                 event_id: m.client_event_id.clone(),
                 created_at_ms: m.created_at_ms,
-                offered: m.given == Given::Yes,
+                offered: was_offered(m, s.catalogs.server()),
             })
             .collect()
     }
@@ -972,11 +971,6 @@ impl Reactor {
             given: entering.given,
             ..Default::default()
         };
-        // A catalog may have come since its steps were built with none.
-        if let Some(attrs) = s.catalogs.server() {
-            let store = s.writes.durable.as_ref().filter(|_| entering.on_disk);
-            let _ = name_write(&mut write, attrs, store);
-        }
         // The one whose place it takes, unless its host took it back.
         let over = entering
             .over
@@ -1092,55 +1086,31 @@ impl Reactor {
     /// `None` when there is no such refusal.
     ///
     /// A refusal brought across from a store the Swift client wrote names
-    /// its attributes by what they are called. With a catalog it goes back
-    /// in the line under the server's ids for them; when the catalog has no
-    /// attribute for a name, this fails and the refusal stays as it was. With
-    /// no catalog yet it goes back as written, and is named when a session
-    /// opens ([`name_writes`]).
+    /// its attributes by what they are called. It is given the server's ids
+    /// for them as any other write that does ([`name_writes`]).
     pub async fn send_again(&self, id: i64) -> Result<Option<QueuedWrite>> {
         let store = self.store().await?;
         let (created_at_ms, turn, resent) = {
             let mut s = self.state.write().await;
             let s = &mut *s;
-            let server = s.catalogs.server().cloned();
             let created_at_ms = s.writes.made_at(None);
             let turn = s.writes.turns.take(None, &s.writes.line);
             let resent = store.begin(move |tx| {
                 let Some(body) = tx.refused_body(id)? else {
-                    return Ok(Ok(None));
+                    return Ok(None);
                 };
-                let written = crate::persist::read_steps(&body).ok_or_else(|| {
+                let steps = crate::persist::read_steps(&body).ok_or_else(|| {
                     crate::persist::Error::Invariant(format!(
                         "refusal {id}'s steps are not JSON; it is left refused"
                     ))
                 })?;
-                let named = match &server {
-                    Some(attrs) if named_attrs::may_be_named(&written) => {
-                        match named_attrs::resolve(&written, attrs) {
-                            Ok(named) => named.map(|steps| (slots_of(&steps, attrs), steps)),
-                            Err(unknown) => return Ok(Err(unknown)),
-                        }
-                    }
-                    _ => None,
-                };
-                let Some(resent) = tx.send_again_at(id, Some(created_at_ms))? else {
-                    return Ok(Ok(None));
-                };
-                let steps = match named {
-                    Some((slots, steps)) => {
-                        tx.replace_steps(&resent.event_id, &steps.to_string(), &slots)?;
-                        steps
-                    }
-                    None => written,
-                };
-                Ok(Ok(Some((resent.event_id, steps))))
+                let resent = tx.send_again_at(id, Some(created_at_ms))?;
+                Ok(resent.map(|resent| (resent.event_id, steps)))
             });
             (created_at_ms, turn, resent)
         };
-        let (client_event_id, tx_steps) = match resent.await? {
-            Ok(None) => return Ok(None),
-            Ok(Some(resent)) => resent,
-            Err(unknown) => return Err(ClientError::Other(unknown)),
+        let Some((client_event_id, tx_steps)) = resent.await? else {
+            return Ok(None);
         };
         turn.arrive().await;
         let queued = self
@@ -1302,7 +1272,15 @@ impl Withdrawn {
 //   read back at launch           No, or Yes when the disk was told
 //
 // The disk is told before a frame goes out, so a process that ends with the
-// frame on the wire leaves the next one knowing.
+// frame on the wire leaves the next one knowing. It is told in one number, of
+// all that wait: also of a write the frame passes over, for an attribute the
+// server does not have. No server was given that one, whatever the disk says.
+
+/// Whether a server may have been given this write, in this process or an
+/// earlier one.
+fn was_offered(write: &PendingMutation, server: Option<&AttrsStore>) -> bool {
+    write.given == Given::Yes && write.lacks(server).is_none()
+}
 
 /// What [`Reactor::discard_waiting`] did with the writes it was named.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1333,7 +1311,7 @@ impl Reactor {
                 let waits = write.tx_id.is_none() && write.confirmed_at.is_none();
                 if !waits || !named.contains(write.client_event_id.as_str()) {
                     s.pending_mutations.push(write);
-                } else if write.given == Given::Yes {
+                } else if was_offered(&write, s.catalogs.server()) {
                     done.kept.push(write.client_event_id.clone());
                     s.pending_mutations.push(write);
                 } else {
@@ -1494,6 +1472,12 @@ impl Line {
         self.failures > 0 || self.refused_in_a_row >= 2
     }
 
+    /// Whether this write waits to be sent, to a server that has these
+    /// attributes.
+    fn is_to_go(&self, write: &PendingMutation, server: Option<&AttrsStore>) -> bool {
+        write.tx_id.is_none() && write.lacks(server).is_none() && !self.is_out(&write.client_event_id)
+    }
+
     /// Whether this write is not to be sent now: a frame the server has not
     /// answered holds it, or its answer is not understood yet.
     fn is_out(&self, id: &str) -> bool {
@@ -1559,7 +1543,7 @@ impl Writes {
 /// ([`twice`]).
 pub(super) fn connection_ready(s: &mut ReactorState) {
     for write in s.pending_mutations.iter_mut().filter(|write| write.tx_id.is_none()) {
-        write.again |= write.given == Given::Yes;
+        write.again |= was_offered(write, s.catalogs.server());
     }
     twice::said_again_before(s);
     let line = &mut s.writes.line;
@@ -1801,10 +1785,7 @@ pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Ou
         return None;
     }
 
-    let mut waiting = pending_mutations
-        .iter()
-        .filter(|m| m.tx_id.is_none() && !line.is_out(&m.client_event_id))
-        .peekable();
+    let mut waiting = pending_mutations.iter().filter(|m| line.is_to_go(m, catalogs.server())).peekable();
     let head = waiting.peek().filter(|m| yielding != Some(m.event_id))?;
     // A frame is all suspects or none, so that an answer to it says
     // something about the suspects and nothing else.
@@ -1931,10 +1912,7 @@ fn say_given(cx: &SessionCtx<'_>, s: &mut ReactorState) -> bool {
         return false;
     }
     let Some(durable) = &s.writes.durable else { return true };
-    let next = s
-        .pending_mutations
-        .iter()
-        .find(|m| m.tx_id.is_none() && !line.is_out(&m.client_event_id));
+    let next = s.pending_mutations.iter().find(|m| line.is_to_go(m, s.catalogs.server()));
     if next.is_none_or(|m| m.given != Given::No) {
         return true;
     }
@@ -2317,67 +2295,98 @@ pub(super) fn reconcile(s: &mut ReactorState) {
 // ---------------------------------------------------------------------------
 // Writes that name their attributes
 // ---------------------------------------------------------------------------
+//
+// A host may call an attribute by its name (`todos/color`) and leave its id to
+// this client: see `named_attrs.rs`. The server may have no attribute of that
+// name yet. A new version of an app writes a new field from its first launch,
+// and the server's schema is changed by someone else, at another time.
+//
+//   the line:  w1   w2   w3 {color}   w4
+//              └──┬──┘                └┬┘
+//                 sent                 sent: w3 holds nothing up
+//
+//   the server says it has todos/color ─▶ w3 is sent, before what was made
+//                                         after it and has not gone
+//
+// Until then w3 waits as any other write does: shown, kept, counted, and its
+// host may take it back. Nobody is told that it was refused. Nothing refused
+// it.
 
-/// Give every waiting write that names an attribute by what it is called
-/// (one of a host that keeps names, or brought across from its store: see
-/// [`crate::named_attrs`]) the server's ids, in the line and on disk. Done
-/// as a session opens, and before each frame of writes for those made since.
-///
-/// One that names what the server lacks becomes a refusal, in the Swift
-/// client's words: it is not sent, and no attribute is made for it. It is
-/// kept as it was written, to be sent again when the server has the
-/// attribute.
+/// Give every waiting write that names an attribute by what it is called (one
+/// of a host that keeps names, or brought across from its store) the server's
+/// ids, as far as it has them, in the line and on disk. Done as a session
+/// opens, and before each frame of writes for those made since; and once by
+/// each catalog.
 pub(super) fn name_writes(cx: &SessionCtx<'_>, s: &mut ReactorState) {
-    let is_unnamed = |m: &PendingMutation| m.tx_id.is_none() && m.holds_names();
-    let Some(attrs) = s.catalogs.server() else { return };
+    let Some(server) = s.catalogs.server() else { return };
+    let is_unnamed = |m: &PendingMutation| {
+        let is_named = |by: &super::Attributes| Arc::ptr_eq(by, &server.attrs);
+        m.tx_id.is_none() && m.holds_names() && !m.named_by.as_ref().is_some_and(is_named)
+    };
     if !s.pending_mutations.iter().any(is_unnamed) {
         return;
     }
-    let mut unknown: Vec<(String, String)> = Vec::new();
+    let mut lacking: BTreeMap<Arc<str>, usize> = BTreeMap::new();
+    let mut malformed: Vec<(String, String)> = Vec::new();
     for write in s.pending_mutations.iter_mut().filter(|m| is_unnamed(m)) {
         let store = s
             .writes
             .durable
             .as_ref()
             .filter(|_| s.writes.held.contains(&write.client_event_id));
-        if let Err(why) = name_write(write, attrs, store) {
-            unknown.push((write.client_event_id.clone(), why));
+        if let Some(link) = name_write(write, server, store) {
+            malformed.push((write.client_event_id.clone(), link));
+        } else if let Some(name) = write.lacks(Some(server)) {
+            *lacking.entry(name).or_default() += 1;
         }
     }
-    for (id, why) in unknown {
-        tracing::warn!(
-            event_id = %id,
-            "instant-client: a write names an attribute the server does not have ({why}); it is kept as a refusal and not sent"
-        );
+    for (name, writes) in lacking {
+        if s.writes.said_lacking.insert(name.clone()) {
+            tracing::warn!(
+                writes,
+                attribute = %name,
+                "instant-client: the server has no such attribute yet; the writes that name it wait for it"
+            );
+        }
+    }
+    // The Swift client's words for it.
+    for (id, link) in malformed {
+        let why = format!("Reverse relation '{link}' does not point to an entity id or lookup ref.");
+        tracing::warn!(event_id = %id, "instant-client: a write cannot be sent ({why}); it is kept as a refusal");
         let error = ServerError::new(None, Some("validation-failed".into()), Some(why), None, now_ms());
         refuse(cx.mutation_error_tx, s, &id, &error);
     }
 }
 
 /// Give one write the server's ids for the attributes it names, in memory
-/// and in `store`, when that holds it. It stays as it was when it names one
-/// the catalog lacks.
-fn name_write(
-    write: &mut PendingMutation,
-    attrs: &AttrsStore,
-    store: Option<&Durable>,
-) -> std::result::Result<(), String> {
-    if !write.holds_names() {
-        return Ok(());
+/// and in `store`, when that holds it. Returns the name of a link that points
+/// at no entity: a write with one is not changed, and can never be sent.
+fn name_write(write: &mut PendingMutation, server: &AttrsStore, store: Option<&Durable>) -> Option<String> {
+    let named = named_attrs::resolve(&write.tx_steps_json, server);
+    let malformed = named.unread.iter().find_map(|(_, why)| match why {
+        Unread::NoEntity(link) => Some(link.clone()),
+        Unread::NoAttribute(_) => None,
+    });
+    if malformed.is_some() {
+        return malformed;
     }
-    let Some(steps) = named_attrs::resolve(&write.tx_steps_json, attrs)? else { return Ok(()) };
-    if let Some(store) = store {
-        let slots = slots_of(&steps, attrs);
-        let (id, text) = (write.client_event_id.clone(), steps.to_string());
-        store.submit("name a write's attributes by the server's ids", move |tx| {
-            tx.replace_steps(&id, &text, &slots).map(|_| ())
-        });
+    let lacks: Option<Arc<str>> = named.lacks().map(Arc::from);
+    if let Some(steps) = named.steps {
+        if let Some(store) = store {
+            let slots = slots_of(&steps, server);
+            let (id, text) = (write.client_event_id.clone(), steps.to_string());
+            store.submit("name a write's attributes by the server's ids", move |tx| {
+                tx.replace_steps(&id, &text, &slots).map(|_| ())
+            });
+        }
+        write.tx_steps = core_steps(&steps).into();
+        write.tx_steps_json = steps;
+        write.shown.clear();
+        write.facts = Default::default();
     }
-    write.tx_steps = core_steps(&steps).into();
-    write.tx_steps_json = steps;
-    write.shown.clear();
-    write.facts = Default::default();
-    Ok(())
+    write.named_by = Some(server.attrs.clone());
+    write.facts.lacks.get(server, || lacks);
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -2453,8 +2462,15 @@ fn catalog_rows(attrs: &AttrsStore) -> Vec<(String, String)> {
     rows
 }
 
+/// The server said other attributes than before, in an open session: they are
+/// kept, and a write that waited for one of them can go.
+pub(super) fn attributes_came(s: &mut ReactorState) {
+    save_attrs(s);
+    s.writes.line.wake();
+}
+
 /// Keep the server's attributes, unless they are the ones already kept.
-pub(super) fn save_attrs(s: &mut ReactorState) {
+fn save_attrs(s: &mut ReactorState) {
     let (Some(durable), Some(server)) = (&s.writes.durable, s.catalogs.server()) else {
         return;
     };

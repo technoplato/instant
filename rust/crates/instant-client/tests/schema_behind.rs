@@ -158,8 +158,10 @@ async fn it_waits_through_a_restart_and_keeps_its_place() {
     let (reactor, durable) = home.started().await;
     reactor.declare_attrs(declared()).await;
     connected(&reactor).await;
+    let mut rows = todos(&reactor).await;
     hold(&reactor, "w-red", "t1", &[("title", "one"), ("color", "red")], 10).await;
     hold(&reactor, "w-plain", "t3", &[("title", "three")], 30).await;
+    draws(&mut rows, &["t1 one red", "t3 three -"]).await;
     eventually("the write after it goes", async || sent(&mock) == ["w-plain"]).await;
     eventually("it waits", async || waiting(&reactor).await == ["w-red"]).await;
     durable.flush().await.expect("flush");
@@ -219,14 +221,17 @@ async fn its_host_may_take_it_back_whenever_it_likes() {
     let mock = home.serve(Opts::default()).await;
     let (reactor, durable) = home.opened().await;
     reactor.declare_attrs(declared()).await;
+    let mut rows = todos(&reactor).await;
     hold(&reactor, "w-red", "t1", &[("color", "red")], 10).await;
     hold(&reactor, "w-blue", "t2", &[("color", "blue")], 20).await;
     hold(&reactor, "w-plain", "t3", &[("title", "three")], 30).await;
+    draws(&mut rows, &["t1 - red", "t2 - blue", "t3 three -"]).await;
     reactor.start().await.expect("start");
     eventually("the write after them goes", async || sent(&mock) == ["w-plain"]).await;
     eventually("they wait", async || waiting(&reactor).await == ["w-red", "w-blue"]).await;
     let done = reactor.discard_waiting(&["w-red".to_string()]).await.expect("taken back");
     assert_eq!((done.discarded, done.kept), (vec!["w-red".to_string()], vec![]));
+    draws(&mut rows, &["t2 - blue", "t3 three -"]).await;
     durable.flush().await.expect("flush");
     reactor.stop().await;
     mock.stop_listening().await;
