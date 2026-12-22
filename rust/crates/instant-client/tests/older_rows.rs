@@ -294,6 +294,54 @@ async fn a_client_brings_the_rest_behind_and_keeps_what_the_server_said_since() 
     reactor.stop().await;
 }
 
+/// The memory the copy gathered in is given back when the last row is in, and
+/// what finds a waiting write was beside it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_made_after_the_last_older_row_came_is_held_shown_and_sent() {
+    let dir = temp_dir("after");
+    let rust = copied_with_its_rows_behind(&dir, 40);
+    let mock = Mock::start(Opts { hold_transacts: true, ..Opts::default() }).await;
+    let reactor = client(&rust, &mock).await;
+    connected(&reactor).await;
+    let save = async |event: &str, title: &str| {
+        let steps = json!([["add-triple", note(30), "notes/title", title]]);
+        reactor.enqueue_named_as(event.to_string(), steps, None, None).await.expect("held");
+    };
+    save("before", "typed before").await;
+    assert_eq!(reactor.bring_older_rows(30).await.expect("bring the rest"), 40);
+    save("after", "typed after").await;
+    assert_eq!(notes_of(&reactor).await[&note(30)]["notes/title"], [json!("typed after")]);
+    for (idx, event) in ["before", "after"].into_iter().enumerate() {
+        wait_until(5_000, || mock.frames_with_op("transact").len() == idx + 1).await.expect("it is sent");
+        assert_eq!(mock.frames_with_op("transact")[idx].1["client-event-id"], json!(event));
+        mock.send(Ctl::ReplyTransact { idx, ok: true });
+    }
+    eventually("both are taken", async || reactor.waiting(&[]).await.is_empty()).await;
+    reactor.stop().await;
+}
+
+/// Two processes of one app may both be opened on a store whose rows are
+/// still behind, and both bring them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_clients_that_bring_the_same_rows_bring_each_once() {
+    let dir = temp_dir("two-clients");
+    let rust = copied_with_its_rows_behind(&dir, 600);
+    let mock = Mock::start(Opts::default()).await;
+    let (one, two) = (client(&rust, &mock).await, client(&rust, &mock).await);
+    let (first, second) = tokio::join!(one.bring_older_rows(12), two.bring_older_rows(12));
+    assert_eq!(first.expect("the first") + second.expect("the second"), 600);
+    for reactor in [&one, &two] {
+        assert_eq!(notes_of(reactor).await.len(), 600);
+        assert!(!reactor.older_rows_waiting().await.expect("ask"));
+    }
+    one.stop().await;
+    two.stop().await;
+    // Every one is found by the tables, not only by what a client had in memory.
+    let next = client(&rust, &mock).await;
+    assert_eq!(notes_of(&next).await.len(), 600);
+    next.stop().await;
+}
+
 /// A client on the store at `rust`, as an app opens one: a query no server
 /// has answered shows what the device holds.
 async fn client(rust: &Path, mock: &Mock) -> Reactor {

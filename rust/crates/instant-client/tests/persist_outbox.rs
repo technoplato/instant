@@ -1071,3 +1071,66 @@ fn a_write_in_the_place_of_another_is_the_one_that_is_held() {
     let mut store = Store::open(&path, OpenOptions::default()).unwrap();
     assert_eq!(waiting(&mut store), ["before", "alone"]);
 }
+
+// ---------------------------------------------------------------------------
+// Two clients of one file
+// ---------------------------------------------------------------------------
+
+/// Each client keeps in memory which places are free, where each write is and
+/// which number comes next. Two processes of one app may both have its store
+/// open, and neither puts a write where the other just put one.
+#[test]
+fn two_clients_of_one_file_hold_one_line() {
+    let path = temp_dir("two-clients").join("store.sqlite");
+    let open = || Store::open(&path, OpenOptions::default()).unwrap();
+    let mut one = open();
+    for event in ["done-0", "done-1", "done-2"] {
+        enqueue(&mut one, event, &[]);
+    }
+    assert_eq!(one.write(|tx| tx.remove_writes(&["done-0", "done-1", "done-2"])).unwrap(), 3);
+    let mut two = open();
+
+    let mut line: Vec<String> = (0..20).map(|n| format!("write-{n:02}")).collect();
+    for (n, event) in line.iter().enumerate() {
+        enqueue(if n % 2 == 0 { &mut one } else { &mut two }, event, &[slot("e1", "todos/title")]);
+    }
+    for (who, store) in [("the first", &mut one), ("the second", &mut two), ("the next", &mut open())] {
+        assert_eq!(waiting(store), line, "{who}");
+    }
+
+    // What one of them made, the other can say of what became of it.
+    two.write(|tx| tx.mark_confirmed("write-00", Some(1))).unwrap().expect("the first's is held");
+    one.write(|tx| tx.refuse("write-01", &permission_denied())).unwrap().expect("the second's is held");
+    assert_eq!(one.write(|tx| tx.remove_writes(&["write-00"])).unwrap(), 1);
+    enqueue(&mut two, "write-20", &[]);
+    enqueue(&mut one, "write-21", &[]);
+    line = (2..22).map(|n| format!("write-{n:02}")).collect();
+    for (who, store) in [("the first", &mut one), ("the second", &mut two), ("the next", &mut open())] {
+        assert_eq!(waiting(store), line, "{who}");
+        assert_eq!(store.read(|tx| tx.refused_counts()).unwrap().total, 1, "{who}");
+    }
+}
+
+#[test]
+fn clients_that_open_a_new_file_at_the_same_time_all_open_it() {
+    for round in 0..12 {
+        let path = temp_dir(&format!("at-once-{round}")).join("store.sqlite");
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let clients: Vec<_> = (0..4)
+            .map(|n| {
+                let (path, start) = (path.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mut store = Store::open(&path, OpenOptions::default())?;
+                    store.write(|tx| tx.enqueue(&write(&format!("from-{n}"), "[]", &[])))
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap().unwrap_or_else(|why| panic!("round {round}: {why}"));
+        }
+        let mut line = waiting(&mut Store::open(&path, OpenOptions::default()).unwrap());
+        line.sort();
+        assert_eq!(line, ["from-0", "from-1", "from-2", "from-3"], "round {round}");
+    }
+}

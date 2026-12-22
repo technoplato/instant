@@ -164,17 +164,103 @@ async fn a_write_sent_while_an_older_stores_rows_are_brought_waits_for_one_job_o
     let mut most = 0;
     let mut sent = 0;
     while !bring.is_finished() {
-        let before = durable.metrics().commits;
         // As a host's write goes in: one job, and the caller waits for it.
-        durable.run(|tx| tx.set_device_note("a write", Some("in"))).await.expect("a write");
-        most = most.max(durable.metrics().commits - before);
+        // Both counts are in the store's own order, so that a pause of this
+        // test's thread adds nothing: what was committed once the write was
+        // queued, and what was when it ran.
+        let store = durable.clone();
+        let write = durable.begin(move |tx| {
+            tx.set_device_note("a write", Some("in"))?;
+            Ok(store.metrics().commits)
+        });
+        let queued_at = durable.metrics().commits;
+        let ran_at = write.await.expect("a write");
+        most = most.max(ran_at.saturating_sub(queued_at));
         sent += 1;
         tokio::task::yield_now().await;
     }
     assert_eq!(bring.await.expect("the copy ran").expect("bring"), u64::from(NOTES));
     assert!(sent > 20, "{sent} writes were sent meanwhile");
-    // The job that ran when it was sent, its own, and one more that began
-    // before the count was read again.
-    assert!(most <= 3, "a write waited for {most} commits");
+    // The job of the copy that ran when the write was queued, and no other.
+    assert!(most <= 1, "a write waited for {most} commits");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What finds the entities is gathered in this client's memory over many
+/// turns, and another client of the file changes what they are found by. The
+/// copy says of no entity that the tables find it when they do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_ends_with_the_same_rows_whenever_another_client_writes() {
+    let dir = temp_dir("another");
+    let waiting = waiting_in(&dir);
+    let copy_of = |name: String| {
+        let path = dir.join(name);
+        std::fs::copy(&waiting, &path).expect("a copy of the new store");
+        path
+    };
+    let another = |path: &Path, note: Option<&str>| {
+        let mut other = crate::persist::Store::open(path, Default::default()).expect("open it too");
+        other.write(|tx| tx.set_device_note("another", note)).expect("a write of another client's");
+    };
+    let bring = async |path: &Path, after: Option<u64>| {
+        let (reactor, durable) = open(path).await;
+        reactor.device_read(newest()).await.expect("read");
+        let before = durable.metrics().commits;
+        let client = reactor.clone();
+        let bring = tokio::spawn(async move { client.bring_older_rows_once(12, A_RUN).await });
+        if let Some(after) = after {
+            while durable.metrics().commits - before < after && !bring.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            another(path, Some("was here"));
+        }
+        assert_eq!(bring.await.expect("the copy ran").expect("bring"), u64::from(NOTES), "{after:?}");
+        assert_eq!(reactor.device_read(newest()).await.expect("read").entities.len(), 3);
+        durable.metrics().commits - before
+    };
+    let alone = copy_of("alone.sqlite".to_string());
+    let commits = bring(&alone, None).await;
+    let whole = tables(&alone);
+    for after in 0..commits {
+        let path = copy_of(format!("another-{after}.sqlite"));
+        bring(&path, Some(after)).await;
+        another(&path, None);
+        assert_eq!(tables(&path), whole, "another client wrote after commit {after} of {commits}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// However often another client writes, the copy comes to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_ends_while_another_client_never_stops_writing() {
+    let dir = temp_dir("never-stops");
+    let path = waiting_in(&dir);
+    let (reactor, durable) = open(&path).await;
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writing = {
+        let (path, over) = (path.clone(), over.clone());
+        std::thread::spawn(move || {
+            let mut other = crate::persist::Store::open(&path, Default::default()).expect("open it too");
+            let mut n = 0;
+            while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                other.write(|tx| tx.set_device_note("another", Some(&n.to_string()))).expect("a write");
+                n += 1;
+            }
+            other.write(|tx| tx.set_device_note("another", None)).expect("the last write");
+            n
+        })
+    };
+    let brought = tokio::time::timeout(std::time::Duration::from_secs(120), reactor.bring_older_rows_once(4, A_RUN));
+    let brought = brought.await;
+    over.store(true, std::sync::atomic::Ordering::Relaxed);
+    let wrote = writing.join().expect("the other client");
+    assert_eq!(brought.expect("the copy ends").expect("bring"), u64::from(NOTES));
+    assert!(wrote > 20, "the other wrote {wrote} times");
+    drop((reactor, durable));
+    let found = tables(&path);
+    for table in ["entity ", "id ", "scope ", "value ", "index "] {
+        assert_eq!(found.iter().filter(|row| row.starts_with(table)).count(), NOTES as usize, "{table}");
+    }
+    assert!(!found.iter().any(|row| row.starts_with("note ")), "the copy is over");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::value::Value;
+use rusqlite::Connection;
 use serde_json::{json, Value as Json};
 
 use super::*;
 use crate::durable::{Durable, DurableOptions};
 use crate::persist::device::{eid, key_of, Fact, Held, Scope};
-use crate::persist::{Error, OpenOptions};
+use crate::persist::{Error, NewWrite, OpenOptions};
 
 /// Every row that finds an entity the store holds is in the tables or in the
 /// run, and no row there finds anything else.
@@ -424,6 +425,103 @@ fn an_emptied_run_gives_its_memory_back_and_can_be_filled_again() {
     store.write(|tx| tx.older_rows_take(notes(4_000..4_010))).expect("another turn");
     in_step(&mut store, "filled again");
     assert_eq!(of_a_list(&mut store, 1_001), 1_337);
+}
+
+/// What finds a waiting write is in memory beside the run.
+#[test]
+fn a_write_made_after_the_runs_memory_was_given_back_is_held_and_found() {
+    let mut store = store();
+    let make = |store: &mut Store, event: &str| {
+        store.write(|tx| tx.enqueue(&NewWrite { event_id: event, steps: "[]", slots: &[] })).expect(event);
+    };
+    make(&mut store, "done");
+    make(&mut store, "waits");
+    store.let_go_of_the_run().expect("let go");
+    make(&mut store, "after");
+    assert_eq!(store.write(|tx| tx.remove_writes(&["done"])).expect("done with"), 1);
+    make(&mut store, "last");
+    let line = store.read(|tx| tx.load_outbox()).expect("the line");
+    assert_eq!(line.iter().map(|row| row.event_id.as_str()).collect::<Vec<_>>(), ["waits", "after", "last"]);
+}
+
+// ---------------------------------------------------------------------------
+// Two clients of one file
+// ---------------------------------------------------------------------------
+
+/// Where a store of a test lies, in a folder of its own.
+fn file(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("instant-client-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a folder");
+    dir.join("store.sqlite")
+}
+
+fn open(path: &std::path::Path) -> Store {
+    Store::open(path, OpenOptions::default()).expect("open")
+}
+
+/// Each has a run, names and numbers of its own in memory, and each reads and
+/// writes the file as the other left it.
+#[test]
+fn two_clients_of_one_file_find_what_the_other_wrote() {
+    let path = file("two-clients");
+    let (mut one, mut two) = (open(&path), open(&path));
+    let both = |one: &mut Store, two: &mut Store, when: &str| {
+        in_step(one, &format!("the first, {when}"));
+        in_step(two, &format!("the second, {when}"));
+    };
+    made(&mut one, 0..3);
+    // An index the second does not know of when it was opened.
+    one.write(|tx| tx.device_index(&["notes/at".to_string()])).expect("make an index");
+    for round in 0..6 {
+        let first = 10 + round * 10;
+        made(&mut one, first..first + 5);
+        made(&mut two, first + 5..first + 10);
+        both(&mut one, &mut two, "each made some");
+        // Each changes and deletes what the other made.
+        taken(&mut two, vec![json!(["add-triple", id(first), "a-at", 1_000 + first])]);
+        taken(&mut one, vec![json!(["add-triple", id(first + 5), "a-at", 2_000 + first])]);
+        taken(&mut two, vec![json!(["delete-entity", id(first + 1), "notes"])]);
+        taken(&mut one, vec![json!(["delete-entity", id(first + 6), "notes"])]);
+        both(&mut one, &mut two, "each changed the other's");
+        let settling = if round % 2 == 0 { &mut one } else { &mut two };
+        settling.write(|tx| tx.settle_run(7)).expect("a part");
+        both(&mut one, &mut two, "one of them put a part of its run into the tables");
+        let settling = if round % 2 == 0 { &mut one } else { &mut two };
+        settling.write(|tx| tx.settle_whole_run()).expect("the rest");
+        both(&mut one, &mut two, "and the rest");
+    }
+    for store in [&mut one, &mut two] {
+        assert_eq!(count(store, "device_entities"), 3 + 6 * 8);
+        let lists: usize = (1_000..1_003).map(|list| of_a_list(store, list)).sum();
+        assert_eq!(lists, 3 + 6 * 8, "each is in its list, once");
+    }
+    drop((one, two));
+    in_step(&mut open(&path), "for the next process");
+}
+
+/// A name one of them gave a number is one the other reads, so that a change
+/// keeps what it did not name.
+#[test]
+fn a_client_reads_the_names_another_one_brought() {
+    let path = file("two-clients-names");
+    let (mut one, mut two) = (open(&path), open(&path));
+    let field = |n: u32, name: &str| {
+        vec![(
+            eid(&id(n)),
+            vec![Fact { attr: Arc::from(name), value: SVal::from_value(&Value::from_json(&json!("said"))), time: 7 }],
+        )]
+    };
+    made(&mut two, 1..2);
+    one.write(|tx| tx.device_import(field(2, "notes/new-to-both"))).expect("import");
+    two.write(|tx| tx.device_import(field(3, "notes/new-too"))).expect("import");
+    taken(&mut two, vec![json!(["add-triple", id(2), "a-at", 9])]);
+    for store in [&mut one, &mut two] {
+        let held = store.read(|tx| tx.device_entity(&eid(&id(2)))).expect("read").expect("held");
+        let names: Vec<&str> = held.facts.iter().map(|fact| &*fact.attr).collect();
+        assert_eq!(names, ["notes/at", "notes/new-to-both"]);
+        in_step(store, "each brought a name");
+    }
 }
 
 /// What the readers ask of the tables and the run, each statement a search
