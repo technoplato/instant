@@ -97,7 +97,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch, Mutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex, RwLock, RwLockWriteGuard};
 
 /// Refresh deltas: one query's result patched in place. In its own file.
 #[path = "reactor_delta.rs"]
@@ -1494,6 +1494,13 @@ impl SessionCtx<'_> {
     fn is_over(&self, s: &ReactorState) -> bool {
         self.opened_as != s.users
     }
+
+    /// The state, to take what this session says of its user. `None` once
+    /// it is over.
+    async fn state_of_its_user(&self) -> Option<RwLockWriteGuard<'_, ReactorState>> {
+        let s = self.state.write().await;
+        (!self.is_over(&s)).then_some(s)
+    }
 }
 
 impl Reactor {
@@ -1978,12 +1985,10 @@ impl Reactor {
                                     // lock BEFORE sending over the network so a
                                     // stalled socket never holds the state lock.
                                     let to_send: Vec<Outgoing> = {
-                                        let mut s = cx.state.write().await;
+                                        // Once it is over, what is queued is
+                                        // the next user's.
+                                        let Some(mut s) = cx.state_of_its_user().await else { continue };
                                         let s = &mut *s;
-                                        // What is queued now is the next user's.
-                                        if cx.is_over(s) {
-                                            continue;
-                                        }
 
                                         let mut queued: Vec<Outgoing> = Vec::new();
                                         while let Some(out) =
@@ -2077,10 +2082,7 @@ impl Reactor {
                                             // Announced under the lock a user
                                             // changes under: never a session
                                             // that is over by then.
-                                            let mut s = cx.state.write().await;
-                                            if cx.is_over(&s) {
-                                                continue;
-                                            }
+                                            let Some(mut s) = cx.state_of_its_user().await else { continue };
                                             authenticated_at = Some(Instant::now());
                                             *trouble = Trouble::default();
                                             if let Ok(mut l) = cx.link.lock() {
@@ -3538,11 +3540,8 @@ impl Reactor {
         processed_isn: Option<String>,
     ) {
         let state = cx.state;
-        let mut guard = state.write().await;
+        let Some(mut guard) = cx.state_of_its_user().await else { return };
         let s = &mut *guard;
-        if cx.is_over(s) {
-            return;
-        }
         Self::did_as_asked(cx, processed_tx_id);
         // The queries to compute once the lock is given up (#3468).
         let mut lent = Vec::new();
@@ -3614,11 +3613,8 @@ impl Reactor {
             link,
             ..
         } = cx;
-        let mut guard = state.write().await;
+        let Some(mut guard) = cx.state_of_its_user().await else { return };
         let s = &mut *guard;
-        if cx.is_over(s) {
-            return;
-        }
         Self::did_as_asked(cx, processed_tx_id);
 
         // Update attrs if the server sent new ones.
@@ -3957,11 +3953,8 @@ impl Reactor {
                 attrs,
             } => {
                 let user = user_from_init_ok(user, auth);
-                let mut s = state.write().await;
+                let Some(mut s) = cx.state_of_its_user().await else { return Handled::Continue };
                 let s = &mut *s;
-                if cx.is_over(s) {
-                    return Handled::Continue;
-                }
                 s.session_id = Some(session_id);
                 s.client_id = client_id;
                 s.user = user;
@@ -4071,10 +4064,7 @@ impl Reactor {
                 room_id,
                 data,
             } => {
-                let mut s = state.write().await;
-                if cx.is_over(&s) {
-                    return Handled::Continue;
-                }
+                let Some(mut s) = cx.state_of_its_user().await else { return Handled::Continue };
                 let keys = matching_room_keys(&s.rooms, room_type.as_deref(), &room_id);
                 for key in keys {
                     if let Some(room) = s.rooms.get_mut(&key) {
@@ -4090,10 +4080,7 @@ impl Reactor {
                 room_id,
                 edits,
             } => {
-                let mut s = state.write().await;
-                if cx.is_over(&s) {
-                    return Handled::Continue;
-                }
+                let Some(mut s) = cx.state_of_its_user().await else { return Handled::Continue };
                 let keys = matching_room_keys(&s.rooms, room_type.as_deref(), &room_id);
                 let mut malformed_total = 0usize;
                 for key in keys {
@@ -4121,10 +4108,7 @@ impl Reactor {
                 topic,
                 data,
             } => {
-                let s = state.read().await;
-                if cx.is_over(&s) {
-                    return Handled::Continue;
-                }
+                let Some(s) = cx.state_of_its_user().await else { return Handled::Continue };
                 let keys = matching_room_keys(&s.rooms, room_type.as_deref(), &room_id);
                 for key in keys {
                     if let Some(room) = s.rooms.get(&key) {
@@ -6490,9 +6474,9 @@ mod tests {
 
     /// The client becomes another user while the last one's connection is
     /// still open. Nothing of the new user's goes out over it, and what still
-    /// comes over it is not theirs: not its rows, not who is signed in, not
-    /// what it refuses. What it says of a write it was sent is true whoever
-    /// the user is now.
+    /// comes over it is not theirs: not its rows, not who is in a room or
+    /// what they say there, not who is signed in, not what it refuses. What
+    /// it says of a write it was sent is true whoever the user is now.
     #[tokio::test]
     async fn the_last_users_session_is_over_when_the_user_changes() {
         let field = |name: &str| {
@@ -6507,10 +6491,10 @@ mod tests {
             attrs: Some(serde_json::json!([field("id"), field("text")])),
         };
         let note = |id: &str| serde_json::json!([["add-triple", id, "a-id", id], ["add-triple", id, "a-text", "said"]]);
-        let refused = |what: &str| ServerMessage::Error {
+        let refused = |what: &str, op: &str| ServerMessage::Error {
             message: Some(format!("{what} is not for you")),
             hint: None,
-            original_event: None,
+            original_event: Some(serde_json::json!({"op": op})),
             status: Some(403),
             kind: Some("permission-denied".into()),
         };
@@ -6520,6 +6504,8 @@ mod tests {
         let last = session_of(&reactor);
         deliver_over(&last, None, hello("the last user")).await;
         let mut notes = reactor.subscribe(q.clone()).await;
+        let mut said = reactor.hear_room("chat", "1").await;
+        reactor.join_room("chat", "1").await;
         let of_the_last = reactor.enqueue_write(note("n1")).await.expect("held");
         let sent = writes::next_frame(&last, &mut *reactor.state.write().await).expect("it goes out");
 
@@ -6532,27 +6518,130 @@ mod tests {
             "a write of the new user's goes out over their own session"
         );
         notes.borrow_and_update();
-        let of_the_last = ServerMessage::AddQueryOk {
+        let theirs = serde_json::json!([{"data": {"datalog-result": {"join-rows": [[
+            ["n9", "a-id", "n9", 1], ["n9", "a-text", "theirs", 1],
+        ]]}}}]);
+        let answered = ServerMessage::AddQueryOk {
             q: q.clone(),
-            result: serde_json::json!([{"data": {"datalog-result": {"join-rows": [[
-                ["n9", "a-id", "n9", 1], ["n9", "a-text", "theirs", 1],
-            ]]}}}]),
+            result: theirs.clone(),
             processed_tx_id: Some(9),
             version: None,
             processed_isn: None,
         };
-        deliver_over(&last, None, of_the_last).await;
+        let changed = ServerMessage::RefreshOk {
+            computations: Some(serde_json::json!([{"instaql-query": q, "instaql-result": theirs}])),
+            attrs: None,
+            processed_tx_id: Some(9),
+            processed_isn: None,
+        };
+        let room = || (Some("chat".to_string()), "1".to_string());
+        let (room_type, room_id) = room();
+        let in_it = ServerMessage::RefreshPresence { room_type, room_id, data: serde_json::json!({"s1": {}}) };
+        let (room_type, room_id) = room();
+        let edits = serde_json::json!([[["s1"], "+", {}]]);
+        let came = ServerMessage::PatchPresence { room_type, room_id, edits };
+        let (room_type, room_id) = room();
+        let data = serde_json::json!("hush");
+        let word = ServerMessage::ServerBroadcast { room_type, room_id, topic: "talk".into(), data };
+        for of_the_last in [answered, changed, in_it, came, word] {
+            deliver_over(&last, None, of_the_last).await;
+        }
         let asked = reactor.state.read().await.requests.keys().next().cloned();
-        deliver_over(&last, asked.as_deref(), refused("this query")).await;
+        deliver_over(&last, asked.as_deref(), refused("this query", "add-query")).await;
         assert!(!notes.has_changed().expect("subscribed"), "its rows and refusals are the last user's");
+        assert_eq!(reactor.get_presence("chat", "1").await, None, "who is in the room with the last user");
+        assert!(said.try_recv().is_err(), "what the last user hears there");
+
         deliver_over(&last, None, hello("the last user")).await;
         assert_eq!((reactor.user().await, reactor.session_id().await), (None, None), "it signs nobody in");
+        deliver_over(&last, None, refused("this app", "init")).await;
+        assert_eq!(reactor.state.read().await.init_refused, None, "it turned the last user away");
 
         let next = session_of(&reactor);
         deliver_over(&next, None, hello("the new user")).await;
         let mut s = reactor.state.write().await;
         writes::connection_ready(&mut s);
         assert!(writes::next_frame(&next, &mut s).is_some(), "the new user's session sends it");
+    }
+
+    /// A host that says which sockets it is asked for.
+    struct Asked(mpsc::UnboundedSender<u64>);
+
+    impl crate::host::HostSocketDriver for Asked {
+        fn open(&self, connection: u64, _uri: &str, _max_message_size: u64) {
+            let _ = self.0.send(connection);
+        }
+
+        fn wake(&self) {}
+    }
+
+    /// The user changes while a session of the last one's is starting,
+    /// between two of its looks at the state. It asks for nothing more from
+    /// then on, and it never says that the client is signed in.
+    #[tokio::test]
+    async fn a_session_that_is_starting_is_over_when_the_user_changes() {
+        // Who asks for the state first has it first, so the change comes
+        // after exactly so many looks: the one at who was let in, and the one
+        // at what to ask again. Of what is ready at once a session takes
+        // any first, so each is done often enough to see all of them.
+        for looks in [1, 2].repeat(20) {
+            let (asked, mut opens) = mpsc::unbounded_channel();
+            let sockets = crate::host::HostSockets::new(Arc::new(Asked(asked)));
+            let options = ClientOptions::default().with_host_sockets(sockets.clone());
+            let config = ConnectionConfig::user("an-app", "the last user").with_ws_uri("ws://127.0.0.1:9");
+            let reactor = Reactor::with_options(config, options);
+            let _notes = reactor.subscribe(serde_json::json!({"notes": {}})).await;
+            reactor.start().await.expect("started");
+            let last = opens.recv().await.expect("it asks for a socket");
+            sockets.opened(last);
+            let mut sent = Vec::new();
+            while sent.is_empty() {
+                tokio::task::yield_now().await;
+                sent = sockets.take();
+            }
+
+            let mut held = reactor.state.clone().write_owned().await;
+            assert!(sockets.feed_text(last, r#"{"op":"init-ok","session-id":"s1","attrs":[]}"#));
+            while reactor.link.lock().expect("whole").progress.arrived == 0 {
+                tokio::task::yield_now().await;
+            }
+            for _ in 1..looks {
+                let mut next = Box::pin(reactor.state.clone().write_owned());
+                assert!(futures_util::poll!(&mut next).is_pending());
+                drop(held);
+                held = next.await;
+            }
+            let mut changes = Box::pin(reactor.change_current_user(Some("the new user".into())));
+            assert!(futures_util::poll!(&mut changes).is_pending());
+            drop(held);
+            changes.await;
+            {
+                // The session has had its next look by now, and cannot end
+                // before it has one more.
+                let _held = reactor.state.write().await;
+                assert_eq!(*reactor.status_rx.borrow(), ConnectionStatus::Opened, "after {looks} looks");
+            }
+
+            let next = opens.recv().await.expect("it asks for a socket for the new user");
+            sockets.opened(next);
+            while !sent.iter().any(|command| command.connection() == next) {
+                tokio::task::yield_now().await;
+                sent.extend(sockets.take());
+            }
+            let said_over = |connection: u64| -> Vec<Value> {
+                sent.iter()
+                    .filter_map(|command| match command {
+                        crate::host::HostCommand::Text { connection: over, text } if *over == connection => {
+                            Some(serde_json::from_str(text).expect("a frame"))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let ops: Vec<Value> = said_over(last).iter().map(|frame| frame["op"].clone()).collect();
+            assert_eq!(ops, ["init", "add-query"][..looks], "what it asked");
+            assert_eq!(said_over(next)[0]["refresh-token"], "the new user");
+        }
     }
 
     /// A reactor holding the fixture's rows for two queries, `{"users": {}}`
