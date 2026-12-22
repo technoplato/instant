@@ -19,10 +19,15 @@
 //!
 //! The counts are the process's own, so a test that reads them holds
 //! [`alone`] for as long as it measures.
+//!
+//! The same layer can refuse ([`in_trouble`]): a disk with no room, or one
+//! whose files are sealed. It answers as the system's own layer does then, so
+//! what SQLite makes of it, and what the client makes of that, are the real
+//! thing.
 
 use rusqlite::ffi;
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
 
 /// What was written, in bytes, and how often the disk was asked to keep it.
@@ -75,6 +80,40 @@ pub(crate) fn alone() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// What is wrong with the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Trouble {
+    /// It has no room: nothing can be written.
+    Full = 1,
+    /// Its files are sealed, as a phone's are until it is first unlocked:
+    /// none can be opened, read, written or locked.
+    Sealed = 2,
+}
+
+static TROUBLE: AtomicU8 = AtomicU8::new(0);
+
+fn is(trouble: Trouble) -> bool {
+    TROUBLE.load(Ordering::SeqCst) == trouble as u8
+}
+
+/// The disk is in this trouble, for every file this process opened since
+/// [`alone`] was first called, until what this returns is dropped. Hold
+/// [`alone`] for as long.
+#[must_use]
+pub(crate) fn in_trouble(trouble: Trouble) -> InTrouble {
+    TROUBLE.store(trouble as u8, Ordering::SeqCst);
+    InTrouble(())
+}
+
+pub(crate) struct InTrouble(());
+
+impl Drop for InTrouble {
+    fn drop(&mut self) {
+        TROUBLE.store(0, Ordering::SeqCst);
+    }
+}
+
 /// A file's methods as SQLite's own layer gave them, with the ones that write
 /// replaced. `methods` is first: SQLite is handed a pointer to it, and that
 /// pointer is this struct's.
@@ -90,9 +129,31 @@ unsafe fn counted(file: *mut ffi::sqlite3_file) -> &'static Counted {
 }
 
 unsafe extern "C" fn write(file: *mut ffi::sqlite3_file, from: *const c_void, n: c_int, at: i64) -> c_int {
+    if is(Trouble::Full) {
+        return ffi::SQLITE_FULL;
+    }
+    if is(Trouble::Sealed) {
+        return ffi::SQLITE_IOERR_WRITE;
+    }
     let file_of = counted(file);
     file_of.into.fetch_add(n as u64, Ordering::Relaxed);
     ((*file_of.inner).xWrite.expect("a file is written"))(file, from, n, at)
+}
+
+unsafe extern "C" fn read(file: *mut ffi::sqlite3_file, into: *mut c_void, n: c_int, at: i64) -> c_int {
+    if is(Trouble::Sealed) {
+        return ffi::SQLITE_IOERR_READ;
+    }
+    ((*counted(file).inner).xRead.expect("a file is read"))(file, into, n, at)
+}
+
+/// Every transaction over a log begins with one of these. What is locked can
+/// always be let go of.
+unsafe extern "C" fn lock(file: *mut ffi::sqlite3_file, from: c_int, n: c_int, how: c_int) -> c_int {
+    if is(Trouble::Sealed) && how & ffi::SQLITE_SHM_LOCK != 0 {
+        return ffi::SQLITE_IOERR_SHMLOCK;
+    }
+    ((*counted(file).inner).xShmLock.expect("a log is locked"))(file, from, n, how)
 }
 
 unsafe extern "C" fn sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
@@ -116,6 +177,10 @@ unsafe extern "C" fn open(
     flags: c_int,
     out: *mut c_int,
 ) -> c_int {
+    if is(Trouble::Sealed) {
+        (*file).pMethods = std::ptr::null();
+        return ffi::SQLITE_CANTOPEN;
+    }
     let inner = INNER.load(Ordering::Acquire) as *mut ffi::sqlite3_vfs;
     // The layer reads its own settings from the struct it is handed: this
     // one is a copy of it, and holds the same.
@@ -134,6 +199,10 @@ unsafe extern "C" fn open(
     let own = (*file).pMethods;
     let mut methods = *own;
     methods.xWrite = Some(write);
+    methods.xRead = Some(read);
+    if methods.xShmLock.is_some() {
+        methods.xShmLock = Some(lock);
+    }
     methods.xSync = Some(sync);
     let kept: &'static Counted = Box::leak(Box::new(Counted { methods, inner: own, into }));
     (*file).pMethods = &kept.methods;
