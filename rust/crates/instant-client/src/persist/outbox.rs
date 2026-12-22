@@ -8,9 +8,69 @@
 //!               refused (summary) ◀──────────── refused_slots.covered_by
 //!               refused_bodies (read by id only)
 //! ```
+//!
+//! A waiting write is one row: what it is sent as, what it sets and what its
+//! host made it from are one value of it ([`super::body`]). What finds a row
+//! by its write's id is in this process's memory, for one process has the
+//! store open. So a write made is one page of the file, a write accepted is
+//! that page again, and one done with is that page a third time, with others
+//! that are done:
+//!
+//! ```text
+//!   place 1  w7 pending                temp.write_at      w7 ▶ 1, w9 ▶ 3
+//!   place 2  (nobody's: state is NULL) temp.free_places   2, the next write's
+//!   place 3  w9 confirmed              temp.accepted      w9's number ▶ 3
+//! ```
+//!
+//! The first [`PLACES`] places stay when their writes are done with, each for
+//! the next write to be put in: a row taken out gives its page back and the
+//! next takes it again, four pages changed where one is. The places a long
+//! line took after those go with their writes, and so does a body too long
+//! for a page.
 
+use super::body::{pack, Body};
 use super::{Error, Result, Retention, Tx, WhenFull};
-use rusqlite::params;
+use rusqlite::{params, Connection};
+
+/// How many places are kept for writes to come: a line of this many is a
+/// long one while there is a connection, and with none it grows past them.
+const PLACES: i64 = 16;
+
+/// What finds a waiting write, in memory (`temp_store`). SQLite's own tables,
+/// so what a transaction changed here is undone when it is.
+const IN_MEMORY: &str = r#"
+CREATE TEMP TABLE write_at (event_id TEXT PRIMARY KEY NOT NULL, place INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TEMP TABLE free_places (place INTEGER PRIMARY KEY);
+CREATE TEMP TABLE accepted (seq INTEGER PRIMARY KEY, place INTEGER NOT NULL);
+"#;
+
+/// Work out from the rows what finds each. Returns the highest number a
+/// waiting write has, and the latest time one says it was made; 0 for none.
+pub(super) fn prepare(conn: &Connection) -> Result<(i64, i64)> {
+    conn.execute_batch(IN_MEMORY)?;
+    let mut write_at = conn.prepare("INSERT OR IGNORE INTO temp.write_at (event_id, place) VALUES (?1, ?2)")?;
+    let mut free = conn.prepare("INSERT INTO temp.free_places (place) VALUES (?1)")?;
+    let mut accepted = conn.prepare("INSERT OR IGNORE INTO temp.accepted (seq, place) VALUES (?1, ?2)")?;
+    let mut select = conn.prepare("SELECT place, state, seq, created_at_ms, event_id FROM main.outbox")?;
+    let mut rows = select.query(())?;
+    let (mut newest, mut latest) = (0, 0);
+    while let Some(row) = rows.next()? {
+        let place: i64 = row.get(0)?;
+        let state: Option<String> = row.get(1)?;
+        let Some(state) = state else {
+            free.execute([place])?;
+            continue;
+        };
+        let seq: i64 = row.get(2)?;
+        newest = newest.max(seq);
+        latest = latest.max(row.get(3)?);
+        write_at.execute(params![row.get::<_, String>(4)?, place])?;
+        if state == "confirmed" {
+            accepted.execute([seq, place])?;
+        }
+    }
+    Ok((newest, latest))
+}
 
 /// One thing a write sets: an entity and a facet of it.
 ///
@@ -58,13 +118,6 @@ impl Slot {
     }
 }
 
-/// One slot of a write in the line. A write's last step on a slot is the one
-/// that says what the slot holds: an insert followed by a retraction of the
-/// same slot says nothing.
-pub(super) const SLOT_OF_A_WRITE: &str =
-    "INSERT INTO outbox_slots (seq, entity, facet, said) VALUES (?1, ?2, ?3, ?4)
-     ON CONFLICT (seq, entity, facet) DO UPDATE SET said = excluded.said";
-
 /// A write to hold until the server has passed it.
 #[derive(Debug, Clone, Copy)]
 pub struct NewWrite<'a> {
@@ -73,6 +126,19 @@ pub struct NewWrite<'a> {
     /// The write's steps, as the text sent to the server.
     pub steps: &'a str,
     pub slots: &'a [Slot],
+}
+
+/// What else is known of a write when it is made.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Made<'a> {
+    /// The text its host made it from, to be read back with it.
+    pub host_body: Option<&'a str>,
+    /// When its host says it was made, in milliseconds since 1970. Without
+    /// one it is made now, after every other write.
+    pub at_ms: Option<i64>,
+    /// A server is given it as soon as it is held: a session is open, and
+    /// nothing will ask again before it is sent ([`Tx::offered_up_to_now`]).
+    pub offered: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,18 +165,6 @@ pub struct OutboxRow {
     pub offered: bool,
 }
 
-/// A write waiting in the line, without its body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Waiting {
-    /// Its place in the line: a later write has a higher one, and none is
-    /// used twice.
-    pub place: i64,
-    pub event_id: String,
-    pub created_at_ms: i64,
-    /// A server may have been given it, in this process or an earlier one.
-    pub offered: bool,
-}
-
 /// What marking a write accepted did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Confirmed {
@@ -122,7 +176,7 @@ pub struct Confirmed {
 /// A refused write put back in the outbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resent {
-    /// Its new place in the line.
+    /// Its new number.
     pub seq: i64,
     pub event_id: String,
     pub steps: String,
@@ -133,9 +187,9 @@ pub struct Resent {
 pub struct HeldWrite {
     /// Its steps, as the text sent to the server.
     pub steps: String,
-    /// The text its host made it from: the host's own when it gave one
-    /// ([`Tx::keep_host_body`]), else the body a Swift client's store held
-    /// for it when the write was brought across from one.
+    /// The text its host made it from: the host's own when it gave one, else
+    /// the body a Swift client's store held for it when the write was brought
+    /// across from one.
     pub host_body: Option<String>,
     pub created_at_ms: i64,
     /// The server refused it; else it waits in the line.
@@ -214,6 +268,7 @@ pub struct PageLimit(u16);
 
 impl PageLimit {
     pub const MAX: u16 = 500;
+    pub const ONE: PageLimit = PageLimit(1);
 
     pub fn new(rows: u16) -> Option<PageLimit> {
         (1..=Self::MAX).contains(&rows).then_some(PageLimit(rows))
@@ -232,111 +287,205 @@ macro_rules! superseded {
     };
 }
 
+fn unreadable(place: i64, why: String) -> Error {
+    Error::Invariant(format!("the body of the write at place {place} does not read: {why}"))
+}
+
 impl Tx<'_> {
     // ----- the outbox ------------------------------------------------------
 
-    /// Hold a write. Returns its place in the line. Called again with an
-    /// event id already held, it changes nothing and returns that write's
-    /// place: a caller that cannot tell whether its first call landed may
-    /// call again.
+    /// Hold a write. Returns its number: a later one's is higher. Called
+    /// again with an event id already held, it changes nothing and returns
+    /// that write's number: a caller that cannot tell whether its first call
+    /// landed may call again.
     ///
-    /// The common call is one insert: the write is put in the line, and only
-    /// when its id is already there is anything read. While no refusal is
-    /// held, none is looked for.
+    /// The common call changes one row. While no refusal is held, none is
+    /// looked for.
     pub fn enqueue(&mut self, write: &NewWrite<'_>) -> Result<i64> {
-        self.enqueue_offered(write, false)
+        self.enqueue_made(write, Made::default())
     }
 
-    /// [`Tx::enqueue`], saying whether a server is given the write as soon as
-    /// it is held: a session is open, and nothing will ask again before it is
-    /// sent ([`Tx::offered_up_to_now`]).
-    pub(crate) fn enqueue_offered(&mut self, write: &NewWrite<'_>, offered: bool) -> Result<i64> {
-        if self.known.refusals > 0 {
-            let refused: Option<i64> = self.row(
-                "SELECT id FROM refused WHERE event_id = ?1",
-                [write.event_id],
-                |r| r.get(0),
-            )?;
-            if refused.is_some() {
-                return Err(Error::Invariant(format!(
-                    "write {} was refused by the server; send it again by its refusal, not as a new write",
-                    write.event_id
-                )));
-            }
-        }
-        match self.insert_pending(write.event_id, write.steps, write.slots.iter(), offered)? {
+    /// [`Tx::enqueue`], saying what else is known of the write.
+    pub fn enqueue_made(&mut self, write: &NewWrite<'_>, made: Made<'_>) -> Result<i64> {
+        self.is_not_refused(write.event_id)?;
+        let body = pack(write.steps, write.slots, made.host_body);
+        match self.put_in_line(write.event_id, &body, made.at_ms, made.offered)? {
             Some(seq) => Ok(seq),
-            None => Ok(self
-                .tx
-                .prepare_cached("SELECT seq FROM outbox WHERE event_id = ?1")?
-                .query_row([write.event_id], |r| r.get(0))?),
+            None => self
+                .row(
+                    "SELECT seq FROM main.outbox WHERE place = (SELECT place FROM temp.write_at WHERE event_id = ?1)",
+                    [write.event_id],
+                    |r| r.get(0),
+                )?
+                .ok_or_else(|| Error::Invariant(format!("write {} is held nowhere", write.event_id))),
         }
     }
 
-    /// Put a write at the end of the line. `None`, changing nothing, when
-    /// the line already holds a write with this id.
-    fn insert_pending<'s>(
+    /// Hold a write in the place of `replaced`, one that says nothing this
+    /// one does not say again and that no server was given: the line then
+    /// holds one write for the two. When `replaced` does not wait any more,
+    /// this is [`Tx::enqueue_made`].
+    pub fn enqueue_over(&mut self, replaced: &str, write: &NewWrite<'_>, made: Made<'_>) -> Result<i64> {
+        let place = self.place_of(replaced)?;
+        let (Some(place), None) = (place, self.place_of(write.event_id)?) else {
+            return self.enqueue_made(write, made);
+        };
+        self.is_not_refused(write.event_id)?;
+        let seq = self.known.next_seq;
+        let at = self.made_at(made.at_ms);
+        let put = self.exec(
+            "UPDATE main.outbox
+                SET seq = ?2, event_id = ?3, created_at_ms = ?4, attempts = 0, last_error = NULL, offered = ?5, body = ?6
+              WHERE place = ?1 AND state = 'pending'",
+            params![place, seq, write.event_id, at, made.offered, pack(write.steps, write.slots, made.host_body)],
+        )?;
+        if put == 0 {
+            return self.enqueue_made(write, made);
+        }
+        self.exec("DELETE FROM temp.write_at WHERE event_id = ?1", [replaced])?;
+        self.exec("INSERT INTO temp.write_at (event_id, place) VALUES (?1, ?2)", params![write.event_id, place])?;
+        self.known.next_seq = seq + 1;
+        self.counts.outbox_enqueues += 1;
+        Ok(seq)
+    }
+
+    /// A write the server refused is sent again by its refusal: under its id
+    /// there is no new one.
+    fn is_not_refused(&self, event_id: &str) -> Result<()> {
+        if self.known.refusals > 0 && self.refused_id(event_id)?.is_some() {
+            return Err(Error::Invariant(format!(
+                "write {event_id} was refused by the server; send it again by its refusal, not as a new write"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The place of the write held under this id.
+    fn place_of(&self, event_id: &str) -> Result<Option<i64>> {
+        self.row("SELECT place FROM temp.write_at WHERE event_id = ?1", [event_id], |r| r.get(0))
+    }
+
+    /// When a write was made: as its host says, or now, and then after every
+    /// other write, whatever the clock says.
+    fn made_at(&mut self, said: Option<i64>) -> i64 {
+        let at = said.unwrap_or_else(|| self.now.max(self.known.last_made + 1));
+        self.known.last_made = self.known.last_made.max(at);
+        at
+    }
+
+    /// Put a write in the line. `None`, changing nothing, when the line
+    /// already holds one with this id.
+    pub(super) fn put_in_line(
         &mut self,
         event_id: &str,
-        steps: &str,
-        slots: impl Iterator<Item = &'s Slot>,
+        body: &[u8],
+        made_at: Option<i64>,
         offered: bool,
     ) -> Result<Option<i64>> {
-        let seq: Option<i64> = self.row(
-            "INSERT INTO outbox (event_id, steps, state, created_at_ms, offered)
-             VALUES (?1, ?2, 'pending', ?3, ?4)
-             ON CONFLICT (event_id) DO NOTHING
-             RETURNING seq",
-            params![event_id, steps, self.now, offered],
-            |r| r.get(0),
-        )?;
-        let Some(seq) = seq else { return Ok(None) };
-        let mut insert = self.tx.prepare_cached(
-            SLOT_OF_A_WRITE,
-        )?;
-        for slot in slots {
-            insert.execute(params![seq, slot.entity, slot.facet, slot.said])?;
+        if self.place_of(event_id)?.is_some() {
+            return Ok(None);
         }
+        let seq = self.known.next_seq;
+        let at = self.made_at(made_at);
+        let free: Option<i64> =
+            self.row("SELECT MIN(place) FROM temp.free_places", (), |r| r.get(0))?.flatten();
+        let place = match free {
+            Some(place) => {
+                self.exec("DELETE FROM temp.free_places WHERE place = ?1", [place])?;
+                self.exec(
+                    "UPDATE main.outbox
+                        SET seq = ?2, event_id = ?3, state = 'pending', tx_id = NULL, created_at_ms = ?4,
+                            confirmed_at_ms = NULL, attempts = 0, last_error = NULL, offered = ?5, body = ?6
+                      WHERE place = ?1",
+                    params![place, seq, event_id, at, offered, body],
+                )?;
+                place
+            }
+            None => {
+                self.exec(
+                    "INSERT INTO main.outbox (seq, event_id, state, created_at_ms, offered, body)
+                     VALUES (?1, ?2, 'pending', ?3, ?4, ?5)",
+                    params![seq, event_id, at, offered, body],
+                )?;
+                self.tx.last_insert_rowid()
+            }
+        };
+        self.exec("INSERT INTO temp.write_at (event_id, place) VALUES (?1, ?2)", params![event_id, place])?;
+        self.known.next_seq = seq + 1;
         self.counts.outbox_enqueues += 1;
         Ok(Some(seq))
     }
 
-    /// Give a write that is still waiting other steps, and the slots they
-    /// set: for a write whose steps named attributes by what they are called
-    /// and now name them by the server's ids. Its id, its place in the line
-    /// and when it was made stay. `false`, changing nothing, when the store
-    /// does not hold the write as pending.
-    pub fn replace_steps(&mut self, event_id: &str, steps: &str, slots: &[Slot]) -> Result<bool> {
-        let seq: Option<i64> = self.row(
-            "UPDATE outbox SET steps = ?2 WHERE event_id = ?1 AND state = 'pending' RETURNING seq",
-            params![event_id, steps],
-            |r| r.get(0),
-        )?;
-        let Some(seq) = seq else { return Ok(false) };
-        self.exec("DELETE FROM outbox_slots WHERE seq = ?1", [seq])?;
-        let mut insert = self.tx.prepare_cached(
-            SLOT_OF_A_WRITE,
-        )?;
-        for slot in slots {
-            insert.execute(params![seq, slot.entity, slot.facet, slot.said])?;
-        }
+    /// The write held under this id is done with. `false` when none was.
+    fn leave_line(&mut self, event_id: &str) -> Result<bool> {
+        let Some(place) = self.place_of(event_id)? else { return Ok(false) };
+        let seq: Option<i64> = if place <= PLACES {
+            self.exec("INSERT INTO temp.free_places (place) VALUES (?1)", [place])?;
+            self.row(
+                "UPDATE main.outbox
+                    SET state = NULL, body = CASE WHEN length(body) > 4000 THEN NULL ELSE body END
+                  WHERE place = ?1 RETURNING seq",
+                [place],
+                |r| r.get(0),
+            )?
+        } else {
+            self.row("DELETE FROM main.outbox WHERE place = ?1 RETURNING seq", [place], |r| r.get(0))?
+        };
+        self.exec("DELETE FROM temp.write_at WHERE event_id = ?1", [event_id])?;
+        self.exec("DELETE FROM temp.accepted WHERE seq = ?1", [seq])?;
         Ok(true)
     }
 
-    /// Every write held, in the order it was made.
+    /// What the write at `place` holds.
+    fn body_at(&self, place: i64) -> Result<Body> {
+        let read = self
+            .row("SELECT body FROM main.outbox WHERE place = ?1", [place], |r| {
+                Ok(Body::read(r.get_ref(0)?.as_blob().unwrap_or_default()))
+            })?
+            .unwrap_or_else(|| Err("nothing is there".to_string()));
+        read.map_err(|why| unreadable(place, why))
+    }
+
+    /// The slots the write at `place` sets.
+    fn slots_at(&self, place: i64) -> Result<Vec<Slot>> {
+        self.body_at(place)?.slots().map_err(|why| unreadable(place, why))
+    }
+
+    /// Give a write that is still waiting other steps, and the slots they
+    /// set: for a write whose steps named attributes by what they are called
+    /// and now name them by the server's ids. Its id, its place in the line,
+    /// when it was made and what its host made it from stay. `false`,
+    /// changing nothing, when the store does not hold the write as pending.
+    pub fn replace_steps(&mut self, event_id: &str, steps: &str, slots: &[Slot]) -> Result<bool> {
+        let Some(place) = self.place_of(event_id)? else { return Ok(false) };
+        let body = {
+            let held = self.body_at(place)?;
+            pack(steps, slots, held.host())
+        };
+        let changed = self.exec(
+            "UPDATE main.outbox SET body = ?2 WHERE place = ?1 AND state = 'pending'",
+            params![place, body],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Every write held, in the order of the line: by when each says it was
+    /// made, and by id those made in one millisecond. A write whose body
+    /// does not read has no steps here.
     pub fn load_outbox(&self) -> Result<Vec<OutboxRow>> {
         let mut select = self.tx.prepare_cached(
-            "SELECT seq, event_id, steps, state, tx_id, created_at_ms, confirmed_at_ms, attempts, last_error,
+            "SELECT seq, event_id, body, state, tx_id, created_at_ms, confirmed_at_ms, attempts, last_error,
                     offered OR seq <= (SELECT value FROM counters WHERE name = 'offered')
-               FROM outbox ORDER BY seq",
+               FROM main.outbox WHERE state IS NOT NULL",
         )?;
-        let rows = select
+        let mut rows = select
             .query_map([], |r| {
                 let state: String = r.get(3)?;
+                let body = Body::read(r.get_ref(2)?.as_blob().unwrap_or_default());
                 Ok(OutboxRow {
                     seq: r.get(0)?,
                     event_id: r.get(1)?,
-                    steps: r.get(2)?,
+                    steps: body.map(|body| body.steps().to_owned()).unwrap_or_default(),
                     state: if state == "confirmed" {
                         WriteState::Confirmed
                     } else {
@@ -351,6 +500,7 @@ impl Tx<'_> {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.sort_by(|a, b| (a.created_at_ms, &a.event_id).cmp(&(b.created_at_ms, &b.event_id)));
         Ok(rows)
     }
 
@@ -359,22 +509,24 @@ impl Tx<'_> {
     /// `None` when the store does not hold the write.
     ///
     /// While no refusal is open (the usual state, and a number the store
-    /// keeps in memory) there is nothing to cover, and this is one statement:
+    /// keeps in memory) there is nothing to cover, and this changes one row:
     /// the write's slots are not read and no refusal is probed.
     pub fn mark_confirmed(
         &mut self,
         event_id: &str,
         tx_id: Option<i64>,
     ) -> Result<Option<Confirmed>> {
+        let Some(place) = self.place_of(event_id)? else { return Ok(None) };
         let seq: Option<i64> = self.row(
-            "UPDATE outbox
+            "UPDATE main.outbox
                 SET state = 'confirmed', tx_id = ?2, confirmed_at_ms = COALESCE(confirmed_at_ms, ?3)
-              WHERE event_id = ?1
+              WHERE place = ?1
               RETURNING seq",
-            params![event_id, tx_id, self.now],
+            params![place, tx_id, self.now],
             |r| r.get(0),
         )?;
         let Some(seq) = seq else { return Ok(None) };
+        self.exec("INSERT OR IGNORE INTO temp.accepted (seq, place) VALUES (?1, ?2)", [seq, place])?;
         self.counts.outbox_confirms += 1;
         if self.known.open_refusals == 0 {
             return Ok(Some(Confirmed {
@@ -383,21 +535,11 @@ impl Tx<'_> {
             }));
         }
 
-        let slots: Vec<(String, String)> = {
-            let mut select = self
-                .tx
-                .prepare_cached("SELECT entity, facet FROM outbox_slots WHERE seq = ?1")?;
-            let rows = select
-                .query_map([seq], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-
         // One index probe per slot of this write. `seq < ?` is "the refused
         // write was made first": only then was this one meant to replace it.
         let mut touched: Vec<i64> = Vec::new();
-        for (entity, facet) in &slots {
-            let sql = if facet == Slot::WHOLE_ENTITY {
+        for slot in self.slots_at(place)? {
+            let sql = if slot.facet == Slot::WHOLE_ENTITY {
                 "UPDATE refused_slots SET covered_by = ?1
                   WHERE entity = ?2 AND covered_by IS NULL AND seq < ?4
                   RETURNING id"
@@ -408,7 +550,7 @@ impl Tx<'_> {
             };
             let mut update = self.tx.prepare_cached(sql)?;
             let ids = update
-                .query_map(params![event_id, entity, facet, seq], |r| r.get::<_, i64>(0))?
+                .query_map(params![event_id, slot.entity, slot.facet, seq], |r| r.get::<_, i64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             touched.extend(ids);
         }
@@ -461,10 +603,11 @@ impl Tx<'_> {
 
     /// Count a failed attempt to deliver a write. Returns how many it has had.
     pub fn record_attempt(&mut self, event_id: &str, error: &str) -> Result<Option<u32>> {
+        let Some(place) = self.place_of(event_id)? else { return Ok(None) };
         self.row(
-            "UPDATE outbox SET attempts = attempts + 1, last_error = ?2
-              WHERE event_id = ?1 RETURNING attempts",
-            params![event_id, error],
+            "UPDATE main.outbox SET attempts = attempts + 1, last_error = ?2
+              WHERE place = ?1 RETURNING attempts",
+            params![place, error],
             |r| r.get(0),
         )
     }
@@ -472,12 +615,9 @@ impl Tx<'_> {
     /// Remove writes from the outbox: accepted ones every query has passed,
     /// or one its caller withdrew. Returns how many were there.
     pub fn remove_writes(&mut self, event_ids: &[&str]) -> Result<usize> {
-        let mut delete = self
-            .tx
-            .prepare_cached("DELETE FROM outbox WHERE event_id = ?1")?;
         let mut removed = 0;
         for event_id in event_ids {
-            removed += delete.execute([event_id])?;
+            removed += usize::from(self.leave_line(event_id)?);
         }
         self.counts.outbox_removals += removed as u64;
         Ok(removed)
@@ -485,28 +625,19 @@ impl Tx<'_> {
 
     // ----- a write as its host made it ------------------------------------
 
-    /// Keep, beside the write made under `event_id`, the text its host made
-    /// it from. It is removed with the write: when it is neither in the line
-    /// nor among the refusals.
-    pub fn keep_host_body(&mut self, event_id: &str, body: &str) -> Result<()> {
-        self.exec(
-            "INSERT OR REPLACE INTO host_bodies (event_id, body) VALUES (?1, ?2)",
-            params![event_id, body],
-        )?;
-        Ok(())
-    }
-
     /// The write made under `event_id`, when it waits in the line or is kept
     /// as a refusal. `None` for any other: one the server took, one that was
     /// discarded, one the store never held.
     pub fn held_write(&self, event_id: &str) -> Result<Option<HeldWrite>> {
-        let waiting: Option<(String, i64)> = self.row(
-            "SELECT steps, created_at_ms FROM outbox WHERE event_id = ?1 AND state = 'pending'",
-            [event_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let (steps, created_at_ms, refused) = match waiting {
-            Some((steps, created_at_ms)) => (steps, created_at_ms, false),
+        let waiting = match self.place_of(event_id)? {
+            Some(place) => self.pending_at(place)?.map(|(_, created_at_ms)| (place, created_at_ms)),
+            None => None,
+        };
+        let (steps, mut host_body, created_at_ms, refused) = match waiting {
+            Some((place, created_at_ms)) => {
+                let body = self.body_at(place)?;
+                (body.steps().to_owned(), body.host().map(str::to_owned), created_at_ms, false)
+            }
             None => {
                 let kept: Option<(String, i64)> = self.row(
                     "SELECT b.steps, r.created_at_ms FROM refused r JOIN refused_bodies b ON b.id = r.id
@@ -514,17 +645,10 @@ impl Tx<'_> {
                     [event_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                match kept {
-                    Some((steps, created_at_ms)) => (steps, created_at_ms, true),
-                    None => return Ok(None),
-                }
+                let Some((steps, created_at_ms)) = kept else { return Ok(None) };
+                (steps, self.host_body_of_refused(event_id)?, created_at_ms, true)
             }
         };
-        let mut host_body: Option<String> = self.row(
-            "SELECT body FROM host_bodies WHERE event_id = ?1",
-            [event_id],
-            |r| r.get(0),
-        )?;
         if host_body.is_none() {
             // One brought across from a Swift client's store: the body that
             // store held, read as it was archived. One this build cannot
@@ -546,40 +670,27 @@ impl Tx<'_> {
         }))
     }
 
-    /// The writes waiting in the line, oldest first: at most `limit` of
-    /// them, past the place `after`; with entities in `naming`, only those
-    /// whose steps name one of them.
-    pub fn waiting_page(&self, after: Option<i64>, limit: PageLimit, naming: &[String]) -> Result<Vec<Waiting>> {
-        let mut select = self.tx.prepare_cached(
-            "SELECT seq, event_id, created_at_ms,
-                    offered OR seq <= (SELECT value FROM counters WHERE name = 'offered')
-               FROM outbox o
-              WHERE state = 'pending' AND seq > ?1
-                AND (?2 IS NULL OR EXISTS (
-                      SELECT 1 FROM json_each(?2) n
-                        JOIN outbox_slots s ON s.seq = o.seq AND s.entity = n.value))
-              ORDER BY seq LIMIT ?3",
-        )?;
-        let named = (!naming.is_empty()).then(|| serde_json::json!(naming).to_string());
-        let rows = select
-            .query_map(params![after.unwrap_or(0), named, limit.get() as i64], |r| {
-                Ok(Waiting {
-                    place: r.get(0)?,
-                    event_id: r.get(1)?,
-                    created_at_ms: r.get(2)?,
-                    offered: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+    /// The number of the write at `place` and when it was made, while it
+    /// waits for its answer.
+    fn pending_at(&self, place: i64) -> Result<Option<(i64, i64)>> {
+        self.row(
+            "SELECT seq, created_at_ms FROM main.outbox WHERE place = ?1 AND state = 'pending'",
+            [place],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
+    /// The text a refused write's host made it from. A waiting one's is in
+    /// its row.
+    fn host_body_of_refused(&self, event_id: &str) -> Result<Option<String>> {
+        self.row("SELECT body FROM host_bodies WHERE event_id = ?1", [event_id], |r| r.get(0))
     }
 
     /// Say that every write now in the line may have been given to a server.
-    pub(crate) fn offered_up_to_now(&mut self) -> Result<()> {
+    pub fn offered_up_to_now(&mut self) -> Result<()> {
         self.exec(
-            "UPDATE counters SET value = (SELECT MAX(seq) FROM outbox)
-              WHERE name = 'offered' AND value < (SELECT MAX(seq) FROM outbox)",
-            (),
+            "UPDATE counters SET value = ?1 WHERE name = 'offered' AND value < ?1",
+            [self.known.next_seq - 1],
         )?;
         Ok(())
     }
@@ -603,23 +714,10 @@ impl Tx<'_> {
         refusal: &Refusal<'_>,
         shown: &[Slot],
     ) -> Result<Option<i64>> {
-        let held: Option<(i64, String, i64)> = self.row(
-            "SELECT seq, steps, created_at_ms FROM outbox WHERE event_id = ?1 AND state = 'pending'",
-            [event_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let Some((seq, steps, created_at_ms)) = held else {
-            return Ok(None);
-        };
-        let slots: Vec<(String, String, Option<String>)> = {
-            let mut select = self
-                .tx
-                .prepare_cached("SELECT entity, facet, said FROM outbox_slots WHERE seq = ?1")?;
-            let rows = select
-                .query_map([seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
+        let Some(place) = self.place_of(event_id)? else { return Ok(None) };
+        let Some((seq, created_at_ms)) = self.pending_at(place)? else { return Ok(None) };
+        let body = self.body_at(place)?;
+        let slots = body.slots().map_err(|why| unreadable(place, why))?;
         self.exec(
             "INSERT INTO refused
                (seq, event_id, kind, status, server_type, message, created_at_ms, refused_at_ms,
@@ -634,24 +732,30 @@ impl Tx<'_> {
                 refusal.message,
                 created_at_ms,
                 self.now,
-                steps.len() as i64,
+                body.steps().len() as i64,
                 slots.len() as i64,
             ],
         )?;
         let id = self.tx.last_insert_rowid();
         self.exec(
             "INSERT INTO refused_bodies (id, steps) VALUES (?1, ?2)",
-            params![id, steps],
+            params![id, body.steps()],
         )?;
+        if let Some(host_body) = body.host() {
+            self.exec(
+                "INSERT OR REPLACE INTO host_bodies (event_id, body) VALUES (?1, ?2)",
+                params![event_id, host_body],
+            )?;
+        }
         {
             let mut insert = self.tx.prepare_cached(
                 "INSERT INTO refused_slots (entity, facet, id, seq, said) VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            for (entity, facet, said) in &slots {
-                insert.execute(params![entity, facet, id, seq, said])?;
+            for slot in &slots {
+                insert.execute(params![slot.entity, slot.facet, id, seq, slot.said])?;
             }
         }
-        self.exec("DELETE FROM outbox WHERE seq = ?1", [seq])?;
+        self.leave_line(event_id)?;
         for slot in shown {
             self.exec(
                 "UPDATE refused_slots SET covered_by = ?4
@@ -661,23 +765,27 @@ impl Tx<'_> {
         }
 
         // Answers can arrive out of order: a write made after this one may
-        // already be accepted and still held. It covers what it sets.
-        self.exec(
-            "UPDATE refused_slots
-                SET covered_by = (
-                  SELECT w.event_id FROM outbox w JOIN outbox_slots o ON o.seq = w.seq
-                   WHERE w.state = 'confirmed' AND w.seq > refused_slots.seq
-                     AND o.entity = refused_slots.entity
-                     AND (o.facet = refused_slots.facet OR o.facet = '*')
-                   ORDER BY w.seq LIMIT 1)
-              WHERE id = ?1 AND covered_by IS NULL
-                AND EXISTS (
-                  SELECT 1 FROM outbox w JOIN outbox_slots o ON o.seq = w.seq
-                   WHERE w.state = 'confirmed' AND w.seq > refused_slots.seq
-                     AND o.entity = refused_slots.entity
-                     AND (o.facet = refused_slots.facet OR o.facet = '*'))",
-            [id],
-        )?;
+        // already be accepted and still held. It covers what it sets, the
+        // first of several that do.
+        let later: Vec<i64> = {
+            let mut select = self
+                .tx
+                .prepare_cached("SELECT place FROM temp.accepted WHERE seq > ?1 ORDER BY seq")?;
+            let places = select.query_map([seq], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            places
+        };
+        for place in later {
+            for slot in self.slots_at(place)? {
+                let sql = if slot.facet == Slot::WHOLE_ENTITY {
+                    "UPDATE refused_slots SET covered_by = (SELECT event_id FROM main.outbox WHERE place = ?4)
+                      WHERE entity = ?1 AND id = ?3 AND covered_by IS NULL AND ?2 IS NOT NULL"
+                } else {
+                    "UPDATE refused_slots SET covered_by = (SELECT event_id FROM main.outbox WHERE place = ?4)
+                      WHERE entity = ?1 AND facet = ?2 AND id = ?3 AND covered_by IS NULL"
+                };
+                self.exec(sql, params![slot.entity, slot.facet, id, place])?;
+            }
+        }
         self.enforce_retention()?;
         self.refusals_changed()?;
         Ok(Some(id))
@@ -873,20 +981,25 @@ impl Tx<'_> {
         Ok(rows)
     }
 
-    /// One refused write's steps, to export it or to look at it.
     /// The id of the refusal kept for the write made under `event_id`.
     pub fn refused_id(&self, event_id: &str) -> Result<Option<i64>> {
         self.row("SELECT id FROM refused WHERE event_id = ?1", [event_id], |r| r.get(0))
     }
 
+    /// One refused write's steps, to export it or to look at it.
     pub fn refused_body(&self, id: i64) -> Result<Option<String>> {
         self.row("SELECT steps FROM refused_bodies WHERE id = ?1", [id], |r| r.get(0))
     }
 
     /// Put a refused write back in the outbox, at the end of the line, to be
-    /// sent again as it was. Returns the write and its new place, or `None`
+    /// sent again as it was. Returns the write and its new number, or `None`
     /// when there is no such refusal.
     pub fn send_again(&mut self, id: i64) -> Result<Option<Resent>> {
+        self.send_again_at(id, None)
+    }
+
+    /// [`Tx::send_again`], as made at `at_ms` (without one, now).
+    pub(crate) fn send_again_at(&mut self, id: i64, at_ms: Option<i64>) -> Result<Option<Resent>> {
         let held: Option<(String, String)> = self.row(
             "SELECT r.event_id, b.steps FROM refused r JOIN refused_bodies b ON b.id = r.id
               WHERE r.id = ?1",
@@ -911,27 +1024,17 @@ impl Tx<'_> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
-        // The refusal's row goes before the line's comes, and what the host
-        // made the write from goes with a write that is in neither: it is
-        // read first and put back.
-        let host_body: Option<String> = self.row(
-            "SELECT body FROM host_bodies WHERE event_id = ?1",
-            [&event_id],
-            |r| r.get(0),
-        )?;
+        let body = pack(&steps, &slots, self.host_body_of_refused(&event_id)?.as_deref());
         self.exec("DELETE FROM refused WHERE id = ?1", [id])?;
         self.refusals_changed()?;
         let seq = self
             // The server was given it, and refused it.
-            .insert_pending(&event_id, &steps, slots.iter(), true)?
+            .put_in_line(&event_id, &body, at_ms, true)?
             .ok_or_else(|| {
                 Error::Invariant(format!(
                     "write {event_id} is both refused and in the line; it is left refused"
                 ))
             })?;
-        if let Some(body) = host_body {
-            self.keep_host_body(&event_id, &body)?;
-        }
         Ok(Some(Resent {
             seq,
             event_id,

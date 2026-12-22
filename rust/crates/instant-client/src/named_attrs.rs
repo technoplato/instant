@@ -31,7 +31,7 @@
 //! Only a text with a `/` in it is taken for a name. An id is a UUID and has
 //! none, so a write of this client's own is never changed here.
 
-use instant_core::attrs::AttrsStore;
+use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use serde_json::Value;
 
 /// Why a write cannot be sent: a name no attribute of the server's answers to.
@@ -80,6 +80,16 @@ fn attribute<'a>(written: &'a str, attrs: &'a AttrsStore) -> Result<Attr<'a>, Un
     Err(format!(
         "Could not resolve '{written}' from the attrs returned by init-ok."
     ))
+}
+
+/// The attribute a step means by `written`: its id, or the name it declares.
+/// `None` for one the catalog does not hold, and for a link's far end.
+pub(crate) fn attribute_of<'a>(written: &str, attrs: &'a AttrsStore) -> Option<&'a InstantDBAttr> {
+    attrs.get_attr(written).or_else(|| {
+        written
+            .match_indices('/')
+            .find_map(|(at, _)| attrs.fwd_ident(&written[..at], &written[at + 1..]))
+    })
 }
 
 /// A lookup, `[attribute, value]`, with its attribute named by the server's

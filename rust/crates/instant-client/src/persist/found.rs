@@ -8,7 +8,7 @@
 //! find one entity lie far apart.
 //!
 //! SQLite writes pages. A row that lands on a page of its own costs that
-//! page, 8,192 bytes for its thirty, once in the log and once in the file,
+//! page, 4,096 bytes for its thirty, once in the log and once in the file,
 //! and costs it again in the next commit. So these rows are gathered in
 //! memory first, the run, and written in the order of their tables, each
 //! page then once for all the rows that lie on it:

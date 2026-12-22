@@ -470,7 +470,7 @@ fn read_only(path: &Path) -> rusqlite::Connection {
 fn outbox_on_disk(path: &Path) -> Vec<(String, String)> {
     let db = read_only(path);
     let mut rows = db
-        .prepare("SELECT event_id, state FROM outbox ORDER BY seq")
+        .prepare("SELECT event_id, state FROM outbox WHERE state IS NOT NULL ORDER BY created_at_ms, event_id")
         .unwrap();
     let read = rows
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -1032,7 +1032,7 @@ fn a_write_is_on_disk_and_shown_when_transact_returns_and_accepted_later() {
     let page_size: i64 = db
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .unwrap();
-    assert_eq!((journal.as_str(), page_size), ("wal", 8192));
+    assert_eq!((journal.as_str(), page_size), ("wal", 4096));
     // The store says so itself, with what a second connection cannot see:
     // how the client's own connection syncs, checkpoints and caches.
     let settings = store.store_settings().unwrap();
@@ -1206,6 +1206,9 @@ fn a_write_made_offline_waits_on_disk_and_the_next_process_sends_it() {
         transacts_seen(&mock) == vec![mutation.clone()]
     });
     signals.until_true("the outbox is answered", || store.pending_count() == 0);
+    signals.until("the host is told, though an earlier process made it", |seen| {
+        accepted(seen, &mutation).map(|_| ())
+    });
     store.close();
 }
 
@@ -1266,6 +1269,8 @@ fn a_refused_write_is_kept_listed_sent_again_and_discarded() {
         "{}",
         page[0].message
     );
+    assert_eq!(store.failed_write(mutation.clone()).unwrap().as_ref(), page.first());
+    assert_eq!(store.failed_write(new_id()).unwrap(), None);
     assert!(
         store
             .failed_page(FfiPageOrder::NewestFirst, Some(page[0].id), 10)
@@ -2298,6 +2303,14 @@ mod swift_ops {
     }
 }
 
+/// The transaction a host heard that this write was accepted in.
+fn accepted(seen: &[Signal], mutation: &str) -> Option<Option<i64>> {
+    seen.iter().find_map(|signal| match signal {
+        Signal::Mutation(id, FfiMutationState::Accepted { tx_id }) if id == mutation => Some(*tx_id),
+        _ => None,
+    })
+}
+
 /// Every transaction the server was sent, as its steps.
 fn frames_of_steps(mock: &Mock) -> Vec<serde_json::Value> {
     mock.frames_with_op("transact")
@@ -2382,7 +2395,7 @@ fn a_write_as_the_swift_client_codes_it_is_sent_as_that_client_sends_it() {
     let mut ids = Vec::new();
     for write in &writes {
         let id = new_id();
-        store.transact_stored(id.clone(), write.clone()).unwrap();
+        store.transact_stored(id.clone(), write.clone(), None).unwrap();
         // Writes waiting together leave in one frame: each is answered
         // before the next is made, so each is a frame of its own.
         signals.until_true("the write is answered", || store.pending_count() == 0);
@@ -2445,12 +2458,14 @@ fn a_write_made_before_the_first_connection_waits_and_is_sent_when_one_opens() {
                 missing("t1", "todos"),
                 insert("t1", "todos/title", &text("offline")),
             ]),
+            None,
         )
         .unwrap();
     store
         .transact_stored(
             second.clone(),
             all(&[merge("t1", "todos/status", &text("kept"))]),
+            None,
         )
         .unwrap();
     assert_eq!(store.pending_count(), 2);
@@ -2463,17 +2478,17 @@ fn a_write_made_before_the_first_connection_waits_and_is_sent_when_one_opens() {
     );
     assert!(
         matches!(
-            store.transact_stored(first.clone(), all(&[delete("t1", "todos")])),
+            store.transact_stored(first.clone(), all(&[delete("t1", "todos")]), None),
             Err(FfiError::Store { .. })
         ),
         "an id is one write's"
     );
     assert!(matches!(
-        store.transact_stored(new_id(), "not json".to_owned()),
+        store.transact_stored(new_id(), "not json".to_owned(), None),
         Err(FfiError::BadInput { .. })
     ));
     assert!(matches!(
-        store.transact_stored(new_id(), r#"[{"teleport":{}}]"#.to_owned()),
+        store.transact_stored(new_id(), r#"[{"teleport":{}}]"#.to_owned(), None),
         Err(FfiError::BadInput { .. })
     ));
     assert_eq!(
@@ -2532,7 +2547,7 @@ fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
         merge("bad-1", "todos/title", &text("refused")),
     ]);
     store
-        .transact_stored(refused.clone(), refused_ops.clone())
+        .transact_stored(refused.clone(), refused_ops.clone(), None)
         .unwrap();
     signals.until_true("the refusal is kept", || {
         store.failed_count().unwrap() == 1 && store.pending_count() == 0
@@ -2592,28 +2607,21 @@ fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
         insert("ok-1", "todos/title", &text("waits")),
     ]);
     store
-        .transact_stored(waiting.clone(), waiting_ops.clone())
+        .transact_stored(waiting.clone(), waiting_ops.clone(), None)
         .unwrap();
     let chunks = WriteBuffer::new()
         .update("todos", "ok-2", &[("title", Value::from("chunks"))])
         .finish();
     store.transact(plain.clone(), &chunks).unwrap();
-    let page = store.pending_page(None, 10, vec![]).unwrap();
+    let line = store.pending_writes(vec![], None).unwrap();
     assert_eq!(
-        page.iter()
+        line.iter()
             .map(|w| w.mutation_id.as_str())
             .collect::<Vec<_>>(),
         vec![waiting.as_str(), plain.as_str()]
     );
-    assert!(page.iter().all(|w| w.created_at_ms > 0));
-    // A page at a time, and those that name an entity.
-    assert_eq!(store.pending_page(None, 1, vec![]).unwrap(), page[..1]);
-    assert_eq!(store.pending_page(Some(page[0].place), 1, vec![]).unwrap(), page[1..]);
-    assert_eq!(store.pending_page(None, 10, vec!["ok-2".into()]).unwrap(), page[1..]);
-    assert!(matches!(
-        store.pending_page(None, 0, vec![]),
-        Err(FfiError::BadInput { .. })
-    ));
+    assert!(line.iter().all(|w| w.created_at_ms > 0));
+    assert_eq!(store.pending_writes(vec!["ok-2".into()], None).unwrap(), line[1..], "those that name an entity");
     let body = store
         .write_body(waiting.clone())
         .unwrap()
@@ -2634,15 +2642,60 @@ fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
             .contains(&json!(["add-triple", "ok-2", "todos/title", "chunks"])),
         "{steps}"
     );
-    assert_eq!(bodies(), 1);
+    assert_eq!(bodies(), 0, "a waiting write has it in its own row");
 
     // Accepted and done with, nothing is kept of it.
     store.connect().unwrap();
     signals.until_true("the outbox is answered", || store.pending_count() == 0);
     signals.until_true("nothing is kept of a write that is done", || {
         store.flush().unwrap();
-        bodies() == 0 && rows_in(&path, "outbox") == 0
+        outbox_on_disk(&path).is_empty()
     });
+    assert_eq!(store.write_body(waiting.clone()).unwrap(), None);
+    store.close();
+}
+
+/// Lines a host kept for itself and writes later, each made when it was
+/// spoken; and a title typed in twice, of which the server needs one.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_host_says_when_a_write_was_made_and_hears_what_came_of_each() {
+    use swift_ops::*;
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("made-when");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    store.disconnect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Closed);
+
+    let titled = |todo: &str, title: &str| {
+        all(&[insert(todo, "todos/id", &text(todo)), insert(todo, "todos/title", &text(title))])
+    };
+    let spoken_at = |minute: i64| Some(1_790_000_000_000 + minute * 60_000);
+    let made = |todo: &str, title: &str, at: Option<i64>| {
+        let mutation = new_id();
+        store.transact_stored(mutation.clone(), titled(todo, title), at).unwrap();
+        mutation
+    };
+    let second = made("t2", "two", spoken_at(2));
+    let first = made("t1", "one", spoken_at(1));
+    let draft = made("t3", "a draft", None);
+    let last = made("t3", "the title", None);
+    let line = store.pending_writes(vec![], None).unwrap();
+    let listed: Vec<&String> = line.iter().map(|write| &write.mutation_id).collect();
+    assert_eq!(listed, [&first, &second, &last], "in the order made, the draft's place taken");
+    assert_eq!(line[0].created_at_ms, spoken_at(1).unwrap());
+    assert_eq!(store.pending_writes(vec![], Some(2)).unwrap(), line[..2]);
+
+    store.connect().unwrap();
+    signals.until_true("the outbox is answered", || store.pending_count() == 0);
+    for mutation in [&first, &second, &draft, &last] {
+        signals.until("the host is told of each", |seen| accepted(seen, mutation).map(|_| ()));
+    }
+    let seen = signals.seen();
+    assert_eq!(accepted(&seen, &draft), accepted(&seen, &last), "one answer for the two");
     store.close();
 }
 
@@ -2670,7 +2723,7 @@ fn a_host_takes_back_a_write_no_server_was_given_and_is_told_so() {
     assert_eq!(store.transact(mistake.clone(), &chunks).unwrap(), [todos]);
     mirror.pull(&store, todos);
     assert_eq!(mirror.titles(), titled("a mistake"));
-    assert!(!store.pending_page(None, 10, vec!["t1".into()]).unwrap()[0].offered);
+    assert!(!store.pending_writes(vec!["t1".into()], None).unwrap()[0].offered);
 
     let done = store.discard_pending(vec![mistake.clone(), new_id()]).unwrap();
     assert_eq!((done.discarded, done.kept), (vec![mistake.clone()], vec![]));
@@ -2678,7 +2731,7 @@ fn a_host_takes_back_a_write_no_server_was_given_and_is_told_so() {
     mirror.pull(&store, todos);
     assert_eq!(mirror.titles(), titled("the server's"));
     assert_eq!(store.pending_count(), 0);
-    assert_eq!(rows_in(&path, "outbox"), 0);
+    assert!(outbox_on_disk(&path).is_empty());
     signals.until("the host is told", |heard| {
         heard.contains(&Signal::Mutation(mistake.clone(), FfiMutationState::TakenBack)).then_some(())
     });
@@ -2885,6 +2938,7 @@ fn a_query_the_server_has_not_answered_shows_what_this_device_wrote() {
                 insert("t1", "todos/id", &text("t1")),
                 insert("t1", "todos/title", &text("written offline")),
             ]),
+            None,
         )
         .unwrap();
     let subscription = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
@@ -2910,6 +2964,7 @@ fn a_query_the_server_has_not_answered_shows_what_this_device_wrote() {
         .transact_stored(
             new_id(),
             all(&[merge("t1", "todos/title", &text("written again"))]),
+            None,
         )
         .unwrap();
     signals.until_true("the row as it was last written", || {
@@ -2984,6 +3039,7 @@ fn a_store_that_never_connected_shows_its_writes_by_the_attributes_the_host_decl
                 insert("t1", "todos/id", &text("t1")),
                 insert("t1", "todos/title", &text("never connected")),
             ]),
+            None,
         )
         .unwrap();
     // One that names an attribute the host did not declare shows nothing of
@@ -2992,6 +3048,7 @@ fn a_store_that_never_connected_shows_its_writes_by_the_attributes_the_host_decl
         .transact_stored(
             new_id(),
             all(&[insert("t1", "todos/status", &text("kept"))]),
+            None,
         )
         .unwrap();
     signals.until_true("the row written before any connection", || {
@@ -3068,6 +3125,7 @@ fn a_store_not_asked_to_answer_here_shows_nothing_until_the_server_answers() {
                 insert("t1", "todos/id", &text("t1")),
                 insert("t1", "todos/title", &text("written offline")),
             ]),
+            None,
         )
         .unwrap();
     // The write is held and the query registered when those two return.

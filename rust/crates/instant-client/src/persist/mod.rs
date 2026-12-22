@@ -2,7 +2,8 @@
 //!
 //! ```text
 //!   Store::write(|tx| ..)      one transaction: all of it lands, or none
-//!     ├─ outbox                writes the server has not passed yet, in order
+//!     ├─ outbox                writes the server has not passed yet, one row
+//!     │                        each
 //!     ├─ refused               writes the server refused, out of the line
 //!     ├─ queries + entities    each query's last result, one row per entity,
 //!     │                        rewritten only where the result changed
@@ -46,6 +47,7 @@
 //! - [`PersistMetrics`] counts the commits and the rows written, so a
 //!   benchmark can hold these to a number.
 
+mod body;
 mod cache;
 pub mod codec;
 pub mod device;
@@ -80,8 +82,8 @@ pub use migrate_swift::{
 pub use files::{bring_older_files, FileCopies, FileRecord, OlderFiles};
 pub use older_rows::{bring_older_rows, OlderRows};
 pub use outbox::{
-    Confirmed, HeldWrite, NewWrite, OutboxRow, PageLimit, Refusal, RefusalKind, RefusedCounts,
-    RefusedSummary, Resent, Slot, Waiting, WriteState,
+    Confirmed, HeldWrite, Made, NewWrite, OutboxRow, PageLimit, Refusal, RefusalKind,
+    RefusedCounts, RefusedSummary, Resent, Slot, WriteState,
 };
 
 /// The steps the Swift client would send for `operations`, a write's
@@ -98,15 +100,16 @@ pub fn swift_operations_steps(operations: &str) -> std::result::Result<String, S
     Ok(swift_body::lower(&read, &std::collections::HashSet::new())?.steps)
 }
 
-/// The size of a page in a file this build creates, in bytes.
+/// The size of a page in a file this build creates, in bytes: SQLite's own.
 ///
-/// A row of a `WITHOUT ROWID` table stays on its page while it is under about
-/// a quarter of the page: some 1,000 bytes with SQLite's own 4,096, some
-/// 2,000 with this. An entity with a few kilobytes of text (a transcript
-/// line with its word timings) is then read from one page, or from one and a
-/// short chain, where it was a chain of four. A file made with another page
+/// A commit appends every page it changed to the log, whole, so a line
+/// written alone costs its pages and not its bytes: about three of 8,192, or
+/// four of these. The tables that hold wide rows (an entity, a waiting
+/// write) are ordinary ones, which keep a row of up to about a page in one
+/// place; a table that is its own index (`WITHOUT ROWID`) keeps only a
+/// quarter of a page so, and holds keys here. A file made with another page
 /// size keeps it.
-pub const PAGE_SIZE: u32 = 8192;
+pub const PAGE_SIZE: u32 = 4096;
 
 /// How many pages of the log are written before SQLite copies them into the
 /// file (a checkpoint). SQLite's own number is 1,000.
@@ -320,6 +323,12 @@ pub(crate) struct Known {
     /// removed takes its frames with it uncounted. While it is 0 no result
     /// has one, and nothing is read to learn that.
     pub(crate) peer_segments: u64,
+    /// The number the next write in the line gets: higher than any the file
+    /// names, a waiting write's, a refused one's or the last a server may
+    /// have been given.
+    pub(crate) next_seq: i64,
+    /// The latest time a write in the line says it was made.
+    pub(crate) last_made: i64,
 }
 
 /// A store file's pages, as SQLite counts them.
@@ -358,13 +367,12 @@ pub struct Store {
     run_is_long_at: u64,
 }
 
-fn system_clock() -> ClockFn {
-    Arc::new(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
-    })
+/// The system's clock, in milliseconds since 1970.
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl Store {
@@ -422,7 +430,7 @@ impl Store {
         conn.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
         let mut store = Store {
             conn,
-            clock: options.clock.unwrap_or_else(system_clock),
+            clock: options.clock.unwrap_or_else(|| Arc::new(now_ms)),
             refused: options.refused,
             known: Known::default(),
             meters: Arc::new(Meters::default()),
@@ -434,7 +442,10 @@ impl Store {
         schema::migrate(&mut store.conn)?;
         found::prepare(&store.conn)?;
         store.gather_again()?;
+        let (newest, last_made) = outbox::prepare(&store.conn)?;
         store.known = store.read(|tx| tx.count_known())?;
+        store.known.next_seq = store.known.next_seq.max(newest + 1);
+        store.known.last_made = last_made;
         // The rule may be new to this file, or stricter than the one it was
         // last opened under. Asked only when it could remove a row, so an
         // open that has nothing to retire writes nothing.
@@ -629,6 +640,14 @@ impl Tx<'_> {
             .row("SELECT COUNT(*) FROM peer_segments", (), |r| r.get::<_, i64>(0))?
             .unwrap_or(0) as u64;
         self.read_refusal_counts(&mut known)?;
+        known.next_seq = 1 + self
+            .row(
+                "SELECT MAX((SELECT COALESCE(MAX(seq), 0) FROM refused),
+                            (SELECT value FROM counters WHERE name = 'offered'))",
+                (),
+                |r| r.get(0),
+            )?
+            .unwrap_or(0);
         Ok(known)
     }
 

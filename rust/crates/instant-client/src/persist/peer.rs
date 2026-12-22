@@ -77,7 +77,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A frame of this many bytes or more is kept in a file beside the store,
-/// not in the store's own file: 64 KiB, eight of the store's pages.
+/// not in the store's own file: 64 KiB, sixteen of the store's pages.
 pub const PEER_FILE_MIN: usize = 64 * 1024;
 
 /// How a frame's file name ends.

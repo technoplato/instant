@@ -2,10 +2,11 @@
 //! SQLite settings each kind of durability runs with.
 //!
 //! `Durability::Normal` is what Apple's own SQLite gives a WAL file, which is
-//! what the Swift client's store runs on: commits synced at checkpoints, a
-//! checkpoint every 4,000 pages that asks the drive itself to write, a page
-//! cache of 2 MiB and a 10 s wait for a lock. A store opened that way does
-//! the disk work that store does, so the two can be compared.
+//! what the Swift client's store runs on: pages of 4,096 bytes, commits
+//! synced at checkpoints, a checkpoint every 4,000 pages that asks the drive
+//! itself to write, a page cache of 2 MiB and a 10 s wait for a lock. A store
+//! opened that way does the disk work that store does, so the two can be
+//! compared.
 
 use instant_client::durable::{Durability, Durable, DurableOptions};
 use instant_client::persist::{
@@ -45,7 +46,7 @@ fn normal_durability_is_apples_sqlite_setting_for_setting() {
     assert_eq!(
         settings(&mut store),
         Settings {
-            page_size: 8192,
+            page_size: 4096,
             journal_mode: "wal".into(),
             // NORMAL: a commit is not synced; a checkpoint is.
             synchronous: 1,
@@ -60,7 +61,7 @@ fn normal_durability_is_apples_sqlite_setting_for_setting() {
             foreign_keys: true,
         }
     );
-    assert_eq!((PAGE_SIZE, CHECKPOINT_PAGES, CACHE_KIB), (8192, 4000, 2048));
+    assert_eq!((PAGE_SIZE, CHECKPOINT_PAGES, CACHE_KIB), (4096, 4000, 2048));
 }
 
 #[test]
@@ -74,7 +75,7 @@ fn full_durability_syncs_every_commit_and_is_the_default() {
     // Everything else is the same file and the same cache either way.
     assert_eq!(
         (full.page_size, full.journal_mode.as_str(), full.wal_autocheckpoint, full.cache_size, full.busy_timeout_ms),
-        (8192, "wal", 4000, -2048, 10_000)
+        (4096, "wal", 4000, -2048, 10_000)
     );
 }
 
@@ -98,22 +99,22 @@ async fn the_clients_store_is_full_unless_asked_and_says_what_it_runs_with() {
     // A store in memory has pages of the same size and no log to checkpoint.
     let in_memory = Durable::in_memory(DurableOptions::default()).unwrap();
     let settings = in_memory.settings().await.unwrap();
-    assert_eq!((settings.page_size, settings.journal_mode.as_str()), (8192, "memory"));
+    assert_eq!((settings.page_size, settings.journal_mode.as_str()), (4096, "memory"));
 }
 
 #[test]
 fn a_file_made_with_other_pages_keeps_them_and_is_read_and_written_as_ever() {
-    let path = temp_file("pages-4k");
+    let path = temp_file("pages-8k");
     {
-        // A file as a build before this one made it: SQLite's own page size,
-        // already in WAL mode, with a write waiting in it.
+        // A file as a build before this one made it: larger pages, already
+        // in WAL mode.
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.pragma_update(None, "page_size", 4096).unwrap();
+        conn.pragma_update(None, "page_size", 8192).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         conn.execute_batch("CREATE TABLE made_before (x); DROP TABLE made_before;").unwrap();
     }
     let mut store = open(&path, Durability::Full);
-    assert_eq!(settings(&mut store).page_size, 4096);
+    assert_eq!(settings(&mut store).page_size, 8192);
     store
         .write(|tx| {
             tx.enqueue(&instant_client::persist::NewWrite {
@@ -125,17 +126,17 @@ fn a_file_made_with_other_pages_keeps_them_and_is_read_and_written_as_ever() {
         .unwrap();
     drop(store);
     let mut store = open(&path, Durability::Normal);
-    assert_eq!(settings(&mut store).page_size, 4096);
+    assert_eq!(settings(&mut store).page_size, 8192);
     assert_eq!(store.read(|tx| tx.load_outbox()).unwrap().len(), 1);
 }
 
 #[test]
-fn an_entity_of_two_kilobytes_is_read_from_its_own_page() {
-    // A transcript line with its word timings is a kilobyte or two. With
-    // pages of 4,096 bytes a row over about 1,000 bytes keeps most of itself
-    // on a page of its own, beside the page that holds its key: two pages
-    // read for each entity, and a page written for each. With 8,192 the row
-    // stays where its key is, four to a page.
+fn an_entity_of_two_kilobytes_is_read_from_one_page() {
+    // A transcript line with its word timings is a kilobyte or two. In a
+    // table that is its own index a row over about 1,000 bytes would keep
+    // most of itself on a page of its own, beside the page that holds its
+    // key: two pages read for each entity. In an ordinary one it lies whole,
+    // two to a page.
     const ENTITIES: usize = 400;
     const BYTES_EACH: usize = 1800;
     let path = temp_file("wide-rows");
@@ -155,10 +156,10 @@ fn an_entity_of_two_kilobytes_is_read_from_its_own_page() {
         .write(|tx| tx.save_query("wide", &meta, rows.iter().map(|(e, data)| (&e[..], &data[..]))))
         .unwrap();
     let used = pages(&path) - empty;
-    // Four rows of 1,816 bytes fit a page of 8,192. A page each, as 4,096
-    // gives, would be 400 and more.
+    // Two rows of 1,816 bytes fit a page of 4,096, and one page finds a few
+    // hundred of those. A page of its own for each would be 400 and more.
     assert!(
-        (used as usize) < ENTITIES / 2,
+        (used as usize) <= ENTITIES / 2 + 10,
         "{ENTITIES} entities of {BYTES_EACH} bytes took {used} pages"
     );
     println!("MEASURED {ENTITIES} entities of {BYTES_EACH} bytes: {used} pages of {PAGE_SIZE} bytes");

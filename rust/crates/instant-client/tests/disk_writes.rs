@@ -1,6 +1,6 @@
 //! What filling a store writes to the disk, held to a number.
 //!
-//! A row is a few hundred bytes; SQLite writes pages of 8,192, each once to
+//! A row is a few hundred bytes; SQLite writes pages of 4,096, each once to
 //! the log and once more when the log is copied into the file. So a store
 //! cannot be filled for less than about twice its finished size, and is
 //! filled for many times that when rows land all over their tables: a row at
@@ -11,6 +11,7 @@
 //!                           ├─ by an older store's rows     ├─ bytes written
 //!                           └─ by an older store's writes   ┘  ≤ 3 x the file
 //!   a full store opened again ───────────────────────────────  next to nothing
+//!   a save made, taken and done with ────────────────────────  a few pages
 //! ```
 //!
 //! The bytes are counted in SQLite's own file layer
@@ -32,9 +33,10 @@ use instant_client::durable::{Durability, Durable, DurableOptions};
 use instant_client::persist::device::Scope;
 use instant_client::persist::page::{Order, Page};
 use instant_client::persist::{migrate_from_swift_sqlite, SwiftMigration};
-use instant_client::{ClientOptions, ConnectionConfig, QueryState, Reactor};
+use instant_client::{ClientOptions, ConnectionConfig, ConnectionStatus, QueryState, Reactor};
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use support::*;
@@ -130,7 +132,6 @@ fn filled(path: &Path, before: DiskWrites) -> Filled {
         "refused_bodies",
         "refused_slots",
         "outbox",
-        "outbox_slots",
         "migrated_writes",
     ]
     .iter()
@@ -145,6 +146,36 @@ fn filled(path: &Path, before: DiskWrites) -> Filled {
     })
     .sum();
     Filled { written, file, rows }
+}
+
+/// Copy the log into the file and begin it again, empty.
+fn empty_the_log(path: &Path) {
+    let busy: i64 = Connection::open(path)
+        .and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)))
+        .expect("copy the log into the file");
+    assert_eq!(busy, 0, "nothing holds the log");
+}
+
+/// The pages written to the log since it was last empty, by the tree each is
+/// a page of: a table, an index, or none any more.
+fn logged(path: &Path) -> BTreeMap<String, u64> {
+    let log = std::fs::read(beside(path, "-wal")).expect("read the log");
+    let number = |at: &[u8]| u32::from_be_bytes([at[0], at[1], at[2], at[3]]);
+    let conn = Connection::open(path).expect("read the trees");
+    let trees: HashMap<u32, String> = conn
+        .prepare("SELECT pageno, name FROM dbstat")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let (page, salts) = (number(&log[8..]) as usize, &log[16..24]);
+    let mut pages = BTreeMap::new();
+    for frame in log[32..].chunks_exact(24 + page).take_while(|frame| &frame[8..16] == salts) {
+        let tree = trees.get(&number(frame)).cloned().unwrap_or_else(|| "(free)".to_string());
+        *pages.entry(tree).or_default() += 1;
+    }
+    pages
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -238,6 +269,18 @@ fn lines(count: usize) -> Vec<Line> {
             n: mixed.next() % 100_000,
             kind: ["said", "seen", "heard", "copied"][mixed.next() as usize % 4],
             text: format!("{:016x} ", mixed.next()).repeat(24),
+        })
+        .collect()
+}
+
+/// The attributes of a line, as a server's `init-ok` names them.
+fn lines_catalog() -> Vec<Value> {
+    ["id", "list", "author", "take", "at", "n", "kind", "text"]
+        .iter()
+        .map(|name| {
+            json!({"id": format!("a-lines-{name}"), "value-type": "blob", "cardinality": "one",
+                   "forward-identity": [format!("f-lines-{name}"), "lines", name],
+                   "unique?": *name == "id", "index?": *name == "id"})
         })
         .collect()
 }
@@ -339,18 +382,8 @@ async fn filling_an_empty_store_from_the_servers_answers_writes_no_more_than_thr
     let dir = temp_dir("answers");
     let path = dir.join("rust.sqlite");
     let lines = lines(12_000);
-    // The catalog the server's `init-ok` names, and one answer a list: 400
-    // lines each, in no order, as rows of a join come.
-    let attribute = |name: &str, kind: &str| {
-        json!({"id": format!("a-lines-{name}"), "value-type": kind, "cardinality": "one",
-               "forward-identity": [format!("f-lines-{name}"), "lines", name],
-               "unique?": name == "id", "index?": name == "id"})
-    };
-    let catalog: Vec<Value> = ["id", "list", "author", "take", "at", "n", "kind", "text"]
-        .iter()
-        .map(|name| attribute(name, "blob"))
-        .collect();
-    let mock = Mock::start(Opts { extra_attrs: catalog, drop_add_query_ok: true, ..Opts::default() }).await;
+    // One answer a list: 400 lines each, in no order, as rows of a join come.
+    let mock = Mock::start(Opts { extra_attrs: lines_catalog(), drop_add_query_ok: true, ..Opts::default() }).await;
 
     let (before, t0) = (disk::written(), Instant::now());
     let (reactor, durable) = open(&path, &mock.url()).await;
@@ -473,6 +506,58 @@ async fn a_second_open_writes_next_to_nothing() {
     assert!(receipt.already_migrated);
     assert_eq!(brought, 0, "nothing is left to bring");
     assert!(written.total() <= NEXT_TO_NOTHING, "{} bytes were written by an open that changed nothing", written.total());
+}
+
+/// The pages of the table of waiting writes one save may change in its whole
+/// life: made, taken by the server, done with.
+const PAGES_OF_A_SAVE: f64 = 3.2;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saves_whole_life_is_a_few_pages() {
+    let _alone = disk::alone();
+    let dir = temp_dir("a-saves-life");
+    let held = lines(12_000);
+    let swift = swift_store_of(&dir, &held);
+    let rust = dir.join("rust.sqlite");
+    let screens: Vec<String> = SCREENS.iter().map(|attr| attr.to_string()).collect();
+    moved(&swift, &rust, &screens).await;
+    closed(&rust);
+
+    let mock = Mock::start(Opts { extra_attrs: lines_catalog(), ..Opts::default() }).await;
+    let (reactor, durable) = open(&rust, &mock.url()).await;
+    reactor.start().await.expect("start");
+    let mut status = reactor.subscribe_connection_status();
+    status.wait_for(|now| *now == ConnectionStatus::Authenticated).await.expect("connected");
+    durable.flush().await.expect("flush");
+    empty_the_log(&rust);
+
+    // Lines said one after another, each kept with what its host made it
+    // from, and the last answered before the next is made.
+    const SAVES: usize = 60;
+    let before = disk::written();
+    let said = lines(12_000 + SAVES);
+    for line in &said[12_000..] {
+        let fields = json!({"id": line.id, "list": line.list, "author": line.author, "take": line.take,
+                            "at": line.at, "n": line.n, "kind": line.kind, "text": line.text});
+        let steps: Vec<Value> = (fields.as_object().unwrap().iter())
+            .map(|(name, value)| json!(["add-triple", line.id, format!("lines/{name}"), value]))
+            .collect();
+        let made_from = json!([{"insert": {"_0": fields}}]).to_string();
+        let write = reactor.enqueue_named_as(line.take.clone(), json!(steps), Some(made_from), None).await;
+        write.expect("held").confirmed().await.expect("taken");
+        durable.flush().await.expect("flush");
+    }
+    let written = disk::written().since(&before);
+    let pages = logged(&rust);
+    let a_save = |tree: &str| pages.get(tree).copied().unwrap_or(0) as f64 / SAVES as f64;
+    let all: f64 = pages.values().sum::<u64>() as f64 / SAVES as f64;
+    let by_tree: Vec<String> = pages.keys().map(|tree| format!("{tree} {:.2}", a_save(tree))).collect();
+    eprintln!("a save's life: {all:.2} pages, {} bytes of log ({})", written.log / SAVES as u64, by_tree.join(", "));
+
+    reactor.stop().await;
+    assert!(a_save("outbox") <= PAGES_OF_A_SAVE, "{:.2} pages of waiting writes", a_save("outbox"));
+    // And one for the row the server took, at the end of its table.
+    assert!(all <= PAGES_OF_A_SAVE + 2.0, "{all:.2} pages in all");
 }
 
 /// The attributes a real store's screens read a page by, one to a line of

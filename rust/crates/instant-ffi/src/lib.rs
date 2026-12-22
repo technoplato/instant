@@ -48,7 +48,7 @@ use instant_client::persist::{
 use instant_client::{
     ClientOptions, ConnectionConfig, ConnectionStatus, Durability, Durable, DurableOptions,
     HostCommand, HostSocketDriver, HostSockets, PageLimit, PatchLog, QueryState, QueuedWrite,
-    Reactor, Retention, WhenFull,
+    Reactor, RefusedSummary, Retention, WhenFull,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
@@ -164,7 +164,8 @@ pub trait FfiSignals: Send + Sync {
     fn connection_changed(&self);
     /// How many writes the server has not answered, now.
     fn outbox_changed(&self, unanswered: u64);
-    /// The server answered the write made under `mutation_id`.
+    /// The server answered the write made under `mutation_id`, in this
+    /// process or an earlier one.
     fn mutation_changed(&self, mutation_id: String, state: FfiMutationState);
     /// Host transport: open a WebSocket to `uri` for `connection`, and
     /// answer with `host_opened` or `host_closed`.
@@ -436,7 +437,7 @@ pub struct FfiConnectionHealth {
 }
 
 /// A write the server refused, without its body.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiRefusedWrite {
     /// The store's number for the refusal: pass the last one of a page as
     /// `from` for the next page.
@@ -453,6 +454,22 @@ pub struct FfiRefusedWrite {
     pub refused_at_ms: i64,
     /// A later write the server took has set everything this one set.
     pub superseded: bool,
+}
+
+impl From<RefusedSummary> for FfiRefusedWrite {
+    fn from(refused: RefusedSummary) -> Self {
+        FfiRefusedWrite {
+            id: refused.id,
+            mutation_id: refused.event_id,
+            kind: refused.kind.as_str().to_owned(),
+            status: refused.status,
+            server_type: refused.server_type,
+            message: refused.message,
+            created_at_ms: refused.created_at_ms,
+            refused_at_ms: refused.refused_at_ms,
+            superseded: refused.superseded,
+        }
+    }
 }
 
 /// A write the store holds, waiting or refused, as a host reads it back.
@@ -475,10 +492,8 @@ pub struct FfiWriteBody {
 /// A write waiting in the line.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPendingWrite {
-    /// Its place in the line: pass the last one of a page as `after` for the
-    /// next page.
-    pub place: i64,
     pub mutation_id: String,
+    /// When it was made, in milliseconds since 1970.
     pub created_at_ms: i64,
     /// A server may have been given it, in this process or an earlier one:
     /// it cannot be taken back.
@@ -994,19 +1009,25 @@ impl FfiStore {
     fn follow(&self, mutation_id: String, queued: QueuedWrite) {
         let signals = self.signals.clone();
         self.spawn(async move {
-            let state = match queued.confirmed().await {
-                Ok(tx_id) => FfiMutationState::Accepted { tx_id },
-                Err(instant_client::ClientError::ConnectionClosed) => FfiMutationState::Unanswered,
-                Err(instant_client::ClientError::TakenBack) => FfiMutationState::TakenBack,
-                Err(error) => FfiMutationState::Refused {
-                    message: match error {
-                        instant_client::ClientError::ServerError(message) => message,
-                        other => other.to_string(),
-                    },
-                },
-            };
+            let state = FfiMutationState::of(queued.confirmed().await);
             signals.out().mutation_changed(mutation_id, state);
         });
+    }
+}
+
+impl FfiMutationState {
+    fn of(outcome: instant_client::Result<Option<i64>>) -> FfiMutationState {
+        match outcome {
+            Ok(tx_id) => FfiMutationState::Accepted { tx_id },
+            Err(instant_client::ClientError::ConnectionClosed) => FfiMutationState::Unanswered,
+            Err(instant_client::ClientError::TakenBack) => FfiMutationState::TakenBack,
+            Err(error) => FfiMutationState::Refused {
+                message: match error {
+                    instant_client::ClientError::ServerError(message) => message,
+                    other => other.to_string(),
+                },
+            },
+        }
     }
 }
 
@@ -1099,14 +1120,15 @@ impl FfiStore {
         if let Some(host) = &host {
             client_options = client_options.with_host_sockets(host.clone());
         }
-        let (reactor, unanswered) = runtime
+        let (reactor, unanswered, mut earlier) = runtime
             .block_on(async {
                 let reactor = Reactor::open(config, client_options, durable.clone()).await?;
                 if let Some(declared) = declared {
                     reactor.declare_attrs(declared).await;
                 }
                 let unanswered = reactor.subscribe_unanswered_writes().await;
-                Ok::<_, instant_client::ClientError>((reactor, unanswered))
+                let earlier = reactor.earlier_answers().await;
+                Ok::<_, instant_client::ClientError>((reactor, unanswered, earlier))
             })
             .map_err(|e| FfiError::Store {
                 message: format!("could not open the client over {}: {e}", path.display()),
@@ -1120,6 +1142,17 @@ impl FfiStore {
         runtime.spawn(async move {
             // The client logs a failure: nobody waits here to be told.
             let _ = older.bring_older_rows(OLDER_ROWS_A_TURN).await;
+        });
+
+        // The writes an earlier process made, each as it is answered: this
+        // process's own are followed one by one.
+        let on_answer = signals.clone();
+        runtime.spawn(async move {
+            while let Some(answer) = earlier.recv().await {
+                on_answer
+                    .out()
+                    .mutation_changed(answer.event_id, FfiMutationState::of(answer.outcome));
+            }
         });
 
         // The connection's state and the outbox's size, as signals.
@@ -1413,10 +1446,19 @@ impl FfiStore {
     ///
     /// Fails with `BadInput`, keeping nothing, when the text is not such a
     /// list in full.
+    ///
+    /// `created_at_ms` is when the host says it was made, in milliseconds
+    /// since 1970: the writes no server was given are sent, and shown one
+    /// over the other, in the order they were made in. Without it, it is
+    /// made now, after every other. One that sets every field the last one
+    /// waiting sets, of the same row, takes that one's place; what comes of
+    /// it is told under both ids.
+    #[uniffi::method(default(created_at_ms = None))]
     pub fn transact_stored(
         &self,
         mutation_id: String,
         operations_json: String,
+        created_at_ms: Option<i64>,
     ) -> Result<Vec<u64>, FfiError> {
         self.called();
         self.counters
@@ -1434,6 +1476,7 @@ impl FfiStore {
                 mutation_id.clone(),
                 steps,
                 Some(operations_json),
+                created_at_ms,
             ))?
             .map_err(store_error)?;
         self.follow(mutation_id, queued);
@@ -1456,29 +1499,18 @@ impl FfiStore {
         }))
     }
 
-    /// The writes waiting in the line, oldest first: at most `limit` of them
-    /// (1 to 500), past the place `after` when given. With entities in
-    /// `naming`, only those whose steps name one of them.
-    pub fn pending_page(
-        &self,
-        after: Option<i64>,
-        limit: u32,
-        naming: Vec<String>,
-    ) -> Result<Vec<FfiPendingWrite>, FfiError> {
+    /// The writes the server has not answered, in the order they are sent
+    /// in: the first `limit` of them, or every one. With entities in
+    /// `naming`, only those that name one of them: what they write to, or as
+    /// a value.
+    #[uniffi::method(default(limit = None))]
+    pub fn pending_writes(&self, naming: Vec<String>, limit: Option<u32>) -> Result<Vec<FfiPendingWrite>, FfiError> {
         self.called();
-        let limit = u16::try_from(limit)
-            .ok()
-            .and_then(PageLimit::new)
-            .ok_or_else(|| FfiError::BadInput {
-                message: format!("a page holds 1 to {} writes, not {limit}", PageLimit::MAX),
-            })?;
-        let page = self
-            .block(self.reactor.waiting_page(after, limit, &naming))?
-            .map_err(store_error)?;
-        Ok(page
+        Ok(self
+            .block(self.reactor.waiting(&naming))?
             .into_iter()
+            .take(limit.map_or(usize::MAX, |most| most as usize))
             .map(|write| FfiPendingWrite {
-                place: write.place,
                 mutation_id: write.event_id,
                 created_at_ms: write.created_at_ms,
                 offered: write.offered,
@@ -1493,7 +1525,7 @@ impl FfiStore {
     /// (answered, refused, never made) is in neither list.
     ///
     /// The host hears `mutation_changed` with `TakenBack` for each write
-    /// made in this process that went.
+    /// that went.
     pub fn discard_pending(&self, mutation_ids: Vec<String>) -> Result<FfiTakenBack, FfiError> {
         self.called();
         let before = self.versions();
@@ -1571,20 +1603,17 @@ impl FfiStore {
             }
         }
         .map_err(store_error)?;
-        Ok(page
-            .into_iter()
-            .map(|refused| FfiRefusedWrite {
-                id: refused.id,
-                mutation_id: refused.event_id,
-                kind: refused.kind.as_str().to_owned(),
-                status: refused.status,
-                server_type: refused.server_type,
-                message: refused.message,
-                created_at_ms: refused.created_at_ms,
-                refused_at_ms: refused.refused_at_ms,
-                superseded: refused.superseded,
-            })
-            .collect())
+        Ok(page.into_iter().map(FfiRefusedWrite::from).collect())
+    }
+
+    /// The refusal kept for the write made under `mutation_id`, as a page of
+    /// them gives it. `None` when the store holds none.
+    pub fn failed_write(&self, mutation_id: String) -> Result<Option<FfiRefusedWrite>, FfiError> {
+        self.called();
+        let refused = self
+            .block(self.reactor.refused_write(&mutation_id))?
+            .map_err(store_error)?;
+        Ok(refused.map(FfiRefusedWrite::from))
     }
 
     /// Put the refused write made under `mutation_id` back in the outbox,

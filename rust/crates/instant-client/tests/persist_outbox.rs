@@ -3,10 +3,13 @@
 //! must stay cheap to read, and a later write that makes an old refusal moot.
 
 use instant_client::persist::{
-    Error, NewWrite, OpenOptions, PageLimit, Refusal, RefusalKind, Retention, Slot, Store,
+    Error, Made, NewWrite, OpenOptions, PageLimit, Refusal, RefusalKind, Retention, Slot, Store,
     WhenFull, WriteState,
 };
-use std::path::PathBuf;
+use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -872,4 +875,199 @@ fn a_frame_of_accepted_writes_is_marked_in_one_commit_as_each_would_be_alone() {
 
     // A frame of nothing is nothing.
     assert!(store.write(|tx| tx.mark_confirmed_batch(&[], Some(42))).unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// One row a waiting write
+// ---------------------------------------------------------------------------
+
+/// The places in the outbox's table, by a second connection: each with the
+/// write it holds, or nobody's.
+fn places(path: &Path) -> Vec<(i64, Option<String>)> {
+    let db = Connection::open(path).unwrap();
+    let mut read = db
+        .prepare("SELECT place, CASE WHEN state IS NOT NULL THEN event_id END FROM outbox ORDER BY place")
+        .unwrap();
+    let rows = read.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+fn waiting(store: &mut Store) -> Vec<String> {
+    store.read(|tx| tx.load_outbox()).unwrap().into_iter().map(|row| row.event_id).collect()
+}
+
+/// A write as a host makes it: the text it was made from, and when.
+fn made(store: &mut Store, event: &str, host_body: &str, at_ms: Option<i64>) {
+    store
+        .write(|tx| {
+            let what = Made { host_body: Some(host_body), at_ms, offered: false };
+            tx.enqueue_made(&write(event, "[]", &[slot("e1", "todos/title")]), what)
+        })
+        .unwrap();
+}
+
+fn host_body(store: &mut Store, event: &str) -> Option<String> {
+    store.read(|tx| tx.held_write(event)).unwrap().and_then(|held| held.host_body)
+}
+
+#[test]
+fn a_place_is_used_again_and_a_long_line_leaves_only_the_first_ones() {
+    let path = temp_dir("places").join("store.sqlite");
+    let mut store = Store::open(&path, OpenOptions::default()).unwrap();
+    for n in 0..40 {
+        let event = format!("one-{n}");
+        enqueue(&mut store, &event, &[slot("e1", "todos/title")]);
+        store.write(|tx| tx.mark_confirmed(&event, Some(n))).unwrap();
+        assert_eq!(store.write(|tx| tx.remove_writes(&[&event])).unwrap(), 1);
+    }
+    assert_eq!(places(&path), [(1, None)], "one write at a time takes one place");
+
+    let line: Vec<String> = (0..40).map(|n| format!("line-{n:02}")).collect();
+    for event in &line {
+        enqueue(&mut store, event, &[]);
+    }
+    assert_eq!(waiting(&mut store), line, "in the order they were made, whatever place each has");
+    assert_eq!(places(&path).len(), 40);
+    let gone: Vec<&str> = line.iter().map(String::as_str).collect();
+    assert_eq!(store.write(|tx| tx.remove_writes(&gone)).unwrap(), 40);
+    let left = places(&path);
+    assert!(left.len() <= 16 && left.iter().all(|(_, held)| held.is_none()), "{left:?}");
+
+    // The next process finds the places too.
+    drop(store);
+    let mut store = Store::open(&path, OpenOptions::default()).unwrap();
+    enqueue(&mut store, "next", &[]);
+    assert_eq!(places(&path)[0], (1, Some("next".to_string())));
+    assert_eq!(places(&path).len(), left.len());
+    assert_eq!(waiting(&mut store), ["next"]);
+}
+
+#[test]
+fn a_write_put_where_another_was_says_nothing_of_it() {
+    let path = temp_dir("nothing-of-it").join("store.sqlite");
+    let mut store = Store::open(&path, OpenOptions::default()).unwrap();
+    made(&mut store, "first", "what the first was made from", Some(1_000));
+    store.write(|tx| tx.record_attempt("first", "the server is busy")).unwrap();
+    store.write(|tx| tx.mark_confirmed("first", Some(7))).unwrap();
+    store.write(|tx| tx.remove_writes(&["first"])).unwrap();
+    assert_eq!(store.read(|tx| tx.held_write("first")).unwrap(), None);
+
+    enqueue(&mut store, "second", &[]);
+    drop(store);
+    let mut store = Store::open(&path, OpenOptions::default()).unwrap();
+    let rows = store.read(|tx| tx.load_outbox()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].event_id.as_str(), rows[0].state), ("second", WriteState::Pending));
+    assert_eq!((rows[0].tx_id, rows[0].confirmed_at_ms, rows[0].attempts), (None, None, 0));
+    assert_eq!((&rows[0].last_error, rows[0].offered), (&None, false));
+    assert_eq!(host_body(&mut store, "second"), None);
+}
+
+#[test]
+fn a_long_body_does_not_stay_behind_its_write() {
+    let path = temp_dir("long-body").join("store.sqlite");
+    let mut store = Store::open(&path, OpenOptions::default()).unwrap();
+    // Text that packs into nothing shorter.
+    let mut n = 7u64;
+    let long: String = (0..200_000)
+        .map(|_| {
+            n = n.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            char::from(b'!' + ((n >> 40) % 90) as u8)
+        })
+        .collect();
+    made(&mut store, "long", &long, None);
+    assert_eq!(host_body(&mut store, "long").as_deref(), Some(long.as_str()));
+    store.write(|tx| tx.remove_writes(&["long"])).unwrap();
+    let kept: Option<i64> =
+        Connection::open(&path).unwrap().query_row("SELECT length(body) FROM outbox", [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, None);
+}
+
+#[test]
+fn a_job_that_fails_leaves_the_line_and_its_places_as_they_were() {
+    let path = temp_dir("undone").join("store.sqlite");
+    let mut store = Store::open(&path, OpenOptions::default()).unwrap();
+    for event in ["done", "stays"] {
+        enqueue(&mut store, event, &[slot("e1", "todos/title")]);
+    }
+    store.write(|tx| tx.remove_writes(&["done"])).unwrap();
+    let before = places(&path);
+    let failed: Result<(), Error> = store.write(|tx| {
+        tx.enqueue(&write("undone-1", "[]", &[]))?;
+        tx.enqueue(&write("undone-2", "[]", &[]))?;
+        tx.enqueue_over("undone-2", &write("undone-3", "[]", &[]), Made::default())?;
+        tx.mark_confirmed("stays", Some(1))?;
+        tx.remove_writes(&["stays"])?;
+        Err(Error::Invariant("the caller gave up".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(places(&path), before);
+    assert_eq!(waiting(&mut store), ["stays"]);
+    // And what finds them in memory was undone with them.
+    enqueue(&mut store, "undone-1", &[]);
+    assert_eq!(waiting(&mut store), ["stays", "undone-1"]);
+    assert_eq!(places(&path).len(), before.len());
+}
+
+#[test]
+fn the_line_is_in_the_order_the_writes_say_they_were_made() {
+    let clock = Arc::new(AtomicI64::new(10_000));
+    let now = clock.clone();
+    let path = temp_dir("order").join("store.sqlite");
+    let options = || {
+        let now = now.clone();
+        OpenOptions { clock: Some(Arc::new(move || now.load(Ordering::Relaxed))), ..OpenOptions::default() }
+    };
+    let mut store = Store::open(&path, options()).unwrap();
+    made(&mut store, "at-3000", "", Some(3_000));
+    made(&mut store, "at-1000", "", Some(1_000));
+    enqueue(&mut store, "now", &[]);
+    // A clock set back moves no write to the front.
+    clock.store(2_000, Ordering::Relaxed);
+    enqueue(&mut store, "later", &[]);
+    made(&mut store, "at-2000", "", Some(2_000));
+    let line = ["at-1000", "at-2000", "at-3000", "now", "later"];
+    assert_eq!(waiting(&mut store), line);
+
+    drop(store);
+    let mut store = Store::open(&path, options()).unwrap();
+    assert_eq!(waiting(&mut store), line, "and for the next process");
+    enqueue(&mut store, "last", &[]);
+    assert_eq!(waiting(&mut store).last().map(String::as_str), Some("last"));
+}
+
+#[test]
+fn a_write_in_the_place_of_another_is_the_one_that_is_held() {
+    let path = temp_dir("in-place").join("store.sqlite");
+    let mut store = Store::open(&path, OpenOptions::default()).unwrap();
+    let over = |store: &mut Store, replaced: &str, event: &str| {
+        store
+            .write(|tx| {
+                let made = Made { host_body: Some(event), ..Made::default() };
+                tx.enqueue_over(replaced, &write(event, "[]", &[slot("e1", "todos/title")]), made)
+            })
+            .unwrap()
+    };
+    enqueue(&mut store, "before", &[]);
+    made(&mut store, "typed-0", "typed-0", None);
+    let mut numbers = Vec::new();
+    for n in 1..=100 {
+        numbers.push(over(&mut store, &format!("typed-{}", n - 1), &format!("typed-{n}")));
+    }
+    assert!(numbers.windows(2).all(|two| two[0] < two[1]), "each is a later write");
+    assert_eq!(waiting(&mut store), ["before", "typed-100"]);
+    assert_eq!(places(&path).len(), 2);
+    assert_eq!(store.read(|tx| tx.held_write("typed-99")).unwrap(), None);
+    assert_eq!(host_body(&mut store, "typed-100").as_deref(), Some("typed-100"));
+
+    // One the server took is not replaced, nor is one that is gone.
+    store.write(|tx| tx.mark_confirmed("typed-100", Some(1))).unwrap();
+    over(&mut store, "typed-100", "after");
+    assert_eq!(waiting(&mut store), ["before", "typed-100", "after"]);
+    store.write(|tx| tx.remove_writes(&["typed-100", "after"])).unwrap();
+    over(&mut store, "after", "alone");
+    assert_eq!(waiting(&mut store), ["before", "alone"]);
+    drop(store);
+    let mut store = Store::open(&path, OpenOptions::default()).unwrap();
+    assert_eq!(waiting(&mut store), ["before", "alone"]);
 }

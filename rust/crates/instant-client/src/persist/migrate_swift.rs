@@ -630,21 +630,8 @@ impl Tx<'_> {
         if refused.is_some() {
             return Ok(None);
         }
-        let seq: Option<i64> = self.row(
-            "INSERT INTO outbox (event_id, steps, state, created_at_ms, offered)
-             VALUES (?1, ?2, 'pending', ?3, ?4)
-             ON CONFLICT (event_id) DO NOTHING
-             RETURNING seq",
-            params![found.event_id, steps, found.created_at_ms, found.offered],
-            |r| r.get(0),
-        )?;
-        let Some(seq) = seq else { return Ok(None) };
-        let mut insert = self.tx.prepare_cached(super::outbox::SLOT_OF_A_WRITE)?;
-        for slot in slots {
-            insert.execute(params![seq, slot.entity, slot.facet, slot.said])?;
-        }
-        self.counts.outbox_enqueues += 1;
-        Ok(Some(seq))
+        let body = super::body::pack(steps, slots, None);
+        self.put_in_line(&found.event_id, &body, Some(found.created_at_ms), found.offered)
     }
 
     /// Hold a write aside, whole.

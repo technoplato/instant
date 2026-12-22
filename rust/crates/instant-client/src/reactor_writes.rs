@@ -2,7 +2,7 @@
 //! server has passed it, or refused it, with the disk under each step.
 //!
 //! ```text
-//!   enqueue ─▶ on disk ─▶ shown at once ─▶ sent ─▶ transact-ok ─▶ held until every
+//!   made ────▶ on disk ─▶ shown at once ─▶ sent ─▶ transact-ok ─▶ held until every
 //!                │        (over each          │                    query passed it
 //!                │         query's rows)      │
 //!                │                            ├─ refused ─▶ a refusal: out of the
@@ -14,7 +14,8 @@
 //! ```
 //!
 //! Sent means one frame at a time, with as many of the waiting writes in it
-//! as may share one: see "Sending" below.
+//! as may share one: see "Sending" below. In which order, and when a write
+//! takes the place of one before it: see "The order of the line".
 //!
 //! This file is a child of the reactor's module, so it reaches the reactor's
 //! state. It holds everything about writes and about the client's store: the
@@ -38,9 +39,9 @@ use crate::protocol::ClientMessage;
 use crate::reactor::{Clock, ConnectionStatus};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, CompactStore};
-use crate::persist::{EncodedDiff, EntityRows, NewWrite, QueryMeta, Refusal, Slot, Waiting, WriteState};
+use crate::persist::{EncodedDiff, EntityRows, Made, NewWrite, QueryMeta, Refusal, Slot, WriteState};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,11 +134,16 @@ pub(super) struct Writes {
     /// The signed-in user last written (or read back at launch), by the same
     /// rule as the catalog's. `None` until either.
     saved_user: Option<Option<String>>,
-    /// The order writes built from chunks enter the line.
+    /// The order writes enter the line.
     turns: Arc<Turns>,
+    /// The latest time a write says it was made ([`Writes::made_at`]).
+    last_made: i64,
     /// How many held writes the server has not answered, for whoever waits
     /// on that number ([`Reactor::subscribe_unanswered_writes`]).
     unanswered: Unanswered,
+    /// Who hears what came of the writes an earlier process made
+    /// ([`Reactor::earlier_answers`]).
+    earlier: Option<mpsc::UnboundedSender<Answer>>,
 }
 
 /// Whether a server was ever given a write, which decides whether its host
@@ -177,18 +183,107 @@ fn count_unanswered(s: &ReactorState) {
 }
 
 // ---------------------------------------------------------------------------
-// The order of writes built from the catalog
+// The order of the line
 // ---------------------------------------------------------------------------
+//
+// Oldest first, by when each write was made: what is shown over the server's
+// rows, and what is sent. A write is made now, after every one before it
+// whatever the clock says, unless its host says when. (A host that kept some
+// lines for itself and writes them later says when each was spoken.) Such a
+// write goes in front of the ones made after it, as long as no server was
+// given them:
+//
+//     given   given   10:01   10:04            and one made at 10:02
+//     given   given   10:01   10:02   10:04
+//
+// Never in front of one a server may have been given, which is there before
+// it whatever we say here, nor of one that declares an attribute, which it
+// may name.
+//
+// A write that sets every field the last one in the line sets, of the same
+// row, takes that one's place when no server was given it: nothing of the
+// first would be left on the server, whoever answers it. So a field typed in
+// a hundred times with no connection is one write to send, not a hundred.
+//
+//     10:01 t1 {id, title "a", done}      and   10:02 t1 {id, title "b", done}
+//     10:02 t1 {id, title "b", done}      whoever waits for the first is
+//                                         told what comes of the second
 
-/// Writes built from chunks enter the line in the order their steps were
-/// built, whatever order their tasks come back from the disk in.
+/// Where a write made at `at` goes in the line.
+fn place_in(line: &[PendingMutation], at: i64, id: &str) -> usize {
+    line.iter()
+        .rposition(|m| {
+            m.given == Given::Yes
+                || m.confirmed_at.is_some()
+                || m.changes_attrs()
+                || (m.created_at_ms, m.client_event_id.as_str()) <= (at, id)
+        })
+        .map_or(0, |before| before + 1)
+}
+
+/// The row a write sets field by field, and the fields: each step is a plain
+/// insert of one value of the same entity, no field twice, its own id among
+/// them. `None` for any other write: one that links, merges, removes, sets
+/// one of many values, or asks anything of the entity.
+fn row_set<'a>(steps: &'a Value, attrs: &'a AttrsStore) -> Option<(&'a str, &'a str, BTreeSet<&'a str>)> {
+    let mut row: Option<(&str, &str)> = None;
+    let mut fields = BTreeSet::new();
+    let mut says_its_id = false;
+    for step in steps.as_array()? {
+        let [kind, entity, written, value] = step.as_array()?.as_slice() else { return None };
+        if kind.as_str() != Some("add-triple") {
+            return None;
+        }
+        let (entity, attr) = (entity.as_str()?, named_attrs::attribute_of(written.as_str()?, attrs)?);
+        if attr.is_ref() || !attr.has_ea() || *row.get_or_insert((attr.fwd_etype(), entity)) != (attr.fwd_etype(), entity)
+        {
+            return None;
+        }
+        if attr.fwd_label() == "id" {
+            says_its_id = value.as_str() == Some(entity);
+        }
+        if !fields.insert(attr.fwd_label()) {
+            return None;
+        }
+    }
+    let (namespace, entity) = row?;
+    says_its_id.then_some((namespace, entity, fields))
+}
+
+/// The write whose place one made now takes, by its event id and its own.
+/// Asked before the new write takes its turn.
+fn takes_place_of(s: &ReactorState, steps: &Value, at: i64, id: &str) -> Option<(u64, String)> {
+    let last = s.pending_mutations.last()?;
+    let waits_unsent = last.given != Given::Yes && last.tx_id.is_none() && last.confirmed_at.is_none();
+    let in_order = (last.created_at_ms, last.client_event_id.as_str()) < (at, id);
+    // One on its way into the line would come between the two.
+    if !waits_unsent || !in_order || !s.writes.turns.none_is_out() {
+        return None;
+    }
+    let attrs = s.attrs_store.as_ref().or(s.declared_attrs.as_ref())?;
+    let set = row_set(steps, attrs)?;
+    (row_set(&last.tx_steps_json, attrs)? == set).then(|| (last.event_id, last.client_event_id.clone()))
+}
+
+impl Writes {
+    /// When a write is made: as its host says, or now, and then after every
+    /// other write.
+    fn made_at(&mut self, said: Option<i64>) -> i64 {
+        let at = said.unwrap_or_else(|| crate::persist::now_ms().max(self.last_made + 1));
+        self.last_made = self.last_made.max(at);
+        at
+    }
+}
+
+/// Writes enter the line in the order they were made, whatever order their
+/// tasks come back from the disk in.
 ///
 /// The first write of a new field declares the field's attribute; a write
 /// built after it names that attribute and declares nothing. If the second
 /// reached the server first, the server would refuse it for naming an
-/// attribute it has not heard of. So each such write takes a turn while its
-/// steps are built (under the state lock, which fixes the order), and enters
-/// the line when every turn before its own has entered or given up.
+/// attribute it has not heard of. So each write takes a turn while its steps
+/// are built (under the state lock, which fixes the order), and enters the
+/// line when every turn before its own has entered or given up.
 ///
 /// Waiting for the disk is not done in turn: every write's row is sent to
 /// the store at once and they share its commits.
@@ -203,7 +298,10 @@ struct TurnOrder {
     next: u64,
     serving: u64,
     /// Turns that ended before their time came.
-    ended_early: std::collections::BTreeSet<u64>,
+    ended_early: BTreeSet<u64>,
+    /// The write in the line whose place the write of this turn takes, by
+    /// its event id. It is not sent until that is done, or was given up.
+    yielding: Option<(u64, u64)>,
 }
 
 impl Default for Turns {
@@ -216,22 +314,45 @@ impl Default for Turns {
 }
 
 impl Turns {
-    fn take(self: &Arc<Self>) -> Turn {
-        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+    /// Take the next turn, for a write that takes the place of `over`.
+    fn take(self: &Arc<Self>, over: Option<u64>, line: &Line) -> Turn {
+        let mut order = self.order();
         let number = order.next;
         order.next += 1;
+        if let Some(over) = over {
+            order.yielding = Some((number, over));
+        }
         Turn {
             turns: self.clone(),
             number,
+            wakes: over.and(line.outgoing.clone()),
         }
+    }
+
+    /// Whether every write that took a turn is in the line, or gave up.
+    fn none_is_out(&self) -> bool {
+        let order = self.order();
+        order.serving == order.next
+    }
+
+    /// The write that is not to be sent now: another is taking its place.
+    fn yielding(&self) -> Option<u64> {
+        self.order().yielding.map(|(_, event_id)| event_id)
+    }
+
+    fn order(&self) -> std::sync::MutexGuard<'_, TurnOrder> {
+        self.order.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 /// One write's place in the order. Dropping it, at any point, lets the
-/// writes behind it go: a write whose caller gave up holds nobody back.
+/// writes behind it go, and the one it was to take the place of: a write
+/// whose caller gave up holds nobody back.
 pub(super) struct Turn {
     turns: Arc<Turns>,
     number: u64,
+    /// Woken when the turn ends, if a write in the line waited on it.
+    wakes: Option<mpsc::UnboundedSender<Outgoing>>,
 }
 
 /// How long a write waits for the writes built before it. One of those
@@ -246,10 +367,11 @@ impl Turn {
         let mut serving = self.turns.serving.subscribe();
         let in_turn = tokio::time::timeout(TURN_WAIT, serving.wait_for(|now| *now >= self.number)).await;
         if in_turn.is_err() {
-            let mut order = self.turns.order.lock().unwrap_or_else(|e| e.into_inner());
+            let mut order = self.turns.order();
             if order.serving < self.number {
                 order.serving = self.number;
                 order.ended_early = order.ended_early.split_off(&self.number);
+                order.yielding = order.yielding.filter(|(turn, _)| *turn >= self.number);
                 self.turns.serving.send_replace(order.serving);
             }
         }
@@ -258,7 +380,7 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        let mut order = self.turns.order.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = self.turns.order();
         let order = &mut *order;
         // A turn that was given up on has been passed already.
         if self.number >= order.serving {
@@ -267,7 +389,11 @@ impl Drop for Turn {
         while order.ended_early.remove(&order.serving) {
             order.serving += 1;
         }
+        order.yielding = order.yielding.filter(|(turn, _)| *turn != self.number);
         self.turns.serving.send_replace(order.serving);
+        if let Some(outgoing) = &self.wakes {
+            wake(outgoing);
+        }
     }
 }
 
@@ -290,6 +416,68 @@ impl QueuedWrite {
     /// on every connection until it is answered.
     pub async fn confirmed(self) -> Result<Option<i64>> {
         self.result.await.map_err(|_| ClientError::ConnectionClosed)?
+    }
+}
+
+/// A write on its way into the line.
+struct Entering {
+    client_event_id: String,
+    tx_steps: Value,
+    created_at_ms: i64,
+    on_disk: bool,
+    given: Given,
+    /// The write whose place it takes, by its event id.
+    over: Option<u64>,
+}
+
+/// A write that waits for the server's answer ([`Reactor::waiting`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    pub event_id: String,
+    /// When it was made, in milliseconds since 1970.
+    pub created_at_ms: i64,
+    /// A server may have been given it, so its host cannot take it back.
+    pub offered: bool,
+}
+
+/// What came of a write an earlier process made
+/// ([`Reactor::earlier_answers`]).
+#[derive(Debug)]
+pub struct Answer {
+    /// The id it was made under.
+    pub event_id: String,
+    /// The server's transaction, or why the write is done with without one.
+    pub outcome: Result<Option<i64>>,
+}
+
+/// Tell whoever waits for a write that left the line what came of it: its
+/// own caller, and those of the writes whose place it took.
+fn tell(
+    waiters: &mut HashMap<u64, PendingTx>,
+    writes: &Writes,
+    write: &PendingMutation,
+    outcome: impl Fn() -> Result<Option<i64>>,
+) {
+    for event_id in write.replaced.iter().chain([&write.event_id]) {
+        if let Some(waiter) = waiters.remove(event_id) {
+            let _ = waiter.result_sender.send(outcome());
+        }
+    }
+    if let (true, Some(earlier)) = (write.earlier, &writes.earlier) {
+        let _ = earlier.send(Answer {
+            event_id: write.client_event_id.clone(),
+            outcome: outcome(),
+        });
+    }
+}
+
+/// Whether a string anywhere in `value` is one of `names`.
+fn names_any(value: &Value, names: &HashSet<&str>) -> bool {
+    match value {
+        Value::String(text) => names.contains(text.as_str()),
+        Value::Array(list) => list.iter().any(|value| names_any(value, names)),
+        Value::Object(fields) => fields.values().any(|value| names_any(value, names)),
+        _ => false,
     }
 }
 
@@ -440,7 +628,7 @@ impl Reactor {
                 })
                 .await?
         };
-        let (outbox, attrs, user) = match held {
+        let (mut outbox, attrs, user) = match held {
             Some(held) => held,
             None => {
                 durable
@@ -481,6 +669,11 @@ impl Reactor {
                 s.attrs_store = Some(catalog);
             }
             s.writes.saved_user = Some(user.clone());
+            s.writes.last_made = outbox.iter().map(|row| row.created_at_ms).max().unwrap_or(0);
+            // By when each was made, as they come; but what a server may
+            // have been given it has before the rest ("The order of the
+            // line").
+            outbox.sort_by_key(|row| !(row.offered || row.state == WriteState::Confirmed));
             for row in outbox {
                 let Some(steps) = crate::persist::read_steps(&row.steps) else {
                     tracing::warn!(
@@ -500,10 +693,10 @@ impl Reactor {
                     tx_steps_json: steps,
                     tx_id: if confirmed { row.tx_id } else { None },
                     confirmed_at: confirmed.then(|| s.clock.now()),
-                    order: event_id,
-                    facts: Default::default(),
-                    shown: Vec::new(),
+                    created_at_ms: row.created_at_ms,
                     given: if row.offered { Given::Yes } else { Given::No },
+                    earlier: true,
+                    ..Default::default()
                 });
             }
             // A write accepted with no transaction id has nothing left to
@@ -522,32 +715,7 @@ impl Reactor {
     /// connection opens. It is sent again on every connection until the
     /// server answers it, in this process or the next.
     pub async fn enqueue_write(&self, tx_steps: Value) -> Result<QueuedWrite> {
-        let client_event_id = new_event_id();
-
-        // On disk first. A write that is shown or sent before it is kept
-        // could be lost by a crash after its caller was told it was taken.
-        let (durable, slots) = {
-            let s = self.state.read().await;
-            (
-                s.writes.durable.clone(),
-                slots_of(&tx_steps, s.attrs_store.as_ref()),
-            )
-        };
-        let given = self.given_to_be();
-        if let Some(durable) = &durable {
-            let (id, steps) = (client_event_id.clone(), tx_steps.to_string());
-            durable
-                .run(move |tx| {
-                    let write = NewWrite {
-                        event_id: &id,
-                        steps: &steps,
-                        slots: &slots,
-                    };
-                    tx.enqueue_offered(&write, given != Given::No)
-                })
-                .await?;
-        }
-        Ok(self.hold(client_event_id, tx_steps, durable.is_some(), given).await)
+        self.make(new_event_id(), None, None, |_| Ok(tx_steps)).await
     }
 
     /// [`Reactor::enqueue_write`] for a write given as chunks (`update`,
@@ -581,9 +749,82 @@ impl Reactor {
         event_id: String,
         chunks: &[instant_core::instatx::TransactionChunk],
     ) -> Result<QueuedWrite> {
-        let client_event_id = event_id;
+        self.make(event_id, None, None, |s| {
+            let attrs = s.attrs_store.as_mut().ok_or(ClientError::AttrsNotReady)?;
+            let steps = instant_core::instaml::transform(
+                &instant_core::instaml::TransformCtx {
+                    attrs_store: attrs,
+                    schema: None,
+                    stores: None,
+                },
+                chunks,
+            );
+            // Auto-schema mints an attribute for a field's first write. It
+            // is in the catalog before the lock is let go, so the next
+            // write is built from it and mints no second one.
+            super::absorb_add_attr_steps(attrs, &steps);
+            Ok(Value::Array(
+                steps
+                    .into_iter()
+                    .map(|step| Value::Array(step.iter().map(super::core_value_to_json).collect()))
+                    .collect(),
+            ))
+        })
+        .await
+    }
+
+    /// [`Reactor::enqueue_write`] for a write whose steps may name an
+    /// attribute by what it is called (`todos/title`), as the Swift client's
+    /// do ([`crate::persist::swift_operations_steps`]), under an id the
+    /// caller made. `host_body`, when given, is kept with the write until it
+    /// is done with: the text its host made it from
+    /// ([`Reactor::held_write`]). `made_at_ms` is when its host says it was
+    /// made, in milliseconds since 1970, and decides its place among the
+    /// writes no server was given; without it, it is made now.
+    ///
+    /// It needs no catalog. With one, each name becomes the server's id here,
+    /// in the same hold of the state lock that fixes the write's place in the
+    /// line. With none, or with a name the catalog held does not have (it may
+    /// be older than the server's), the write waits as written and is named
+    /// when a session opens ([`name_writes`]): one the server's catalog still
+    /// has no attribute for becomes a refusal there, and is never sent in
+    /// part.
+    pub async fn enqueue_named_as(
+        &self,
+        event_id: String,
+        steps: Value,
+        host_body: Option<String>,
+        made_at_ms: Option<i64>,
+    ) -> Result<QueuedWrite> {
+        self.make(event_id, host_body, made_at_ms, |s| {
+            Ok(match &s.attrs_store {
+                Some(attrs) if named_attrs::may_be_named(&steps) => match named_attrs::resolve(&steps, attrs) {
+                    Ok(Some(named)) => named,
+                    Ok(None) | Err(_) => steps,
+                },
+                _ => steps,
+            })
+        })
+        .await
+    }
+
+    /// Make a write under the id `client_event_id`: on disk first, for one
+    /// that is shown or sent before it is kept could be lost by a crash after
+    /// its caller was told it was taken; then in the line.
+    ///
+    /// Its steps are built, when it was made is fixed, its row is sent to the
+    /// store and its turn is taken in one hold of the state lock, so that
+    /// the order is the same in all of them. The row's commit is waited for
+    /// with the lock let go.
+    async fn make(
+        &self,
+        client_event_id: String,
+        host_body: Option<String>,
+        made_at_ms: Option<i64>,
+        steps: impl FnOnce(&mut ReactorState) -> Result<Value>,
+    ) -> Result<QueuedWrite> {
         let given = self.given_to_be();
-        let (tx_steps, turn, on_disk) = {
+        let (entering, turn, on_disk) = {
             let mut s = self.state.write().await;
             let s = &mut *s;
             // The store takes a second insert under one id as the first
@@ -599,124 +840,46 @@ impl Reactor {
                     "write {client_event_id} is already in the line; a second write needs an id of its own"
                 )));
             }
-            let attrs = s.attrs_store.as_mut().ok_or(ClientError::AttrsNotReady)?;
-            let steps = instant_core::instaml::transform(
-                &instant_core::instaml::TransformCtx {
-                    attrs_store: attrs,
-                    schema: None,
-                    stores: None,
-                },
-                chunks,
-            );
-            // Auto-schema mints an attribute for a field's first write. It
-            // is in the catalog before the lock is let go, so the next
-            // write is built from it and mints no second one.
-            super::absorb_add_attr_steps(attrs, &steps);
-            let tx_steps = Value::Array(
-                steps
-                    .into_iter()
-                    .map(|step| Value::Array(step.iter().map(super::core_value_to_json).collect()))
-                    .collect(),
-            );
-            let turn = s.writes.turns.take();
-            // On disk first, as every write is. The row is sent to the
-            // store here, so the order on disk is the order of the turns;
-            // its commit is waited for below, with the lock let go.
+            let tx_steps = steps(s)?;
+            let created_at_ms = s.writes.made_at(made_at_ms);
+            let over = takes_place_of(s, &tx_steps, created_at_ms, &client_event_id);
+            let turn = s.writes.turns.take(over.as_ref().map(|(event_id, _)| *event_id), &s.writes.line);
             let on_disk = s.writes.durable.as_ref().map(|durable| {
                 let slots = slots_of(&tx_steps, s.attrs_store.as_ref());
                 let (id, steps) = (client_event_id.clone(), tx_steps.to_string());
+                let over = over.as_ref().map(|(_, id)| id.clone());
                 durable.begin(move |tx| {
                     let write = NewWrite {
                         event_id: &id,
                         steps: &steps,
                         slots: &slots,
                     };
-                    tx.enqueue_offered(&write, given != Given::No)
-                })
-            });
-            (tx_steps, turn, on_disk)
-        };
-        let kept = on_disk.is_some();
-        if let Some(on_disk) = on_disk {
-            on_disk.await?;
-        }
-        turn.arrive().await;
-        let queued = self.hold(client_event_id, tx_steps, kept, given).await;
-        drop(turn);
-        Ok(queued)
-    }
-
-    /// [`Reactor::enqueue_write`] for a write whose steps may name an
-    /// attribute by what it is called (`todos/title`), as the Swift client's
-    /// do ([`crate::persist::swift_operations_steps`]), under an id the
-    /// caller made. `host_body`, when given, is kept beside the write until
-    /// it is done with: the text its host made it from
-    /// ([`Reactor::held_write`]).
-    ///
-    /// It needs no catalog. With one, each name becomes the server's id here,
-    /// in the same hold of the state lock that fixes the write's place in the
-    /// line. With none, or with a name the catalog held does not have (it may
-    /// be older than the server's), the write waits as written and is named
-    /// when a session opens ([`name_writes`]): one the server's catalog still
-    /// has no attribute for becomes a refusal there, and is never sent in
-    /// part.
-    pub async fn enqueue_named_as(
-        &self,
-        event_id: String,
-        steps: Value,
-        host_body: Option<String>,
-    ) -> Result<QueuedWrite> {
-        let client_event_id = event_id;
-        let given = self.given_to_be();
-        let (tx_steps, turn, on_disk) = {
-            let mut s = self.state.write().await;
-            let s = &mut *s;
-            let in_line = match s.writes.durable {
-                Some(_) => s.writes.held.contains(&client_event_id),
-                None => s
-                    .pending_mutations
-                    .iter()
-                    .any(|m| m.client_event_id == client_event_id),
-            };
-            if in_line {
-                return Err(ClientError::Persistence(format!(
-                    "write {client_event_id} is already in the line; a second write needs an id of its own"
-                )));
-            }
-            let tx_steps = match &s.attrs_store {
-                Some(attrs) if named_attrs::may_be_named(&steps) => {
-                    match named_attrs::resolve(&steps, attrs) {
-                        Ok(Some(named)) => named,
-                        Ok(None) | Err(_) => steps,
-                    }
-                }
-                _ => steps,
-            };
-            let turn = s.writes.turns.take();
-            let on_disk = s.writes.durable.as_ref().map(|durable| {
-                let slots = slots_of(&tx_steps, s.attrs_store.as_ref());
-                let (id, text) = (client_event_id.clone(), tx_steps.to_string());
-                durable.begin(move |tx| {
-                    let write = NewWrite {
-                        event_id: &id,
-                        steps: &text,
-                        slots: &slots,
+                    let made = Made {
+                        host_body: host_body.as_deref(),
+                        at_ms: Some(created_at_ms),
+                        offered: given != Given::No,
                     };
-                    let seq = tx.enqueue_offered(&write, given != Given::No)?;
-                    if let Some(body) = &host_body {
-                        tx.keep_host_body(&id, body)?;
+                    match &over {
+                        Some(over) => tx.enqueue_over(over, &write, made),
+                        None => tx.enqueue_made(&write, made),
                     }
-                    Ok(seq)
                 })
             });
-            (tx_steps, turn, on_disk)
+            let entering = Entering {
+                client_event_id,
+                tx_steps,
+                created_at_ms,
+                on_disk: on_disk.is_some(),
+                given,
+                over: over.map(|(event_id, _)| event_id),
+            };
+            (entering, turn, on_disk)
         };
-        let kept = on_disk.is_some();
         if let Some(on_disk) = on_disk {
             on_disk.await?;
         }
         turn.arrive().await;
-        let queued = self.hold(client_event_id, tx_steps, kept, given).await;
+        let queued = self.hold(entering).await;
         drop(turn);
         Ok(queued)
     }
@@ -741,31 +904,33 @@ impl Reactor {
         }))
     }
 
-    /// The writes waiting in the line, oldest first: at most `limit` of
-    /// them, past the place `after` (the last one's of the page before). With
-    /// entities in `naming`, only those whose steps name one of them.
-    pub async fn waiting_page(&self, after: Option<i64>, limit: PageLimit, naming: &[String]) -> Result<Vec<Waiting>> {
-        let naming = naming.to_vec();
-        let mut page = self
-            .store()
-            .await?
-            .read(move |tx| tx.waiting_page(after, limit, &naming))
-            .await?;
-        // The disk says which writes may have been given to a server before
-        // any is; the line knows which were.
-        let s = self.state.read().await;
-        let given: HashSet<&str> = s
+    /// The writes waiting in the line, in its order. With entities in
+    /// `naming`, only those a step of which names one of them, as what it
+    /// writes to or as a value.
+    pub async fn waiting(&self, naming: &[String]) -> Vec<Waiting> {
+        let named: HashSet<&str> = naming.iter().map(String::as_str).collect();
+        self.state
+            .read()
+            .await
             .pending_mutations
             .iter()
-            .filter(|m| m.given == Given::Yes)
-            .map(|m| m.client_event_id.as_str())
-            .collect();
-        for write in &mut page {
-            if s.writes.held.contains(&write.event_id) {
-                write.offered = given.contains(write.event_id.as_str());
-            }
-        }
-        Ok(page)
+            .filter(|m| m.tx_id.is_none() && m.confirmed_at.is_none())
+            .filter(|m| named.is_empty() || names_any(&m.tx_steps_json, &named))
+            .map(|m| Waiting {
+                event_id: m.client_event_id.clone(),
+                created_at_ms: m.created_at_ms,
+                offered: m.given == Given::Yes,
+            })
+            .collect()
+    }
+
+    /// What comes of the writes an earlier process made: each as the server
+    /// answers it. Nobody in this one waits for them, so they are told here
+    /// and nowhere else. One listener: a second call ends the first's.
+    pub async fn earlier_answers(&self) -> mpsc::UnboundedReceiver<Answer> {
+        let (tell, hear) = mpsc::unbounded_channel();
+        self.state.write().await.writes.earlier = Some(tell);
+        hear
     }
 
     /// The user the store keeps: the one the last session opened as, or the
@@ -817,42 +982,53 @@ impl Reactor {
     }
 
     /// Put a write in the line, show it and send it.
-    async fn hold(&self, client_event_id: String, tx_steps: Value, on_disk: bool, given: Given) -> QueuedWrite {
+    async fn hold(&self, entering: Entering) -> QueuedWrite {
         let (result_tx, result) = oneshot::channel();
         let mut s = self.state.write().await;
+        let s = &mut *s;
         let event_id = s.next_event_id;
         s.next_event_id += 1;
-        if on_disk {
+        let client_event_id = entering.client_event_id;
+        if entering.on_disk {
             s.writes.held.insert(client_event_id.clone());
         }
-        s.pending_mutations.push(PendingMutation {
+        let mut write = PendingMutation {
             event_id,
             client_event_id: client_event_id.clone(),
-            tx_steps: core_steps(&tx_steps),
-            tx_steps_json: tx_steps,
-            tx_id: None,
-            confirmed_at: None,
-            order: event_id,
-            facts: Default::default(),
-            shown: Vec::new(),
-            given,
-        });
+            tx_steps: core_steps(&entering.tx_steps),
+            tx_steps_json: entering.tx_steps,
+            created_at_ms: entering.created_at_ms,
+            given: entering.given,
+            ..Default::default()
+        };
+        // A catalog may have come since its steps were built with none.
+        if let Some(attrs) = s.attrs_store.clone() {
+            let store = s.writes.durable.as_ref().filter(|_| entering.on_disk);
+            let _ = name_write(&mut write, &attrs, store);
+        }
+        // The one whose place it takes, unless its host took it back.
+        let over = entering
+            .over
+            .and_then(|over| s.pending_mutations.iter().rposition(|m| m.event_id == over));
+        if let Some(over) = over {
+            let gone = s.pending_mutations.remove(over);
+            s.writes.held.remove(&gone.client_event_id);
+            write.replaced = gone.replaced;
+            write.replaced.push(gone.event_id);
+        }
+        super::device_rt::wrote(s, &write.tx_steps);
+        let touched = write.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
+        let place = place_in(&s.pending_mutations, write.created_at_ms, &client_event_id);
+        s.pending_mutations.insert(place, write);
         s.pending_txs.insert(
             event_id,
             PendingTx {
                 result_sender: result_tx,
             },
         );
-        count_unanswered(&s);
-        let touched = match s.pending_mutations.last() {
-            Some(held) => {
-                super::device_rt::wrote(&s, &held.tx_steps);
-                held.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()))
-            }
-            None => Arc::new(super::touch::Touched::everything()),
-        };
+        count_unanswered(s);
         // Shown by the queries that read what it writes, and no others (#3468).
-        Self::recompute_queries_touched(&mut s, &touched, &[]);
+        Self::recompute_queries_touched(s, &touched, &[]);
         // The order on the wire is the order of the line. The write takes a
         // place in the queue of messages to send (under the state lock, so
         // in the order writes are made): with nothing on the wire it goes
@@ -921,6 +1097,19 @@ impl Reactor {
             .await
     }
 
+    /// The refusal kept for the write made under `event_id`, as a page of
+    /// them gives it: without its body.
+    pub async fn refused_write(&self, event_id: &str) -> Result<Option<RefusedSummary>> {
+        let event_id = event_id.to_owned();
+        self.store()
+            .await?
+            .run(move |tx| match tx.refused_id(&event_id)? {
+                Some(id) => Ok(tx.refused_page(Some(id + 1), PageLimit::ONE)?.pop()),
+                None => Ok(None),
+            })
+            .await
+    }
+
     /// One refused write's steps, as the JSON text that was sent.
     pub async fn refused_body(&self, id: i64) -> Result<Option<String>> {
         self.store().await?.run(move |tx| tx.refused_body(id)).await
@@ -945,9 +1134,13 @@ impl Reactor {
     /// opens ([`name_writes`]).
     pub async fn send_again(&self, id: i64) -> Result<Option<QueuedWrite>> {
         let store = self.store().await?;
-        let attrs = self.state.read().await.attrs_store.clone();
-        let resent = store
-            .run(move |tx| {
+        let (created_at_ms, turn, resent) = {
+            let mut s = self.state.write().await;
+            let s = &mut *s;
+            let attrs = s.attrs_store.clone();
+            let created_at_ms = s.writes.made_at(None);
+            let turn = s.writes.turns.take(None, &s.writes.line);
+            let resent = store.begin(move |tx| {
                 let Some(body) = tx.refused_body(id)? else {
                     return Ok(Ok(None));
                 };
@@ -965,7 +1158,7 @@ impl Reactor {
                     }
                     _ => None,
                 };
-                let Some(resent) = tx.send_again(id)? else {
+                let Some(resent) = tx.send_again_at(id, Some(created_at_ms))? else {
                     return Ok(Ok(None));
                 };
                 let steps = match named {
@@ -977,13 +1170,28 @@ impl Reactor {
                     None => written,
                 };
                 Ok(Ok(Some((resent.event_id, steps))))
+            });
+            (created_at_ms, turn, resent)
+        };
+        let (client_event_id, tx_steps) = match resent.await? {
+            Ok(None) => return Ok(None),
+            Ok(Some(resent)) => resent,
+            Err(unknown) => return Err(ClientError::Other(unknown)),
+        };
+        turn.arrive().await;
+        let queued = self
+            .hold(Entering {
+                client_event_id,
+                tx_steps,
+                created_at_ms,
+                on_disk: true,
+                // The server was given it, and refused it.
+                given: Given::Yes,
+                over: None,
             })
-            .await?;
-        match resent {
-            Ok(None) => Ok(None),
-            Ok(Some((event_id, steps))) => Ok(Some(self.hold(event_id, steps, true, Given::Yes).await)),
-            Err(unknown) => Err(ClientError::Other(unknown)),
-        }
+            .await;
+        drop(turn);
+        Ok(Some(queued))
     }
 
     async fn store(&self) -> Result<Durable> {
@@ -1083,6 +1291,9 @@ async fn wait_for_answer(reactor: &Reactor, queued: QueuedWrite) -> Result<Optio
 
 /// Take back a write the server has not answered: out of the line, off the
 /// screen, off the disk.
+///
+/// One whose place another write has taken is not in the line: that one is
+/// another caller's, and stays.
 fn withdraw(s: &mut ReactorState, event_id: u64) {
     s.pending_txs.remove(&event_id);
     let Some(index) = s
@@ -1093,6 +1304,7 @@ fn withdraw(s: &mut ReactorState, event_id: u64) {
         return;
     };
     let gone = s.pending_mutations.remove(index);
+    tell(&mut s.pending_txs, &s.writes, &gone, || Err(ClientError::TakenBack));
     super::device_rt::unwrote(s, &gone.tx_steps);
     s.writes.line.forget(&gone.client_event_id, &s.pending_mutations);
     let touched = gone.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
@@ -1162,9 +1374,7 @@ impl Reactor {
                 s.writes.held.remove(&write.client_event_id);
                 s.writes.attempts.remove(&write.client_event_id);
                 s.writes.line.suspect.retain(|id| id != &write.client_event_id);
-                if let Some(waiter) = s.pending_txs.remove(&write.event_id) {
-                    let _ = waiter.result_sender.send(Err(ClientError::TakenBack));
-                }
+                tell(&mut s.pending_txs, &s.writes, &write, || Err(ClientError::TakenBack));
                 done.discarded.push(write.client_event_id);
             }
             count_unanswered(s);
@@ -1282,6 +1492,14 @@ struct Line {
     turn: u64,
 }
 
+/// [`Line::wake`], for whoever holds the queue and not the line.
+fn wake(outgoing: &mpsc::UnboundedSender<Outgoing>) {
+    let _ = outgoing.send(Outgoing {
+        id: String::new(),
+        msg: ClientMessage::Transact { tx_steps: Value::Null },
+    });
+}
+
 impl Line {
     /// Take a place in the connection's queue of messages to send. When the
     /// connection reaches it, it sends the next frame of writes, if there is
@@ -1292,10 +1510,7 @@ impl Line {
     /// a write made after a presence was set goes out after it.
     fn wake(&self) {
         if let Some(outgoing) = &self.outgoing {
-            let _ = outgoing.send(Outgoing {
-                id: String::new(),
-                msg: ClientMessage::Transact { tx_steps: Value::Null },
-            });
+            wake(outgoing);
         }
     }
 
@@ -1589,6 +1804,9 @@ pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Ou
         ..
     } = s;
     let on_disk = writes.durable.is_some();
+    // Another write is taking this one's place: the line is woken when it
+    // has, or gave up.
+    let yielding = writes.turns.yielding();
     let line = &mut writes.line;
     if line.in_flight.is_some() || line.waiting.is_some() {
         return None;
@@ -1598,7 +1816,7 @@ pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Ou
         .iter()
         .filter(|m| m.tx_id.is_none() && !line.is_out(&m.client_event_id))
         .peekable();
-    let head = waiting.peek()?;
+    let head = waiting.peek().filter(|m| yielding != Some(m.event_id))?;
     // A frame is all suspects or none, so that an answer to it says
     // something about the suspects and nothing else.
     let of_suspects = line.suspect.contains(&head.client_event_id);
@@ -1615,6 +1833,7 @@ pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Ou
     let mut packing = Packing::new(most, cx.options.max_batch_steps);
     for write in waiting {
         if line.suspect.contains(&write.client_event_id) != of_suspects
+            || yielding == Some(write.event_id)
             || (on_disk && write.given == Given::No)
             || !packing.admit(write, attrs_store.as_ref())
         {
@@ -1803,11 +2022,12 @@ pub(super) fn transact_ok(
                 else {
                     continue;
                 };
-                let event_id = s.pending_mutations[i].event_id;
                 s.writes.attempts.remove(id);
                 if s.writes.held.contains(id) {
                     on_disk.push(id.clone());
                 }
+                // Tell this write's caller, if it still waits.
+                tell(&mut s.pending_txs, &s.writes, &s.pending_mutations[i], || Ok(tx_id));
                 match tx_id {
                     Some(tx) => {
                         s.pending_mutations[i].tx_id = Some(tx);
@@ -1820,10 +2040,6 @@ pub(super) fn transact_ok(
                         removed_directly.extend(&gone.touches(attrs));
                         any_removed_directly = true;
                     }
-                }
-                // Resolve this write's caller, if it still waits.
-                if let Some(pending) = s.pending_txs.remove(&event_id) {
-                    let _ = pending.result_sender.send(Ok(tx_id));
                 }
             }
             count_unanswered(s);
@@ -1952,7 +2168,7 @@ pub(super) fn failed(
                 wait_before_sending(cx, s, delay);
             } else {
                 let message = format!("gave up after {attempts} attempts: {message}");
-                refuse(cx, s, id, failure, status, server_type, message);
+                refuse(cx.mutation_error_tx, s, id, failure, status, server_type, message);
             }
         }
         (WriteFailure::Transient, _, several) => {
@@ -1975,7 +2191,7 @@ pub(super) fn failed(
             if line.suspect.contains(id) {
                 line.suspect.clear();
             }
-            refuse(cx, s, id, failure, status, server_type, message.to_string());
+            refuse(cx.mutation_error_tx, s, id, failure, status, server_type, message.to_string());
         }
         (_, _, several) => {
             tracing::debug!(
@@ -1995,7 +2211,7 @@ pub(super) fn failed(
 /// Make the write with this id a refusal: out of the line, kept on disk with
 /// the server's answer, and its caller told.
 fn refuse(
-    cx: &SessionCtx<'_>,
+    errors: &mpsc::UnboundedSender<MutationError>,
     s: &mut ReactorState,
     id: &str,
     failure: WriteFailure,
@@ -2038,7 +2254,7 @@ fn refuse(
             .map(|_| ())
         });
     }
-    let _ = cx.mutation_error_tx.send(MutationError {
+    let _ = errors.send(MutationError {
         event_id: removed.event_id,
         client_event_id: id.to_string(),
         failure,
@@ -2049,11 +2265,9 @@ fn refuse(
     // Every query that showed the refused write, without it (#3468).
     let touched = removed.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
     Reactor::recompute_queries_touched(s, &touched, &[]);
-    if let Some(pending) = s.pending_txs.remove(&removed.event_id) {
-        let _ = pending
-            .result_sender
-            .send(Err(ClientError::ServerError(message)));
-    }
+    tell(&mut s.pending_txs, &s.writes, &removed, || {
+        Err(ClientError::ServerError(message.clone()))
+    });
 }
 
 /// Bring the disk's outbox in line with the reactor's: a write that has left
@@ -2110,28 +2324,13 @@ pub(super) fn name_writes(cx: &SessionCtx<'_>, s: &mut ReactorState) {
     let Some(attrs) = s.attrs_store.clone() else { return };
     let mut unknown: Vec<(String, String)> = Vec::new();
     for write in s.pending_mutations.iter_mut().filter(|m| m.tx_id.is_none()) {
-        if !named_attrs::may_be_named(&write.tx_steps_json) {
-            continue;
-        }
-        match named_attrs::resolve(&write.tx_steps_json, &attrs) {
-            Ok(None) => {}
-            Ok(Some(steps)) => {
-                if let (Some(durable), true) = (
-                    &s.writes.durable,
-                    s.writes.held.contains(&write.client_event_id),
-                ) {
-                    let slots = slots_of(&steps, Some(&attrs));
-                    let (id, text) = (write.client_event_id.clone(), steps.to_string());
-                    durable.submit("name a write's attributes by the server's ids", move |tx| {
-                        tx.replace_steps(&id, &text, &slots).map(|_| ())
-                    });
-                }
-                write.tx_steps = core_steps(&steps);
-                write.tx_steps_json = steps;
-                write.shown.clear();
-                write.facts = Default::default();
-            }
-            Err(why) => unknown.push((write.client_event_id.clone(), why)),
+        let store = s
+            .writes
+            .durable
+            .as_ref()
+            .filter(|_| s.writes.held.contains(&write.client_event_id));
+        if let Err(why) = name_write(write, &attrs, store) {
+            unknown.push((write.client_event_id.clone(), why));
         }
     }
     for (id, why) in unknown {
@@ -2140,7 +2339,7 @@ pub(super) fn name_writes(cx: &SessionCtx<'_>, s: &mut ReactorState) {
             "instant-client: a stored write names an attribute the server does not have ({why}); it is kept as a refusal and not sent"
         );
         refuse(
-            cx,
+            cx.mutation_error_tx,
             s,
             &id,
             WriteFailure::Invalid,
@@ -2149,6 +2348,32 @@ pub(super) fn name_writes(cx: &SessionCtx<'_>, s: &mut ReactorState) {
             why,
         );
     }
+}
+
+/// Give one write the server's ids for the attributes it names, in memory
+/// and in `store`, when that holds it. It stays as it was when it names one
+/// the catalog lacks.
+fn name_write(
+    write: &mut PendingMutation,
+    attrs: &AttrsStore,
+    store: Option<&Durable>,
+) -> std::result::Result<(), String> {
+    if !named_attrs::may_be_named(&write.tx_steps_json) {
+        return Ok(());
+    }
+    let Some(steps) = named_attrs::resolve(&write.tx_steps_json, attrs)? else { return Ok(()) };
+    if let Some(store) = store {
+        let slots = slots_of(&steps, Some(attrs));
+        let (id, text) = (write.client_event_id.clone(), steps.to_string());
+        store.submit("name a write's attributes by the server's ids", move |tx| {
+            tx.replace_steps(&id, &text, &slots).map(|_| ())
+        });
+    }
+    write.tx_steps = core_steps(&steps);
+    write.tx_steps_json = steps;
+    write.shown.clear();
+    write.facts = Default::default();
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

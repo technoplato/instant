@@ -65,8 +65,9 @@ pub enum ClientError {
     Timeout(String),
 
     /// The write's host took it back before a server was given it
-    /// ([`crate::Reactor::discard_waiting`]).
-    #[error("the write was taken back before it was sent")]
+    /// ([`crate::Reactor::discard_waiting`]), or the one that had taken its
+    /// place.
+    #[error("the write was taken back")]
     TakenBack,
 
     /// The client's store on disk refused or failed.

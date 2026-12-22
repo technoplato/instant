@@ -119,8 +119,7 @@ mod writes;
 #[path = "reactor_device.rs"]
 mod device_rt;
 pub use device_rt::DeviceChanged;
-pub use writes::{QueuedWrite, TakenBack, WriteFailure};
-pub use crate::persist::Waiting;
+pub use writes::{Answer, QueuedWrite, TakenBack, Waiting, WriteFailure};
 
 /// Who waits for which stream frame. In its own file.
 #[path = "reactor_streams.rs"]
@@ -472,8 +471,10 @@ struct PendingTx {
 
 /// A mutation that has been applied optimistically but not yet confirmed
 /// by the server. Stored in order so they can be replayed on reconnect.
+#[derive(Default)]
 struct PendingMutation {
-    /// Unique event ID for this mutation.
+    /// Unique event ID for this mutation: a later one's is higher, whatever
+    /// its place in the line.
     event_id: u64,
     /// The `client-event-id` this write carries on the wire, on every send
     /// (a reconnect re-sends it with the same id). The server's transact-ok or
@@ -488,9 +489,10 @@ struct PendingMutation {
     /// When the server confirmed this write, by the reactor's clock. `None`
     /// until it does.
     confirmed_at: Option<Instant>,
-    /// Ordering key for FIFO replay.
-    #[allow(dead_code)]
-    order: u64,
+    /// When it was made, in milliseconds since 1970: as its host says, or
+    /// the device's clock then. The line is in this order
+    /// (`reactor_writes.rs`, "The order of the line").
+    created_at_ms: i64,
     /// What is found once about the steps, the first time it is asked.
     /// Reset when the steps are rewritten.
     facts: WriteFacts,
@@ -503,6 +505,13 @@ struct PendingMutation {
     /// Whether a server was ever given this write, and whether the disk says
     /// that one may have been (`reactor_writes.rs`, "Taking a write back").
     given: writes::Given,
+    /// The writes whose place this one took before any server was given
+    /// them, by their event ids: whoever waits for one is told what came of
+    /// this one (`reactor_writes.rs`, "The order of the line").
+    replaced: Vec<u64>,
+    /// An earlier process made it, so nobody here waits for its answer: the
+    /// host is told by its id ([`Reactor::earlier_answers`]).
+    earlier: bool,
 }
 
 /// The number of the next query store lent out of the state (#3468).
@@ -2988,10 +2997,17 @@ impl Reactor {
             //    query comes off; so does any later write entangled with it,
             //    which step 3 puts back.
             let on: Vec<u64> = store.pending_writes().collect();
+            // Ids ascend along the line, unless its host dated a write
+            // before one that was there already.
+            let ascending = pending.windows(2).all(|two| two[0].event_id < two[1].event_id);
+            let ids: Option<std::collections::HashSet<u64>> =
+                (!ascending).then(|| pending.iter().map(|m| m.event_id).collect());
             for key in on {
-                // (Were the order ever not ascending, a write wrongly taken
-                // off here is put back by step 3, after step 2 starts over.)
-                if pending.binary_search_by_key(&key, |m| m.event_id).is_err() {
+                let held = match &ids {
+                    Some(ids) => ids.contains(&key),
+                    None => pending.binary_search_by_key(&key, |m| m.event_id).is_ok(),
+                };
+                if !held {
                     store.remove_write(key);
                 }
             }
@@ -4487,16 +4503,13 @@ mod tests {
             let event_id = s.next_event_id;
             s.next_event_id += 1;
             s.pending_mutations.push(PendingMutation {
-                facts: Default::default(),
-                shown: Vec::new(),
-                given: Default::default(),
                 event_id,
                 client_event_id: format!("e-{event_id}"),
                 tx_steps: writes::core_steps(&steps),
                 tx_steps_json: steps,
                 tx_id: Some(101),
                 confirmed_at: None,
-                order: event_id,
+                ..Default::default()
             });
         }
         reset_recomputes();
@@ -5115,16 +5128,13 @@ mod tests {
 
         // Build a PendingMutation with the optimistic steps.
         let mut mutations = vec![PendingMutation {
-            facts: Default::default(),
-            shown: Vec::new(),
-            given: Default::default(),
             event_id: 1,
             client_event_id: "e-1".to_string(),
             tx_steps: optimistic_steps.clone(),
             tx_steps_json: Value::Null, // Not used in this test.
             tx_id: None,
             confirmed_at: None,
-            order: 1,
+            ..Default::default()
         }];
 
         // Rewrite with server attrs.
@@ -5224,16 +5234,13 @@ mod tests {
         let steps = instaml::transform(&ctx, &chunks);
 
         state.pending_mutations.push(PendingMutation {
-            facts: Default::default(),
-            shown: Vec::new(),
-            given: Default::default(),
             event_id: state.next_event_id,
             client_event_id: "e-1".to_string(),
             tx_steps: steps,
             tx_steps_json: Value::Null,
             tx_id: None,
             confirmed_at: None,
-            order: state.next_event_id,
+            ..Default::default()
         });
         state.next_event_id += 1;
 
@@ -5332,30 +5339,24 @@ mod tests {
 
         // Mutation 1: confirmed with tx_id = 100 (should be cleaned up).
         state.pending_mutations.push(PendingMutation {
-            facts: Default::default(),
-            shown: Vec::new(),
-            given: Default::default(),
             event_id: 1,
             client_event_id: "e-1".to_string(),
             tx_steps: vec![],
             tx_steps_json: Value::Null,
             tx_id: Some(100),
             confirmed_at: None,
-            order: 1,
+            ..Default::default()
         });
 
         // Mutation 2: not yet confirmed (should be kept).
         state.pending_mutations.push(PendingMutation {
-            facts: Default::default(),
-            shown: Vec::new(),
-            given: Default::default(),
             event_id: 2,
             client_event_id: "e-2".to_string(),
             tx_steps: vec![],
             tx_steps_json: Value::Null,
             tx_id: None,
             confirmed_at: None,
-            order: 2,
+            ..Default::default()
         });
 
         Reactor::cleanup_confirmed_mutations(&mut state);
@@ -5695,16 +5696,13 @@ mod tests {
             &[tx("users", joe_id).update(val!({"handle": "stale-optimistic-v1"}))],
         );
         state.pending_mutations.push(PendingMutation {
-            facts: Default::default(),
-            shown: Vec::new(),
-            given: Default::default(),
             event_id: 1,
             client_event_id: "e-1".to_string(),
             tx_steps: steps,
             tx_steps_json: Value::Null,
             tx_id: Some(10),
             confirmed_at: None,
-            order: 1,
+            ..Default::default()
         });
 
         Reactor::recompute_queries_with_optimistic(&mut state);
@@ -5781,16 +5779,13 @@ mod tests {
         let event_id = state.next_event_id;
         state.next_event_id += 1;
         state.pending_mutations.push(PendingMutation {
-            facts: Default::default(),
-            shown: Vec::new(),
-            given: Default::default(),
             event_id,
             client_event_id: format!("e-{event_id}"),
             tx_steps: steps,
             tx_steps_json: Value::Null,
             tx_id,
             confirmed_at: None,
-            order: event_id,
+            ..Default::default()
         });
     }
 
@@ -6023,16 +6018,13 @@ mod tests {
         state.next_event_id += 1;
         let confirmed_at = confirmed_tx.map(|_| state.clock.now());
         state.pending_mutations.push(PendingMutation {
-            facts: Default::default(),
-            shown: Vec::new(),
-            given: Default::default(),
             event_id,
             client_event_id: format!("e-{event_id}"),
             tx_steps: vec![],
             tx_steps_json: Value::Null,
             tx_id: confirmed_tx,
             confirmed_at,
-            order: event_id,
+            ..Default::default()
         });
     }
 

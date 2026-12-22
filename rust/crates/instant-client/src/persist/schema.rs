@@ -5,10 +5,11 @@
 //! transaction instead of storing a row no reader expects.
 
 use super::{Error, Result};
+use rusqlite::types::Value;
 use rusqlite::Connection;
 
 /// The newest schema this build writes.
-const VERSION: i64 = 12;
+const VERSION: i64 = 13;
 
 const V1: &str = r#"
 CREATE TABLE meta (
@@ -582,6 +583,110 @@ DROP TABLE device_index_v11;
 INSERT INTO counters (name, value) VALUES ('device_settled', 0);
 "#;
 
+/// Version 13: a waiting write is one row.
+///
+/// Until here it was in seven trees: its row, an index of the ids, its slots,
+/// the text its host made it from and an index of those, and the number the
+/// next row gets. A transcript line, made, accepted and removed, changed 17
+/// pages of 8,192 bytes for its 9,100 bytes. And its rows, taken out, freed
+/// pages that the next write took again.
+///
+/// Now its steps, its slots and its host's text are one value of its row
+/// ([`super::body`]). What finds a row by the write's id is in the memory of
+/// the one process that has the store open ([`super::outbox`]). A row whose
+/// write is done with has no `state`, and the next write is put in it.
+///
+/// - `outbox.seq`: when the write came into the line. A later one has a
+///   higher number, and none is used twice.
+/// - `outbox.created_at_ms`, `event_id`: the write's place in the line. A
+///   write whose host says when it was made goes where that puts it.
+///
+/// The writes an older version held keep their order: each says it was made
+/// after the one before it.
+const V13: &str = r#"
+ALTER TABLE outbox RENAME TO outbox_v12;
+
+CREATE TABLE outbox (
+  place           INTEGER PRIMARY KEY,
+  seq             INTEGER,
+  event_id        TEXT,
+  state           TEXT CHECK (state IN ('pending', 'confirmed')),
+  tx_id           INTEGER,
+  created_at_ms   INTEGER,
+  confirmed_at_ms INTEGER,
+  attempts        INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  last_error      TEXT,
+  offered         INTEGER NOT NULL DEFAULT 1 CHECK (offered IN (0, 1)),
+  body            BLOB,
+  CHECK (state IS NULL OR (seq IS NOT NULL AND event_id IS NOT NULL
+                           AND created_at_ms IS NOT NULL AND body IS NOT NULL)),
+  CHECK ((state = 'confirmed') = (confirmed_at_ms IS NOT NULL)),
+  CHECK (state = 'confirmed' OR tx_id IS NULL)
+) STRICT;
+"#;
+
+/// The rest of version 13, once each write of the old tables is in its row.
+const V13_AFTER: &str = r#"
+DROP TRIGGER host_body_leaves_with_the_refusal;
+DROP TABLE outbox_slots;
+DROP TABLE outbox_v12;
+
+-- What is left here is a refused write's.
+DELETE FROM host_bodies WHERE event_id NOT IN (SELECT event_id FROM refused);
+
+CREATE TRIGGER host_body_leaves_with_the_refusal AFTER DELETE ON refused
+BEGIN
+  DELETE FROM host_bodies WHERE event_id = OLD.event_id;
+END;
+"#;
+
+/// Put each write of the tables version 12 had in a row of its own.
+fn one_row_a_write(tx: &Connection) -> Result<()> {
+    tx.execute_batch(V13)?;
+    {
+        let mut writes = tx.prepare(
+            "SELECT o.seq, o.event_id, o.state, o.tx_id, o.created_at_ms, o.confirmed_at_ms,
+                    o.attempts, o.last_error, o.offered, o.steps,
+                    (SELECT body FROM host_bodies h WHERE h.event_id = o.event_id)
+               FROM outbox_v12 o ORDER BY o.seq",
+        )?;
+        let mut slots = tx.prepare("SELECT entity, facet, said FROM outbox_slots WHERE seq = ?1")?;
+        let mut put = tx.prepare(
+            "INSERT INTO outbox (seq, event_id, state, tx_id, created_at_ms, confirmed_at_ms,
+                                 attempts, last_error, offered, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        let mut rows = writes.query(())?;
+        let mut last = 0;
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            let slots = slots
+                .query_map([seq], |r| {
+                    Ok(super::Slot { entity: r.get(0)?, facet: r.get(1)?, said: r.get(2)? })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let steps: String = row.get(9)?;
+            let host: Option<String> = row.get(10)?;
+            let made: i64 = row.get(4)?;
+            last = made.max(last + 1);
+            put.execute(rusqlite::params![
+                seq,
+                row.get::<_, Value>(1)?,
+                row.get::<_, Value>(2)?,
+                row.get::<_, Value>(3)?,
+                last,
+                row.get::<_, Value>(5)?,
+                row.get::<_, Value>(6)?,
+                row.get::<_, Value>(7)?,
+                row.get::<_, Value>(8)?,
+                super::body::pack(&steps, &slots, host.as_deref()),
+            ])?;
+        }
+    }
+    tx.execute_batch(V13_AFTER)?;
+    Ok(())
+}
+
 /// Bring the file to this build's schema, in one transaction. A file from a
 /// newer build is refused: this one does not know what its rows mean.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
@@ -631,6 +736,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     }
     if found < 12 {
         tx.execute_batch(V12)?;
+    }
+    if found < 13 {
+        one_row_a_write(&tx)?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
@@ -703,7 +811,7 @@ mod tests {
     fn a_file_of(version: usize) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        for step in [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11].iter().take(version) {
+        for step in [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12].iter().take(version) {
             conn.execute_batch(step).unwrap();
         }
         conn.pragma_update(None, "user_version", version as i64).unwrap();
@@ -779,6 +887,65 @@ mod tests {
         assert_eq!(one::<i64>(&conn, "SELECT value FROM counters WHERE name = 'offered'"), 0);
     }
 
+    /// What the write made under `event_id` holds.
+    fn held(conn: &Connection, event_id: &str) -> super::super::body::Body {
+        let packed: Vec<u8> = conn
+            .query_row("SELECT body FROM outbox WHERE event_id = ?1", [event_id], |r| r.get(0))
+            .unwrap();
+        super::super::body::Body::read(&packed).unwrap()
+    }
+
+    #[test]
+    fn the_writes_of_a_version_12_file_are_a_row_each_in_the_order_they_came() {
+        let mut conn = a_file_of(12);
+        conn.execute_batch(
+            r#"
+            INSERT INTO outbox (event_id, steps, state, tx_id, created_at_ms, confirmed_at_ms, attempts, last_error, offered) VALUES
+              ('w1', '[1]', 'confirmed', 41, 10, 12, 0, NULL, 1),
+              ('w2', '[2]', 'pending', NULL, 10, NULL, 3, 'timed out', 0),
+              ('w3', '[3]', 'pending', NULL, 5, NULL, 0, NULL, 1);
+            INSERT INTO outbox_slots (seq, entity, facet, said) VALUES (2, 'e2', 'todos/title', '"two"'), (2, 'e2', 'todos/done', NULL);
+            INSERT INTO refused (seq, event_id, kind, message, created_at_ms, refused_at_ms, byte_count, slot_count, open_slots)
+              VALUES (9, 'r1', 'refused', 'no', 1, 2, 2, 0, 0);
+            INSERT INTO refused_bodies (id, steps) VALUES (1, '[9]');
+            INSERT INTO host_bodies (event_id, body) VALUES ('w2', 'as its host made it'), ('r1', 'and this one'), ('nobody''s', '');
+            UPDATE counters SET value = 1 WHERE name = 'offered';
+            "#,
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(version(&conn), VERSION);
+
+        let all = |sql: &str| -> String { one(&conn, &format!("SELECT group_concat(said, ' ') FROM ({sql})")) };
+        assert_eq!(
+            all("SELECT event_id || ':' || seq || ':' || state || ':' || created_at_ms || ':' || offered AS said
+                   FROM outbox ORDER BY created_at_ms, event_id"),
+            "w1:1:confirmed:10:1 w2:2:pending:11:0 w3:3:pending:12:1",
+            "each was made after the one before it"
+        );
+        assert_eq!(all("SELECT tx_id || ':' || confirmed_at_ms AS said FROM outbox WHERE event_id = 'w1'"), "41:12");
+        assert_eq!(all("SELECT attempts || ':' || last_error AS said FROM outbox WHERE event_id = 'w2'"), "3:timed out");
+        let w2 = held(&conn, "w2");
+        assert_eq!((w2.steps(), w2.host()), ("[2]", Some("as its host made it")));
+        assert_eq!(
+            w2.slots().unwrap(),
+            [
+                super::super::Slot::new("e2", "todos/done"),
+                super::super::Slot::new("e2", "todos/title").saying(Some("\"two\"".into())),
+            ]
+        );
+        assert_eq!((held(&conn, "w3").steps(), held(&conn, "w3").host()), ("[3]", None));
+
+        // The refused write's text stays with it, and goes with it.
+        assert_eq!(all("SELECT event_id AS said FROM host_bodies"), "r1");
+        conn.execute("DELETE FROM refused WHERE event_id = 'r1'", []).unwrap();
+        assert_eq!(one::<i64>(&conn, "SELECT COUNT(*) FROM host_bodies"), 0);
+        let tables = tables(&conn);
+        assert!(!tables.iter().any(|table| table == "outbox_slots" || table == "outbox_v12"), "{tables:?}");
+        assert_eq!(one::<String>(&conn, "PRAGMA integrity_check"), "ok");
+        assert_eq!(one::<i64>(&conn, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    }
+
     #[test]
     fn a_new_file_is_made_at_the_newest_version() {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -800,7 +967,9 @@ mod tests {
 
         let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(count("SELECT COUNT(*) FROM outbox WHERE event_id = 'waiting'"), 1);
-        assert_eq!(count("SELECT COUNT(*) FROM outbox_slots"), 1);
+        let waiting = held(&conn, "waiting");
+        assert_eq!(waiting.steps(), r#"[["add-triple","e1","a-title","hello"]]"#);
+        assert_eq!(waiting.slots().unwrap(), [super::super::Slot::new("e1", "a-title")]);
         assert_eq!(count("SELECT COUNT(*) FROM refused WHERE event_id = 'refused-1'"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM refused_bodies"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM refused_slots"), 1);

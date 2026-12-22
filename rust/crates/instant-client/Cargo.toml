@@ -57,6 +57,10 @@ getrandom = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 futures-util = "0.3"
 tracing = "0.1"
+# A waiting write's body is packed with this: plain Rust, so a build for the
+# Watch, which links no zlib, packs it the same way. The compressed-message
+# tests' peer inflates and deflates with it too, as it is not the socket's.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]
 # Tests read instant-core's counters (store copies per recompute).
@@ -65,9 +69,6 @@ uuid = { workspace = true }
 url = { workspace = true }
 # The typed watch's tests derive an entity.
 instant-schema = { workspace = true }
-# The compressed-message tests' peer inflates and deflates with this, a
-# DEFLATE implementation that is not the client's.
-miniz_oxide = "0.8"
 # The tests' servers and peers speak WebSocket with this, an implementation
 # that is not the client's.
 tokio-tungstenite = { workspace = true }

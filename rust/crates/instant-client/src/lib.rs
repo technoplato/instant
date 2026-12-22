@@ -104,7 +104,7 @@ pub use presence::{
 pub use protocol::{ClientMessage, ServerMessage};
 pub use query_data::{QueryData, ResultInfo};
 pub use reactor::{
-    query_hash, Clock, ConnectionStatus, Counters, Liveness, QueryLiveness, QueryState,
+    query_hash, Answer, Clock, ConnectionStatus, Counters, Liveness, QueryLiveness, QueryState,
     QueuedWrite, Reactor, TakenBack, Waiting, WriteFailure,
 };
 #[cfg(feature = "native-socket")]

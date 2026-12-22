@@ -954,7 +954,6 @@ fn a_second_run_reads_and_writes_nothing_even_with_the_swift_file_gone() {
     let first = migrate_from_swift_sqlite(&swift.path, &rust).unwrap();
     let tables = [
         "outbox",
-        "outbox_slots",
         "refused",
         "refused_slots",
         "quarantined",
@@ -963,7 +962,7 @@ fn a_second_run_reads_and_writes_nothing_even_with_the_swift_file_gone() {
         "meta",
     ];
     let before: Vec<i64> = tables.iter().map(|t| count(&rust, t)).collect();
-    assert_eq!((before[0], before[2], before[4], before[5]), (6, 2, 5, 15));
+    assert_eq!((before[0], before[1], before[3], before[4]), (6, 2, 5, 15));
 
     let second = migrate_from_swift_sqlite(&swift.path, &rust).unwrap();
     assert!(second.already_migrated);
