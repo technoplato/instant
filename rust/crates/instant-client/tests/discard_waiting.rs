@@ -10,6 +10,7 @@
 //! frame on the wire leaves the next one knowing.
 
 #[path = "support/line.rs"]
+#[allow(dead_code)]
 mod line;
 mod support;
 
@@ -20,21 +21,21 @@ use support::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_no_server_was_given_are_taken_back_whole_and_the_others_stand() {
-    let path = temp_store("never-given");
+    let home = Home::new("never-given").await;
     // A first process shows a row of the server's, and keeps it.
     {
-        let mock = Mock::start(Opts::default()).await;
+        let mock = home.serve(Opts::default()).await;
         mock.put("todos", "t1", json!({"id": "t1", "title": "the server's"}));
-        let (reactor, durable) = started(&path, &mock.url()).await;
+        let (reactor, durable) = home.started().await;
         let mut rows = todos(&reactor).await;
         shows(&mut rows, &[("t1", "the server's")]).await;
         durable.flush().await.expect("flush");
         reactor.stop().await;
+        mock.stop_listening().await;
     }
 
     // The next has no server, and writes over that row and beside it.
-    let addr = Mock::free_addr().await;
-    let (reactor, durable) = started(&path, &url_of(addr)).await;
+    let (reactor, durable) = home.started().await;
     let mut rows = todos(&reactor).await;
     let mistake = write(&reactor, "t1", "a mistake").await;
     let other = write(&reactor, "t2", "meant").await;
@@ -60,7 +61,7 @@ async fn writes_no_server_was_given_are_taken_back_whole_and_the_others_stand() 
     assert_eq!(durable.metrics().since(&before).commits, 0);
 
     // A server comes: it is given the write that was meant, and no other.
-    let mock = Mock::start_at(addr, Opts::default()).await;
+    let mock = home.serve(Opts::default()).await;
     wait_until(5_000, || sent(&mock) == [other.clone()]).await.expect("the other write is sent");
     reactor.stop().await;
     assert_eq!(sent(&mock), [other]);
@@ -68,9 +69,9 @@ async fn writes_no_server_was_given_are_taken_back_whole_and_the_others_stand() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_on_the_wire_is_kept_and_one_behind_it_is_not() {
-    let path = temp_store("on-the-wire");
-    let mock = Mock::start(Opts { hold_transacts: true, ..Opts::default() }).await;
-    let (reactor, _durable) = started(&path, &mock.url()).await;
+    let home = Home::new("on-the-wire").await;
+    let mock = home.serve(Opts { hold_transacts: true, ..Opts::default() }).await;
+    let (reactor, _durable) = home.started().await;
     let on_the_wire = write(&reactor, "t1", "sent").await;
     wait_until(5_000, || !sent(&mock).is_empty()).await.expect("the write is sent");
     let behind = write(&reactor, "t1", "behind it").await;
@@ -91,23 +92,21 @@ async fn a_write_on_the_wire_is_kept_and_one_behind_it_is_not() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_a_server_was_given_is_known_as_given_by_the_next_process() {
-    let addr = Mock::free_addr().await;
-    let path = temp_store("given-then-ended");
+    let home = Home::new("given-then-ended").await;
     // Made with no server: nobody was given it.
-    let (reactor, _durable) = started(&path, &url_of(addr)).await;
+    let (reactor, _durable) = home.started().await;
     let given = write(&reactor, "t1", "given").await;
     assert!(!reactor.waiting(&[]).await[0].offered);
 
     // A server is given it and does not answer. The process ends at that
     // moment: what the next one finds is the store as it is now.
-    let mock = Mock::start_at(addr, Opts { hold_transacts: true, ..Opts::default() }).await;
+    let mock = home.serve(Opts { hold_transacts: true, ..Opts::default() }).await;
     wait_until(5_000, || sent(&mock) == [given.clone()]).await.expect("the write is sent");
-    let next = temp_store("given-then-ended-next");
-    copy_store(&path, &next);
+    let next = home.as_it_is("given-then-ended-next");
     reactor.stop().await;
     mock.stop_listening().await;
 
-    let (reactor, _durable) = offline(&next).await;
+    let (reactor, _durable) = next.started().await;
     let never_given = write(&reactor, "t1", "never given").await;
     let listed = reactor.waiting(&[]).await;
     let listed: Vec<(&String, bool)> = listed.iter().map(|write| (&write.event_id, write.offered)).collect();
@@ -120,8 +119,7 @@ async fn a_write_a_server_was_given_is_known_as_given_by_the_next_process() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_waiting_write_is_listed_and_those_that_name_an_entity() {
-    let path = temp_store("listed");
-    let (reactor, _durable) = offline(&path).await;
+    let (reactor, _durable) = Home::new("listed").await.started().await;
     let mut made = Vec::new();
     for n in 0..25 {
         made.push(write(&reactor, &format!("t{}", n % 5), &format!("write {n}")).await);

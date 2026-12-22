@@ -13,54 +13,104 @@ use tokio::sync::watch;
 /// How long a test waits for what must come.
 pub(crate) const SOON: Duration = Duration::from_secs(5);
 
-/// A store of this test's own, in a new folder.
-pub(crate) fn temp_store(name: &str) -> PathBuf {
+/// A folder of this test's own, made new.
+fn new_folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("instant-client-line-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir.join("store.sqlite")
+    dir
 }
 
-/// Copy a store as it is on disk now: what a process that ends at this
-/// moment leaves the next.
-pub(crate) fn copy_store(from: &Path, to: &Path) {
-    for end in ["", "-wal"] {
-        let file = |path: &Path| PathBuf::from(format!("{}{end}", path.display()));
-        std::fs::copy(file(from), file(to)).expect("copy the store as it is");
+/// A store and the server it is kept for. A store is bound to one server, so
+/// whatever opens it next, and whatever answers it, has the same address.
+pub(crate) struct Home {
+    pub(crate) path: PathBuf,
+    addr: SocketAddr,
+}
+
+impl Home {
+    /// A new store, and an address nobody answers at.
+    pub(crate) async fn new(name: &str) -> Home {
+        Home { path: new_folder(name).join("store.sqlite"), addr: Mock::free_addr().await }
+    }
+
+    /// A store at `path`, whether there is one yet or not.
+    pub(crate) async fn at(path: &Path) -> Home {
+        Home { path: path.to_path_buf(), addr: Mock::free_addr().await }
+    }
+
+    /// A store that a client of the server has had, so it holds the catalog:
+    /// a client that opens it with no server knows what a todo is.
+    pub(crate) async fn used(name: &str) -> Home {
+        let home = Home::new(name).await;
+        let mock = home.serve(Opts::default()).await;
+        let (reactor, durable) = home.started().await;
+        connected(&reactor).await;
+        durable.flush().await.expect("flush");
+        reactor.stop().await;
+        mock.stop_listening().await;
+        home
+    }
+
+    /// The store as it is on disk now, in a folder of its own: what a process
+    /// that ends at this moment leaves the next.
+    pub(crate) fn as_it_is(&self, name: &str) -> Home {
+        let path = new_folder(name).join("store.sqlite");
+        for end in ["", "-wal"] {
+            let file = |path: &Path| PathBuf::from(format!("{}{end}", path.display()));
+            std::fs::copy(file(&self.path), file(&path)).expect("copy the store as it is");
+        }
+        Home { path, addr: self.addr }
+    }
+
+    fn config(&self) -> ConnectionConfig {
+        ConnectionConfig::admin("app", "tok").with_ws_uri(&format!("ws://{}/runtime/session", self.addr))
+    }
+
+    /// The server's address, as a store names it.
+    pub(crate) fn origin(&self) -> String {
+        self.config().api_uri()
+    }
+
+    /// Wait until nothing in this process has the store open: the last to
+    /// close it puts the log into the file.
+    pub(crate) async fn closed(&self) {
+        let log = PathBuf::from(format!("{}-wal", self.path.display()));
+        eventually("the store is closed", async || !log.exists()).await;
+    }
+
+    /// The server comes.
+    pub(crate) async fn serve(&self, opts: Opts) -> Mock {
+        Mock::start_at(self.addr, opts).await
+    }
+
+    /// A client of the store, not started yet.
+    pub(crate) async fn opened(&self) -> (Reactor, Durable) {
+        // Quick reconnects, and a frame for each write, so that what is on
+        // the wire is one write by its own id.
+        let mut options = ClientOptions::default()
+            .with_backoff(Duration::from_millis(20), Duration::from_millis(60))
+            .with_write_retry(3, Duration::from_millis(10));
+        options.max_batch_writes = 1;
+        let durable = Durable::open(&self.path, DurableOptions::default()).expect("open the store");
+        let reactor = Reactor::open(self.config(), options, durable.clone()).await.expect("open the client");
+        (reactor, durable)
+    }
+
+    pub(crate) async fn started(&self) -> (Reactor, Durable) {
+        let (reactor, durable) = self.opened().await;
+        reactor.start().await.expect("start");
+        (reactor, durable)
     }
 }
 
-pub(crate) fn url_of(addr: SocketAddr) -> String {
-    format!("ws://{addr}/runtime/session")
-}
-
-/// Quick reconnects, and a frame for each write, so that what is on the wire
-/// is one write by its own id.
-fn quick() -> ClientOptions {
-    let mut options = ClientOptions::default()
-        .with_backoff(Duration::from_millis(20), Duration::from_millis(60))
-        .with_write_retry(3, Duration::from_millis(10));
-    options.max_batch_writes = 1;
-    options
-}
-
-/// A client of the store at `path`, not started yet.
-pub(crate) async fn opened(path: &Path, url: &str) -> (Reactor, Durable) {
-    let durable = Durable::open(path, DurableOptions::default()).expect("open the store");
-    let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(url);
-    let reactor = Reactor::open(cfg, quick(), durable.clone()).await.expect("open the client");
-    (reactor, durable)
-}
-
-pub(crate) async fn started(path: &Path, url: &str) -> (Reactor, Durable) {
-    let (reactor, durable) = opened(path, url).await;
-    reactor.start().await.expect("start");
-    (reactor, durable)
-}
-
-/// A client with no server to reach.
-pub(crate) async fn offline(path: &Path) -> (Reactor, Durable) {
-    started(path, &url_of(Mock::free_addr().await)).await
+/// Wait until `check` is true.
+pub(crate) async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + SOON;
+    while !check().await {
+        assert!(tokio::time::Instant::now() < deadline, "never true within {SOON:?}: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Wait until a session is open.
@@ -70,18 +120,6 @@ pub(crate) async fn connected(reactor: &Reactor) {
         .await
         .expect("connected in time")
         .expect("the client lives");
-}
-
-/// A new store that a client of the fake server has had, so it holds the
-/// catalog: a client that opens it with no server knows what a todo is.
-pub(crate) async fn used_store(name: &str) -> PathBuf {
-    let path = temp_store(name);
-    let mock = Mock::start(Opts::default()).await;
-    let (reactor, durable) = started(&path, &mock.url()).await;
-    connected(&reactor).await;
-    durable.flush().await.expect("flush");
-    reactor.stop().await;
-    path
 }
 
 /// The steps of a write of a todo's title.

@@ -1103,17 +1103,12 @@ fn a_write_this_store_already_holds_is_not_held_twice() {
     assert_eq!(receipt.archived_only, 2);
     let mut store = open(&rust);
     let outbox = store.read(|tx| tx.load_outbox()).unwrap();
-    assert_eq!(
-        outbox
-            .iter()
-            .filter(|row| row.event_id == "m-01-create")
-            .count(),
-        1
-    );
-    assert_eq!(
-        outbox[0].steps, "[]",
-        "the write this store had is as it was"
-    );
+    let held: Vec<&str> = outbox
+        .iter()
+        .filter(|row| row.event_id == "m-01-create")
+        .map(|row| row.steps.as_str())
+        .collect();
+    assert_eq!(held, ["[]"], "the write this store had is as it was, once");
     let refused = store.read(|tx| tx.refused_page(None, page())).unwrap();
     assert_eq!(
         refused

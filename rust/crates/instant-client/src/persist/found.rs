@@ -470,7 +470,7 @@ impl Store {
     /// does one that was not: what is worked out is in memory.
     pub(super) fn gather_again(&mut self) -> Result<()> {
         if self.read(|tx| tx.some_are_lost())? {
-            self.write(|tx| tx.gather_again())?;
+            self.write_in_memory(|tx| tx.gather_again())?;
         }
         Ok(())
     }

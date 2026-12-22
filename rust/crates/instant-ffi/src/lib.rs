@@ -33,7 +33,10 @@
 
 uniffi::setup_scaffolding!();
 
+mod hand_back;
 pub mod wire;
+
+pub use hand_back::*;
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -43,7 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use instant_client::persist::{
-    FilePages, FileRecord, HeldAside, PeerSegment, PeerView, SwiftMigration,
+    FilePages, FileRecord, HeldAside, HeldWrite, PeerSegment, PeerView, SetAside, SwiftMigration,
 };
 use instant_client::{
     ClientOptions, ConnectionConfig, ConnectionStatus, Durability, Durable, DurableOptions,
@@ -489,6 +492,17 @@ pub struct FfiWriteBody {
     pub refused: bool,
 }
 
+impl From<HeldWrite> for FfiWriteBody {
+    fn from(held: HeldWrite) -> FfiWriteBody {
+        FfiWriteBody {
+            operations: held.host_body,
+            steps: held.steps,
+            created_at_ms: held.created_at_ms,
+            refused: held.refused,
+        }
+    }
+}
+
 /// A write waiting in the line.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPendingWrite {
@@ -583,6 +597,40 @@ pub struct FfiSwiftMigration {
     pub older_rows_waiting: bool,
     /// Records of stored files the Swift client held, written by this run.
     pub files: u64,
+    /// The store this one was made in place of: the Swift client had used
+    /// its own file since that one was made from it. It is kept, whole.
+    pub set_aside: Option<FfiSetAside>,
+    /// The Swift client is taking what the store holds beyond the Swift file
+    /// back into it and did not finish ([`hand_back`]). That comes first:
+    /// nothing was read or written.
+    pub taking_back: bool,
+}
+
+/// A store put aside whole, beside the one made in its place. Nothing in it
+/// was sent on.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSetAside {
+    /// Its file's name, in the same folder.
+    pub file: String,
+    pub bytes: u64,
+    /// When it was made.
+    pub migrated_at_ms: i64,
+    /// Writes made over it that no server had answered.
+    pub waiting: u64,
+    /// Writes made over it that the server had refused.
+    pub refused: u64,
+}
+
+impl From<SetAside> for FfiSetAside {
+    fn from(aside: SetAside) -> FfiSetAside {
+        FfiSetAside {
+            file: aside.file,
+            bytes: aside.bytes,
+            migrated_at_ms: aside.migrated_at_ms,
+            waiting: aside.waiting,
+            refused: aside.refused,
+        }
+    }
 }
 
 impl From<SwiftMigration> for FfiSwiftMigration {
@@ -617,6 +665,8 @@ impl From<SwiftMigration> for FfiSwiftMigration {
             older_entities: done.older_entities,
             older_rows_waiting: done.older_rows_waiting || done.older_files_waiting,
             files: done.files,
+            set_aside: done.set_aside.map(FfiSetAside::from),
+            taking_back: done.taking_back,
         }
     }
 }
@@ -635,11 +685,16 @@ const OLDER_ROWS_A_TURN: usize = 4_096;
 /// file of at most 50,000 facts; behind the store that is opened next, for a
 /// larger one, which this call does not read (`older_rows_waiting`).
 ///
-/// Call it before [`FfiStore::open`] on `rust_path`, and before anything in
-/// the process opens the Swift file to write. The Swift file is opened to
-/// read only and is the same bytes after. Called again, it reads and writes
-/// nothing and returns the first run's receipt (`already_migrated`), even
-/// with the Swift file gone. A run that fails leaves the store as it was.
+/// Call it before [`FfiStore::open`] on `rust_path`, at every launch, and
+/// before anything in the process opens the Swift file to write. The Swift
+/// file is opened to read only and is the same bytes after. Called again, it
+/// copies and writes nothing and returns the first run's receipt
+/// (`already_migrated`), even with the Swift file gone. A run that fails
+/// leaves the store as it was.
+///
+/// When the Swift client used its own file since, the store at `rust_path`
+/// knows nothing of that: it is put aside, whole, beside the new one
+/// (`set_aside`), and the copy is made again.
 ///
 /// `app_id` and `ws_uri` are those the store is opened with: the store is
 /// made that app's on that server, and only that app's sign-in is taken.
@@ -1491,12 +1546,7 @@ impl FfiStore {
         let held = self
             .block(self.reactor.held_write(&mutation_id))?
             .map_err(store_error)?;
-        Ok(held.map(|held| FfiWriteBody {
-            operations: held.host_body,
-            steps: held.steps,
-            created_at_ms: held.created_at_ms,
-            refused: held.refused,
-        }))
+        Ok(held.map(FfiWriteBody::from))
     }
 
     /// The writes the server has not answered, in the order they are sent

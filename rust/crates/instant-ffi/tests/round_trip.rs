@@ -1023,7 +1023,7 @@ fn a_write_is_on_disk_and_shown_when_transact_returns_and_accepted_later() {
         store.telemetry().bytes_in - before.bytes_in,
         write.len() as u64
     );
-    // The store is the WAL file of 8,192-byte pages the client's own
+    // The store is the WAL file of 4,096-byte pages the client's own
     // `Durability::Normal` makes.
     let db = read_only(&path);
     let journal: String = db
@@ -1045,7 +1045,7 @@ fn a_write_is_on_disk_and_shown_when_transact_returns_and_accepted_later() {
             settings.cache_size,
             settings.page_size,
         ),
-        ("wal", 1, 4000, true, -2048, 8192)
+        ("wal", 1, 4000, true, -2048, 4096)
     );
     assert_eq!(settings.sqlite_version, rusqlite::version());
     let integrity: String = db
@@ -1677,6 +1677,92 @@ fn a_swift_clients_store_comes_across_and_its_writes_are_sent_in_the_order_made(
     assert_eq!(store.quarantined_count().unwrap(), 1);
     assert_eq!(store.failed_count().unwrap(), 1);
     store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_swift_client_that_returns_is_handed_what_was_done_since_its_store_was_copied() {
+    use instant_ffi::FfiStands;
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"id": "t1", "title": "the server's"}));
+    let path = temp_store("handed-back");
+    let swift = swift_file(path.parent().unwrap());
+    let [from, to] = [&swift, &path].map(|path| path.to_str().unwrap().to_owned());
+    let hand_back = || {
+        instant_ffi::hand_back(from.clone(), to.clone(), "app".to_owned(), mock.url()).expect("open the way back")
+    };
+    assert!(hand_back().is_none(), "nothing was copied");
+    let copied = instant_ffi::migrate_from_swift_sqlite(from.clone(), to.clone(), "app".to_owned(), mock.url())
+        .expect("the migration");
+
+    // A session: the two writes that waited are taken, a row of the server's
+    // comes, and one refused before is let go of.
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let todos = store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    store.connect().unwrap();
+    signals.until_true("both writes are answered", || store.pending_count() == 0);
+    let mut mirror = Mirror::default();
+    signals.until_true("the server's row is shown", || {
+        mirror.pull(&store, todos);
+        mirror.titles().contains(&("t1".to_owned(), "the server's".to_owned()))
+    });
+    store.disconnect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Closed);
+    // One made since, with no server to answer it.
+    let made_here = new_id();
+    let write = WriteBuffer::new().update("todos", "t2", &[("title", Value::from("waits"))]).finish();
+    store.transact(made_here.clone(), &write).unwrap();
+    let named = store.local_id("a name of this device's".to_owned()).unwrap();
+    store.set_user(Some(json!({"id": "u1", "refresh_token": "token-1"}).to_string())).unwrap();
+    store.flush().unwrap();
+    store.close();
+
+    let back = hand_back().expect("the store is the newer of the two");
+    let about = back.about().unwrap();
+    assert_eq!((about.migrated_at_ms, about.begun, about.signed_in_at_copy), (copied.migrated_at_ms, false, false));
+    let user: serde_json::Value = serde_json::from_str(&about.user_json.expect("signed in since")).unwrap();
+    assert_eq!(user["refresh_token"], "token-1");
+    assert_eq!(back.local_ids().unwrap().get("a name of this device's"), Some(&named));
+
+    let writes = back.writes().unwrap();
+    let told: Vec<_> = writes.iter().map(|w| (w.mutation_id.as_str(), w.held_as.as_deref(), w.stands)).collect();
+    assert_eq!(
+        told,
+        [
+            (made_here.as_str(), None, FfiStands::Waiting),
+            ("m-1", Some("pending"), FfiStands::Settled),
+            ("m-2", Some("pending"), FfiStands::Settled),
+        ],
+        "not the refused one nor the one held aside: they are as that store holds them"
+    );
+    let body = back.write_body(made_here).unwrap().expect("it waits");
+    assert!(body.steps.contains("waits") && !body.refused && body.created_at_ms == writes[0].created_at_ms);
+    assert_eq!(back.refusal("m-1".to_owned()).unwrap(), None);
+
+    let part = back.rows(None, 1_000).unwrap();
+    assert_eq!(part.before, None);
+    let titles = device_titles(&part.rows);
+    assert_eq!(titles, pairs(&[("e-m-1", "m-1"), ("e-m-2", "m-2"), ("t1", "the server's")]));
+    assert_eq!(device_titles(&back.named(vec!["t1".into(), "t9".into()]).unwrap()), pairs(&[("t1", "the server's")]));
+    assert!(back.gone().unwrap().is_empty());
+    let files = back.files(None, 100).unwrap();
+    assert_eq!((files.changed, files.gone, files.after), (vec![], vec![], None));
+    drop(back);
+
+    // The Swift client used its file: the store is put aside at the next
+    // copy, and the host is told which file it is and what waits in it.
+    rusqlite::Connection::open(&swift)
+        .unwrap()
+        .execute("INSERT OR REPLACE INTO instant_sync_metadata VALUES ('store_revision', '99', 1)", [])
+        .unwrap();
+    assert!(hand_back().is_none(), "the file is the newer");
+    let again = instant_ffi::migrate_from_swift_sqlite(from.clone(), to.clone(), "app".to_owned(), mock.url())
+        .expect("the copy is made again");
+    let aside = again.set_aside.expect("the store was put aside");
+    assert_eq!((aside.waiting, aside.refused, aside.migrated_at_ms), (1, 0, copied.migrated_at_ms));
+    assert_eq!(std::fs::metadata(path.with_file_name(&aside.file)).unwrap().len(), aside.bytes);
+    assert_eq!(instant_ffi::taking_back_key(), "rust.taking-back");
 }
 
 #[test]
@@ -3072,12 +3158,15 @@ fn a_store_that_never_connected_shows_its_writes_by_the_attributes_the_host_decl
             && shown(&mirror, "status").contains(&("t1".to_owned(), "kept".to_owned()))
     });
     assert!(from_server(&mirror) && !device_only(&mirror));
-    let steps: Vec<serde_json::Value> = frames_of_steps(&mock)
-        .into_iter()
-        .flat_map(|frame| frame.as_array().cloned().unwrap_or_default())
-        .collect();
+    let steps = || -> Vec<serde_json::Value> {
+        frames_of_steps(&mock)
+            .into_iter()
+            .flat_map(|frame| frame.as_array().cloned().unwrap_or_default())
+            .collect()
+    };
+    signals.until_true("both writes are sent", || steps().len() == 3);
     assert_eq!(
-        steps,
+        steps(),
         vec![
             json!([
                 "add-triple",

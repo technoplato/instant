@@ -353,7 +353,20 @@ impl Tx<'_> {
             return Ok(None);
         }
         let Some(source) = self.device_note(SOURCE)? else { return Ok(None) };
-        Ok(Some(Place { source: PathBuf::from(source), after: self.device_note(CURSOR)? }))
+        Ok(Some(Place { source: self.older_store_now(&source), after: self.device_note(CURSOR)? }))
+    }
+
+    /// Where the older store that was at `kept` is now. It lies beside this
+    /// one, and on a phone the folder both are in moves when the app is
+    /// updated: the file of its name beside this store is the one, wherever
+    /// it was when its rows began to come.
+    pub(super) fn older_store_now(&self, kept: &str) -> PathBuf {
+        let kept = PathBuf::from(kept);
+        let here = self.tx.path().map(Path::new).and_then(Path::parent);
+        match here.zip(kept.file_name()).map(|(here, name)| here.join(name)) {
+            Some(beside) if beside.exists() => beside,
+            _ => kept,
+        }
     }
 
     /// Write the entities a turn read. What finds them waits in the run, to

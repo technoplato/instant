@@ -53,6 +53,7 @@ pub mod codec;
 pub mod device;
 mod files;
 mod found;
+mod hand_back;
 mod head;
 mod inflate;
 mod migrate_swift;
@@ -77,8 +78,9 @@ pub fn read_steps(text: &str) -> Option<serde_json::Value> {
 pub use peer::{xxh64, PeerApplied, PeerDeltaBuilder, PeerSegment, PeerView, PEER_FILE_MIN};
 pub use migrate_swift::{
     migrate_from_swift_sqlite, migrate_from_swift_sqlite_for, migrate_from_swift_sqlite_with, HeldAside,
-    MigratedWrite, QuarantinedWrite, SwiftMigration, SwiftMigrationOptions,
+    MigratedWrite, QuarantinedWrite, SetAside, SwiftMigration, SwiftMigrationOptions, TAKING_BACK,
 };
+pub use hand_back::{HandBack, HandedFiles, HandedWrite, Stands};
 pub use files::{bring_older_files, FileCopies, FileRecord, OlderFiles};
 pub use older_rows::{bring_older_rows, OlderRows};
 pub use outbox::{
@@ -482,10 +484,23 @@ impl Store {
     /// [`Store::write`] for a caller that decides at the end: `f` returns its
     /// value and whether to keep what it did. Undoing is not an error here.
     pub fn write_if<T>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> (T, bool)) -> Result<T> {
+        self.keep_if(TransactionBehavior::Immediate, f)
+    }
+
+    /// [`Store::write`] for work that changes only this connection's own
+    /// tables in memory. The file is not locked and nothing goes into its
+    /// log, so it is not counted as a commit.
+    pub(crate) fn write_in_memory<T>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
+        self.keep_if(TransactionBehavior::Deferred, |tx| match f(tx) {
+            Ok(value) => (Ok(value), true),
+            Err(error) => (Err(error), false),
+        })?
+    }
+
+    fn keep_if<T>(&mut self, how: TransactionBehavior, f: impl FnOnce(&mut Tx<'_>) -> (T, bool)) -> Result<T> {
         let now = (self.clock)();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let commits = u64::from(matches!(how, TransactionBehavior::Immediate));
+        let tx = self.conn.transaction_with_behavior(how)?;
         let mut tx = Tx {
             tx,
             now,
@@ -523,7 +538,7 @@ impl Store {
         }
         files.committed();
         self.known = known;
-        counts.commits = 1;
+        counts.commits = commits;
         self.meters.add(&counts);
         Ok(value)
     }
@@ -701,14 +716,7 @@ impl Tx<'_> {
     /// [`Tx::bind`] finds, read and not written. `false` for a store nobody
     /// has bound yet; an error for one bound to another app or server.
     pub fn is_bound_to(&self, app_id: &str, origin: &str) -> Result<bool> {
-        let asked = owner_of(app_id, origin);
-        let held: Option<String> =
-            self.row("SELECT value FROM meta WHERE key = 'owner'", (), |r| r.get(0))?;
-        match held {
-            Some(held) if held == asked => Ok(true),
-            Some(held) => Err(Error::WrongOwner { held, asked }),
-            None => Ok(false),
-        }
+        bound_to(&self.tx, app_id, origin)
     }
 
     /// How many queries a result is stored for, as this transaction leaves
@@ -742,6 +750,19 @@ impl Tx<'_> {
                 Err(error)
             }
         }
+    }
+}
+
+/// [`Tx::is_bound_to`], of the store `conn` is open on.
+pub(crate) fn bound_to(conn: &Connection, app_id: &str, origin: &str) -> Result<bool> {
+    let asked = owner_of(app_id, origin);
+    let held: Option<String> = optional(
+        conn.prepare_cached("SELECT value FROM meta WHERE key = 'owner'")?.query_row((), |r| r.get(0)),
+    )?;
+    match held {
+        Some(held) if held == asked => Ok(true),
+        Some(held) => Err(Error::WrongOwner { held, asked }),
+        None => Ok(false),
     }
 }
 

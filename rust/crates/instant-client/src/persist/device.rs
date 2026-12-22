@@ -59,6 +59,12 @@ const FORMAT: u8 = 1;
 /// are still being brought over.
 pub(crate) const IMPORTING: &str = "importing";
 
+/// What `device_entities.local` says of a row, a bit each: this device
+/// changed the entity since a query last stated it ([`Entity::local`]),
+const CHANGED_HERE: i64 = 1;
+/// and the row is not as an older store held it ([`super::hand_back`]).
+const SINCE_THE_COPY: i64 = 2;
+
 // ---------------------------------------------------------------------------
 // What is kept
 // ---------------------------------------------------------------------------
@@ -395,7 +401,7 @@ impl Names {
     }
 }
 
-fn decode(data: &[u8], local: bool, names: &Names) -> Option<Entity> {
+fn decode(data: &[u8], local: i64, names: &Names) -> Option<Entity> {
     let mut r = Reader::new(data);
     if r.byte()? != FORMAT {
         return None;
@@ -408,7 +414,7 @@ fn decode(data: &[u8], local: bool, names: &Names) -> Option<Entity> {
         let time = unzigzag(r.varint()?);
         facts.push(Fact { attr, value, time });
     }
-    r.is_empty().then_some(Entity { facts, local })
+    r.is_empty().then_some(Entity { facts, local: local & CHANGED_HERE != 0 })
 }
 
 pub(super) fn key_of(id: &Eid) -> Vec<u8> {
@@ -468,7 +474,7 @@ impl Tx<'_> {
             params![key],
             |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)),
         )?;
-        Ok(found.map(|(n, local, data)| Held { n, entity: decode(&data, local != 0, self.names) }))
+        Ok(found.map(|(n, local, data)| Held { n, entity: decode(&data, local, self.names) }))
     }
 
     /// [`Tx::device_held`], for what it says and not where it is.
@@ -484,7 +490,7 @@ impl Tx<'_> {
             params![n],
             |r| {
                 let id = decode_eid(r.get_ref(0)?.as_blob().unwrap_or_default());
-                let entity = decode(r.get_ref(2)?.as_blob().unwrap_or_default(), r.get::<_, i64>(1)? != 0, names);
+                let entity = decode(r.get_ref(2)?.as_blob().unwrap_or_default(), r.get(1)?, names);
                 Ok(id.zip(entity))
             },
         );
@@ -492,14 +498,16 @@ impl Tx<'_> {
     }
 
     /// Write an entity's row: over the one numbered `held`, or a new one
-    /// under the number `new` gives. Returns its number. What finds it is
-    /// not written.
+    /// under the number `new` gives. `since` is [`SINCE_THE_COPY`], or 0 for
+    /// a row an older store held. Returns its number. What finds it is not
+    /// written.
     fn write_entity(
         &mut self,
         held: Option<i64>,
         new: fn(&mut Self) -> Result<i64>,
         key: &[u8],
         entity: &Entity,
+        since: i64,
     ) -> Result<i64> {
         let mut data = Vec::with_capacity(8 + entity.facts.len() * 24);
         data.push(FORMAT);
@@ -510,11 +518,12 @@ impl Tx<'_> {
             put_sval(&mut data, &fact.value);
             put_varint(&mut data, zigzag(fact.time));
         }
+        let local = since | if entity.local { CHANGED_HERE } else { 0 };
         match held {
             Some(n) => {
                 self.exec(
                     "UPDATE device_entities SET local = ?2, data = ?3 WHERE n = ?1",
-                    params![n, entity.local as i64, data],
+                    params![n, local, data],
                 )?;
                 Ok(n)
             }
@@ -522,7 +531,7 @@ impl Tx<'_> {
                 let n = new(self)?;
                 self.exec(
                     "INSERT INTO device_entities (n, e, local, data) VALUES (?1, ?2, ?3, ?4)",
-                    params![n, key, entity.local as i64, data],
+                    params![n, key, local, data],
                 )?;
                 Ok(n)
             }
@@ -539,7 +548,7 @@ impl Tx<'_> {
         new: &Entity,
         rows: &mut found::Rows,
     ) -> Result<()> {
-        let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, new)?;
+        let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, new, SINCE_THE_COPY)?;
         let was = match old.and_then(|old| old.entity.as_ref()) {
             Some(old) => self.finds(id, old)?,
             None => Default::default(),
@@ -549,7 +558,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Whether an entity that goes is written down, so that an older
+    /// Whether any entity that goes is written down, so that an older
     /// store's rows, still being brought over, do not bring it back.
     fn gone_is_kept(&mut self) -> Result<bool> {
         if let Some(kept) = self.names.gone_kept {
@@ -562,13 +571,16 @@ impl Tx<'_> {
 
     /// Let go of the entity under `key`, which the device holds as `old`,
     /// and leave in `rows` what found it.
+    ///
+    /// One an older store held is written down for good: that store holds it
+    /// still, and is told should it be used again ([`super::hand_back`]).
     fn device_drop(&mut self, key: &[u8], id: &Eid, old: Option<&Held>, rows: &mut found::Rows) -> Result<()> {
         if let Some(Held { n, entity }) = old {
             self.exec("DELETE FROM device_entities WHERE n = ?1", params![n])?;
             let was = self.finds(id, entity.as_ref().unwrap_or(&Entity::default()))?;
             rows.moved(*n, was, Default::default());
         }
-        if self.gone_is_kept()? {
+        if old.is_some_and(|old| old.n < found::OWN) || self.gone_is_kept()? {
             self.exec("INSERT OR IGNORE INTO device_gone (e) VALUES (?1)", params![key])?;
         }
         Ok(())
@@ -599,12 +611,75 @@ impl Tx<'_> {
         };
         if key == IMPORTING {
             self.names.gone_kept = Some(value.is_some());
-            if value.is_none() {
-                // Nothing is left to bring back what went.
-                self.exec("DELETE FROM device_gone", ())?;
-            }
         }
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // What is not as an older store held it
+    // -----------------------------------------------------------------------
+
+    /// The entities that came, or changed, since the copy of an older store:
+    /// the newest first, from below the number `before` on, until `facts`
+    /// facts are read. With them, the number the next such read goes on
+    /// from, when there may be more.
+    pub(super) fn device_since_the_copy(&mut self, before: Option<i64>, facts: usize) -> Result<(Rows, Option<i64>)> {
+        self.load_names()?;
+        let names = &*self.names;
+        let mut read = self.tx.prepare_cached(
+            "SELECT n, e, local, data FROM device_entities WHERE n < ?1 AND local & ?2 ORDER BY n DESC",
+        )?;
+        let mut found = read.query(params![before.unwrap_or(i64::MAX), SINCE_THE_COPY])?;
+        let mut rows = Rows::default();
+        let mut taken = 0;
+        while let Some(row) = found.next()? {
+            let id = decode_eid(row.get_ref(1)?.as_blob().unwrap_or_default());
+            let entity = decode(row.get_ref(3)?.as_blob().unwrap_or_default(), row.get(2)?, names);
+            let Some((id, entity)) = id.zip(entity) else { continue };
+            taken += entity.facts.len().max(1);
+            rows.entities.push((id, entity.facts));
+            if taken >= facts {
+                return Ok((rows, Some(row.get(0)?)));
+            }
+        }
+        Ok((rows, None))
+    }
+
+    /// Of the entities `ids` name: those that came or changed since the
+    /// copy, and those that went. One that is as it was is in neither.
+    pub(super) fn device_named_since_the_copy(&mut self, ids: &[Eid]) -> Result<Rows> {
+        self.load_names()?;
+        let mut rows = Rows::default();
+        for id in ids {
+            let key = key_of(id);
+            let held = self.row(
+                "SELECT local, data FROM device_entities WHERE n = (SELECT n FROM found_ids WHERE e = ?1)",
+                params![key],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )?;
+            match held {
+                Some((local, _)) if local & SINCE_THE_COPY == 0 => {}
+                Some((local, data)) => {
+                    rows.entities.extend(decode(&data, local, self.names).map(|entity| (id.clone(), entity.facts)));
+                }
+                None => {
+                    let went = self.row("SELECT 1 FROM device_gone WHERE e = ?1", params![key], |_| Ok(()))?;
+                    rows.gone.extend(went.map(|()| id.clone()));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The entities an older store held that the device let go of since.
+    pub(super) fn device_gone_since_the_copy(&mut self) -> Result<Vec<Eid>> {
+        let mut read = self.tx.prepare_cached(
+            "SELECT e FROM device_gone WHERE NOT EXISTS (SELECT 1 FROM found_ids i WHERE i.e = device_gone.e)",
+        )?;
+        let ids = read
+            .query_map((), |r| Ok(decode_eid(r.get_ref(0)?.as_blob().unwrap_or_default())))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids.into_iter().flatten().collect())
     }
 
     // -----------------------------------------------------------------------
@@ -780,7 +855,7 @@ impl Tx<'_> {
         }
         sort(&mut facts);
         let entity = Entity { facts, local: false };
-        let n = self.write_entity(unread, Tx::next_older, key, &entity)?;
+        let n = self.write_entity(unread, Tx::next_older, key, &entity, 0)?;
         Ok(Some(Held { n, entity: Some(entity) }))
     }
 

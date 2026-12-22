@@ -150,6 +150,17 @@ impl Tx<'_> {
         Ok(records)
     }
 
+    /// The records of an app under the ids after `after`, up to `to` when
+    /// there is one, in the order of their ids.
+    pub(super) fn files_between(&mut self, app_id: &str, after: &str, to: Option<&str>) -> Result<Vec<FileRecord>> {
+        let mut select = self.tx.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM files WHERE app_id = ?1 AND file_id > ?2 AND (?3 IS NULL OR file_id <= ?3)
+              ORDER BY file_id"
+        ))?;
+        let records = select.query_map(params![app_id, after, to], read)?.collect::<rusqlite::Result<_>>()?;
+        Ok(records)
+    }
+
     /// The records of `ids` alone, in the order the files were made. An id
     /// the store holds nothing of is passed over.
     pub fn files_named(&mut self, app_id: &str, ids: &[String]) -> Result<Vec<FileRecord>> {
@@ -203,7 +214,7 @@ impl Tx<'_> {
         // A note that names no key (an earlier build kept a row's number)
         // starts over: a record that is held is passed over.
         let after = self.device_note(CURSOR)?.and_then(|key| serde_json::from_str(&key).ok());
-        Ok(Some(FilesPlace { source: PathBuf::from(source), after }))
+        Ok(Some(FilesPlace { source: self.older_store_now(&source), after }))
     }
 
     /// Write the records an older store held: each the device holds none of

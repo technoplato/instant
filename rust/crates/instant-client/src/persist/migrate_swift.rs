@@ -26,7 +26,15 @@
 //! 2. **All of it lands, or none.** The copy is one transaction of this
 //!    store, and the receipt is its last row.
 //! 3. **Once.** A store that holds the receipt is not read into again: the
-//!    call returns the receipt, without opening the Swift file.
+//!    call returns the receipt.
+//!
+//! The receipt holds for as long as the Swift file is as it was. A host that
+//! went back to the Swift client and used it has a store here that knows
+//! nothing of that use, and would undo it row by row. So the Swift file's own
+//! counters, kept with the copy, are compared at each launch: when they moved
+//! on, the store is put aside, whole and under a name of its own, and the
+//! copy is made again. What the Swift client takes back out of a store when a
+//! host returns to it is in [`super::hand_back`].
 //!
 //! The rows the Swift client held of the server's answers come across as
 //! the device's own copy of each entity ([`super::older_rows`]), so a read
@@ -56,6 +64,13 @@ use std::path::Path;
 const RECEIPT: &str = "migrated/swift-sqlite";
 /// The name migrated rows carry.
 const SOURCE: &str = "swift-sqlite";
+/// Where the digest of the Swift file's sign-in is kept in `meta`.
+const SIGN_IN: &str = "swift/sign-in-sha256";
+
+/// The key of the Swift file's `instant_sync_metadata` that says the Swift
+/// client is taking back what a store holds beyond the file, and is not done:
+/// its value is that store's `migrated_at_ms`.
+pub const TAKING_BACK: &str = "rust.taking-back";
 
 /// What a migration did: counts and one digest, nothing a store holds.
 ///
@@ -141,6 +156,30 @@ pub struct SwiftMigration {
     /// were left for the client to bring behind its own work.
     #[serde(default)]
     pub older_files_waiting: bool,
+
+    /// The store this one was made in place of.
+    #[serde(default)]
+    pub set_aside: Option<SetAside>,
+    /// The Swift client is taking back what this store holds beyond the
+    /// Swift file ([`super::HandBack`]) and did not finish: that comes first.
+    /// Nothing was read or written.
+    #[serde(default)]
+    pub taking_back: bool,
+}
+
+/// A store put aside because the Swift client had used its own file since
+/// the store was made from it. It is whole, and nothing in it was sent on.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SetAside {
+    /// Its file's name, in the same folder.
+    pub file: String,
+    pub bytes: u64,
+    /// When it was made.
+    pub migrated_at_ms: i64,
+    /// Writes made over it that no server had answered.
+    pub waiting: u64,
+    /// Writes made over it that the server had refused.
+    pub refused: u64,
 }
 
 /// How a migration is run.
@@ -252,17 +291,23 @@ fn migrate(
     options: SwiftMigrationOptions,
 ) -> Result<SwiftMigration> {
     let started = std::time::Instant::now();
-    let mut store = Store::open(rust_db, OpenOptions::default())?;
-    let done = store.read(|tx| {
+    let mut set_aside = None;
+    if let Some(copy) = Copy::of(rust_db)? {
         if let Some((app_id, origin)) = owner {
-            tx.is_bound_to(app_id, origin)?;
+            super::bound_to(&copy.store, app_id, origin)?;
         }
-        tx.swift_migration()
-    })?;
-    if let Some(mut receipt) = done {
-        receipt.already_migrated = true;
-        return Ok(receipt);
+        match copy.since(swift_db)? {
+            Since::MovedOn => set_aside = Some(copy.set_aside(rust_db)?),
+            since => {
+                return Ok(SwiftMigration {
+                    already_migrated: true,
+                    taking_back: since == Since::TakingBack,
+                    ..copy.receipt
+                });
+            }
+        }
     }
+    let mut store = Store::open(rust_db, OpenOptions::default())?;
 
     let source = Connection::open_with_flags(
         swift_db,
@@ -281,6 +326,7 @@ fn migrate(
         let mut receipt = copy(&view, tx, owner.map(|(app_id, _)| app_id))?;
         copy_rows(&view, tx, swift_db, options, &mut receipt)?;
         receipt.source_bytes = source_bytes;
+        receipt.set_aside = set_aside;
         receipt.duration_micros = started.elapsed().as_micros() as u64;
         let json = serde_json::to_string(&receipt)
             .map_err(|e| Error::Invariant(format!("the receipt could not be written: {e}")))?;
@@ -292,6 +338,181 @@ fn migrate(
     })?;
     receipt.duration_micros = started.elapsed().as_micros() as u64;
     Ok(receipt)
+}
+
+// ---------------------------------------------------------------------------
+// Whether the copy still stands for the file
+// ---------------------------------------------------------------------------
+
+/// How the Swift file stands to a copy made of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Since {
+    /// Nothing was written to it: the copy, and what was made of it since,
+    /// is the newer of the two.
+    AsCopied,
+    /// The Swift client is taking what is newer back into it.
+    TakingBack,
+    /// The Swift client used it on its own.
+    MovedOn,
+}
+
+/// A store made from a Swift file, open for what it says of the copy and
+/// nothing else: a store about to be put aside is not first brought to this
+/// build's schema, which for a large one is a second copy.
+pub(super) struct Copy {
+    pub(super) store: Connection,
+    pub(super) receipt: SwiftMigration,
+}
+
+impl Copy {
+    /// `None` when there is no store at `rust_db`, or one that no Swift file
+    /// was read into.
+    pub(super) fn of(rust_db: &Path) -> Result<Option<Copy>> {
+        if !rust_db.exists() {
+            return Ok(None);
+        }
+        // To read only: a connection that may write puts the log into the
+        // file when it is closed, and this one is closed at every launch.
+        let store = Connection::open_with_flags(
+            rust_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        store.busy_timeout(super::BUSY_TIMEOUT)?;
+        if !has_table(&store, "meta")? {
+            return Ok(None);
+        }
+        let json: Option<String> =
+            optional(store.query_row("SELECT value FROM meta WHERE key = ?1", [RECEIPT], |r| r.get(0)))?;
+        json.map(|json| receipt_of(&json).map(|receipt| Copy { store, receipt })).transpose()
+    }
+
+    /// What became of the Swift file since. One that is gone, or does not
+    /// read, was not used.
+    pub(super) fn since(&self, swift_db: &Path) -> Result<Since> {
+        if !swift_db.exists() {
+            return Ok(Since::AsCopied);
+        }
+        let now = match Mark::in_file(swift_db) {
+            Ok(now) => now,
+            Err(why) => {
+                tracing::warn!("instant-client: the Swift file was not read to compare it with its copy: {why}");
+                return Ok(Since::AsCopied);
+            }
+        };
+        if now.taking_back.as_deref() == Some(&*self.receipt.migrated_at_ms.to_string()) {
+            return Ok(Since::TakingBack);
+        }
+        let kept = |key: &str| -> Result<Option<String>> {
+            optional(self.store.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)))
+        };
+        for (key, value) in &now.counters {
+            if kept(&format!("swift/{key}"))?.as_ref() != Some(value) {
+                return Ok(Since::MovedOn);
+            }
+        }
+        // A store an earlier build made says nothing of the sign-in.
+        let as_copied = kept(SIGN_IN)?.is_none_or(|sign_in| sign_in == now.sign_in);
+        Ok(if as_copied { Since::AsCopied } else { Since::MovedOn })
+    }
+
+    /// Put the store's file aside, under a name that says which copy it was.
+    /// Its log is in it by then, so the file is all there is of it: the one
+    /// rename is the step that counts.
+    fn set_aside(self, rust_db: &Path) -> Result<SetAside> {
+        let count = |sql: &str| -> Result<u64> {
+            Ok(self.store.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64)
+        };
+        let failed = |why: std::io::Error| Error::Invariant(format!("the store could not be put aside: {why}"));
+        let made_here = "event_id NOT IN (SELECT event_id FROM migrated_writes)";
+        let mut aside = SetAside {
+            migrated_at_ms: self.receipt.migrated_at_ms,
+            waiting: count(&format!("SELECT COUNT(*) FROM outbox WHERE state = 'pending' AND {made_here}"))?,
+            refused: count(&format!("SELECT COUNT(*) FROM refused WHERE {made_here}"))?,
+            ..SetAside::default()
+        };
+        self.store.close().map_err(|(_, why)| why)?;
+        let whole = Connection::open(rust_db)?;
+        whole.busy_timeout(super::BUSY_TIMEOUT)?;
+        let busy: i64 = whole.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        whole.close().map_err(|(_, why)| why)?;
+        if busy != 0 {
+            return Err(Error::Invariant("the store to put aside is open somewhere else".into()));
+        }
+
+        // `app.rust.sqlite` is kept as `app.<when it was made>.rust.sqlite`.
+        let name = rust_db.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let kind = [".rust.sqlite", ".sqlite"].into_iter().find(|kind| name.ends_with(kind)).unwrap_or_default();
+        let base = &name[..name.len() - kind.len()];
+        aside.file = (1..)
+            .map(|time| match time {
+                1 => format!("{base}.{}{kind}", aside.migrated_at_ms),
+                _ => format!("{base}.{}-{time}{kind}", aside.migrated_at_ms),
+            })
+            .find(|name| !rust_db.with_file_name(name).exists())
+            .unwrap_or_default();
+        let to = rust_db.with_file_name(&aside.file);
+        if let Some((frames, kept)) = super::peer::frames_dir(rust_db).zip(super::peer::frames_dir(&to)) {
+            if frames.is_dir() {
+                std::fs::rename(frames, kept).map_err(failed)?;
+            }
+        }
+        std::fs::rename(rust_db, &to).map_err(failed)?;
+        aside.bytes = std::fs::metadata(&to).map_err(failed)?.len();
+        Ok(aside)
+    }
+}
+
+fn receipt_of(json: &str) -> Result<SwiftMigration> {
+    serde_json::from_str(json).map_err(|e| Error::Invariant(format!("the migration receipt does not read: {e}")))
+}
+
+/// What a Swift file says of its own use: the counters the Swift client moves
+/// with every change of its rows, its writes, its results and its catalog,
+/// how far it was in the server's log, and who is signed in.
+struct Mark {
+    counters: Vec<(String, String)>,
+    sign_in: String,
+    taking_back: Option<String>,
+}
+
+impl Mark {
+    fn in_file(swift_db: &Path) -> Result<Mark> {
+        let swift = Connection::open_with_flags(
+            swift_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        swift.busy_timeout(super::BUSY_TIMEOUT)?;
+        Mark::of(&swift)
+    }
+
+    fn of(swift: &Connection) -> Result<Mark> {
+        let mut mark = Mark { counters: Vec::new(), sign_in: String::new(), taking_back: None };
+        if has_table(swift, "instant_sync_metadata")? {
+            let mut select = swift.prepare("SELECT key, value FROM instant_sync_metadata ORDER BY key")?;
+            let mut rows = select.query([])?;
+            while let Some(row) = rows.next()? {
+                let (key, value): (String, String) = (row.get(0)?, row.get(1)?);
+                if key == TAKING_BACK {
+                    mark.taking_back = Some(value);
+                } else if key.ends_with("_revision") || key.starts_with("sync.processed_transaction_id:") {
+                    mark.counters.push((key, value));
+                }
+            }
+        }
+        let mut sha = Sha256::new();
+        if has_table(swift, "instant_auth_sessions")? {
+            let mut select = swift.prepare("SELECT key, json FROM instant_auth_sessions ORDER BY key")?;
+            let mut rows = select.query([])?;
+            while let Some(row) = rows.next()? {
+                for text in [row.get::<_, String>(0)?, row.get::<_, String>(1)?] {
+                    sha.update(&(text.len() as u32).to_be_bytes());
+                    sha.update(text.as_bytes());
+                }
+            }
+        }
+        mark.sign_in = sha.hex();
+        Ok(mark)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -777,9 +998,7 @@ impl Tx<'_> {
             })?;
         match json {
             None => Ok(None),
-            Some(json) => serde_json::from_str(&json)
-                .map(Some)
-                .map_err(|e| Error::Invariant(format!("the migration receipt does not read: {e}"))),
+            Some(json) => receipt_of(&json).map(Some),
         }
     }
 
@@ -1096,11 +1315,16 @@ fn copy(source: &Connection, tx: &mut Tx<'_>, app_id: Option<&str>) -> Result<Sw
                     let mut user = serde_json::Map::new();
                     user.insert("id".into(), id.into());
                     user.insert("refresh_token".into(), token.into());
-                    for (theirs, ours) in
-                        [("email", "email"), ("isGuest", "isGuest"), ("type", "type")]
-                    {
-                        if let Some(value) = session.get(theirs).filter(|v| !v.is_null()) {
-                            user.insert(ours.into(), value.clone());
+                    for key in ["email", "imageURL", "isGuest", "type"] {
+                        if let Some(value) = session.get(key).filter(|v| !v.is_null()) {
+                            user.insert(key.into(), value.clone());
+                        }
+                    }
+                    // A time as the Swift client codes one, under the name a
+                    // host of this client keeps it by.
+                    for (theirs, ours) in [("createdAt", "createdAtMs"), ("updatedAt", "updatedAtMs")] {
+                        if let Some(at) = session.get(theirs).and_then(|at| at.get("milliseconds")) {
+                            user.insert(ours.into(), at.clone());
                         }
                     }
                     tx.save_user(Some(&serde_json::Value::Object(user).to_string()))?;
@@ -1109,6 +1333,10 @@ fn copy(source: &Connection, tx: &mut Tx<'_>, app_id: Option<&str>) -> Result<Sw
             }
         }
     }
+    tx.exec(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+        params![SIGN_IN, Mark::of(source)?.sign_in],
+    )?;
 
     // ----- local ids -------------------------------------------------------
     if has_table(source, "instant_local_ids")? {

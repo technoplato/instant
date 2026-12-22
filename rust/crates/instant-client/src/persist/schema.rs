@@ -524,6 +524,14 @@ INSERT INTO counters (name, value) VALUES ('offered', 0);
 ///
 /// The rows an older version held are numbered in the order of their ids,
 /// which is the order they lay in.
+///
+/// Two things are kept for the way back to an older store
+/// ([`super::hand_back`]):
+///
+/// - `device_entities.local`: a second bit, set once the row is not as that
+///   store held it.
+/// - `device_gone`: what that store held and the device let go of stays
+///   written down after its rows are all in.
 const V12: &str = r#"
 ALTER TABLE device_entities RENAME TO device_entities_v11;
 ALTER TABLE device_scopes RENAME TO device_scopes_v11;
@@ -564,8 +572,10 @@ CREATE TABLE device_index (
 
 -- Each table read in the order it lies in, which is the order the new one
 -- is written in.
+-- A row here does not say whether it is as an older store held it, so it is
+-- marked as one that is not: whoever asks compares it.
 INSERT INTO device_entities (e, local, data)
-  SELECT e, local, data FROM device_entities_v11 ORDER BY e;
+  SELECT e, local | 2, data FROM device_entities_v11 ORDER BY e;
 INSERT INTO device_ids (e, n)
   SELECT e, n FROM device_entities ORDER BY n;
 INSERT INTO device_scopes (ns, n)

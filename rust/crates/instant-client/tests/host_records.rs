@@ -244,8 +244,7 @@ fn file_records_come_in_the_order_they_are_kept_in_and_a_place_kept_by_row_start
         held.sort();
         held
     };
-    // The record that does not read is under the first key of all.
-    bring_older_files(&mut store, 3).expect("a turn");
+    bring_older_files(&mut store, 2).expect("a turn");
     assert_eq!(held(&mut store), ["file-a", "file-b"], "each turn fills the pages after the last one's");
 
     // A build that kept the row it stopped at left a number here.
@@ -255,7 +254,7 @@ fn file_records_come_in_the_order_they_are_kept_in_and_a_place_kept_by_row_start
         .execute("UPDATE device_notes SET value = '4' WHERE key = 'older/files-cursor'", [])
         .unwrap();
     let mut store = Store::open(&rust, OpenOptions::default()).unwrap();
-    let turn = bring_older_files(&mut store, 3).expect("a turn from the start");
+    let turn = bring_older_files(&mut store, 2).expect("a turn from the start");
     assert_eq!((turn.records, turn.waiting), (0, true), "both are held");
     while bring_older_files(&mut store, 3).expect("a turn").waiting {}
     assert_eq!(held(&mut store), ["file-a", "file-b", "file-c", "file-d", "file-e"]);

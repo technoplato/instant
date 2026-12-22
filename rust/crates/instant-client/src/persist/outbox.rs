@@ -981,6 +981,12 @@ impl Tx<'_> {
         Ok(rows)
     }
 
+    /// The refusal kept for the write made under `event_id`.
+    pub fn refusal(&self, event_id: &str) -> Result<Option<RefusedSummary>> {
+        let Some(id) = self.refused_id(event_id)? else { return Ok(None) };
+        Ok(self.refused_page(id.checked_add(1), PageLimit::ONE)?.pop())
+    }
+
     /// The id of the refusal kept for the write made under `event_id`.
     pub fn refused_id(&self, event_id: &str) -> Result<Option<i64>> {
         self.row("SELECT id FROM refused WHERE event_id = ?1", [event_id], |r| r.get(0))

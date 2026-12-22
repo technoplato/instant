@@ -13,6 +13,7 @@
 //! process and the next.
 
 #[path = "support/line.rs"]
+#[allow(dead_code)]
 mod line;
 mod support;
 
@@ -73,9 +74,8 @@ fn on_disk(path: &Path) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_dated_earlier_goes_before_the_later_ones_on_the_screen_and_to_the_server() {
-    let path = used_store("dated-earlier").await;
-    let addr = Mock::free_addr().await;
-    let (reactor, _durable) = started(&path, &url_of(addr)).await;
+    let home = Home::used("dated-earlier").await;
+    let (reactor, _durable) = home.started().await;
     let mut rows = todos(&reactor).await;
 
     // Said last, and made between the two.
@@ -89,7 +89,7 @@ async fn a_write_dated_earlier_goes_before_the_later_ones_on_the_screen_and_to_t
     let now = write(&reactor, "t2", "now").await;
     assert_eq!(waiting(&reactor).await, ["first", "between", "last", &now]);
 
-    let mock = Mock::start_at(addr, Opts::default()).await;
+    let mock = home.serve(Opts::default()).await;
     wait_until(5_000, || sent(&mock).len() == 4).await.expect("all are sent");
     assert_eq!(sent(&mock), ["first", "between", "last", &now]);
     reactor.stop().await;
@@ -97,9 +97,9 @@ async fn a_write_dated_earlier_goes_before_the_later_ones_on_the_screen_and_to_t
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_waits_behind_one_a_server_was_given_whenever_it_was_made() {
-    let path = temp_store("behind-given");
-    let mock = Mock::start(Opts { hold_transacts: true, ..Opts::default() }).await;
-    let (reactor, _durable) = started(&path, &mock.url()).await;
+    let home = Home::new("behind-given").await;
+    let mock = home.serve(Opts { hold_transacts: true, ..Opts::default() }).await;
+    let (reactor, _durable) = home.started().await;
     let mut rows = todos(&reactor).await;
     made(&reactor, "given", titled("t1", "given"), minutes(5)).await;
     wait_until(5_000, || sent(&mock) == ["given"]).await.expect("the first is sent");
@@ -117,8 +117,8 @@ async fn a_write_waits_behind_one_a_server_was_given_whenever_it_was_made() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_launch_finds_the_line_in_the_same_order() {
-    let path = used_store("launch").await;
-    let (reactor, durable) = offline(&path).await;
+    let home = Home::used("launch").await;
+    let (reactor, durable) = home.started().await;
     for (id, at) in [("three", 3), ("one", 1), ("five", 5), ("two", 2)] {
         made(&reactor, id, titled_and_done(&format!("t-{id}"), id), minutes(at)).await;
     }
@@ -128,8 +128,8 @@ async fn a_launch_finds_the_line_in_the_same_order() {
     reactor.stop().await;
     drop((reactor, durable));
 
-    let mock = Mock::start(Opts::default()).await;
-    let (reactor, _durable) = opened(&path, &mock.url()).await;
+    let mock = home.serve(Opts::default()).await;
+    let (reactor, _durable) = home.opened().await;
     assert_eq!(waiting(&reactor).await, before);
     reactor.start().await.expect("start");
     wait_until(5_000, || sent(&mock).len() == 4).await.expect("all are sent");
@@ -143,9 +143,8 @@ async fn a_launch_finds_the_line_in_the_same_order() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_field_typed_in_a_hundred_times_with_no_connection_is_one_write_to_send() {
-    let path = used_store("typed-in").await;
-    let addr = Mock::free_addr().await;
-    let (reactor, durable) = started(&path, &url_of(addr)).await;
+    let home = Home::used("typed-in").await;
+    let (reactor, durable) = home.started().await;
     let mut rows = todos(&reactor).await;
     let mut typed = Vec::new();
     for n in 0..100 {
@@ -155,12 +154,11 @@ async fn a_field_typed_in_a_hundred_times_with_no_connection_is_one_write_to_sen
     let last = typed[99].event_id().to_string();
     assert_eq!(waiting(&reactor).await, [last.clone()]);
     durable.flush().await.expect("flush");
-    let next = temp_store("typed-in-next");
-    copy_store(&path, &next);
-    assert_eq!(on_disk(&next), [last.clone()], "one row for the hundred");
+    let next = home.as_it_is("typed-in-next");
+    assert_eq!(on_disk(&next.path), [last.clone()], "one row for the hundred");
 
     // Whoever waits for any of them is told what came of the last.
-    let mock = Mock::start_at(addr, Opts::default()).await;
+    let mock = home.serve(Opts::default()).await;
     let mut answers = Vec::new();
     for write in typed {
         answers.push(answer(write).await.expect("taken"));
@@ -172,12 +170,11 @@ async fn a_field_typed_in_a_hundred_times_with_no_connection_is_one_write_to_sen
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_waits_for_a_replaced_write_is_told_when_the_later_one_is_refused() {
-    let path = used_store("replaced-refused").await;
-    let addr = Mock::free_addr().await;
-    let (reactor, _durable) = started(&path, &url_of(addr)).await;
+    let home = Home::used("replaced-refused").await;
+    let (reactor, _durable) = home.started().await;
     let first = reactor.enqueue_write(titled("t1", "one")).await.expect("held");
     let second = reactor.enqueue_write(titled("t1", "two")).await.expect("held");
-    let _mock = Mock::start_at(addr, Opts { refuse_writes_touching: Some("t1".into()), ..Opts::default() }).await;
+    let _mock = home.serve(Opts { refuse_writes_touching: Some("t1".into()), ..Opts::default() }).await;
     let (first, second) = (answer(first).await, answer(second).await);
     assert!(first.is_err());
     assert_eq!(first, second);
@@ -211,7 +208,7 @@ async fn a_write_that_says_anything_less_or_more_leaves_the_one_before_it() {
         ("a row taken out", json!([["delete-entity", "t1", "todos"]])),
     ];
     for (what, steps) in after {
-        let (reactor, _durable) = offline(&used_store("one-thing-short").await).await;
+        let (reactor, _durable) = Home::used("one-thing-short").await.started().await;
         let kept = reactor.enqueue_write(first.clone()).await.expect("held").event_id().to_string();
         let second = reactor.enqueue_write(steps).await.expect("held").event_id().to_string();
         assert_eq!(waiting(&reactor).await, [kept, second], "{what}");
@@ -221,7 +218,7 @@ async fn a_write_that_says_anything_less_or_more_leaves_the_one_before_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_last_write_is_replaced_and_only_by_one_made_after_it() {
-    let (reactor, _durable) = offline(&used_store("only-the-last").await).await;
+    let (reactor, _durable) = Home::used("only-the-last").await.started().await;
     made(&reactor, "a", titled("t1", "a"), minutes(1)).await;
     made(&reactor, "between", titled("t2", "between"), minutes(2)).await;
     // The write of the same fields is not the last: what came between stands
@@ -239,9 +236,9 @@ async fn only_the_last_write_is_replaced_and_only_by_one_made_after_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_on_the_wire_is_not_replaced_and_the_one_behind_it_is() {
-    let path = temp_store("wire");
-    let mock = Mock::start(Opts { hold_transacts: true, ..Opts::default() }).await;
-    let (reactor, _durable) = started(&path, &mock.url()).await;
+    let home = Home::new("wire").await;
+    let mock = home.serve(Opts { hold_transacts: true, ..Opts::default() }).await;
+    let (reactor, _durable) = home.started().await;
     let on_the_wire = write(&reactor, "t1", "one").await;
     wait_until(5_000, || !sent(&mock).is_empty()).await.expect("the first is sent");
     write(&reactor, "t1", "two").await;
@@ -256,9 +253,9 @@ async fn a_write_on_the_wire_is_not_replaced_and_the_one_behind_it_is() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_given_up_on_as_it_takes_a_place_leaves_the_place_as_it_was() {
-    let path = temp_store("given-up");
-    let mock = Mock::start(Opts { hold_transacts: true, ..Opts::default() }).await;
-    let (reactor, durable) = started(&path, &mock.url()).await;
+    let home = Home::new("given-up").await;
+    let mock = home.serve(Opts { hold_transacts: true, ..Opts::default() }).await;
+    let (reactor, durable) = home.started().await;
     let on_the_wire = write(&reactor, "t1", "one").await;
     wait_until(5_000, || !sent(&mock).is_empty()).await.expect("the first is sent");
     let behind = write(&reactor, "t1", "two").await;
@@ -276,9 +273,8 @@ async fn a_write_given_up_on_as_it_takes_a_place_leaves_the_place_as_it_was() {
     go_on.send(()).unwrap();
     busy.await.expect("the store goes on");
     durable.flush().await.expect("flush");
-    let next = temp_store("given-up-next");
-    copy_store(&path, &next);
-    assert_eq!(on_disk(&next), [on_the_wire.as_str(), "third"], "it had the place on disk");
+    let next = home.as_it_is("given-up-next");
+    assert_eq!(on_disk(&next.path), [on_the_wire.as_str(), "third"], "it had the place on disk");
 
     assert_eq!(waiting(&reactor).await, texts(&[&on_the_wire, &behind]));
     mock.send(Ctl::ReplyTransact { idx: 0, ok: true });
@@ -295,9 +291,9 @@ async fn a_write_given_up_on_as_it_takes_a_place_leaves_the_place_as_it_was() {
 /// disk only after it came: it is sent by the server's ids all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_made_as_the_first_catalog_comes_is_sent_by_the_servers_ids() {
-    let path = temp_store("first-catalog");
-    let mock = Mock::start(Opts::default()).await;
-    let (reactor, durable) = opened(&path, &mock.url()).await;
+    let home = Home::new("first-catalog").await;
+    let mock = home.serve(Opts::default()).await;
+    let (reactor, durable) = home.opened().await;
     let (go_on, held) = std::sync::mpsc::channel::<()>();
     let busy = durable.begin(move |_| {
         let _ = held.recv();
@@ -321,9 +317,9 @@ async fn a_write_made_as_the_first_catalog_comes_is_sent_by_the_servers_ids() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_comes_of_an_earlier_processs_writes_is_told_by_their_ids() {
-    let path = temp_store("earlier");
+    let home = Home::new("earlier").await;
     {
-        let (reactor, durable) = offline(&path).await;
+        let (reactor, durable) = home.started().await;
         made(&reactor, "taken", titled("t1", "one"), minutes(1)).await;
         made(&reactor, "refused", titled("not-yours", "two"), minutes(2)).await;
         made(&reactor, "taken back", titled("t3", "three"), minutes(3)).await;
@@ -331,8 +327,8 @@ async fn what_comes_of_an_earlier_processs_writes_is_told_by_their_ids() {
         reactor.stop().await;
     }
 
-    let mock = Mock::start(Opts { refuse_writes_touching: Some("not-yours".into()), ..Opts::default() }).await;
-    let (reactor, _durable) = opened(&path, &mock.url()).await;
+    let _mock = home.serve(Opts { refuse_writes_touching: Some("not-yours".into()), ..Opts::default() }).await;
+    let (reactor, _durable) = home.opened().await;
     let mut answers = reactor.earlier_answers().await;
     reactor.discard_waiting(&["taken back".to_string()]).await.expect("discard");
     reactor.start().await.expect("start");

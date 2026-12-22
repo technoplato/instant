@@ -1101,13 +1101,7 @@ impl Reactor {
     /// them gives it: without its body.
     pub async fn refused_write(&self, event_id: &str) -> Result<Option<RefusedSummary>> {
         let event_id = event_id.to_owned();
-        self.store()
-            .await?
-            .run(move |tx| match tx.refused_id(&event_id)? {
-                Some(id) => Ok(tx.refused_page(Some(id + 1), PageLimit::ONE)?.pop()),
-                None => Ok(None),
-            })
-            .await
+        self.store().await?.run(move |tx| tx.refusal(&event_id)).await
     }
 
     /// One refused write's steps, as the JSON text that was sent.
