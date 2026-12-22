@@ -168,8 +168,27 @@ impl Durable {
                 let mut batch: Vec<Work> = Vec::new();
                 let mut writes: Vec<Job> = Vec::new();
                 let mut ran: Vec<Ran> = Vec::new();
+                // Whether a long run is being put into its tables: a part at a
+                // time, while nothing else is asked.
+                let mut settling = false;
                 // Ends when every handle is gone and the channel is empty.
-                while let Ok(first) = inbox.recv() {
+                loop {
+                    settling = settling || store.run_is_long();
+                    let first = if settling {
+                        match inbox.try_recv() {
+                            Ok(work) => work,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                settling = store.settle_a_part();
+                                continue;
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    } else {
+                        match inbox.recv() {
+                            Ok(work) => work,
+                            Err(_) => break,
+                        }
+                    };
                     batch.push(first);
                     while batch.len() < MAX_BATCH {
                         match inbox.try_recv() {

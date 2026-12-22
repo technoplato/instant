@@ -14,7 +14,7 @@ use serde_json::{json, Value as Json};
 
 use super::*;
 use crate::persist::device::eid;
-use crate::persist::found::tests::in_step;
+use crate::persist::found::tests::{in_step, opened_again};
 use crate::persist::Store;
 
 // ---------------------------------------------------------------------------
@@ -601,25 +601,40 @@ fn a_scope(rng: &mut Rng, items: u32, most: u64) -> Json {
     scope
 }
 
-/// Rows arrive by themselves, or as one part of an older store's: what finds
-/// those is in the run until it is put into its tables.
-fn arrive(rng: &mut Rng, store: &mut Store, fresh: Vec<(Eid, Vec<Fact>)>) {
+/// Rows arrive in one of three ways. What finds them goes into the tables at
+/// once, or it is in the run until it is put there: for the parts of an
+/// older store's rows, and for what this device makes itself.
+///
+/// In a world whose process may end (`ends`) no part of an older store's
+/// comes: what is lost of one is its copy's to bring again.
+fn arrive(rng: &mut Rng, store: &mut Store, attrs: &mut AttrsStore, fresh: Vec<(Eid, Vec<Fact>)>, ends: bool) {
     if rng.one_in(2) {
         store.write(|tx| tx.device_import(fresh)).expect("import");
-    } else {
+    } else if !ends {
         store.write(|tx| tx.older_rows_take(fresh)).expect("a turn");
+    } else {
+        let steps: Vec<Json> = fresh
+            .iter()
+            .flat_map(|(id, facts)| facts.iter().map(move |fact| (id.to_text().expect("an id"), fact)))
+            .map(|(id, fact)| {
+                let label = fact.attr.split_once('/').expect("a name").1;
+                json!(["add-triple", id, format!("a-{label}"), fact.value.to_json()])
+            })
+            .collect();
+        store.write(|tx| tx.device_apply(attrs, &writes(&steps))).expect("made here");
     }
 }
 
-/// New rows arrive, the server takes writes of others, and some of the run
-/// goes into its tables.
-fn change(rng: &mut Rng, store: &mut Store, attrs: &mut AttrsStore, items: &mut u32) {
+/// New rows arrive, the server takes writes of others, some of the run goes
+/// into its tables, and with `ends` the process may end and another open the
+/// store.
+fn change(rng: &mut Rng, store: &mut Store, attrs: &mut AttrsStore, items: &mut u32, ends: bool) {
     let mut fresh = Vec::new();
     for _ in 0..rng.below(4) {
         fresh.push(an_item(rng, *items));
         *items += 1;
     }
-    arrive(rng, store, fresh);
+    arrive(rng, store, attrs, fresh, ends);
     let mut steps = Vec::new();
     for _ in 0..rng.below(6) {
         let id = item(rng.below(u64::from(*items)) as u32);
@@ -640,6 +655,9 @@ fn change(rng: &mut Rng, store: &mut Store, attrs: &mut AttrsStore, items: &mut 
         let most = rng.below(40) as usize + 1;
         store.write(|tx| tx.settle_run(most)).expect("settle");
     }
+    if ends && rng.one_in(3) {
+        opened_again(store);
+    }
 }
 
 #[test]
@@ -652,11 +670,12 @@ fn every_page_is_what_a_plain_reading_of_the_namespace_says_it_must_be() {
         } else {
             (rng.below(40) as u32 + 1, 8)
         };
+        let ends = world % 2 == 1;
         let mut store = Store::open_in_memory().expect("open");
         let mut attrs = catalog();
         let mut items = first;
         let rows: Vec<(Eid, Vec<Fact>)> = (0..first).map(|n| an_item(&mut rng, n)).collect();
-        arrive(&mut rng, &mut store, rows);
+        arrive(&mut rng, &mut store, &mut attrs, rows, ends);
         for turn in 0..5 {
             for read in 0..5 {
                 let scope = a_scope(&mut rng, items, most);
@@ -667,7 +686,7 @@ fn every_page_is_what_a_plain_reading_of_the_namespace_says_it_must_be() {
                 );
             }
             // The indexes the reads made are kept in step from here on.
-            change(&mut rng, &mut store, &mut attrs, &mut items);
+            change(&mut rng, &mut store, &mut attrs, &mut items, ends);
             in_step(&mut store, &format!("world {world}, turn {turn}"));
         }
     }

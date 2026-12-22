@@ -4,11 +4,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::value::Value;
 use serde_json::{json, Value as Json};
 
 use super::*;
-use crate::persist::device::{eid, key_of, Fact, Scope};
+use crate::durable::{Durable, DurableOptions};
+use crate::persist::device::{eid, key_of, Fact, Held, Scope};
 use crate::persist::{Error, OpenOptions};
 
 /// Every row that finds an entity the store holds is in the tables or in the
@@ -17,19 +19,19 @@ pub(in crate::persist) fn in_step(store: &mut Store, when: &str) {
     let (want, have) = store
         .read(|tx| {
             let mut want = BTreeSet::new();
-            for id in tx.ids("SELECT e FROM device_entities", ())? {
-                let key = key_of(&id);
-                let entity = tx.device_entity(&key)?.expect("a row this build can read");
-                want.extend(tx.finds(&id, &entity)?.into_iter().map(|place| (place, key.clone())));
+            for n in tx.numbers("SELECT n FROM device_entities", ())? {
+                let (id, entity) = tx.device_row(n)?.expect("a row this build can read");
+                want.extend(tx.finds(&id, &entity)?.into_iter().map(|place| (place, n)));
             }
             let mut have = BTreeSet::new();
             for (table, sql) in [
-                (Table::Scope, "SELECT ns, x'', e FROM found_scopes"),
-                (Table::Value, "SELECT attr, v, e FROM found_values"),
-                (Table::Index, "SELECT attr, k, e FROM found_index"),
+                (Table::Id, "SELECT 0, e, n FROM found_ids"),
+                (Table::Scope, "SELECT ns, x'', n FROM found_scopes"),
+                (Table::Value, "SELECT attr, v, n FROM found_values"),
+                (Table::Index, "SELECT attr, k, n FROM found_index"),
             ] {
                 let mut read = tx.tx.prepare(sql)?;
-                let rows = read.query_map((), |r| Ok(((table, r.get(0)?, r.get(1)?), r.get::<_, Vec<u8>>(2)?)))?;
+                let rows = read.query_map((), |r| Ok(((table, r.get(0)?, r.get(1)?), r.get::<_, i64>(2)?)))?;
                 for row in rows {
                     have.insert(row?);
                 }
@@ -40,6 +42,16 @@ pub(in crate::persist) fn in_step(store: &mut Store, when: &str) {
     let missing: Vec<_> = want.difference(&have).take(4).collect();
     let left: Vec<_> = have.difference(&want).take(4).collect();
     assert!(missing.is_empty() && left.is_empty(), "{when}: missing {missing:?}, left behind {left:?}");
+}
+
+/// The store as the next process finds it: with nothing in the run, and
+/// nothing known of it.
+pub(in crate::persist) fn opened_again(store: &mut Store) {
+    for table in Table::ALL {
+        store.conn.execute(table.sql().forget_all, ()).expect("lose the run");
+    }
+    store.names.forget();
+    store.gather_again().expect("find again what the run found");
 }
 
 fn count(store: &mut Store, table: &str) -> i64 {
@@ -81,6 +93,50 @@ fn store() -> Store {
     store
 }
 
+/// The tables that find an entity.
+const FINDING: [&str; 4] = ["device_ids", "device_scopes", "device_values", "device_index"];
+
+/// `steps` as a write of this device's the server took.
+fn take(tx: &mut Tx<'_>, steps: Vec<Json>) -> crate::persist::Result<()> {
+    let attribute = |name: &str, kind: &str| {
+        json!({"id": format!("a-{name}"), "value-type": kind, "cardinality": "one",
+               "forward-identity": [format!("f-{name}"), "notes", name]})
+    };
+    let attrs: Vec<InstantDBAttr> =
+        serde_json::from_value(json!([attribute("id", "blob"), attribute("at", "blob"), attribute("list", "blob")]))
+            .expect("a catalog");
+    let mut attrs = AttrsStore::new(attrs.into_iter().map(|attr| (attr.id.clone(), attr)).collect(), None);
+    let steps = steps.iter().map(|step| step.as_array().expect("a step").iter().map(Value::from_json).collect());
+    tx.device_apply(&mut attrs, &[steps.collect()]).map(|_| ())
+}
+
+fn taken(store: &mut Store, steps: Vec<Json>) {
+    store.write(|tx| take(tx, steps)).expect("take a write");
+}
+
+/// What makes these notes: a device's own entities, and not an older store's.
+fn making(of: std::ops::Range<u32>) -> Vec<Json> {
+    of.flat_map(|n| {
+        let set = |name: &str, value: Json| json!(["add-triple", id(n), format!("a-{name}"), value]);
+        [set("id", json!(id(n))), set("at", json!(n)), set("list", json!(id(1_000 + n % 3)))]
+    })
+    .collect()
+}
+
+fn made(store: &mut Store, of: std::ops::Range<u32>) {
+    taken(store, making(of));
+}
+
+/// The number of note `n`'s row.
+fn number(store: &mut Store, n: u32) -> i64 {
+    let key = key_of(&eid(&id(n)));
+    store.read(|tx| tx.device_held(&key)).expect("read").expect("held").n
+}
+
+fn in_the_run(store: &mut Store) -> u64 {
+    store.read(|tx| tx.run_rows()).expect("count the run")
+}
+
 fn of_a_list(store: &mut Store, list: u32) -> usize {
     let scope = Scope::of("notes").with("notes/list", json!(id(list)));
     store.device_read(&scope).expect("read a list").entities.len()
@@ -91,29 +147,87 @@ fn what_finds_a_brought_entity_waits_in_the_run_and_is_read_from_there() {
     let mut store = store();
     let (written, gathered) = store.write(|tx| tx.older_rows_take(notes(0..30))).expect("a turn");
     assert_eq!((written, gathered), (30, 90), "a namespace, a list and a place for each");
-    for table in ["device_scopes", "device_values", "device_index"] {
+    for table in &FINDING[1..] {
         assert_eq!(count(&mut store, table), 0, "{table}: nothing is written a row at a time");
     }
+    assert_eq!(count(&mut store, "device_ids"), 30, "without it an entity is not known to have come");
     in_step(&mut store, "in the run");
     assert_eq!(of_a_list(&mut store, 1_001), 10);
 
     // A few rows a job, in the order of their keys, until none is left.
-    let mut jobs = 0;
-    loop {
-        let settled = store.write(|tx| tx.settle_run(8)).expect("settle");
+    let mut left = 90;
+    while left > 0 {
+        let more = store.write(|tx| tx.settle_run(8)).expect("settle");
+        left = u64::saturating_sub(left, 8);
+        assert_eq!((more, in_the_run(&mut store)), (left > 0, left));
         in_step(&mut store, "between two jobs");
         assert_eq!(of_a_list(&mut store, 1_001), 10);
-        if settled == 0 {
-            break;
-        }
-        assert!(settled <= 8, "{settled} rows in one job");
-        jobs += 1;
     }
-    assert_eq!(jobs, 12, "thirty rows of each of three tables, eight at a time");
-    assert_eq!(store.read(|tx| tx.run_rows()).expect("count"), 0);
-    for table in ["device_scopes", "device_values", "device_index"] {
+    for table in FINDING {
         assert_eq!(count(&mut store, table), 30, "{table}");
     }
+}
+
+#[test]
+fn an_entity_of_this_devices_own_is_written_in_its_commit_and_what_finds_it_later() {
+    let mut store = store();
+    made(&mut store, 0..30);
+    assert_eq!(count(&mut store, "device_entities"), 30, "the entities are in the file");
+    for table in FINDING {
+        assert_eq!(count(&mut store, table), 0, "{table}: nothing is written a row at a time");
+    }
+    assert_eq!(in_the_run(&mut store), 120, "an id, a namespace, a list and a place for each");
+    in_step(&mut store, "in the run");
+    assert_eq!(of_a_list(&mut store, 1_001), 10);
+    assert_eq!(number(&mut store, 0), OWN, "after every number an older store's entities can have");
+    assert_eq!(number(&mut store, 29), OWN + 29);
+
+    store.write(|tx| tx.settle_whole_run()).expect("settle");
+    in_step(&mut store, "settled");
+    for table in FINDING {
+        assert_eq!(count(&mut store, table), 30, "{table}");
+    }
+    assert_eq!(of_a_list(&mut store, 1_001), 10);
+}
+
+#[test]
+fn a_change_of_an_entity_the_tables_find_is_written_to_them_at_once() {
+    let mut store = store();
+    made(&mut store, 0..6);
+    store.write(|tx| tx.settle_whole_run()).expect("settle");
+    // An open looks for nothing up to here, so nothing of these may wait.
+    taken(&mut store, vec![json!(["add-triple", id(1), "a-list", id(1_000)])]);
+    assert_eq!(in_the_run(&mut store), 0);
+    in_step(&mut store, "one moved to another list");
+    taken(&mut store, vec![json!(["delete-entity", id(2), "notes"])]);
+    in_step(&mut store, "one went");
+    assert_eq!(count(&mut store, "device_ids"), 5);
+
+    // One that is still found by the run alone changes there.
+    made(&mut store, 6..8);
+    taken(&mut store, vec![json!(["add-triple", id(7), "a-list", id(1_000)]), json!(["add-triple", id(3), "a-at", 70])]);
+    assert_eq!(in_the_run(&mut store), 8);
+    in_step(&mut store, "one of each changed");
+    assert_eq!(of_a_list(&mut store, 1_000), 5, "0, 3 and 6, and the two that were moved");
+    opened_again(&mut store);
+    in_step(&mut store, "opened again");
+    assert_eq!(in_the_run(&mut store), 8, "only what the tables did not find was worked out again");
+    assert_eq!(of_a_list(&mut store, 1_000), 5);
+}
+
+#[test]
+fn a_number_is_not_given_twice() {
+    let mut store = store();
+    made(&mut store, 0..3);
+    taken(&mut store, vec![json!(["delete-entity", id(2), "notes"])]);
+    made(&mut store, 3..4);
+    assert_eq!(number(&mut store, 3), OWN + 3);
+    store.write(|tx| tx.settle_whole_run()).expect("settle");
+    taken(&mut store, vec![json!(["delete-entity", id(3), "notes"])]);
+    opened_again(&mut store);
+    made(&mut store, 4..5);
+    assert_eq!(number(&mut store, 4), OWN + 4, "the tables were whole up to the last one");
+    in_step(&mut store, "given again");
 }
 
 #[test]
@@ -125,17 +239,16 @@ fn an_entity_that_changes_or_goes_while_its_rows_are_in_the_run_leaves_nothing_t
             let mut rows = Rows::default();
             for n in [2, 5] {
                 let (id, _) = note(n);
-                let key = key_of(&id);
-                let old = tx.device_entity(&key)?;
-                tx.exec("DELETE FROM device_entities WHERE e = ?1", params![key])?;
-                let was = tx.finds(&id, &old.expect("held"))?;
-                rows.moved(&key, was, BTreeSet::new());
+                let Held { n, entity } = tx.device_held(&key_of(&id))?.expect("held");
+                tx.exec("DELETE FROM device_entities WHERE n = ?1", params![n])?;
+                let was = tx.finds(&id, &entity.expect("a row this build can read"))?;
+                rows.moved(n, was, BTreeSet::new());
             }
             tx.write_rows(&mut rows)
         })
         .expect("two go");
     in_step(&mut store, "two went");
-    assert_eq!(store.read(|tx| tx.run_rows()).expect("count"), 21, "three rows of each are out of the run");
+    assert_eq!(in_the_run(&mut store), 21, "three rows of each are out of the run");
     store.write(|tx| tx.settle_whole_run()).expect("settle");
     in_step(&mut store, "settled");
     assert_eq!(of_a_list(&mut store, 1_002), 1);
@@ -151,7 +264,7 @@ fn a_change_that_is_undone_undoes_its_part_of_the_run() {
         Err::<(), _>(Error::Invariant("undone".into()))
     });
     assert!(undone.is_err());
-    assert_eq!(store.read(|tx| tx.run_rows()).expect("count"), 12);
+    assert_eq!(in_the_run(&mut store), 12);
     in_step(&mut store, "a transaction undone");
 
     // The same for one step of several that share a transaction.
@@ -167,7 +280,21 @@ fn a_change_that_is_undone_undoes_its_part_of_the_run() {
         })
         .expect("the rest stands");
     in_step(&mut store, "a step undone");
-    assert_eq!(store.read(|tx| tx.run_rows()).expect("count"), 18);
+    assert_eq!(in_the_run(&mut store), 18);
+
+    // And for entities of the device's own: a number goes back with them.
+    made(&mut store, 20..22);
+    let undone = store.write(|tx| {
+        let n = tx.next_own()?;
+        tx.exec("INSERT INTO device_entities (n, e, local, data) VALUES (?1, x'01', 0, x'0100')", params![n])?;
+        tx.put_in_run(n, &BTreeSet::from([(Table::Id, 0, vec![1])]))?;
+        Err::<(), _>(Error::Invariant("undone".into()))
+    });
+    assert!(undone.is_err());
+    made(&mut store, 22..23);
+    assert_eq!(number(&mut store, 22), OWN + 2);
+    assert_eq!(in_the_run(&mut store), 30);
+    in_step(&mut store, "one of its own undone");
 }
 
 #[test]
@@ -190,6 +317,92 @@ fn a_run_lost_with_its_process_is_worked_out_again_from_the_entities() {
     store.write(|tx| tx.settle_whole_run()).expect("settle");
     in_step(&mut store, "settled");
     drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_run_of_this_devices_own_is_found_again_by_the_next_open_which_writes_nothing() {
+    let dir = std::env::temp_dir().join(format!("instant-client-own-run-lost-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let path: PathBuf = dir.join("store.sqlite");
+    let open = || Store::open(&path, OpenOptions::default()).expect("open");
+    {
+        let mut store = open();
+        store.write(|tx| tx.device_index(&["notes/at".to_string()])).expect("make an index");
+        // Some an older store held, some of its own, and of those some the
+        // tables find and some they do not yet.
+        store.write(|tx| tx.device_import(notes(0..5))).expect("an older store's");
+        made(&mut store, 5..12);
+        store.write(|tx| tx.settle_whole_run()).expect("settle");
+        made(&mut store, 12..700);
+        taken(&mut store, vec![json!(["delete-entity", id(13), "notes"]), json!(["add-triple", id(6), "a-at", 900])]);
+        in_step(&mut store, "before the process ends");
+        assert_eq!(in_the_run(&mut store), 687 * 4);
+    }
+    for time in ["the first time", "the second"] {
+        let pages = |store: &Store| -> i64 {
+            store.conn.query_row("PRAGMA data_version", [], |r| r.get(0)).expect("a number that moves with a write")
+        };
+        let watch = open();
+        let before = pages(&watch);
+        let mut store = open();
+        assert_eq!(pages(&watch), before, "{time}: an open wrote");
+        in_step(&mut store, time);
+        assert_eq!(in_the_run(&mut store), 687 * 4, "{time}");
+        assert_eq!(of_a_list(&mut store, 1_001), 232, "{time}");
+    }
+    // Once the tables find them all, there is nothing to work out.
+    let mut store = open();
+    store.write(|tx| tx.settle_whole_run()).expect("settle");
+    drop(store);
+    let mut store = open();
+    assert_eq!(in_the_run(&mut store), 0);
+    in_step(&mut store, "all of them settled");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The store's own thread does it, a part a commit, and only while nobody
+/// asks it anything: a job that waits goes before any part.
+#[tokio::test]
+async fn a_long_run_is_put_into_the_tables_by_itself_and_never_before_a_job_that_waits() {
+    let dir = std::env::temp_dir().join(format!("instant-client-long-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let path: PathBuf = dir.join("store.sqlite");
+    let durable = Durable::open(&path, DurableOptions::default()).expect("open");
+    let opened = durable.metrics();
+
+    let notes = LONG as u32 / 3 + 1;
+    let run = u64::from(notes) * 3;
+    let handle = durable.clone();
+    let waited = durable
+        .run(move |tx| {
+            take(tx, making(0..notes))?;
+            // Sent by the job that makes the run long, so it waits before
+            // the thread can look at the run.
+            Ok(handle.begin_read(|tx| tx.run_rows()))
+        })
+        .await
+        .expect("make a long run");
+    assert_eq!(waited.await.expect("the job that waited"), run, "a part of the run went before it");
+
+    // Nothing more is asked of the store. Another reader of the file sees
+    // the run come.
+    let file = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("read the file");
+    let number = |sql: &str| -> i64 { file.query_row(sql, [], |r| r.get(0)).expect(sql) };
+    let since = std::time::Instant::now();
+    while number("SELECT value FROM counters WHERE name = 'device_settled'") < OWN + i64::from(notes) - 1 {
+        assert!(since.elapsed().as_secs() < 30, "the run is still in memory");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    for table in &FINDING[..3] {
+        assert_eq!(number(&format!("SELECT COUNT(*) FROM {table}")), i64::from(notes), "{table}");
+    }
+    assert_eq!(durable.metrics().since(&opened).commits, 1 + run.div_ceil(A_PART as u64), "a part a commit");
+    assert_eq!(durable.read(|tx| tx.run_rows()).await.expect("count the run"), 0);
+    drop((durable, file));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -240,8 +453,8 @@ fn a_read_of_the_tables_and_the_run_searches_both_by_their_keys() {
             "{text}\n{steps:#?}"
         );
         // A walk goes on from where it stopped, and does not read again what it read.
-        if text.contains("(k, e)") {
-            assert!(steps.iter().all(|step| !step.contains("SEARCH") || step.contains("(k,e)")), "{text}\n{steps:#?}");
+        if text.contains("(k, n)") {
+            assert!(steps.iter().all(|step| !step.contains("SEARCH") || step.contains("(k,n)")), "{text}\n{steps:#?}");
         }
     }
     assert!(asked >= 15, "{asked} statements were found in the readers' source");

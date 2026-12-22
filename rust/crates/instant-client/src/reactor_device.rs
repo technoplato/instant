@@ -517,7 +517,7 @@ impl Reactor {
             if done || gathered >= most {
                 // A few pages a job: what a host sends meanwhile runs
                 // between two of them.
-                while durable.run(|tx| tx.settle_run(SETTLED_A_JOB)).await? > 0 {
+                while durable.run(|tx| tx.settle_run(SETTLED_A_JOB)).await? {
                     tokio::task::yield_now().await;
                 }
                 let last = after.clone();

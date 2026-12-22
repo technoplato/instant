@@ -725,6 +725,25 @@ pub fn query_hash(query: &Value) -> String {
     ReactorState::query_hash(query)
 }
 
+/// What the host last said of the device's network ([`Reactor::set_route`]).
+#[derive(Clone, Copy)]
+struct Route {
+    there: bool,
+    /// How often it came back, so that no return is missed however quickly
+    /// one follows a loss.
+    returns: u64,
+}
+
+/// Returns when the network has come back more than `since` times.
+async fn returned(route: &mut watch::Receiver<Route>, since: u64) {
+    while route.borrow_and_update().returns <= since {
+        if route.changed().await.is_err() {
+            // The reactor is gone; the task's other arms end it.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Returns when the client is paused ([`Reactor::pause`]).
 async fn paused(online: &mut watch::Receiver<bool>) {
     while *online.borrow_and_update() {
@@ -1204,6 +1223,9 @@ pub struct Reactor {
     /// [`Reactor::pause`] and [`Reactor::resume`]. The connection task
     /// waits on it.
     online_tx: watch::Sender<bool>,
+    /// Whether the device has a route to the network, as its host says
+    /// ([`Reactor::set_route`]). The connection task waits on it.
+    route_tx: watch::Sender<Route>,
     /// Liveness and reconnect timing.
     options: ClientOptions,
     /// What the socket has done lately (last frame, sockets opened, last error).
@@ -1257,6 +1279,7 @@ impl Reactor {
             reconnect_tx,
             reconnect_rx: Mutex::new(Some(reconnect_rx)),
             online_tx: watch::channel(true).0,
+            route_tx: watch::channel(Route { there: true, returns: 0 }).0,
             options,
             link: Arc::new(std::sync::Mutex::new(LinkStats::default())),
         }
@@ -1289,6 +1312,7 @@ impl Reactor {
         let options = self.options.clone();
         let link = self.link.clone();
         let mut online = self.online_tx.subscribe();
+        let mut route = self.route_tx.subscribe();
         tokio::spawn(async move {
             let mut backoff = Backoff::with(options.backoff_base, options.backoff_max);
             // Once a connection has failed, the status reads `Errored` until a
@@ -1321,6 +1345,26 @@ impl Reactor {
                     // connection made now.
                     while reconnect_rx.try_recv().is_ok() {}
                 }
+                // No network: an attempt could only fail. None is made until
+                // there is one, and then it is made at once.
+                if !route.borrow_and_update().there {
+                    backoff.reset();
+                    tokio::select! {
+                        changed = route.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                        }
+                        _ = paused(&mut online) => {}
+                        _ = shutdown_rx.recv() => {
+                            let _ = status_tx.send(ConnectionStatus::Closed);
+                            return;
+                        }
+                    }
+                    while reconnect_rx.try_recv().is_ok() {}
+                    continue;
+                }
+                let returns = route.borrow().returns;
                 if !errored {
                     let _ = status_tx.send(ConnectionStatus::Connecting);
                 }
@@ -1375,6 +1419,9 @@ impl Reactor {
                     // Paused while the socket was being made: it is let go
                     // of, and the top of the loop waits.
                     _ = paused(&mut online) => SessionEnd::Forced,
+                    // The network went and came back meanwhile: the socket is
+                    // made again, over what is there now.
+                    _ = returned(&mut route, returns) => SessionEnd::Forced,
                 };
 
                 // The socket is gone, however it went: no room is joined
@@ -1446,6 +1493,10 @@ impl Reactor {
                         _ = tokio::time::sleep(delay) => {}
                         // A forced reconnect cuts the wait short.
                         Some(()) = reconnect_rx.recv() => {}
+                        // So does a network that came back since the socket
+                        // was asked for: what failed without it says nothing
+                        // of what is there now.
+                        _ = returned(&mut route, returns) => backoff.reset(),
                         _ = shutdown_rx.recv() => {
                             let _ = status_tx.send(ConnectionStatus::Closed);
                             return;
@@ -1970,6 +2021,33 @@ impl Reactor {
     /// Whether the client is paused ([`Reactor::pause`]).
     pub fn is_paused(&self) -> bool {
         !*self.online_tx.borrow()
+    }
+
+    /// Say whether this device has a route to the network, for a host that
+    /// is told when it goes and comes (a browser's `online` event, a phone's
+    /// path monitor). It is taken to have one until the host says otherwise.
+    ///
+    /// Without one no connection is attempted, and the moment there is one
+    /// again it is, whatever was left to wait. A socket that is open is left
+    /// alone: it ends by itself when the route it used is gone.
+    pub fn set_route(&self, there: bool) {
+        self.route_tx.send_if_modified(|route| {
+            let changed = route.there != there;
+            route.there = there;
+            route.returns += u64::from(changed && there);
+            changed
+        });
+    }
+
+    /// Let go of the open socket and make another at once, for a host that
+    /// knows a better route than the one it was made over. Every query,
+    /// room and unanswered write goes on over the new one. Without an open
+    /// socket this does nothing: the next is made over the best route there
+    /// is.
+    pub fn reconnect(&self) {
+        if matches!(self.connection_status(), ConnectionStatus::Opened | ConnectionStatus::Authenticated) {
+            let _ = self.reconnect_tx.send(());
+        }
     }
 
     /// Stop the reactor and close the connection.

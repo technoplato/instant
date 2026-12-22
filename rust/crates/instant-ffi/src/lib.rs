@@ -1214,6 +1214,23 @@ impl FfiStore {
         self.block(self.reactor.pause())
     }
 
+    /// Say whether the device has a route to the network, whenever that
+    /// changes. Without one no connection is attempted; the moment there is
+    /// one again it is, whatever was left to wait. An open socket is left
+    /// alone. Taken to be there until the host says otherwise.
+    pub fn network_route(&self, there: bool) {
+        self.called();
+        self.reactor.set_route(there);
+    }
+
+    /// Let go of the open socket and make another at once: the host knows a
+    /// better route than the one it was made over. Nothing is given up, and
+    /// without an open socket nothing is done.
+    pub fn reconnect(&self) {
+        self.called();
+        self.reactor.reconnect();
+    }
+
     pub fn connection_health(&self) -> FfiConnectionHealth {
         self.called();
         if !self.started.load(Ordering::SeqCst)

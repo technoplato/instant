@@ -353,6 +353,9 @@ pub struct Store {
     durability: Durability,
     /// The names the device's rows use ([`device`]), read once.
     names: device::Names,
+    /// How many rows the run ([`found`]) holds when it next is worth putting
+    /// into the tables between two jobs.
+    run_is_long_at: u64,
 }
 
 fn system_clock() -> ClockFn {
@@ -426,9 +429,11 @@ impl Store {
             peer_dir,
             durability: options.durability,
             names: device::Names::default(),
+            run_is_long_at: found::LONG_AT_FIRST,
         };
         schema::migrate(&mut store.conn)?;
         found::prepare(&store.conn)?;
+        store.gather_again()?;
         store.known = store.read(|tx| tx.count_known())?;
         // The rule may be new to this file, or stricter than the one it was
         // last opened under. Asked only when it could remove a row, so an

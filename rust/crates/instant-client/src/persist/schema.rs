@@ -8,7 +8,7 @@ use super::{Error, Result};
 use rusqlite::Connection;
 
 /// The newest schema this build writes.
-const VERSION: i64 = 11;
+const VERSION: i64 = 12;
 
 const V1: &str = r#"
 CREATE TABLE meta (
@@ -503,6 +503,85 @@ ALTER TABLE outbox ADD COLUMN offered INTEGER NOT NULL DEFAULT 1 CHECK (offered 
 INSERT INTO counters (name, value) VALUES ('offered', 0);
 "#;
 
+/// Version 12: the device's rows lie in the order they came.
+///
+/// Until here `device_entities` was a tree of its rows by the entity's id,
+/// and an id says nothing of when an entity was made: whatever a change
+/// brought landed all over the table, a page of 8,192 bytes rewritten for
+/// each row. A row of more than a quarter of a page kept the rest on a page
+/// of its own besides, as version 3 found of `query_entities`.
+///
+/// Now a row has a number, the next one, so what a change brings is written
+/// at the end of an ordinary table. What finds a row names its number:
+///
+/// - `device_ids`: the number of an entity.
+/// - `device_scopes`, `device_values`, `device_index`: as they were, with a
+///   number where the id was. A number is a quarter of an id.
+/// - `counters.device_settled`: every row that finds an entity numbered up
+///   to here is in its table. What finds a later one may have been in the
+///   memory of a process that ended ([`super::found`]).
+///
+/// The rows an older version held are numbered in the order of their ids,
+/// which is the order they lay in.
+const V12: &str = r#"
+ALTER TABLE device_entities RENAME TO device_entities_v11;
+ALTER TABLE device_scopes RENAME TO device_scopes_v11;
+ALTER TABLE device_values RENAME TO device_values_v11;
+ALTER TABLE device_index RENAME TO device_index_v11;
+
+CREATE TABLE device_entities (
+  n     INTEGER PRIMARY KEY,
+  e     BLOB NOT NULL,
+  local INTEGER NOT NULL,
+  data  BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE device_ids (
+  e BLOB PRIMARY KEY NOT NULL,
+  n INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE device_scopes (
+  ns INTEGER NOT NULL,
+  n  INTEGER NOT NULL,
+  PRIMARY KEY (ns, n)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE device_values (
+  attr INTEGER NOT NULL,
+  v    BLOB NOT NULL,
+  n    INTEGER NOT NULL,
+  PRIMARY KEY (attr, v, n)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE device_index (
+  attr INTEGER NOT NULL,
+  k    BLOB NOT NULL,
+  n    INTEGER NOT NULL,
+  PRIMARY KEY (attr, k, n)
+) STRICT, WITHOUT ROWID;
+
+-- Each table read in the order it lies in, which is the order the new one
+-- is written in.
+INSERT INTO device_entities (e, local, data)
+  SELECT e, local, data FROM device_entities_v11 ORDER BY e;
+INSERT INTO device_ids (e, n)
+  SELECT e, n FROM device_entities ORDER BY n;
+INSERT INTO device_scopes (ns, n)
+  SELECT o.ns, i.n FROM device_scopes_v11 o JOIN device_ids i ON i.e = o.e ORDER BY o.ns, o.e;
+INSERT INTO device_values (attr, v, n)
+  SELECT o.attr, o.v, i.n FROM device_values_v11 o JOIN device_ids i ON i.e = o.e ORDER BY o.attr, o.v, o.e;
+INSERT INTO device_index (attr, k, n)
+  SELECT o.attr, o.k, i.n FROM device_index_v11 o JOIN device_ids i ON i.e = o.e ORDER BY o.attr, o.k, o.e;
+
+DROP TABLE device_entities_v11;
+DROP TABLE device_scopes_v11;
+DROP TABLE device_values_v11;
+DROP TABLE device_index_v11;
+
+INSERT INTO counters (name, value) VALUES ('device_settled', 0);
+"#;
+
 /// Bring the file to this build's schema, in one transaction. A file from a
 /// newer build is refused: this one does not know what its rows mean.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
@@ -549,6 +628,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     }
     if found < 11 {
         tx.execute_batch(V11)?;
+    }
+    if found < 12 {
+        tx.execute_batch(V12)?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
@@ -617,14 +699,22 @@ mod tests {
         conn
     }
 
+    /// A file as version `version` left it, with nothing in it.
+    fn a_file_of(version: usize) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for step in [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11].iter().take(version) {
+            conn.execute_batch(step).unwrap();
+        }
+        conn.pragma_update(None, "user_version", version as i64).unwrap();
+        conn
+    }
+
     #[test]
     fn a_file_made_before_pages_gains_an_empty_index_and_keeps_its_rows() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        migrate(&mut conn).unwrap();
-        // As version 9 left it: the device's rows, and no index of them.
-        conn.execute_batch("DROP TABLE device_index; DROP TABLE device_indexed;").unwrap();
+        // The device's rows, and no index of them.
+        let mut conn = a_file_of(9);
         conn.execute("INSERT INTO device_entities (e, local, data) VALUES (x'01', 0, x'cc')", []).unwrap();
-        conn.pragma_update(None, "user_version", 9).unwrap();
 
         migrate(&mut conn).unwrap();
         assert_eq!(version(&conn), VERSION);
@@ -636,6 +726,57 @@ mod tests {
         // No index is made until a read asks for one.
         assert_eq!(count("SELECT COUNT(*) FROM device_indexed"), 0);
         assert_eq!(count("SELECT COUNT(*) FROM device_index"), 0);
+    }
+
+    #[test]
+    fn the_devices_rows_of_a_version_11_file_are_numbered_and_found_by_all_that_found_them() {
+        let mut conn = a_file_of(11);
+        conn.execute_batch(
+            r#"
+            INSERT INTO device_names (id, name) VALUES (1, 'notes'), (2, 'notes/list'), (3, 'notes/at');
+            INSERT INTO device_indexed (attr) VALUES (3);
+            INSERT INTO device_entities (e, local, data) VALUES (x'0a', 1, x'aa'), (x'01', 0, x'11'), (x'07', 0, x'77');
+            INSERT INTO device_scopes (ns, e) VALUES (1, x'0a'), (1, x'01'), (1, x'07');
+            INSERT INTO device_values (attr, v, e) VALUES (2, x'ff', x'01'), (2, x'ff', x'0a'), (2, x'ee', x'07');
+            INSERT INTO device_index (attr, k, e) VALUES (3, x'0201', x'0a'), (3, x'0202', x'07'), (3, x'0202', x'01');
+            "#,
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(version(&conn), VERSION);
+
+        let all = |sql: &str| -> String { one(&conn, &format!("SELECT group_concat(said, ' ') FROM ({sql})")) };
+        assert_eq!(
+            all("SELECT n || ':' || hex(e) || ':' || local || ':' || hex(data) AS said FROM device_entities ORDER BY n"),
+            "1:01:0:11 2:07:0:77 3:0A:1:AA",
+            "in the order of their ids"
+        );
+        assert_eq!(all("SELECT hex(e) || ':' || n AS said FROM device_ids ORDER BY e"), "01:1 07:2 0A:3");
+        assert_eq!(all("SELECT ns || ':' || n AS said FROM device_scopes ORDER BY ns, n"), "1:1 1:2 1:3");
+        assert_eq!(
+            all("SELECT attr || ':' || hex(v) || ':' || n AS said FROM device_values ORDER BY attr, v, n"),
+            "2:EE:2 2:FF:1 2:FF:3"
+        );
+        assert_eq!(
+            all("SELECT attr || ':' || hex(k) || ':' || n AS said FROM device_index ORDER BY attr, k, n"),
+            "3:0201:3 3:0202:1 3:0202:2"
+        );
+        assert_eq!(one::<i64>(&conn, "SELECT value FROM counters WHERE name = 'device_settled'"), 0);
+        assert!(!tables(&conn).iter().any(|table| table.ends_with("_v11")), "{:?}", tables(&conn));
+        assert_eq!(one::<String>(&conn, "PRAGMA integrity_check"), "ok");
+    }
+
+    #[test]
+    fn a_write_that_waits_in_a_version_10_file_reads_as_one_a_server_may_have_been_given() {
+        let mut conn = a_file_of(10);
+        conn.execute(
+            "INSERT INTO outbox (event_id, steps, state, created_at_ms) VALUES ('waits', '[]', 'pending', 1)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(one::<i64>(&conn, "SELECT offered FROM outbox WHERE event_id = 'waits'"), 1);
+        assert_eq!(one::<i64>(&conn, "SELECT value FROM counters WHERE name = 'offered'"), 0);
     }
 
     #[test]

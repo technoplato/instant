@@ -120,6 +120,7 @@ fn filled(path: &Path, before: DiskWrites) -> Filled {
     let conn = Connection::open(path).expect("read the finished file");
     let rows = [
         "device_entities",
+        "device_ids",
         "device_scopes",
         "device_values",
         "device_index",
@@ -133,6 +134,11 @@ fn filled(path: &Path, before: DiskWrites) -> Filled {
         "migrated_writes",
     ]
     .iter()
+    // An engine from before one of them has no such table.
+    .filter(|table| {
+        let made = conn.query_row("SELECT 1 FROM sqlite_schema WHERE name = ?1", [table], |_| Ok(()));
+        made.is_ok()
+    })
     .map(|table| {
         conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0))
             .expect("count a table") as u64

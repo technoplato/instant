@@ -46,7 +46,7 @@
 //! attribute's namespace, and is kept in step with the rows from then on:
 //!
 //! ```text
-//!   device_index (attr, k, e)    k: the value, so that keys order as values do
+//!   device_index (attr, k, n)    k: the value, so that keys order as values do
 //!     00            the entity holds no value of the attribute, or null
 //!     01 b          a boolean
 //!     02 8 bytes    a number, as a double
@@ -68,8 +68,7 @@ use std::sync::Arc;
 use instant_core::compact::{Eid, SVal};
 use rusqlite::params;
 
-use super::codec::decode_eid;
-use super::device::{namespace_of, Fact, Follow, Over, Reading, Rows, Scope};
+use super::device::{namespace_of, Fact, Follow, Met, Over, Reading, Rows, Scope, Seen};
 use super::{found, Result, Tx};
 
 /// Past this many candidates a way of finding them is not the narrow one.
@@ -766,24 +765,16 @@ impl Tx<'_> {
             let Some(ns) = self.known_name(space)? else {
                 continue;
             };
-            let mut keys: Vec<Vec<u8>> = {
-                let mut stated = self
-                    .tx
-                    .prepare_cached("SELECT e FROM found_scopes WHERE ns = ?1 ORDER BY e")?;
-                let keys = stated
-                    .query_map(params![ns], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                keys
-            };
-            keys.dedup();
-            for key in keys {
-                let Some(entity) = self.device_entity(&key)? else {
+            let mut numbers = self.numbers("SELECT n FROM found_scopes WHERE ns = ?1 ORDER BY n", params![ns])?;
+            numbers.dedup();
+            for n in numbers {
+                let Some((_, entity)) = self.device_row(n)? else {
                     continue;
                 };
                 read += 1;
                 for (number, attr) in made.iter().filter(|(_, attr)| namespace_of(attr) == space) {
                     for k in keys_of(&entity.facts, attr) {
-                        rows.put((found::Table::Index, *number, k), &key);
+                        rows.put((found::Table::Index, *number, k), n);
                     }
                 }
                 if rows.are_many() {
@@ -969,23 +960,23 @@ impl Tx<'_> {
         })
     }
 
-    fn found(&mut self, way: &Way, into: &mut Vec<Eid>) -> Result<()> {
+    fn found(&mut self, way: &Way, into: &mut Vec<Met>) -> Result<()> {
         match way {
             Way::Id { attr, uuid } => {
                 if let Some(attr) = attr {
-                    into.extend(self.ids(
-                        "SELECT e FROM found_values WHERE attr = ?1 AND v = ?2",
+                    into.extend(self.rows_met(
+                        "SELECT n FROM found_values WHERE attr = ?1 AND v = ?2",
                         params![attr, &uuid[..]],
                     )?);
                 }
-                into.push(Eid::Uuid(instant_core::compact::Uuid(*uuid)));
+                into.push(Met::Id(Eid::Uuid(instant_core::compact::Uuid(*uuid))));
             }
-            Way::Point { attr, k } => into.extend(self.ids(
-                "SELECT e FROM found_index WHERE attr = ?1 AND k = ?2",
+            Way::Point { attr, k } => into.extend(self.rows_met(
+                "SELECT n FROM found_index WHERE attr = ?1 AND k = ?2",
                 params![attr, k],
             )?),
-            Way::Range { attr, from, to } => into.extend(self.ids(
-                "SELECT e FROM found_index WHERE attr = ?1 AND k >= ?2 AND k <= ?3",
+            Way::Range { attr, from, to } => into.extend(self.rows_met(
+                "SELECT n FROM found_index WHERE attr = ?1 AND k >= ?2 AND k <= ?3",
                 params![attr, from, to],
             )?),
             Way::Either(ways) => {
@@ -1088,12 +1079,12 @@ impl Tx<'_> {
                     None => {
                         if let Some(ns) = self.known_name(&scope.ns)? {
                             candidates =
-                                self.ids("SELECT e FROM found_scopes WHERE ns = ?1", params![ns])?;
+                                self.rows_met("SELECT n FROM found_scopes WHERE ns = ?1", params![ns])?;
                         }
                     }
                 }
                 // And what an unanswered write may have put in it.
-                candidates.extend(over.touched().cloned());
+                candidates.extend(over.touched().cloned().map(Met::Id));
                 self.keep(candidates, page, &also, over)?
             }
         };
@@ -1114,7 +1105,7 @@ impl Tx<'_> {
     /// Of `candidates`, the ones `page` keeps.
     fn keep(
         &mut self,
-        candidates: Vec<Eid>,
+        candidates: Vec<Met>,
         page: &Page,
         also: &Also<'_>,
         over: &Over,
@@ -1123,18 +1114,18 @@ impl Tx<'_> {
             (Some(order), Some(keep)) => Some((order, keep)),
             _ => None,
         };
-        let mut seen: HashSet<Eid> = HashSet::with_capacity(candidates.len());
+        let mut seen = Seen::default();
         let mut kept: Vec<(Eid, Vec<Fact>)> = Vec::new();
-        // Those a bound may cut: where each stands, and its id.
-        let mut placed: Vec<(Place, Eid)> = Vec::new();
-        for id in candidates {
-            if !seen.insert(id.clone()) {
+        // Those a bound may cut: where each stands, and how to read it again.
+        let mut placed: Vec<(Place, Met)> = Vec::new();
+        for met in candidates {
+            if !seen.new(&met) {
                 continue;
             }
-            let Some(facts) = self.state(&id, over)? else {
+            let Some((id, facts)) = self.met(&met, over)? else {
                 continue;
             };
-            if !also.holds(&facts) {
+            if !seen.read(&met, &id) || !also.holds(&facts) {
                 continue;
             }
             let passed = match &page.pred {
@@ -1152,7 +1143,7 @@ impl Tx<'_> {
             // this device touches, is kept whatever the bound.
             match place(order, &id, &facts) {
                 Some(place) if passed == Passes::Yes && !over.touches(&id) => {
-                    placed.push((place, id))
+                    placed.push((place, met))
                 }
                 _ => kept.push((id, facts)),
             }
@@ -1166,15 +1157,13 @@ impl Tx<'_> {
                 }
             });
             let mut last: Option<Place> = None;
-            for (at, (place, id)) in placed.into_iter().enumerate() {
+            for (at, (place, met)) in placed.into_iter().enumerate() {
                 // Past the bound, only what ties with the last one kept.
                 if at >= keep && last != Some(place) {
                     break;
                 }
                 last = Some(place);
-                if let Some(facts) = self.state(&id, over)? {
-                    kept.push((id, facts));
-                }
+                kept.extend(self.met(&met, over)?);
             }
         }
         Ok(kept)
@@ -1220,8 +1209,8 @@ impl Tx<'_> {
         if unplaced > NARROW {
             return Ok(None);
         }
-        let mut aside = self.ids(
-            "SELECT e FROM found_index WHERE attr = ?1 AND k >= ?2 AND k < ?3",
+        let mut aside = self.rows_met(
+            "SELECT n FROM found_index WHERE attr = ?1 AND k >= ?2 AND k < ?3",
             params![attr, &[K_TEXT][..], &[K_SEVERAL][..]],
         )?;
         // And what it cannot count: the entities whose text only the host
@@ -1240,12 +1229,12 @@ impl Tx<'_> {
             if wide > NARROW {
                 return Ok(None);
             }
-            aside.extend(self.ids(
-                "SELECT e FROM found_index WHERE attr = ?1 AND k = ?2",
+            aside.extend(self.rows_met(
+                "SELECT n FROM found_index WHERE attr = ?1 AND k = ?2",
                 params![text, &[K_WIDE][..]],
             )?);
         }
-        aside.extend(over.touched().cloned());
+        aside.extend(over.touched().cloned().map(Met::Id));
         // Of those set aside, the ones the bound does not count are kept
         // here. One that surely passes and has a place is left to the walk,
         // which comes to it where it stands and counts it.
@@ -1260,32 +1249,32 @@ impl Tx<'_> {
         let mut counted = 0usize;
         let mut read = 0usize;
         let mut last: Option<Vec<u8>> = None;
-        let mut after: Option<(Vec<u8>, Vec<u8>)> = None;
+        let mut after: Option<(Vec<u8>, i64)> = None;
         loop {
-            let rows: Vec<(Vec<u8>, Vec<u8>)> = {
+            let rows: Vec<(Vec<u8>, i64)> = {
                 let sql = match (order.descending, after.is_some()) {
                     (false, false) => {
-                        "SELECT k, e FROM found_index WHERE attr = ?1 AND k < ?2 ORDER BY k, e LIMIT ?3"
+                        "SELECT k, n FROM found_index WHERE attr = ?1 AND k < ?2 ORDER BY k, n LIMIT ?3"
                     }
                     (false, true) => {
-                        "SELECT k, e FROM found_index WHERE attr = ?1 AND k < ?2 AND (k, e) > (?4, ?5)
-                         ORDER BY k, e LIMIT ?3"
+                        "SELECT k, n FROM found_index WHERE attr = ?1 AND k < ?2 AND (k, n) > (?4, ?5)
+                         ORDER BY k, n LIMIT ?3"
                     }
                     (true, false) => {
-                        "SELECT k, e FROM found_index WHERE attr = ?1 AND k < ?2 ORDER BY k DESC, e DESC LIMIT ?3"
+                        "SELECT k, n FROM found_index WHERE attr = ?1 AND k < ?2 ORDER BY k DESC, n DESC LIMIT ?3"
                     }
                     // With `k < ?2` beside it SQLite would search by that
                     // one, and read all it had read again.
                     (true, true) => {
-                        "SELECT k, e FROM found_index WHERE attr = ?1 AND (k, e) < (?4, ?5)
-                         ORDER BY k DESC, e DESC LIMIT ?3"
+                        "SELECT k, n FROM found_index WHERE attr = ?1 AND (k, n) < (?4, ?5)
+                         ORDER BY k DESC, n DESC LIMIT ?3"
                     }
                 };
                 let mut stated = self.tx.prepare_cached(sql)?;
                 let mut found = match &after {
                     None => stated.query(params![attr, &[K_TEXT][..], STRIDE as i64])?,
-                    Some((k, e)) => {
-                        stated.query(params![attr, &[K_TEXT][..], STRIDE as i64, k, e])?
+                    Some((k, n)) => {
+                        stated.query(params![attr, &[K_TEXT][..], STRIDE as i64, k, n])?
                     }
                 };
                 let mut rows = Vec::with_capacity(STRIDE);
@@ -1297,7 +1286,7 @@ impl Tx<'_> {
             if rows.is_empty() {
                 return Ok(Some(kept));
             }
-            for (k, e) in &rows {
+            for (k, n) in &rows {
                 // Full, and past what ties with the last one kept.
                 if counted >= keep && last.as_ref() != Some(k) {
                     return Ok(Some(kept));
@@ -1306,13 +1295,11 @@ impl Tx<'_> {
                 if read > WALK {
                     return Ok(None);
                 }
-                let Some(id) = decode_eid(e) else { continue };
+                let Some((id, entity)) = self.device_row(*n)? else { continue };
                 if over.touches(&id) || taken.contains(&id) {
                     continue;
                 }
-                let Some(facts) = self.device_entity(e)?.map(|entity| entity.facts) else {
-                    continue;
-                };
+                let facts = entity.facts;
                 // An entity under several keys is read at the one its value in effect has.
                 if place(order, &id, &facts).map(|place| place.key()).as_ref() != Some(k) {
                     continue;
@@ -1362,20 +1349,20 @@ impl Tx<'_> {
             let mut among: HashSet<usize> = HashSet::new();
             for parent in parents {
                 let parent_id = reading.entities[*parent].0.clone();
-                let mut candidates: Vec<Eid> = Vec::new();
+                let mut candidates: Vec<Met> = Vec::new();
                 if follow.reverse {
                     if let (Some(attr), Eid::Uuid(uuid)) = (attr, &parent_id) {
-                        candidates.extend(self.ids(
-                            "SELECT e FROM found_values WHERE attr = ?1 AND v = ?2",
+                        candidates.extend(self.rows_met(
+                            "SELECT n FROM found_values WHERE attr = ?1 AND v = ?2",
                             params![attr, &uuid.0[..]],
                         )?);
                     }
                     // An unanswered write may have made the link.
-                    candidates.extend(over.touched().cloned());
+                    candidates.extend(over.touched().cloned().map(Met::Id));
                 } else {
                     for fact in &reading.entities[*parent].1 {
                         if *fact.attr == *follow.attr {
-                            candidates.push(fact.value.to_eid());
+                            candidates.push(Met::Id(fact.value.to_eid()));
                         }
                     }
                 }

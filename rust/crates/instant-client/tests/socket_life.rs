@@ -399,3 +399,103 @@ async fn a_drop_reads_errored_then_authenticated_again() {
     assert_eq!(back.last(), Some(&ConnectionStatus::Authenticated), "{back:?}");
     assert_eq!(client.liveness().await.connections, 2);
 }
+
+// ------------------------------------------------ the device's own network
+
+/// A reactor whose failed attempts are half a minute apart, so that whatever
+/// happens sooner was not the wait running out.
+fn slow_to_retry(url: &str) -> Reactor {
+    let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(url);
+    let options = ClientOptions::default().with_backoff(Duration::from_secs(30), Duration::from_secs(30));
+    Reactor::with_options(cfg, options)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_route_no_attempt_is_made_and_one_is_the_moment_it_returns() {
+    let mock = Mock::start(Opts::default()).await;
+    let reactor = slow_to_retry(&mock.url());
+    let mut status = reactor.subscribe_connection_status();
+    reactor.set_route(false);
+    reactor.start().await.expect("start");
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(mock.conn_count(), 0, "an attempt was made with no network to make it over");
+    // A pause still answers, and does not start what waits for the network.
+    reactor.pause().await;
+    assert_eq!(reactor.connection_status(), ConnectionStatus::Closed);
+    reactor.resume();
+    tokio::time::sleep(ms(100)).await;
+    assert_eq!(mock.conn_count(), 0);
+
+    reactor.set_route(true);
+    let seen = statuses_until(&mut status, 2000, |s| *s == ConnectionStatus::Authenticated).await;
+    assert_eq!(seen.last(), Some(&ConnectionStatus::Authenticated), "{seen:?}");
+    assert_eq!(mock.conn_count(), 1);
+    reactor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_that_returns_ends_the_wait_after_a_failure() {
+    let addr = Mock::free_addr().await;
+    let reactor = slow_to_retry(&format!("ws://{addr}/runtime/session"));
+    let mut status = reactor.subscribe_connection_status();
+    reactor.start().await.expect("start");
+    let down = statuses_until(&mut status, 3000, |s| matches!(s, ConnectionStatus::Errored(_))).await;
+    assert!(matches!(down.last(), Some(ConnectionStatus::Errored(_))), "{down:?}");
+
+    // Half a minute is left to wait. The network goes and comes back at once,
+    // too quickly for anyone to have seen it gone.
+    let mock = Mock::start_at(addr, Opts::default()).await;
+    reactor.set_route(false);
+    reactor.set_route(true);
+    let up = statuses_until(&mut status, 2000, |s| *s == ConnectionStatus::Authenticated).await;
+    assert_eq!(up.last(), Some(&ConnectionStatus::Authenticated), "{up:?}");
+    assert_eq!(mock.conn_count(), 1);
+    reactor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_socket_outlives_the_route_and_is_not_replaced_until_it_returns() {
+    let mock = Mock::start(Opts::default()).await;
+    let reactor = slow_to_retry(&mock.url());
+    let mut status = reactor.subscribe_connection_status();
+    reactor.start().await.expect("start");
+    statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Authenticated).await;
+    reactor.set_route(false);
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(reactor.connection_status(), ConnectionStatus::Authenticated, "the open socket was let go of");
+    assert_eq!(mock.conn_count(), 1);
+
+    // It ends by itself; there is nothing to make another over.
+    mock.send(Ctl::DropAll);
+    let ended = statuses_until(&mut status, 3000, |s| *s != ConnectionStatus::Authenticated).await;
+    assert_ne!(ended.last(), Some(&ConnectionStatus::Authenticated));
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(mock.conn_count(), 1, "an attempt was made with no network to make it over");
+    reactor.set_route(true);
+    let back = statuses_until(&mut status, 2000, |s| *s == ConnectionStatus::Authenticated).await;
+    assert_eq!(back.last(), Some(&ConnectionStatus::Authenticated), "{back:?}");
+    assert_eq!(mock.conn_count(), 2);
+    reactor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_knows_a_better_route_has_the_socket_made_again() {
+    let mock = Mock::start(Opts::default()).await;
+    mock.put("todos", "t1", json!({"title": "a"}));
+    let reactor = slow_to_retry(&mock.url());
+    let mut status = reactor.subscribe_connection_status();
+    // Nothing is open yet, so there is nothing to replace.
+    reactor.reconnect();
+    reactor.start().await.expect("start");
+    statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Authenticated).await;
+    tokio::time::sleep(ms(100)).await;
+    assert_eq!(mock.conn_count(), 1, "asked for with no socket open, it is not kept for the first one");
+
+    reactor.reconnect();
+    let m = mock.clone();
+    let again = wait_until(2000, move || m.conn_count() == 2).await;
+    assert!(again.is_some(), "no other socket was made");
+    let back = statuses_until(&mut status, 2000, |s| *s == ConnectionStatus::Authenticated).await;
+    assert_eq!(back.last(), Some(&ConnectionStatus::Authenticated), "{back:?}");
+    reactor.stop().await;
+}

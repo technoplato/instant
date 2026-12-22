@@ -78,15 +78,19 @@ fn newest() -> Scope {
     Scope::of("notes").paged(Page { order: Some(order), keep: Some(3), ..Page::default() })
 }
 
-/// Everything the device's tables hold, by name.
+/// Everything the device's tables hold, by name, and an entity by its id.
 fn tables(path: &Path) -> Vec<String> {
     let conn = Connection::open(path).expect("read the file");
     let mut all = Vec::new();
     for sql in [
         "SELECT 'entity ' || hex(e) || ' ' || local || ' ' || hex(data) FROM device_entities",
-        "SELECT 'scope ' || n.name || ' ' || hex(e) FROM device_scopes JOIN device_names n ON n.id = ns",
-        "SELECT 'value ' || n.name || ' ' || hex(v) || ' ' || hex(e) FROM device_values JOIN device_names n ON n.id = attr",
-        "SELECT 'index ' || n.name || ' ' || hex(k) || ' ' || hex(e) FROM device_index JOIN device_names n ON n.id = attr",
+        "SELECT 'id ' || hex(i.e) || ' ' || hex(d.e) FROM device_ids i JOIN device_entities d USING (n)",
+        "SELECT 'scope ' || name || ' ' || hex(e) FROM device_scopes JOIN device_names ON id = ns \
+         JOIN device_entities USING (n)",
+        "SELECT 'value ' || name || ' ' || hex(v) || ' ' || hex(e) FROM device_values JOIN device_names ON id = attr \
+         JOIN device_entities USING (n)",
+        "SELECT 'index ' || name || ' ' || hex(k) || ' ' || hex(e) FROM device_index JOIN device_names ON id = attr \
+         JOIN device_entities USING (n)",
         "SELECT 'gone ' || hex(e) FROM device_gone",
         "SELECT 'note ' || key FROM device_notes",
     ] {

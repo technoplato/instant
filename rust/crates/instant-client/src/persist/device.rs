@@ -7,10 +7,15 @@
 //!
 //! ```text
 //!   a query's result changed ──┐
-//!   the server took a write ───┼─▶ device_entities   one row an entity
-//!   an older store's rows ─────┘   device_scopes     namespace -> entity
-//!                                  device_values     attribute, id -> entity
+//!   the server took a write ───┼─▶ device_entities   one row an entity, by its number
+//!   an older store's rows ─────┘   device_ids        id            -> number
+//!                                  device_scopes     namespace     -> number
+//!                                  device_values     attribute, id -> number
 //! ```
+//!
+//! A number says only when the device came to hold the entity: what comes
+//! together lies together, whatever its ids, and is written and read back
+//! so. An id is what everything outside this module names an entity by.
 //!
 //! An attribute is kept by what it is called (`todos/title`), never by its
 //! id: the rows read the same under the server's catalog, under the one a
@@ -375,14 +380,18 @@ pub(crate) struct Names {
     /// The attributes that have an index ([`super::page`]), each with the
     /// number it is kept under; `None` until they are read.
     pub(super) indexed: Option<Arc<Vec<(i64, Arc<str>)>>>,
-    /// How many rows are in the run ([`super::found`]); `None` until they
-    /// are counted.
-    pub(super) run: Option<u64>,
+    /// What is known of the run and of the entities' numbers.
+    pub(super) gathering: found::Gathering,
 }
 
 impl Names {
     pub(crate) fn forget(&mut self) {
         *self = Names::default();
+    }
+
+    /// Whether an older store's rows are being brought, as far as is known.
+    pub(super) fn copying(&self) -> bool {
+        self.gone_kept != Some(false)
     }
 }
 
@@ -449,19 +458,49 @@ impl Tx<'_> {
     // One entity
     // -----------------------------------------------------------------------
 
-    /// The entity under `key` ([`encode_eid`]), if the device holds it. A
-    /// row this build cannot read is taken as not held: the next statement
-    /// of the entity writes it again.
-    pub(crate) fn device_entity(&mut self, key: &[u8]) -> Result<Option<Entity>> {
+    /// The entity under `key` ([`encode_eid`]), if the device holds it, with
+    /// its number. A row this build cannot read holds nothing it can say:
+    /// the next statement of the entity writes it again, in its place.
+    pub(crate) fn device_held(&mut self, key: &[u8]) -> Result<Option<Held>> {
         self.load_names()?;
-        let found = self.row("SELECT local, data FROM device_entities WHERE e = ?1", params![key], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
-        Ok(found.and_then(|(local, data)| decode(&data, local != 0, self.names)))
+        let found = self.row(
+            "SELECT n, local, data FROM device_entities WHERE n = (SELECT n FROM found_ids WHERE e = ?1)",
+            params![key],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)),
+        )?;
+        Ok(found.map(|(n, local, data)| Held { n, entity: decode(&data, local != 0, self.names) }))
     }
 
-    /// Write an entity's row under `key`, and not what it is found by.
-    fn write_entity(&mut self, key: &[u8], entity: &Entity) -> Result<()> {
+    /// [`Tx::device_held`], for what it says and not where it is.
+    pub(crate) fn device_entity(&mut self, key: &[u8]) -> Result<Option<Entity>> {
+        Ok(self.device_held(key)?.and_then(|held| held.entity))
+    }
+
+    /// The entity numbered `n`, with its id.
+    pub(super) fn device_row(&mut self, n: i64) -> Result<Option<(Eid, Entity)>> {
+        self.load_names()?;
+        let names = &*self.names;
+        let found = self.tx.prepare_cached("SELECT e, local, data FROM device_entities WHERE n = ?1")?.query_row(
+            params![n],
+            |r| {
+                let id = decode_eid(r.get_ref(0)?.as_blob().unwrap_or_default());
+                let entity = decode(r.get_ref(2)?.as_blob().unwrap_or_default(), r.get::<_, i64>(1)? != 0, names);
+                Ok(id.zip(entity))
+            },
+        );
+        Ok(super::optional(found)?.flatten())
+    }
+
+    /// Write an entity's row: over the one numbered `held`, or a new one
+    /// under the number `new` gives. Returns its number. What finds it is
+    /// not written.
+    fn write_entity(
+        &mut self,
+        held: Option<i64>,
+        new: fn(&mut Self) -> Result<i64>,
+        key: &[u8],
+        entity: &Entity,
+    ) -> Result<i64> {
         let mut data = Vec::with_capacity(8 + entity.facts.len() * 24);
         data.push(FORMAT);
         put_varint(&mut data, entity.facts.len() as u64);
@@ -471,12 +510,23 @@ impl Tx<'_> {
             put_sval(&mut data, &fact.value);
             put_varint(&mut data, zigzag(fact.time));
         }
-        self.exec(
-            "INSERT INTO device_entities (e, local, data) VALUES (?1, ?2, ?3)
-             ON CONFLICT (e) DO UPDATE SET local = excluded.local, data = excluded.data",
-            params![key, entity.local as i64, data],
-        )?;
-        Ok(())
+        match held {
+            Some(n) => {
+                self.exec(
+                    "UPDATE device_entities SET local = ?2, data = ?3 WHERE n = ?1",
+                    params![n, entity.local as i64, data],
+                )?;
+                Ok(n)
+            }
+            None => {
+                let n = new(self)?;
+                self.exec(
+                    "INSERT INTO device_entities (n, e, local, data) VALUES (?1, ?2, ?3, ?4)",
+                    params![n, key, entity.local as i64, data],
+                )?;
+                Ok(n)
+            }
+        }
     }
 
     /// Write `new` under `key`, in place of `old` (what the device held, as
@@ -485,17 +535,17 @@ impl Tx<'_> {
         &mut self,
         key: &[u8],
         id: &Eid,
-        old: Option<&Entity>,
+        old: Option<&Held>,
         new: &Entity,
         rows: &mut found::Rows,
     ) -> Result<()> {
-        self.write_entity(key, new)?;
-        let was = match old {
+        let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, new)?;
+        let was = match old.and_then(|old| old.entity.as_ref()) {
             Some(old) => self.finds(id, old)?,
             None => Default::default(),
         };
         let is = self.finds(id, new)?;
-        rows.moved(key, was, is);
+        rows.moved(n, was, is);
         Ok(())
     }
 
@@ -512,11 +562,11 @@ impl Tx<'_> {
 
     /// Let go of the entity under `key`, which the device holds as `old`,
     /// and leave in `rows` what found it.
-    fn device_drop(&mut self, key: &[u8], id: &Eid, old: Option<&Entity>, rows: &mut found::Rows) -> Result<()> {
-        if let Some(old) = old {
-            self.exec("DELETE FROM device_entities WHERE e = ?1", params![key])?;
-            let was = self.finds(id, old)?;
-            rows.moved(key, was, Default::default());
+    fn device_drop(&mut self, key: &[u8], id: &Eid, old: Option<&Held>, rows: &mut found::Rows) -> Result<()> {
+        if let Some(Held { n, entity }) = old {
+            self.exec("DELETE FROM device_entities WHERE n = ?1", params![n])?;
+            let was = self.finds(id, entity.as_ref().unwrap_or(&Entity::default()))?;
+            rows.moved(*n, was, Default::default());
         }
         if self.gone_is_kept()? {
             self.exec("INSERT OR IGNORE INTO device_gone (e) VALUES (?1)", params![key])?;
@@ -597,9 +647,10 @@ impl Tx<'_> {
             // The server states these now: a refused write that said the
             // same lost nothing.
             covered |= self.cover_what_the_server_states(id, &new)?;
-            let old = self.device_entity(key)?;
-            let entity = merged(old.as_ref(), new, brought, &many_links);
-            if old.as_ref() == Some(&entity) {
+            let old = self.device_held(key)?;
+            let held = old.as_ref().and_then(|old| old.entity.as_ref());
+            let entity = merged(held, new, brought, &many_links);
+            if held == Some(&entity) {
                 continue;
             }
             self.device_put(key, id, old.as_ref(), &entity, &mut rows)?;
@@ -610,10 +661,14 @@ impl Tx<'_> {
             let stated: HashSet<&str> = brought.kept.iter().flatten().map(|kept| &*kept.name).collect();
             let keys = SortedKeys::of(brought.removable.iter());
             for (at, key) in keys.iter() {
-                let Some(old) = self.device_entity(key)? else { continue };
+                let Some(old) = self.device_held(key)? else { continue };
                 // Held beyond what the query stated, or changed here since:
                 // it left the query's result, not the device.
-                if old.local || old.facts.iter().any(|fact| !stated.contains(&*fact.attr)) {
+                let stays = old
+                    .entity
+                    .as_ref()
+                    .is_none_or(|held| held.local || held.facts.iter().any(|fact| !stated.contains(&*fact.attr)));
+                if stays {
                     continue;
                 }
                 let id = &brought.removable[at];
@@ -636,11 +691,11 @@ impl Tx<'_> {
         let mut rows = found::Rows::default();
         for (id, state) in &over.states {
             let key = key_of(id);
-            let old = self.device_entity(&key)?;
+            let old = self.device_held(&key)?;
             match state {
                 Some(facts) => {
                     let entity = Entity { facts: facts.clone(), local: true };
-                    if old.as_ref() != Some(&entity) {
+                    if old.as_ref().and_then(|old| old.entity.as_ref()) != Some(&entity) {
                         self.device_put(&key, id, old.as_ref(), &entity, &mut rows)?;
                         changed.push(id.clone());
                     }
@@ -666,11 +721,11 @@ impl Tx<'_> {
         let mut written = 0;
         for (id, facts) in entities {
             let key = key_of(&id);
-            if self.device_entity_held(&key)? {
+            if self.device_held(&key)?.is_some() {
                 continue;
             }
-            if let Some(entity) = self.import(&key, facts)? {
-                rows.put_all(&key, self.finds(&id, &entity)?);
+            if let Some(Held { n, entity: Some(entity) }) = self.import(None, &key, facts)? {
+                rows.put_all(n, self.finds(&id, &entity)?);
                 written += 1;
             }
             if rows.are_many() {
@@ -683,6 +738,9 @@ impl Tx<'_> {
 
     /// [`Tx::device_import`] for one part of many: what finds the entities
     /// waits in the run ([`super::found`]), to be written with the rest.
+    /// Their numbers do not wait, for without them the entity could not be
+    /// told from one that never came. They cost nothing: the entities come
+    /// in the order of their ids.
     ///
     /// What finds an entity the device already held goes into the run too: a
     /// process that ended lost its run, and the copy goes over the entities
@@ -691,29 +749,30 @@ impl Tx<'_> {
         let mut written = 0;
         for (id, facts) in entities {
             let key = key_of(&id);
-            let entity = match self.device_entity(&key)? {
-                Some(held) => Some(held),
-                None => {
-                    let brought = self.import(&key, facts)?;
-                    written += u64::from(brought.is_some());
+            let held = match self.device_held(&key)? {
+                Some(held) if held.entity.is_some() => Some(held),
+                unread => {
+                    let brought = self.import(unread.map(|held| held.n), &key, facts)?;
+                    if let Some(brought) = &brought {
+                        self.put_in_table(brought.n, &(found::Table::Id, 0, key))?;
+                        written += 1;
+                    }
                     brought
                 }
             };
-            if let Some(entity) = entity {
-                let places = self.finds(&id, &entity)?;
-                self.put_in_run(&key, places)?;
+            if let Some(Held { n, entity: Some(entity) }) = held {
+                let mut places = self.finds(&id, &entity)?;
+                places.retain(|(table, ..)| *table != found::Table::Id);
+                self.put_in_run(n, &places)?;
             }
         }
         Ok(written)
     }
 
-    fn device_entity_held(&mut self, key: &[u8]) -> Result<bool> {
-        Ok(self.row("SELECT 1 FROM device_entities WHERE e = ?1", params![key], |_| Ok(()))?.is_some())
-    }
-
-    /// Write the row of an entity the device holds nothing of, and not what
-    /// finds it. `None` for one that says nothing, or that went meanwhile.
-    fn import(&mut self, key: &[u8], mut facts: Vec<Fact>) -> Result<Option<Entity>> {
+    /// Write the row of an entity the device holds nothing of (`unread`: but
+    /// a row it cannot read), and not what finds it. `None` for one that
+    /// says nothing, or that went meanwhile.
+    fn import(&mut self, unread: Option<i64>, key: &[u8], mut facts: Vec<Fact>) -> Result<Option<Held>> {
         if facts.is_empty()
             || self.row("SELECT 1 FROM device_gone WHERE e = ?1", params![key], |_| Ok(()))?.is_some()
         {
@@ -721,8 +780,8 @@ impl Tx<'_> {
         }
         sort(&mut facts);
         let entity = Entity { facts, local: false };
-        self.write_entity(key, &entity)?;
-        Ok(Some(entity))
+        let n = self.write_entity(unread, Tx::next_older, key, &entity)?;
+        Ok(Some(Held { n, entity: Some(entity) }))
     }
 
     // -----------------------------------------------------------------------
@@ -909,8 +968,8 @@ impl Tx<'_> {
                 }
                 let Some(attr) = self.known_name(&link.name)? else { continue };
                 let holders =
-                    self.ids("SELECT e FROM found_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?;
-                for holder in holders {
+                    self.numbers("SELECT n FROM found_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?;
+                for holder in self.ids_of(&holders)? {
                     reached.read.push(holder.clone());
                     if link.cascades && link.target.is_some() && link.target == etype {
                         reached.taken.push(holder.clone());
@@ -926,23 +985,37 @@ impl Tx<'_> {
     // Reading
     // -----------------------------------------------------------------------
 
-    pub(super) fn state(&mut self, id: &Eid, over: &Over) -> Result<Option<Vec<Fact>>> {
+    fn state(&mut self, id: &Eid, over: &Over) -> Result<Option<Vec<Fact>>> {
         if let Some(state) = over.state(id) {
             return Ok(state.clone());
         }
         Ok(self.device_entity(&key_of(id))?.map(|entity| entity.facts))
     }
 
-    pub(super) fn ids(&mut self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Eid>> {
-        let mut read = self.tx.prepare_cached(sql)?;
-        let mut rows = read.query(params)?;
-        let mut ids = Vec::new();
-        while let Some(row) = rows.next()? {
-            if let Some(id) = decode_eid(row.get_ref(0)?.as_blob().unwrap_or_default()) {
-                ids.push(id);
+    /// The entity a read met, as the device holds it under `over`.
+    pub(super) fn met(&mut self, met: &Met, over: &Over) -> Result<Option<(Eid, Vec<Fact>)>> {
+        match met {
+            Met::Id(id) => Ok(self.state(id, over)?.map(|facts| (id.clone(), facts))),
+            Met::Row(n) => {
+                let Some((id, entity)) = self.device_row(*n)? else { return Ok(None) };
+                match over.state(&id) {
+                    Some(state) => Ok(state.clone().map(|facts| (id, facts))),
+                    None => Ok(Some((id, entity.facts))),
+                }
             }
         }
-        Ok(ids)
+    }
+
+    /// The numbers `sql` finds: its first column.
+    pub(super) fn numbers(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<i64>> {
+        let mut read = self.tx.prepare_cached(sql)?;
+        let numbers = read.query_map(params, |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(numbers)
+    }
+
+    /// [`Tx::numbers`], as entities met.
+    pub(super) fn rows_met(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Met>> {
+        Ok(self.numbers(sql, params)?.into_iter().map(Met::Row).collect())
     }
 
     /// The entities `ids` name, as the device holds them under `over`.
@@ -988,29 +1061,31 @@ impl Tx<'_> {
         let mut candidates = match by_value {
             Some((attr, uuid)) => {
                 let mut found = match self.known_name(attr)? {
-                    Some(attr) => {
-                        self.ids("SELECT e FROM found_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?
-                    }
+                    Some(attr) => self
+                        .rows_met("SELECT n FROM found_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?,
                     None => Vec::new(),
                 };
                 // An entity's own id is not kept among the values that find
                 // it: the entity of that id is asked for itself.
-                found.push(Eid::Uuid(uuid));
+                found.push(Met::Id(Eid::Uuid(uuid)));
                 found
             }
             None => match self.known_name(&scope.ns)? {
-                Some(ns) => self.ids("SELECT e FROM found_scopes WHERE ns = ?1", params![ns])?,
+                Some(ns) => self.rows_met("SELECT n FROM found_scopes WHERE ns = ?1", params![ns])?,
                 None => Vec::new(),
             },
         };
         // And what an unanswered write may have put in it.
-        candidates.extend(over.states.iter().map(|(id, _)| id.clone()));
+        candidates.extend(over.touched().cloned().map(Met::Id));
         let mut roots = Vec::new();
-        for id in candidates {
+        for met in candidates {
+            if matches!(&met, Met::Id(id) if reading.at.contains_key(id)) {
+                continue;
+            }
+            let Some((id, facts)) = self.met(&met, over)? else { continue };
             if reading.at.contains_key(&id) {
                 continue;
             }
-            let Some(facts) = self.state(&id, over)? else { continue };
             if !facts.iter().any(|fact| namespace_of(&fact.attr) == scope.ns) {
                 continue;
             }
@@ -1042,16 +1117,17 @@ impl Tx<'_> {
         over: &Over,
         reading: &mut Reading,
     ) -> Result<Vec<usize>> {
-        let mut next: Vec<Eid> = Vec::new();
+        let mut next: Vec<Met> = Vec::new();
         let mut parent_ids: HashSet<Eid> = HashSet::new();
         if follow.reverse {
             let attr = self.known_name(&follow.attr)?;
             for parent in parents {
                 let id = reading.entities[*parent].0.clone();
                 if let (Some(attr), Eid::Uuid(uuid)) = (attr, &id) {
-                    next.extend(
-                        self.ids("SELECT e FROM found_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?,
-                    );
+                    next.extend(self.rows_met(
+                        "SELECT n FROM found_values WHERE attr = ?1 AND v = ?2",
+                        params![attr, &uuid.0[..]],
+                    )?);
                 }
                 parent_ids.insert(id);
             }
@@ -1061,29 +1137,38 @@ impl Tx<'_> {
                     facts.iter().any(|fact| *fact.attr == *follow.attr && parent_ids.contains(&fact.value.to_eid()))
                 });
                 if links {
-                    next.push(id.clone());
+                    next.push(Met::Id(id.clone()));
                 }
             }
         } else {
             for parent in parents {
                 for fact in &reading.entities[*parent].1 {
                     if *fact.attr == *follow.attr {
-                        next.push(fact.value.to_eid());
+                        next.push(Met::Id(fact.value.to_eid()));
                     }
                 }
             }
         }
         let mut children = Vec::new();
-        let mut seen: HashSet<Eid> = HashSet::new();
-        for id in next {
-            if !seen.insert(id.clone()) {
+        let mut seen = Seen::default();
+        for met in next {
+            if !seen.new(&met) {
+                continue;
+            }
+            if let Met::Id(id) = &met {
+                if let Some(at) = reading.at.get(id) {
+                    children.push(*at);
+                    continue;
+                }
+            }
+            let Some((id, facts)) = self.met(&met, over)? else { continue };
+            if !seen.read(&met, &id) {
                 continue;
             }
             if let Some(at) = reading.at.get(&id) {
                 children.push(*at);
                 continue;
             }
-            let Some(facts) = self.state(&id, over)? else { continue };
             // Under the writes, the entity may no longer link here.
             if follow.reverse
                 && !facts.iter().any(|fact| *fact.attr == *follow.attr && parent_ids.contains(&fact.value.to_eid()))
@@ -1093,6 +1178,44 @@ impl Tx<'_> {
             children.push(reading.take(id, facts));
         }
         Ok(children)
+    }
+}
+
+/// An entity as the device holds it, and the number of its row.
+pub(crate) struct Held {
+    pub(super) n: i64,
+    /// `None` when this build cannot read the row.
+    pub(super) entity: Option<Entity>,
+}
+
+/// An entity a read came to: by the number of its row, from what finds one,
+/// or by its id, from a link or a write.
+#[derive(Clone, Debug)]
+pub(super) enum Met {
+    Row(i64),
+    Id(Eid),
+}
+
+/// Which entities a read has come to. The same one may be met by its number
+/// and by its id.
+#[derive(Default)]
+pub(super) struct Seen {
+    rows: HashSet<i64>,
+    ids: HashSet<Eid>,
+}
+
+impl Seen {
+    /// Whether `met` is new, as far as can be told without reading it.
+    pub(super) fn new(&mut self, met: &Met) -> bool {
+        match met {
+            Met::Row(n) => self.rows.insert(*n),
+            Met::Id(id) => self.ids.insert(id.clone()),
+        }
+    }
+
+    /// Whether `met` is new, now that it is read and its id is `id`.
+    pub(super) fn read(&mut self, met: &Met, id: &Eid) -> bool {
+        matches!(met, Met::Id(_)) || self.ids.insert(id.clone())
     }
 }
 
@@ -1397,7 +1520,7 @@ mod tests {
             .write(|tx| {
                 tx.set_device_note(IMPORTING, Some("0"))?;
                 let key = key_of(&eid(SEG_B));
-                let old = tx.device_entity(&key)?;
+                let old = tx.device_held(&key)?;
                 let mut rows = found::Rows::default();
                 tx.device_drop(&key, &eid(SEG_B), old.as_ref(), &mut rows)?;
                 tx.write_rows(&mut rows)
