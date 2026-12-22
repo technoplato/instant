@@ -83,6 +83,7 @@ use crate::connection::{
 use crate::frames::{ResultFrame, ResultKind};
 use crate::error::{ClientError, Result};
 use crate::failing::{self, Cause, Failure, Interruption, QueryFailure, ServerError};
+use crate::listener::Listener;
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::query_data::QueryData;
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
@@ -1425,6 +1426,36 @@ impl Trouble {
     }
 }
 
+/// One try to connect, from when it is asked for to its end, as it is told
+/// to whoever listens. An end the client itself brings about, for its host
+/// or to be another user, is no news: nobody tells it.
+struct Attempt<'a> {
+    listener: &'a Listener<ConnectionEvent>,
+    began: Instant,
+    again: bool,
+    /// The server took a session over it.
+    opened: bool,
+}
+
+impl<'a> Attempt<'a> {
+    fn begin(listener: &'a Listener<ConnectionEvent>, again: bool) -> Attempt<'a> {
+        listener.tell(ConnectionEvent::Opening { again });
+        Attempt { listener, began: Instant::now(), again, opened: false }
+    }
+
+    fn opened(&mut self) {
+        self.opened = true;
+        self.listener.tell(ConnectionEvent::Opened { after: self.began.elapsed() });
+    }
+
+    fn ended(self, why: Interruption) {
+        self.listener.tell(match self.opened {
+            true => ConnectionEvent::Ended { why },
+            false => ConnectionEvent::Failed { after: self.began.elapsed(), again: self.again, why },
+        });
+    }
+}
+
 /// What handling one server message means for the connection.
 enum Handled {
     /// Nothing special: keep reading.
@@ -1489,9 +1520,10 @@ pub struct Reactor {
     /// Auth state for subscribers (None = loading, Some(Value) = user or Null).
     auth_tx: watch::Sender<Option<Value>>,
     auth_rx: watch::Receiver<Option<Value>>,
-    /// Mutation error broadcast.
-    mutation_error_tx: mpsc::UnboundedSender<MutationError>,
-    mutation_error_rx: Mutex<Option<mpsc::UnboundedReceiver<MutationError>>>,
+    /// Who hears of each write the server refuses.
+    mutation_error_tx: Listener<MutationError>,
+    /// Who hears what the connection does.
+    connection_events: Listener<ConnectionEvent>,
     /// Force the connection loop to drop the socket and reconnect (JS `changeCurrentUser`).
     reconnect_tx: mpsc::UnboundedSender<()>,
     reconnect_rx: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
@@ -1513,7 +1545,7 @@ struct SessionCtx<'a> {
     state: &'a Arc<RwLock<ReactorState>>,
     status_tx: &'a watch::Sender<ConnectionStatus>,
     auth_tx: &'a watch::Sender<Option<Value>>,
-    mutation_error_tx: &'a mpsc::UnboundedSender<MutationError>,
+    mutation_error_tx: &'a Listener<MutationError>,
     outgoing_tx: &'a mpsc::UnboundedSender<Outgoing>,
     options: &'a ClientOptions,
     link: &'a Arc<std::sync::Mutex<LinkStats>>,
@@ -1556,7 +1588,6 @@ impl Reactor {
         let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
         let (status_tx, status_rx) = watch::channel(ConnectionStatus::Connecting);
         let (auth_tx, auth_rx) = watch::channel(None);
-        let (mutation_error_tx, mutation_error_rx) = mpsc::unbounded_channel();
         let (reconnect_tx, reconnect_rx) = mpsc::unbounded_channel();
         let mut state = ReactorState::with_options(config, &options, clock);
         state.writes.connect(outgoing_tx.clone(), reconnect_tx.clone());
@@ -1569,8 +1600,8 @@ impl Reactor {
             status_rx,
             auth_tx,
             auth_rx,
-            mutation_error_tx,
-            mutation_error_rx: Mutex::new(Some(mutation_error_rx)),
+            mutation_error_tx: Listener::default(),
+            connection_events: Listener::default(),
             reconnect_tx,
             reconnect_rx: Mutex::new(Some(reconnect_rx)),
             online_tx: watch::channel(true).0,
@@ -1603,6 +1634,7 @@ impl Reactor {
         let status_tx = self.status_tx.clone();
         let auth_tx = self.auth_tx.clone();
         let mutation_error_tx = self.mutation_error_tx.clone();
+        let connection_events = self.connection_events.clone();
         let outgoing_tx = self.outgoing_tx.clone();
         let options = self.options.clone();
         let link = self.link.clone();
@@ -1614,6 +1646,8 @@ impl Reactor {
             // Taken from the queue over a session that was over: the first
             // to go out over the next.
             let mut unsent: Option<Outgoing> = None;
+            // A connection was asked for since the host last had one made.
+            let mut again = false;
             loop {
                 // Paused: no socket is held, and none is made until the
                 // client is resumed.
@@ -1640,6 +1674,7 @@ impl Reactor {
                     // A reconnect asked for while paused is answered by the
                     // connection made now.
                     while reconnect_rx.try_recv().is_ok() {}
+                    again = false;
                 }
                 // No network: an attempt could only fail. None is made until
                 // there is one, and then it is made at once.
@@ -1674,6 +1709,8 @@ impl Reactor {
                     (s.config.clone(), s.users)
                 };
 
+                let mut attempt = Attempt::begin(&connection_events, again);
+                again = true;
                 let connect = tokio::time::timeout(
                     options.connect_timeout,
                     NativeTransport::connect_for(&options, &config.ws_uri),
@@ -1703,6 +1740,7 @@ impl Reactor {
                                 &mut reconnect_rx,
                                 &mut shutdown_rx,
                                 &mut trouble,
+                                &mut attempt,
                             )
                             .await
                         }
@@ -1762,7 +1800,8 @@ impl Reactor {
                 }
                 // The time the server set for the next attempt, if it did.
                 let told = why.retry_in();
-                trouble.add(why, failed, &status_tx);
+                trouble.add(why.clone(), failed, &status_tx);
+                attempt.ended(why);
                 let delay = if stable {
                     backoff.reset();
                     Duration::ZERO
@@ -1814,6 +1853,7 @@ impl Reactor {
         reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
         shutdown_rx: &mut mpsc::Receiver<()>,
         trouble: &mut Trouble,
+        attempt: &mut Attempt<'_>,
     ) -> SessionEnd {
         let end = Self::run_session_inner(
             &cx,
@@ -1825,6 +1865,7 @@ impl Reactor {
             reconnect_rx,
             shutdown_rx,
             trouble,
+            attempt,
         )
         .await;
         {
@@ -1852,6 +1893,7 @@ impl Reactor {
         reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
         shutdown_rx: &mut mpsc::Receiver<()>,
         trouble: &mut Trouble,
+        attempt: &mut Attempt<'_>,
     ) -> SessionEnd {
         if !trouble.told {
             let _ = cx.status_tx.send(ConnectionStatus::Opened);
@@ -2131,6 +2173,7 @@ impl Reactor {
                                             let _ = cx
                                                 .status_tx
                                                 .send(ConnectionStatus::Authenticated);
+                                            attempt.opened();
                                             stream_rt::reconnected(&mut s);
                                             writes::connection_ready(&mut s);
                                         }
@@ -2961,14 +3004,15 @@ impl Reactor {
     /// order. Ask before [`Reactor::start`] to hear all of it. `None` while
     /// another listens.
     pub fn connection_events(&self) -> Option<mpsc::UnboundedReceiver<ConnectionEvent>> {
-        Some(mpsc::unbounded_channel().1)
+        self.connection_events.listen()
     }
 
-    /// Subscribe to mutation errors.
+    /// Each write the server refuses from here on. What it refused before is
+    /// on disk ([`Reactor::refused_page`]). `None` while another listens.
     pub async fn subscribe_mutation_errors(
         &self,
     ) -> Option<mpsc::UnboundedReceiver<MutationError>> {
-        self.mutation_error_rx.lock().await.take()
+        self.mutation_error_tx.listen()
     }
 
     /// Get a stable device-local ID for the given name.
@@ -4311,9 +4355,10 @@ impl Reactor {
                 original_event,
                 status,
                 kind,
-                trace_id: _,
+                trace_id,
             } => {
                 let error = ServerError::new(status, kind, message, hint, crate::persist::now_ms());
+                let error = ServerError { trace_id, ..error };
                 let mut s = state.write().await;
                 let s = &mut *s;
                 // The request this error answers: the id on the frame, or the

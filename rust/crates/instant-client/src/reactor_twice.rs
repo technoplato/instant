@@ -327,7 +327,7 @@ pub(super) fn refused(cx: &SessionCtx<'_>, s: &mut ReactorState, id: &str, error
 /// is known now.
 fn settle(
     state: &Arc<RwLock<ReactorState>>,
-    errors: &mpsc::UnboundedSender<MutationError>,
+    errors: &Listener<MutationError>,
     s: &mut ReactorState,
     id: &str,
     error: &ServerError,
@@ -372,7 +372,7 @@ fn settle(
 /// it says something of the ones before it.
 fn settle_again(
     state: &Arc<RwLock<ReactorState>>,
-    errors: &mpsc::UnboundedSender<MutationError>,
+    errors: &Listener<MutationError>,
     s: &mut ReactorState,
     about: impl Fn(&Doubt) -> bool,
 ) {
@@ -393,7 +393,7 @@ fn settle_again(
 /// what became of it are settled, or wait for something else.
 pub(super) fn a_later_write_ended(
     state: &Arc<RwLock<ReactorState>>,
-    errors: &mpsc::UnboundedSender<MutationError>,
+    errors: &Listener<MutationError>,
     s: &mut ReactorState,
 ) {
     settle_again(state, errors, s, |doubt| matches!(doubt.until, Until::ALaterWrite));

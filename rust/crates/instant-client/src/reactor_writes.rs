@@ -38,6 +38,7 @@ use crate::named_attrs::{self, Unread};
 use crate::durable::{Durable, PageLimit, RefusedCounts, RefusedSummary};
 use crate::error::{ClientError, Result};
 use crate::failing::{self, Failure, ServerError};
+use crate::listener::Listener;
 use crate::protocol::ClientMessage;
 use crate::reactor::{Clock, ConnectionStatus, Later};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
@@ -1235,7 +1236,7 @@ async fn wait_for_answer(reactor: &Reactor, queued: QueuedWrite) -> Result<Optio
 #[derive(Clone)]
 struct Withdrawn {
     state: Arc<RwLock<ReactorState>>,
-    errors: mpsc::UnboundedSender<MutationError>,
+    errors: Listener<MutationError>,
     /// The id the write carries. Its number changes when a later write says
     /// part of it, and this does not.
     write: String,
@@ -2224,7 +2225,7 @@ pub(super) fn failed(cx: &SessionCtx<'_>, s: &mut ReactorState, frame: &str, err
 /// Make the write with this id a refusal: out of the line, kept on disk with
 /// the server's answer, and its caller told.
 fn refuse(
-    errors: &mpsc::UnboundedSender<MutationError>,
+    errors: &Listener<MutationError>,
     s: &mut ReactorState,
     id: &str,
     error: &ServerError,
@@ -2251,22 +2252,23 @@ fn refuse(
             tx.refuse_shown(&event, &Refusal::from(&why), &shown).map(|_| ())
         });
     }
-    let _ = errors.send(MutationError {
+    let refusal = MutationError {
         event_id: removed.event_id,
         client_event_id: id.to_string(),
         failure: error.of_a_write(),
         status: error.status,
         server_type: error.kind.clone(),
         message: error.message.clone(),
-        hint: None,
-        trace_id: None,
-        offered_before: false,
-    });
+        hint: error.hint.clone(),
+        trace_id: error.trace_id.clone(),
+        offered_before: removed.again,
+    };
+    errors.tell(refusal.clone());
     // Every query that showed the refused write, without it (#3468).
     let touched = removed.touches(s.catalogs.all());
     Reactor::recompute_queries_touched(s, &touched, &[]);
     tell(&mut s.pending_txs, &s.writes, &removed, || {
-        Err(ClientError::ServerError(error.message.clone()))
+        Err(ClientError::Refused(Box::new(refusal.clone())))
     });
 }
 

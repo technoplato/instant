@@ -1271,14 +1271,10 @@ impl FfiMutationState {
             Err(instant_client::ClientError::Refused(refusal)) => {
                 FfiMutationState::Refused { refusal: (*refusal).into() }
             }
+            // Nothing else comes of a write. Should something, it is told in
+            // its own words.
             Err(other) => FfiMutationState::Refused {
-                refusal: FfiRefusal {
-                    message: match other {
-                        instant_client::ClientError::ServerError(message) => message,
-                        other => other.to_string(),
-                    },
-                    ..FfiRefusal::default()
-                },
+                refusal: FfiRefusal { message: other.to_string(), ..FfiRefusal::default() },
             },
         }
     }

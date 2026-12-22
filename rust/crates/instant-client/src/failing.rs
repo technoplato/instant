@@ -79,6 +79,10 @@ pub(crate) struct ServerError {
     pub(crate) message: String,
     /// When the server said to try again, as Unix milliseconds.
     pub(crate) retry_at_ms: Option<i64>,
+    /// What it says of the cause, for whoever is told of the error.
+    pub(crate) hint: Option<Value>,
+    /// What the server's own records name this answer by.
+    pub(crate) trace_id: Option<String>,
 }
 
 /// Its message, and the type it names in brackets.
@@ -113,6 +117,8 @@ impl ServerError {
             }),
             status,
             kind,
+            hint,
+            trace_id: None,
         }
     }
 

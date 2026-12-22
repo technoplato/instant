@@ -62,6 +62,7 @@ mod failing;
 pub mod durable;
 pub mod frames;
 pub mod host;
+mod listener;
 mod named_attrs;
 pub mod paging;
 pub mod patch;
