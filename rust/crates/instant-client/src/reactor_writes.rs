@@ -392,6 +392,9 @@ pub struct Answer {
 
 /// Tell whoever waits for a write that left the line what came of it: its
 /// own caller, and those of the writes whose place it took.
+///
+/// Said last, once the write is counted no more ([`count_unanswered`]):
+/// whoever is told may ask at once how many wait.
 fn tell(
     waiters: &mut HashMap<u64, PendingTx>,
     writes: &Writes,
@@ -1248,13 +1251,13 @@ impl Withdrawn {
             return;
         };
         let gone = s.pending_mutations.remove(index);
-        tell(&mut s.pending_txs, &s.writes, &gone, || Err(ClientError::TakenBack));
+        count_unanswered(s);
         super::device_rt::wrote(s, &gone);
         s.writes.line.forget(&gone.client_event_id, &s.pending_mutations);
         let touched = gone.touches(s.catalogs.all());
         Reactor::recompute_queries_touched(s, &touched, &[]);
         reconcile(s);
-        count_unanswered(s);
+        tell(&mut s.pending_txs, &s.writes, &gone, || Err(ClientError::TakenBack));
         twice::a_later_write_ended(&self.state, &self.errors, s);
     }
 }
@@ -1321,17 +1324,19 @@ impl Reactor {
             if gone.is_empty() {
                 return Ok(done);
             }
+            count_unanswered(s);
             let mut touched = super::touch::Touched::default();
-            for write in gone {
-                super::device_rt::wrote(s, &write);
+            for write in &gone {
+                super::device_rt::wrote(s, write);
                 touched.extend(&write.touches(s.catalogs.all()));
                 s.writes.held.remove(&write.client_event_id);
                 s.writes.line.suspect.retain(|id| id != &write.client_event_id);
+            }
+            Self::recompute_queries_touched(s, &touched, &[]);
+            for write in gone {
                 tell(&mut s.pending_txs, &s.writes, &write, || Err(ClientError::TakenBack));
                 done.discarded.push(write.client_event_id);
             }
-            count_unanswered(s);
-            Self::recompute_queries_touched(s, &touched, &[]);
             twice::a_later_write_ended(&self.state, &self.mutation_error_tx, s);
             let ids = done.discarded.clone();
             s.writes.durable.as_ref().map(|durable| {
@@ -2065,7 +2070,10 @@ fn accept(s: &mut ReactorState, members: &[String], tx_id: Option<i64>) {
     line.suspect.retain(|id| !members.contains(id));
     line.doubts.retain(|doubt| !members.contains(&doubt.write));
     let mut removed_directly = super::touch::Touched::default();
-    let mut any_removed_directly = false;
+    // Those of them that stay in the line, by their places in it, and those
+    // that leave it now.
+    let mut taken: Vec<usize> = Vec::new();
+    let mut gone: Vec<PendingMutation> = Vec::new();
     let now = s.clock.now();
     let mut on_disk: Vec<String> = Vec::new();
     for id in members {
@@ -2079,22 +2087,25 @@ fn accept(s: &mut ReactorState, members: &[String], tx_id: Option<i64>) {
         if s.writes.held.contains(id) {
             on_disk.push(id.clone());
         }
-        // Tell this write's caller, if it still waits.
-        tell(&mut s.pending_txs, &s.writes, &s.pending_mutations[i], || Ok(tx_id));
         match tx_id {
             Some(tx) => {
                 s.pending_mutations[i].tx_id = Some(tx);
                 s.pending_mutations[i].confirmed_at = Some(now);
+                taken.push(i);
             }
             None => {
                 // Confirmed without a tx-id: nothing to wait for.
-                let gone = s.pending_mutations.remove(i);
-                removed_directly.extend(&gone.touches(s.catalogs.all()));
-                any_removed_directly = true;
+                let write = s.pending_mutations.remove(i);
+                removed_directly.extend(&write.touches(s.catalogs.all()));
+                gone.push(write);
             }
         }
     }
     count_unanswered(s);
+    // Each caller that still waits is told.
+    for write in taken.into_iter().map(|i| &s.pending_mutations[i]).chain(&gone) {
+        tell(&mut s.pending_txs, &s.writes, write, || Ok(tx_id));
+    }
     if let (Some(durable), false) = (&s.writes.durable, on_disk.is_empty()) {
         durable.submit("mark writes accepted", move |tx| {
             let ids: Vec<&str> = on_disk.iter().map(String::as_str).collect();
@@ -2111,13 +2122,13 @@ fn accept(s: &mut ReactorState, members: &[String], tx_id: Option<i64>) {
 
     // Clean up mutations that have been processed by all queries.
     let cleaned = Reactor::cleanup_confirmed_mutations(s);
-    if any_removed_directly {
+    if !gone.is_empty() {
         reconcile(s);
     }
     // The writes that left wake the queries that read what they wrote
     // (#3468), with those already past this transaction.
-    match (any_removed_directly, cleaned) {
-        (false, None) => {
+    match (gone.is_empty(), cleaned) {
+        (true, None) => {
             if !affected_hashes.is_empty() {
                 Reactor::recompute_queries(s, &affected_hashes);
             }

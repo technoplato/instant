@@ -1405,14 +1405,20 @@ impl FfiStore {
     /// again. Nothing is given up: every subscription stays, showing the
     /// rows it has, and a write the server has not answered stays in the
     /// outbox, as does one made while disconnected; the next connection
-    /// sends them. Returns when the socket is closed.
+    /// sends them. Returns when the socket is closed and what came over it is
+    /// on disk, for a host that goes away after it.
     pub fn disconnect(&self) -> Result<(), FfiError> {
         self.called();
         if self.alive().is_err() {
             // A closed store holds no socket.
             return Ok(());
         }
-        self.block(self.reactor.pause())
+        self.block(async {
+            self.reactor.pause().await;
+            // A read comes after every write sent before it, and writes
+            // nothing. What the store could not keep it has said already.
+            let _ = self.durable.read(|_| Ok(())).await;
+        })
     }
 
     /// Say whether the device has a route to the network, whenever that
