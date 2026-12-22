@@ -974,7 +974,7 @@ async fn what_was_taken_back_is_said_of_one_copy_and_no_other() {
     device.copy();
     waits_here(&device, "t9").await;
     // Taken back whole: the write that waited there is in the file too.
-    device.swift_counter(TAKING_BACK, &device.hand_back_unbound().expect("to be taken back").taken());
+    device.swift_counter(TAKING_BACK, &device.hand_back().expect("to be taken back").taken());
     device.swift_counter("store_revision", "18");
     let aside = device.copy().set_aside.expect("the store was put aside");
     assert_eq!((aside.waiting, aside.refused), (0, 0));
@@ -983,7 +983,7 @@ async fn what_was_taken_back_is_said_of_one_copy_and_no_other() {
     // it holds: the note of the first time says nothing of it.
     waits_here(&device, "t10").await;
     device.swift_counter("store_revision", "19");
-    assert!(device.hand_back_unbound().is_none());
+    assert!(device.hand_back().is_none());
     let aside = device.copy().set_aside.expect("the store was put aside");
     assert_eq!((aside.waiting, aside.refused), (1, 0), "a write that is nowhere else is told");
 }

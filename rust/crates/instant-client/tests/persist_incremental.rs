@@ -319,10 +319,15 @@ async fn a_launch_over_rows_already_on_disk_writes_nothing() {
         let copy = copy_as_a_killed_process_leaves_it(&path, "cold-launch-online");
         let before = on_disk(&copy);
         let (reactor, durable) = open(&copy, &mock).await;
-        let todos = reactor.subscribe(todos_query()).await;
+        let mut todos = reactor.subscribe(todos_query()).await;
         assert_eq!(titles(&todos.borrow()).len(), MANY, "the rows the disk holds are shown at once");
         wait_for_refresh(&reactor, 0).await;
-        assert!(todos.borrow().query_data().is_some_and(|data| data.from_server()));
+        // Counted as it comes, and shown once it is applied.
+        let answered = todos.wait_for(|shown| shown.query_data().is_some_and(|data| data.from_server()));
+        tokio::time::timeout(Duration::from_secs(10), answered)
+            .await
+            .expect("the server's answer is shown within 10 s")
+            .expect("the query is still there");
 
         let wrote = written_so_far(&durable).await;
         assert_eq!(wrote.commits, 0, "a launch over a store that is already this client's commits nothing");

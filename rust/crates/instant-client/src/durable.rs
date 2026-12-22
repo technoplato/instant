@@ -99,6 +99,8 @@ type ReadJob = Box<dyn FnOnce(&mut Store) + Send>;
 enum Work {
     Write(Job),
     Read(ReadJob),
+    /// End, with the file closed, and say so.
+    Close(tokio::sync::oneshot::Sender<()>),
 }
 
 /// Run `f` so that its failure undoes it and nothing else.
@@ -114,7 +116,8 @@ fn step<T>(
 }
 
 /// A handle to the store. Cheap to clone; the file closes when the last
-/// handle is dropped and the thread has finished what it was sent.
+/// handle is dropped and the thread has finished what it was sent, or when
+/// one is told to [`Durable::close`] it.
 #[derive(Clone)]
 pub struct Durable {
     jobs: mpsc::Sender<Work>,
@@ -171,8 +174,9 @@ impl Durable {
                 // Whether a long run is being put into its tables: a part at a
                 // time, while nothing else is asked.
                 let mut settling = false;
-                // Ends when every handle is gone and the channel is empty.
-                loop {
+                // Ends when every handle is gone and the channel is empty,
+                // or when it is told to.
+                let closed = 'open: loop {
                     settling = settling || store.run_is_long();
                     let first = if settling {
                         match inbox.try_recv() {
@@ -181,12 +185,12 @@ impl Durable {
                                 settling = store.settle_a_part();
                                 continue;
                             }
-                            Err(mpsc::TryRecvError::Disconnected) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => break 'open None,
                         }
                     } else {
                         match inbox.recv() {
                             Ok(work) => work,
-                            Err(_) => break,
+                            Err(_) => break 'open None,
                         }
                     };
                     batch.push(first);
@@ -206,9 +210,19 @@ impl Durable {
                                 Self::commit(&mut store, &mut writes, &mut ran);
                                 read(&mut store);
                             }
+                            // What was sent after it is dropped, which tells
+                            // whoever waits on it.
+                            Work::Close(done) => {
+                                Self::commit(&mut store, &mut writes, &mut ran);
+                                break 'open Some(done);
+                            }
                         }
                     }
                     Self::commit(&mut store, &mut writes, &mut ran);
+                };
+                drop(store);
+                if let Some(done) = closed {
+                    let _ = done.send(());
                 }
             })
             .expect("start the store's thread");
@@ -398,6 +412,18 @@ impl Durable {
         });
         if self.jobs.send(Work::Write(job)).is_err() {
             tracing::warn!("instant-client: the store's thread has ended; could not {what}");
+        }
+    }
+
+    /// Let go of the file, once every job sent before is done, whoever still
+    /// holds a handle: a job sent after this fails. Returns with the file
+    /// closed, so that it can be renamed, or opened by another process that
+    /// must be the only one.
+    pub async fn close(&self) {
+        let (done, closed) = tokio::sync::oneshot::channel();
+        if self.jobs.send(Work::Close(done)).is_ok() {
+            // An error is a thread that has ended, its file closed with it.
+            let _ = closed.await;
         }
     }
 

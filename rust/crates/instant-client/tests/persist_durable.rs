@@ -148,3 +148,34 @@ async fn every_handle_reads_the_same_counts() {
     assert_eq!(durable.metrics(), other.metrics());
     assert_eq!(other.metrics().outbox_enqueues, 1);
 }
+
+/// A store told to close has its file closed, whoever still holds a handle:
+/// the next to open it can be the only one there. What was sent before is on
+/// disk, and what is sent after is refused.
+#[tokio::test]
+async fn a_store_told_to_close_lets_go_of_its_file_whoever_holds_a_handle() {
+    let dir = std::env::temp_dir().join(format!("instant-client-durable-close-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let path = dir.join("store.sqlite");
+    let durable = Durable::open(&path, DurableOptions::default()).expect("open the store");
+    let another = durable.clone();
+    // SQLite takes a file out of its log mode only for the one connection
+    // that has it open.
+    let is_mine_alone = || {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.busy_timeout(Duration::ZERO).unwrap();
+        db.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get::<_, String>(0)).is_ok_and(|mode| mode == "delete")
+    };
+    durable.submit("put a write", put("before".into()));
+    assert!(!is_mine_alone(), "the store has it open");
+
+    durable.close().await;
+
+    assert!(is_mine_alone());
+    assert!(another.run(|_| Ok(())).await.is_err(), "nothing runs after it");
+    assert!(another.read(|_| Ok(())).await.is_err());
+    another.close().await;
+    let again = Durable::open(&path, DurableOptions::default()).expect("open it again");
+    assert_eq!(outbox(&again).await, ["before"]);
+}

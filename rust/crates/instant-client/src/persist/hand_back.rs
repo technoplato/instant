@@ -169,7 +169,7 @@ impl HandBack {
 
     /// Every id this device gave a name, by name.
     pub fn local_ids(&mut self) -> Result<Vec<(String, String)>> {
-        self.store.read(|tx| tx.pairs("SELECT name, id FROM local_ids ORDER BY name"))
+        self.store.read(|tx| tx.local_ids())
     }
 
     /// The server's attributes, each as it states one, as JSON text.

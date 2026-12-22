@@ -679,6 +679,8 @@ struct RoomState {
     presence: Option<Value>,
     presence_sender: watch::Sender<Option<Value>>,
     topic_senders: HashMap<String, mpsc::UnboundedSender<Value>>,
+    /// The reader of [`Reactor::hear_room`]: every topic's messages.
+    everything: Option<mpsc::UnboundedSender<(String, Value)>>,
     /// The latest presence published by this client in this room (initialized
     /// from `initial_presence` on join and updated by every `set_presence`).
     /// Re-sent on `join-room` after reconnect so a reconnected daemon advertises
@@ -2261,6 +2263,17 @@ impl Reactor {
         self.state.read().await.attrs_store.clone()
     }
 
+    /// Whether the app has a namespace of this name, or with `label` whether
+    /// it has that field or link of it: by the attributes the server stated,
+    /// or by the host's own while it has stated none.
+    pub async fn knows(&self, namespace: &str, label: Option<&str>) -> bool {
+        let s = self.state.read().await;
+        let is = |end: &(String, String, String)| end.1 == namespace && label.is_none_or(|label| end.2 == label);
+        s.attrs_store.as_ref().or(s.declared_attrs.as_ref()).is_some_and(|catalog| {
+            catalog.attrs.values().any(|attr| is(&attr.forward_identity) || attr.reverse_identity.as_ref().is_some_and(is))
+        })
+    }
+
     /// Wait until the session is authenticated (attrs catalog loaded AND resume
     /// finished) or `timeout`.
     ///
@@ -2366,6 +2379,7 @@ impl Reactor {
                 presence: None,
                 presence_sender: tx,
                 topic_senders: HashMap::new(),
+                everything: None,
                 latest_presence: initial_presence.clone(),
             },
         );
@@ -2438,6 +2452,7 @@ impl Reactor {
             presence: None,
             presence_sender: watch::channel(None).0,
             topic_senders: HashMap::new(),
+            everything: None,
             latest_presence: None,
         });
 
@@ -2452,6 +2467,20 @@ impl Reactor {
             });
         }
 
+        rx
+    }
+
+    /// Everything said in a room from now on, whatever the topic, in the
+    /// order the server sent it: the topic, and what the server said (the
+    /// sender's `peer-id` and `user`, and the `data`). It ends when the room
+    /// is left. A room this client is not in is joined; one reader a room, and
+    /// a second call takes the first one's place.
+    pub async fn hear_room(&self, room_type: &str, room_id: &str) -> mpsc::UnboundedReceiver<(String, Value)> {
+        self.join_room(room_type, room_id).await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Some(room) = self.state.write().await.rooms.get_mut(&format!("{room_type}:{room_id}")) {
+            room.everything = Some(tx);
+        }
         rx
     }
 
@@ -3794,6 +3823,9 @@ impl Reactor {
                     if let Some(room) = s.rooms.get(&key) {
                         if let Some(tx) = room.topic_senders.get(&topic) {
                             let _ = tx.send(data.clone());
+                        }
+                        if let Some(tx) = &room.everything {
+                            let _ = tx.send((topic.clone(), data.clone()));
                         }
                     }
                 }

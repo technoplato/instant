@@ -92,14 +92,16 @@ impl Recorder {
     /// Wait until `ready` answers, 10 seconds at the most. It is asked
     /// after every signal, and every 20 ms for what no signal announces.
     fn until<T>(&self, what: &str, mut ready: impl FnMut(&[Signal]) -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // What comes is asked here, not how soon: on a busy machine the store
+        // and the server wait for a processor too.
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut seen = self.seen.lock().unwrap();
         loop {
             if let Some(found) = ready(&seen) {
                 return found;
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                panic!("never within 10 s: {what}; the signals were {:?}", &*seen);
+                panic!("never within 60 s: {what}; the signals were {:?}", &*seen);
             };
             seen = self
                 .more
@@ -2736,6 +2738,12 @@ fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
         "{steps}"
     );
     assert_eq!(bodies(), 0, "a waiting write has it in its own row");
+    // A page of them is one call: in the order asked, with a place for each.
+    let one = |id: &str| store.write_body(id.to_owned()).unwrap();
+    assert_eq!(
+        store.write_bodies(vec![plain.clone(), new_id(), waiting.clone()]).unwrap(),
+        [one(&plain), None, one(&waiting)]
+    );
 
     // Accepted and done with, nothing is kept of it.
     store.connect().unwrap();
@@ -3480,11 +3488,20 @@ fn a_paged_querys_bounds_are_read_beside_its_rows() {
     store.close();
 }
 
-struct RoomHeard(Mutex<Vec<(String, String)>>);
+#[derive(Default)]
+struct RoomHeard {
+    changes: Mutex<Vec<(String, String)>>,
+    said: Mutex<Vec<(String, serde_json::Value)>>,
+}
 
 impl instant_ffi::FfiRoomListener for RoomHeard {
     fn room_changed(&self, room_type: String, room_id: String) {
-        self.0.lock().unwrap().push((room_type, room_id));
+        self.changes.lock().unwrap().push((room_type, room_id));
+    }
+
+    fn topic_said(&self, room_type: String, room_id: String, topic: String, said: String) {
+        assert_eq!((room_type.as_str(), room_id.as_str()), ("daemon", "mac"));
+        self.said.lock().unwrap().push((topic, serde_json::from_str(&said).unwrap()));
     }
 }
 
@@ -3502,15 +3519,15 @@ fn a_room_is_joined_its_presence_set_and_read_and_left() {
     assert!(!room.joined && room.presence.is_none(), "a room nobody joined");
 
     // Joined with the presence published before the join.
-    let heard = Arc::new(RoomHeard(Mutex::new(Vec::new())));
+    let heard = Arc::new(RoomHeard::default());
     store
         .join_room("daemon".into(), "mac".into(), Some(json!({"status": "starting"}).to_string()), heard.clone())
         .unwrap();
     signals.until_true("the join was sent", || !mock.frames_with_op("join-room").is_empty());
     assert_eq!(mock.frames_with_op("join-room")[0].1["data"], json!({"status": "starting"}));
     signals.until_true("the server answered the join", || store.room("daemon".into(), "mac".into()).unwrap().joined);
-    signals.until_true("the listener was told", || !heard.0.lock().unwrap().is_empty());
-    assert_eq!(heard.0.lock().unwrap()[0], ("daemon".to_owned(), "mac".to_owned()));
+    signals.until_true("the listener was told", || !heard.changes.lock().unwrap().is_empty());
+    assert_eq!(heard.changes.lock().unwrap()[0], ("daemon".to_owned(), "mac".to_owned()));
 
     // A second join of the same room is refused: one listener a room.
     assert!(matches!(
@@ -3528,13 +3545,13 @@ fn a_room_is_joined_its_presence_set_and_read_and_left() {
 
     // What the server says of the room's sessions is read whole, with this
     // session's own id beside it.
-    let told = heard.0.lock().unwrap().len();
+    let told = heard.changes.lock().unwrap().len();
     mock.send(Ctl::SendRaw(json!({
         "op": "refresh-presence",
         "room-id": "mac",
         "data": {"peer-2": {"peer-id": "peer-2", "user": null, "data": {"status": "watching"}}},
     })));
-    signals.until_true("the listener was told of the peers", || heard.0.lock().unwrap().len() > told);
+    signals.until_true("the listener was told of the peers", || heard.changes.lock().unwrap().len() > told);
     let room = signals.until("the peers", |_| {
         let room = store.room("daemon".into(), "mac".into()).unwrap();
         room.presence.as_deref().is_some_and(|p| p.contains("peer-2")).then_some(room)
@@ -3550,6 +3567,75 @@ fn a_room_is_joined_its_presence_set_and_read_and_left() {
     // Leaving a room nobody is in sends nothing and is no error.
     store.leave_room("daemon".into(), "mac".into()).unwrap();
     assert_eq!(mock.frames_with_op("leave-room").len(), 1);
+    store.close();
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn what_is_said_in_a_room_is_heard_once_and_in_order_whatever_the_topic() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("topics");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let heard = Arc::new(RoomHeard::default());
+    store.join_room("daemon".into(), "mac".into(), None, heard.clone()).unwrap();
+
+    // Said before there was a connection: it goes out after the join.
+    store.publish_topic("daemon".into(), "mac".into(), "words".into(), json!("early").to_string()).unwrap();
+    store.connect().unwrap();
+    signals.until_true("it was said", || !mock.frames_with_op("client-broadcast").is_empty());
+    let frames: Vec<String> = mock.conns()[0]
+        .frames
+        .iter()
+        .filter_map(|(_, frame)| frame["op"].as_str().map(str::to_owned))
+        .collect();
+    let at = |op: &str| frames.iter().position(|o| o == op).unwrap_or_else(|| panic!("no {op} in {frames:?}"));
+    assert!(at("join-room") < at("client-broadcast"), "{frames:?}");
+    let sent = &mock.frames_with_op("client-broadcast")[0].1;
+    assert_eq!((&sent["topic"], &sent["data"], &sent["room-id"]), (&json!("words"), &json!("early"), &json!("mac")));
+
+    // Another session's words, on two topics.
+    for (topic, word) in [("words", "one"), ("signs", "a wave"), ("words", "two")] {
+        mock.send(Ctl::SendRaw(json!({
+            "op": "server-broadcast", "room-id": "mac", "topic": topic,
+            "data": {"peer-id": "peer-2", "user": {"id": "u-2"}, "data": word},
+        })));
+    }
+    signals.until_true("all three were heard", || heard.said.lock().unwrap().len() == 3);
+    let said = heard.said.lock().unwrap().clone();
+    assert_eq!(
+        said.iter().map(|(topic, said)| (topic.as_str(), said["data"].as_str().unwrap())).collect::<Vec<_>>(),
+        [("words", "one"), ("signs", "a wave"), ("words", "two")]
+    );
+    assert_eq!((&said[0].1["peer-id"], &said[0].1["user"]["id"]), (&json!("peer-2"), &json!("u-2")));
+
+    assert!(matches!(
+        store.publish_topic("daemon".into(), "mac".into(), "words".into(), "not json".into()),
+        Err(FfiError::BadInput { .. })
+    ));
+    store.close();
+}
+
+#[test]
+fn what_the_host_notes_and_the_devices_names_are_there_at_the_next_open() {
+    let path = temp_store("host-notes");
+    let open_it = || open(options(&path, "ws://127.0.0.1:9/never", FfiTransportMode::HostTransport)).0;
+    let store = open_it();
+    assert_eq!(store.host_note("code".into()).unwrap(), None);
+    store.keep_host_note("code".into(), Some("one".into())).unwrap();
+    store.keep_host_note("code".into(), Some("two".into())).unwrap();
+    // A note named like one of the store's own keys is still the host's.
+    store.keep_host_note("user".into(), Some("not a user".into())).unwrap();
+    assert_eq!(store.stored_user().unwrap(), None);
+    let id = store.local_id("session".into()).unwrap();
+    store.close();
+
+    let store = open_it();
+    assert_eq!(store.host_note("code".into()).unwrap().as_deref(), Some("two"));
+    assert_eq!(store.host_note("user".into()).unwrap().as_deref(), Some("not a user"));
+    assert_eq!(store.local_ids().unwrap().get("session"), Some(&id));
+    store.keep_host_note("code".into(), None).unwrap();
+    assert_eq!(store.host_note("code".into()).unwrap(), None);
     store.close();
 }
 

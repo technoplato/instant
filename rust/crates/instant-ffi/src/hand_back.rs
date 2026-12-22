@@ -198,7 +198,7 @@ impl FfiHandBack {
 
     /// Every entity a waiting write touches, made since the copy or before.
     /// What a delete takes with it is found by the links the server states,
-    /// or while the store knows none, by those of `declared_attributes`
+    /// or while the store knows none, by those of `declared_attrs`
     /// ([`crate::FfiOpenOptions::declared_attrs`]).
     pub fn touched(&self, declared_attrs: Option<String>) -> Result<Vec<String>, FfiError> {
         let declared = declared_catalog(declared_attrs.as_deref())?.unwrap_or_default();

@@ -37,8 +37,14 @@ pub struct StreamWriter {
     pub abort_reason: Option<String>,
 }
 
-/// The key of a fence in `meta`. The other keys there (`owner`, `user`) hold
-/// no slash, so a fence of any name is never one of them.
+/// The key of the host's own note `name`: beside the store's keys, and never
+/// one of them.
+fn host_key(name: &str) -> String {
+    format!("host/{name}")
+}
+
+/// The key of a fence in `meta`. No other key there starts with `fence/`, so a
+/// fence of any name is never one of them.
 fn fence_key(name: &str) -> String {
     format!("fence/{name}")
 }
@@ -362,6 +368,31 @@ impl Tx<'_> {
             .tx
             .prepare_cached("SELECT id FROM local_ids WHERE name = ?1")?
             .query_row([name], |r| r.get(0))?)
+    }
+
+    /// Every id this device gave a name, by name.
+    pub fn local_ids(&self) -> Result<Vec<(String, String)>> {
+        let mut read = self.tx.prepare("SELECT name, id FROM local_ids ORDER BY name")?;
+        let ids = read.query_map((), |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// What the host keeps under `name`, which is its own: the store reads
+    /// nothing from it.
+    pub fn host_note(&self, name: &str) -> Result<Option<String>> {
+        self.row("SELECT value FROM meta WHERE key = ?1", [host_key(name)], |r| r.get(0))
+    }
+
+    /// Keep `text` for the host under `name`, or nothing with `None`.
+    pub fn keep_host_note(&mut self, name: &str, text: Option<&str>) -> Result<()> {
+        match text {
+            Some(text) => self.exec(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![host_key(name), text],
+            )?,
+            None => self.exec("DELETE FROM meta WHERE key = ?1", [host_key(name)])?,
+        };
+        Ok(())
     }
 
     /// Store the signed-in user, or remove it with `None`.

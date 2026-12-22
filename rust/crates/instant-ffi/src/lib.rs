@@ -210,6 +210,10 @@ pub struct FfiDeviceChanged {
 pub trait FfiRoomListener: Send + Sync {
     /// Something of the room changed: read it ([`FfiStore::room`]).
     fn room_changed(&self, room_type: String, room_id: String);
+    /// Another session said something in the room on `topic`. `said` is what
+    /// the server gave of it, a JSON object: the sender's `peer-id` and
+    /// `user`, and the `data`. Each message once, in the server's order.
+    fn topic_said(&self, room_type: String, room_id: String, topic: String, said: String);
 }
 
 /// A room as the client holds it now.
@@ -1245,15 +1249,16 @@ impl FfiStore {
         }))
     }
 
-    /// Stop the client and let go of the store. Every later call that can
-    /// fail fails with `Unavailable`; a pull finds nothing. Writes the
-    /// server has not answered stay on disk for the next process.
+    /// Stop the client and let go of the store: its file is closed when this
+    /// returns. Every later call that can fail fails with `Unavailable`; a
+    /// pull finds nothing. Writes the server has not answered stay on disk
+    /// for the next process.
     pub fn close(&self) {
         self.called();
         if self.started.load(Ordering::SeqCst) && !self.stopped.swap(true, Ordering::SeqCst) {
             let _ = self.block(self.reactor.stop());
         }
-        let _ = self.block(self.durable.flush());
+        let _ = self.block(self.durable.close());
         let mut runtime = self
             .runtime
             .write()
@@ -1547,6 +1552,17 @@ impl FfiStore {
             .block(self.reactor.held_write(&mutation_id))?
             .map_err(store_error)?;
         Ok(held.map(FfiWriteBody::from))
+    }
+
+    /// [`FfiStore::write_body`] of each of these, in the order asked for, in
+    /// one call and one trip to the store: for a host that lists a page of
+    /// waiting or refused writes with what each was made from.
+    pub fn write_bodies(&self, mutation_ids: Vec<String>) -> Result<Vec<Option<FfiWriteBody>>, FfiError> {
+        self.called();
+        let held = self
+            .block(self.reactor.held_writes(&mutation_ids))?
+            .map_err(store_error)?;
+        Ok(held.into_iter().map(|held| held.map(FfiWriteBody::from)).collect())
     }
 
     /// The writes the server has not answered, in the order they are sent
@@ -1877,8 +1893,11 @@ impl FfiStore {
             self.reactor
                 .join_room_with_presence(&room_type, &room_id, presence),
         );
-        let mut changes = match joined {
-            Ok(changes) => changes,
+        let heard = joined.and_then(|changes| {
+            Ok((changes, self.block(self.reactor.hear_room(&room_type, &room_id))?))
+        });
+        let (mut changes, mut everything) = match heard {
+            Ok(heard) => heard,
             Err(error) => {
                 lock(&self.shared).rooms.remove(&(room_type, room_id));
                 return Err(error);
@@ -1888,6 +1907,9 @@ impl FfiStore {
             loop {
                 tokio::select! {
                     _ = &mut stopped => break,
+                    Some((topic, said)) = everything.recv() => {
+                        listener.topic_said(room_type.clone(), room_id.clone(), topic, said.to_string());
+                    }
                     more = changes.changed() => {
                         if more.is_err() {
                             break;
@@ -1933,6 +1955,25 @@ impl FfiStore {
                 message: format!("the presence is not JSON: {e}"),
             })?;
         self.block(self.reactor.set_presence(&room_type, &room_id, presence))
+    }
+
+    /// Say `data_json` (a JSON value) to everyone in a room on `topic`, once:
+    /// now, or when there is a connection, after the room's join. It is not
+    /// kept: a client that ends before that says nothing.
+    pub fn publish_topic(
+        &self,
+        room_type: String,
+        room_id: String,
+        topic: String,
+        data_json: String,
+    ) -> Result<(), FfiError> {
+        self.called();
+        self.alive()?;
+        let data: serde_json::Value = serde_json::from_str(&data_json).map_err(|e| FfiError::BadInput {
+            message: format!("the message is not JSON: {e}"),
+        })?;
+        self.block(self.reactor.broadcast(&room_type, &room_id, &topic, data))?
+            .map_err(|e| FfiError::Unavailable { message: e.to_string() })
     }
 
     /// A room as the client holds it now: whether the server has answered
@@ -2081,6 +2122,34 @@ impl FfiStore {
     pub fn local_id(&self, name: String) -> Result<String, FfiError> {
         self.called();
         self.block(self.reactor.get_local_id(&name))
+    }
+
+    /// Every id this device gave a name, by name.
+    pub fn local_ids(&self) -> Result<HashMap<String, String>, FfiError> {
+        self.called();
+        let ids = self.block(self.reactor.local_ids())?.map_err(store_error)?;
+        Ok(ids.into_iter().collect())
+    }
+
+    /// Whether the app has a namespace of this name, or with `label` whether
+    /// it has that field or link of it: by the attributes the server stated,
+    /// or by the host's own while it has stated none.
+    pub fn knows(&self, namespace: String, label: Option<String>) -> Result<bool, FfiError> {
+        self.called();
+        self.block(self.reactor.knows(&namespace, label.as_deref()))
+    }
+
+    /// What the host keeps in the store under `name` ([`FfiStore::keep_host_note`]).
+    pub fn host_note(&self, name: String) -> Result<Option<String>, FfiError> {
+        self.called();
+        self.block(self.reactor.host_note(&name))?.map_err(store_error)
+    }
+
+    /// Keep `text` in the store under `name`, for the host's own use and read
+    /// by nothing else, or nothing with `None`. On disk before this returns.
+    pub fn keep_host_note(&self, name: String, text: Option<String>) -> Result<(), FfiError> {
+        self.called();
+        self.block(self.reactor.keep_host_note(&name, text))?.map_err(store_error)
     }
 
     /// The signed-in user the store keeps, as JSON text (`id`,

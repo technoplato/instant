@@ -47,6 +47,9 @@ mod disk;
 #[allow(dead_code)]
 mod swift_store;
 use disk::DiskWrites;
+#[path = "support/processor.rs"]
+mod processor;
+use processor::Processor;
 use swift_store::{body, failure, insert, text, SWIFT_SCHEMA};
 
 /// How many times its finished size a store may write while it is filled:
@@ -689,6 +692,8 @@ struct Wait {
     /// Written while it was queued, and in all.
     before_it: DiskWrites,
     written: DiskWrites,
+    /// What this process had of the processors meanwhile.
+    had: Processor,
     /// When, from the first one.
     at: Duration,
 }
@@ -697,7 +702,7 @@ impl Wait {
     fn say(&self) {
         eprintln!(
             "  {:.1} ms at {:.1} s: {:.1} ms behind others ({:.2} MB to the log, {:.2} MB to the file), \
-             {:.1} ms its own ({:.2} MB, {:.2} MB)",
+             {:.1} ms its own ({:.2} MB, {:.2} MB); meanwhile {:.1} ms worked, {:.1} ms ready with no processor",
             self.all.as_secs_f64() * 1e3,
             self.at.as_secs_f64(),
             self.queued.as_secs_f64() * 1e3,
@@ -706,6 +711,8 @@ impl Wait {
             (self.all - self.queued).as_secs_f64() * 1e3,
             self.written.since(&self.before_it).log as f64 / 1e6,
             self.written.since(&self.before_it).store as f64 / 1e6,
+            self.had.worked.as_secs_f64() * 1e3,
+            self.had.ready.as_secs_f64() * 1e3,
         );
     }
 }
@@ -753,7 +760,7 @@ async fn a_real_store_at_its_real_size() {
             let mut waits: Vec<Wait> = Vec::new();
             let begun = Instant::now();
             while copying.load(std::sync::atomic::Ordering::Relaxed) {
-                let (t0, at) = (Instant::now(), disk::written());
+                let (t0, at, had) = (Instant::now(), disk::written(), processor::so_far());
                 let (queued, before_it) = durable
                     .run(move |tx| {
                         let queued = (t0.elapsed(), disk::written().since(&at));
@@ -767,6 +774,7 @@ async fn a_real_store_at_its_real_size() {
                     queued,
                     before_it,
                     written: disk::written().since(&at),
+                    had: processor::so_far().since(&had),
                     at: begun.elapsed(),
                 });
                 tokio::time::sleep(Duration::from_millis(50)).await;

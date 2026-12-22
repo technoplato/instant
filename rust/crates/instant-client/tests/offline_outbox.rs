@@ -299,11 +299,12 @@ async fn an_invalid_row_is_refused_as_invalid_and_the_writes_behind_it_go_on() {
     let mut errors = reactor.subscribe_mutation_errors().await.unwrap();
 
     let invalid = reactor.enqueue_write(todo("t1", "wrong type")).await.unwrap();
-    let behind = reactor.enqueue_write(todo("t2", "fine")).await.unwrap();
+    // Made once the first is on the wire, so that the two never share a frame.
     eventually("the first write reaches the server", async || {
         sent_transacts(&mock).len() == 1
     })
     .await;
+    let behind = reactor.enqueue_write(todo("t2", "fine")).await.unwrap();
 
     mock.send(Ctl::ReplyTransactWith {
         idx: 0,
@@ -441,6 +442,66 @@ async fn a_later_accepted_write_of_the_same_field_supersedes_the_refusal() {
     })
     .await;
     reactor.stop().await;
+}
+
+/// What a host lists of the writes a store holds, waiting or refused, is
+/// read: no transaction is committed for a count, a page or a page's bodies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listing_the_writes_a_store_holds_commits_nothing() {
+    let path = temp_store("listed");
+    let durable = Durable::open(&path, DurableOptions::default()).expect("open the store");
+    let name = |n: usize| format!("write-{n}");
+    let steps = |n: usize| json!([["add-triple", format!("t{n}"), "todos/title", format!("title {n}")]]).to_string();
+    durable
+        .run(move |tx| {
+            for n in 1..=5 {
+                tx.enqueue(&NewWrite {
+                    event_id: &name(n),
+                    steps: &steps(n),
+                    slots: &[],
+                })?;
+            }
+            for n in 1..=3 {
+                tx.refuse(
+                    &name(n),
+                    &Refusal {
+                        kind: RefusalKind::PermissionDenied,
+                        status: Some(400),
+                        server_type: None,
+                        message: "Permission denied",
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("hold three refusals and two waiting writes");
+    let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri("ws://127.0.0.1:1/runtime/session");
+    let reactor = Reactor::open(cfg, quick(), durable.clone()).await.expect("open the client");
+
+    let before = durable.metrics();
+    let ten = PageLimit::new(10).unwrap();
+    let ids = |page: &[instant_client::durable::RefusedSummary]| -> Vec<String> {
+        page.iter().map(|refused| refused.event_id.clone()).collect()
+    };
+    assert_eq!(reactor.refused_counts().await.unwrap().total, 3);
+    let newest = reactor.refused_page(None, ten).await.unwrap();
+    assert_eq!(ids(&newest), [name(3), name(2), name(1)]);
+    let oldest = reactor.refused_page_oldest(None, ten).await.unwrap();
+    assert_eq!(ids(&oldest), [name(1), name(2), name(3)]);
+    assert_eq!(reactor.refused_id(&name(2)).await.unwrap(), Some(newest[1].id));
+    assert_eq!(reactor.refused_write(&name(2)).await.unwrap().map(|refused| refused.id), Some(newest[1].id));
+    assert_eq!(reactor.refused_body(newest[1].id).await.unwrap(), Some(steps(2)));
+
+    // Each in the place it was asked for in, whether it waits or was
+    // refused, and one the store does not hold as nothing.
+    let asked = [name(4), name(1), "nobody".to_owned(), name(5)];
+    let held = reactor.held_writes(&asked).await.unwrap();
+    let held: Vec<Option<(bool, String)>> =
+        held.into_iter().map(|held| held.map(|held| (held.refused, held.steps))).collect();
+    assert_eq!(held, [Some((false, steps(4))), Some((true, steps(1))), None, Some((false, steps(5)))]);
+
+    assert_eq!(durable.metrics().since(&before).commits, 0, "what is only read is not committed");
 }
 
 /// A refusal as an older store's rows leave one here: its steps and its slot

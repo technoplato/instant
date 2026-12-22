@@ -889,19 +889,28 @@ impl Reactor {
     /// text its host made it from when the store has one. `None` for a write
     /// the store does not hold so.
     pub async fn held_write(&self, event_id: &str) -> Result<Option<crate::persist::HeldWrite>> {
+        Ok(self.held_writes(&[event_id.to_owned()]).await?.pop().flatten())
+    }
+
+    /// [`Reactor::held_write`] of each of these, in the order asked for, in
+    /// one trip to the store: what a page of writes was made from is read
+    /// with the page, not write by write.
+    pub async fn held_writes(&self, event_ids: &[String]) -> Result<Vec<Option<crate::persist::HeldWrite>>> {
         let attrs = self.state.read().await.attrs_store.clone();
-        let event_id = event_id.to_owned();
-        let held = self
+        let event_ids = event_ids.to_vec();
+        let mut held = self
             .store()
             .await?
-            .run(move |tx| tx.held_write(&event_id))
+            .read(move |tx| event_ids.iter().map(|id| tx.held_write(id)).collect::<crate::persist::Result<Vec<_>>>())
             .await?;
-        Ok(held.map(|mut held| {
-            if let (Some(attrs), Some(steps)) = (&attrs, crate::persist::read_steps(&held.steps)) {
-                held.steps = named_attrs::name_steps(&steps, attrs).to_string();
+        if let Some(attrs) = &attrs {
+            for held in held.iter_mut().flatten() {
+                if let Some(steps) = crate::persist::read_steps(&held.steps) {
+                    held.steps = named_attrs::name_steps(&steps, attrs).to_string();
+                }
             }
-            held
-        }))
+        }
+        Ok(held)
     }
 
     /// The writes waiting in the line, in its order. With entities in
@@ -937,6 +946,24 @@ impl Reactor {
     /// one [`Reactor::set_stored_user`] was given since. JSON text.
     pub async fn stored_user(&self) -> Result<Option<String>> {
         self.store().await?.read(|tx| tx.load_user()).await
+    }
+
+    /// Every id this device gave a name, by name.
+    pub async fn local_ids(&self) -> Result<Vec<(String, String)>> {
+        self.store().await?.read(|tx| tx.local_ids()).await
+    }
+
+    /// What the host keeps in the store under `name`, for itself.
+    pub async fn host_note(&self, name: &str) -> Result<Option<String>> {
+        let name = name.to_string();
+        self.store().await?.read(move |tx| tx.host_note(&name)).await
+    }
+
+    /// Keep `text` in the store for the host under `name`, or nothing with
+    /// `None`: on disk before this returns.
+    pub async fn keep_host_note(&self, name: &str, text: Option<String>) -> Result<()> {
+        let name = name.to_string();
+        self.store().await?.run(move |tx| tx.keep_host_note(&name, text.as_deref())).await
     }
 
     /// Become `user` (JSON text with the user's `refresh_token`), or nobody
@@ -1056,7 +1083,7 @@ impl Reactor {
     pub async fn refused_counts(&self) -> Result<RefusedCounts> {
         self.store()
             .await?
-            .run(|tx| tx.refused_counts())
+            .read(|tx| tx.refused_counts())
             .await
     }
 
@@ -1069,7 +1096,7 @@ impl Reactor {
     ) -> Result<Vec<RefusedSummary>> {
         self.store()
             .await?
-            .run(move |tx| tx.refused_page(before, limit))
+            .read(move |tx| tx.refused_page(before, limit))
             .await
     }
 
@@ -1082,7 +1109,7 @@ impl Reactor {
     ) -> Result<Vec<RefusedSummary>> {
         self.store()
             .await?
-            .run(move |tx| tx.refused_page_oldest(after, limit))
+            .read(move |tx| tx.refused_page_oldest(after, limit))
             .await
     }
 
@@ -1093,7 +1120,7 @@ impl Reactor {
         let event_id = event_id.to_owned();
         self.store()
             .await?
-            .run(move |tx| tx.refused_id(&event_id))
+            .read(move |tx| tx.refused_id(&event_id))
             .await
     }
 
@@ -1101,12 +1128,12 @@ impl Reactor {
     /// them gives it: without its body.
     pub async fn refused_write(&self, event_id: &str) -> Result<Option<RefusedSummary>> {
         let event_id = event_id.to_owned();
-        self.store().await?.run(move |tx| tx.refusal(&event_id)).await
+        self.store().await?.read(move |tx| tx.refusal(&event_id)).await
     }
 
     /// One refused write's steps, as the JSON text that was sent.
     pub async fn refused_body(&self, id: i64) -> Result<Option<String>> {
-        self.store().await?.run(move |tx| tx.refused_body(id)).await
+        self.store().await?.read(move |tx| tx.refused_body(id)).await
     }
 
     /// Remove a refused write for good. `false` when there was none.
