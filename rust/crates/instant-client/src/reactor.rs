@@ -6484,6 +6484,70 @@ mod tests {
         }
     }
 
+    /// Whoever made a write and hears what came of it may ask at once how
+    /// many wait: the write it hears of is not among them any more, whether
+    /// the server took it, with others in one frame or without a number, or
+    /// its host took it back.
+    #[tokio::test]
+    async fn whoever_hears_what_came_of_a_write_finds_it_counted_no_more() {
+        use std::future::Future;
+        /// Reads the count at the moment it is woken.
+        struct Reads {
+            count: watch::Receiver<usize>,
+            read: std::sync::Mutex<Vec<usize>>,
+        }
+        impl std::task::Wake for Reads {
+            fn wake(self: Arc<Self>) {
+                let now = *self.count.borrow();
+                self.read.lock().expect("nobody panicked").push(now);
+            }
+        }
+        type Told = std::pin::Pin<Box<dyn Future<Output = Result<Option<i64>>>>>;
+        /// The maker of this write waits, and reads the count when it is told.
+        async fn waits_for(reactor: &Reactor, note: &str) -> (Told, Arc<Reads>, String) {
+            let count = reactor.subscribe_unanswered_writes().await;
+            let steps = serde_json::json!([["add-triple", note, "a-text", "said"]]);
+            let write = reactor.enqueue_write(steps).await.expect("held");
+            let id = write.event_id().to_string();
+            let reads = Arc::new(Reads { count, read: Default::default() });
+            let mut told: Told = Box::pin(write.confirmed());
+            let waker = std::task::Waker::from(reads.clone());
+            let now = told.as_mut().poll(&mut std::task::Context::from_waker(&waker));
+            assert!(now.is_pending(), "nothing has come of it yet");
+            (told, reads, id)
+        }
+        let read = |reads: &Reads| reads.read.lock().expect("nobody panicked").clone();
+        let text = serde_json::json!({"id": "a-text", "value-type": "blob", "cardinality": "one",
+                                      "forward-identity": ["f-text", "notes", "text"]});
+        let hello = ServerMessage::InitOk {
+            session_id: "s1".into(),
+            client_id: None,
+            user: None,
+            auth: None,
+            attrs: Some(serde_json::json!([text])),
+        };
+
+        let reactor = dummy_reactor();
+        let (_told, taken_back, id) = waits_for(&reactor, "n0").await;
+        reactor.discard_waiting(&[id]).await.expect("no server was given it");
+        assert_eq!(read(&taken_back), [0], "its host took it back");
+
+        let session = session_of(&reactor);
+        deliver_over(&session, None, hello).await;
+        let (_told, one, _) = waits_for(&reactor, "n1").await;
+        let (_told_too, two, _) = waits_for(&reactor, "n2").await;
+        let sent = writes::next_frame(&session, &mut *reactor.state.write().await).expect("they go out");
+        let ClientMessage::Transact { tx_steps } = &sent.msg else { panic!("not a frame of writes") };
+        assert_eq!(tx_steps.as_array().map(Vec::len), Some(2), "both in one frame");
+        deliver_over(&session, Some(&sent.id), ServerMessage::TransactOk { tx_id: Some(5), isn: None }).await;
+        assert_eq!((read(&one), read(&two)), (vec![0], vec![0]), "the server took both at once");
+
+        let (_told, unnumbered, _) = waits_for(&reactor, "n3").await;
+        let sent = writes::next_frame(&session, &mut *reactor.state.write().await).expect("it goes out");
+        deliver_over(&session, Some(&sent.id), ServerMessage::TransactOk { tx_id: None, isn: None }).await;
+        assert_eq!(read(&unnumbered), [0], "the server took it and named no transaction");
+    }
+
     /// The client becomes another user while the last one's connection is
     /// still open. Nothing of the new user's goes out over it, and what still
     /// comes over it is not theirs: not its rows, not who is in a room or

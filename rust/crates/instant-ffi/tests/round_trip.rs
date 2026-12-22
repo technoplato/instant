@@ -1573,6 +1573,47 @@ fn a_store_disconnected_keeps_what_it_holds_and_connects_again() {
     store.close();
 }
 
+/// A host closes the connection before it goes away, and its next process, or
+/// a copy of the file, finds everything the server had said by then: a write
+/// it took is not one that waits.
+///
+/// Here another connection to the file keeps the store from writing just as
+/// the server answers. The host hears of the answer at once, and the close
+/// waits until the disk has it.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn what_the_server_said_is_on_disk_when_the_connection_is_closed() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts {
+        hold_transacts: true,
+        ..Opts::default()
+    }));
+    let path = temp_store("closed-with-it-all");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+    let taken = set_title(&store, &signals, &mock, "t1", 1);
+    store.flush().unwrap();
+    assert_eq!(outbox_on_disk(&path), vec![(taken.clone(), "pending".to_owned())]);
+
+    let another = rusqlite::Connection::open(&path).unwrap();
+    another.execute_batch("BEGIN IMMEDIATE").unwrap();
+    mock.send(Ctl::ReplyTransact { idx: 0, ok: true });
+    signals.until("the host hears that it was taken", |seen| accepted(seen, &taken));
+    let lets_go = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        another.execute_batch("COMMIT").unwrap();
+    });
+    store.disconnect().unwrap();
+    let waiting: Vec<_> = outbox_on_disk(&path)
+        .into_iter()
+        .filter(|(_, state)| state == "pending")
+        .collect();
+    lets_go.join().unwrap();
+    assert_eq!(waiting, vec![], "the server took it before the close");
+    store.close();
+}
+
 #[cfg(feature = "rust-socket")]
 #[test]
 fn a_write_names_the_subscriptions_it_changed_and_each_is_ready_to_pull() {
