@@ -297,6 +297,56 @@ async fn what_the_server_says_after_it_took_a_write_is_what_is_read() {
     reactor.stop().await;
 }
 
+/// A write may use an attribute that an earlier one makes. The server takes
+/// the earlier one, and says nothing of its catalog until some query of this
+/// client's changes: what the client knows the attribute by is the write
+/// that made it, whether that one stays in the line or leaves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_uses_an_attribute_a_taken_one_made_stays_shown() {
+    let mood = "0d0d0d0d-0000-4000-8000-000000000001";
+    let of = |id: &str, says: &str| json!([["add-triple", id, attr_id("todos", "id"), id], ["add-triple", id, mood, says]]);
+    for a_query_is_open in [true, false] {
+        let mock = Mock::start(Opts { hold_transacts: true, ..Opts::default() }).await;
+        let path = temp_store(&format!("made-attribute-{a_query_is_open}"));
+        let (reactor, durable) = open(&path, &mock.url()).await;
+        reactor.wait_for_attrs(Duration::from_secs(10)).await.expect("a session");
+        let _todos = match a_query_is_open {
+            true => {
+                let mut todos = reactor.subscribe(json!({"todos": {}})).await;
+                wait_for_count(&mut todos, "todos", 0).await;
+                Some(todos)
+            }
+            false => None,
+        };
+        let made = json!({"id": mood, "value-type": "blob", "cardinality": "one",
+                          "forward-identity": ["f-todos-mood", "todos", "mood"]});
+        let mut first = of("t1", "calm");
+        first.as_array_mut().unwrap().insert(0, json!(["add-attr", made]));
+        let maker = reactor.enqueue_write(first).await.expect("held");
+        by_hand::request(&mock, "transact", 0).await;
+        reactor.enqueue_write(of("t2", "glad")).await.expect("held");
+        let both = held(&[("t1", "calm"), ("t2", "glad")]);
+        let moods = async || {
+            let rows = reactor.device_read(Scope::of("todos")).await.expect("read the device");
+            values(&rows, "todos/mood")
+        };
+        assert_eq!(moods().await, both, "neither is answered; a query is open: {a_query_is_open}");
+        mock.send(Ctl::ReplyTransact { idx: 0, ok: true });
+        maker.confirmed().await.expect("the server takes it");
+        assert_eq!(moods().await, both, "the maker is taken; a query is open: {a_query_is_open}");
+        durable.flush().await.expect("flush");
+        reactor.stop().await;
+        drop((reactor, durable));
+
+        // The next launch, with no server to ask.
+        mock.stop_listening().await;
+        let (reactor, _durable) = open(&path, &mock.url()).await;
+        let rows = reactor.device_read(Scope::of("todos")).await.expect("read the device");
+        assert_eq!(values(&rows, "todos/mood"), both, "the next launch; a query was open: {a_query_is_open}");
+        reactor.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_device_says_which_entities_changed() {
     let mock = Mock::start(Opts::default()).await;
