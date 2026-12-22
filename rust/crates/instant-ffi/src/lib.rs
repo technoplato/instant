@@ -988,9 +988,43 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// An InstaQL query given as JSON text, and the first of its top-level names
+/// in their order: the one a page's info is told of.
+fn read_query(json: &str) -> Result<(serde_json::Value, Option<String>), FfiError> {
+    let query: serde_json::Value = serde_json::from_str(json).map_err(|e| FfiError::BadInput {
+        message: format!("the query is not JSON: {e}"),
+    })?;
+    let Some(forms) = query.as_object() else {
+        return Err(FfiError::BadInput { message: "a query is a JSON object".to_owned() });
+    };
+    let first = forms.keys().filter(|name| !name.starts_with("$$")).min().cloned();
+    Ok((query, first))
+}
+
 impl FfiStore {
     fn called(&self) {
         self.counters.calls_in.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Where a page starts and ends, each end with the name of the attribute
+    /// it orders by.
+    fn stated(&self, info: instant_core::paging::PageInfo) -> Result<FfiPageInfo, FfiError> {
+        let attrs = self.block(self.reactor.attrs_store())?;
+        let cursor = |cursor: Option<instant_core::paging::Cursor>| {
+            cursor.map(|cursor| FfiCursor {
+                attribute: attrs
+                    .as_ref()
+                    .and_then(|attrs| attrs.get_attr(cursor.attr_id()))
+                    .map(|attr| format!("{}/{}", attr.fwd_etype(), attr.fwd_label())),
+                tuple: cursor.to_text(),
+            })
+        };
+        Ok(FfiPageInfo {
+            start_cursor: cursor(info.start_cursor),
+            end_cursor: cursor(info.end_cursor),
+            has_next_page: info.has_next_page,
+            has_previous_page: info.has_previous_page,
+        })
     }
 
     /// Run `work` on the client's runtime and wait for it. Refused from one
@@ -1103,11 +1137,7 @@ impl FfiStore {
             + 'static,
         write: bool,
     ) -> Result<T, FfiError> {
-        let query: serde_json::Value =
-            serde_json::from_str(query_json).map_err(|e| FfiError::BadInput {
-                message: format!("the query is not JSON: {e}"),
-            })?;
-        let hash = instant_client::query_hash(&query);
+        let hash = instant_client::query_hash(&read_query(query_json)?.0);
         let mut peers = self
             .peers
             .lock()
@@ -1453,15 +1483,7 @@ impl FfiStore {
     pub fn subscribe(&self, query_json: String) -> Result<u64, FfiError> {
         self.called();
         self.alive()?;
-        let query: serde_json::Value =
-            serde_json::from_str(&query_json).map_err(|e| FfiError::BadInput {
-                message: format!("the query is not JSON: {e}"),
-            })?;
-        if !query.is_object() {
-            return Err(FfiError::BadInput {
-                message: "a query is a JSON object".to_owned(),
-            });
-        }
+        let (query, key) = read_query(&query_json)?;
         let (stop, mut stopped) = oneshot::channel();
         let subscription = {
             let mut shared = lock(&self.shared);
@@ -1478,12 +1500,7 @@ impl FfiStore {
                     held: None,
                     stop: Some(stop),
                     results: None,
-                    key: query.as_object().and_then(|forms| {
-                        let mut names: Vec<&String> =
-                            forms.keys().filter(|name| !name.starts_with("$$")).collect();
-                        names.sort_unstable();
-                        names.first().map(|name| (*name).clone())
-                    }),
+                    key,
                 },
             );
             subscription
@@ -1917,25 +1934,21 @@ impl FfiStore {
         let (Some(key), Some(results)) = (key, results) else {
             return Ok(None);
         };
-        let Some(info) = results.borrow().page_info(&key) else {
-            return Ok(None);
-        };
-        let attrs = self.block(self.reactor.attrs_store())?;
-        let cursor = |cursor: Option<instant_core::paging::Cursor>| {
-            cursor.map(|cursor| FfiCursor {
-                attribute: attrs
-                    .as_ref()
-                    .and_then(|attrs| attrs.get_attr(cursor.attr_id()))
-                    .map(|attr| format!("{}/{}", attr.fwd_etype(), attr.fwd_label())),
-                tuple: cursor.to_text(),
-            })
-        };
-        Ok(Some(FfiPageInfo {
-            start_cursor: cursor(info.start_cursor),
-            end_cursor: cursor(info.end_cursor),
-            has_next_page: info.has_next_page,
-            has_previous_page: info.has_previous_page,
-        }))
+        let info = results.borrow().page_info(&key);
+        info.map(|info| self.stated(info)).transpose()
+    }
+
+    /// [`FfiStore::page_info`] of the result the store keeps for a query, as
+    /// the server said of it when it last answered. It asks nobody, and
+    /// subscribes to nothing: a host that shows the device's rows of a page
+    /// first, and then asks for the page, shows them with their bounds.
+    /// `None` when no result of the query is kept, or one that is no page.
+    pub fn kept_page_info(&self, query_json: String) -> Result<Option<FfiPageInfo>, FfiError> {
+        self.called();
+        let (query, key) = read_query(&query_json)?;
+        let Some(key) = key else { return Ok(None) };
+        let info = self.block(self.reactor.kept_page_info(&query, &key))?;
+        info.map(|info| self.stated(info)).transpose()
     }
 
     // -- rooms -----------------------------------------------------------------

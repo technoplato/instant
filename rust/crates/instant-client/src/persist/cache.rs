@@ -238,6 +238,12 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// The page info kept beside a stored result, and none of its rows.
+    pub fn query_page_info(&self, hash: &str) -> Result<Option<String>> {
+        let kept = self.row("SELECT page_info FROM queries WHERE hash = ?1", [hash], |r| r.get::<_, Option<String>>(0))?;
+        Ok(kept.flatten())
+    }
+
     /// A stored result, or `None`.
     pub fn load_query(&self, hash: &str) -> Result<Option<(QueryMeta, EntityRows)>> {
         let held: Option<(i64, QueryMeta)> = self.row(

@@ -17,7 +17,7 @@
 //! that carries `page-info` (or `aggregate`) replaces what the query held; a
 //! delta that does not leaves it as it was.
 
-use super::{QuerySub, Reactor, ResultSource};
+use super::{query_hash, QuerySub, Reactor, ResultSource};
 use crate::query_data::ResultInfo;
 use instant_core::compact::val::value_to_json;
 use instant_core::paging::PageInfo;
@@ -34,8 +34,12 @@ impl Reactor {
     ///
     /// `None` when no result of the query is kept, and for one that is no
     /// page.
-    pub async fn kept_page_info(&self, _query: &serde_json::Value, _key: &str) -> Option<PageInfo> {
-        None
+    pub async fn kept_page_info(&self, query: &serde_json::Value, key: &str) -> Option<PageInfo> {
+        let durable = self.state.read().await.writes.durable.clone()?;
+        let hash = query_hash(query);
+        let text = durable.read(move |tx| tx.query_page_info(&hash)).await.ok()??;
+        let every: serde_json::Value = serde_json::from_str(&text).ok()?;
+        PageInfo::from_json(every.get(key)?)
     }
 }
 
