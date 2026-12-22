@@ -1050,6 +1050,7 @@ async fn a_file_that_cannot_be_read_now_is_asked_again_at_the_next_launch() {
             assert!(why.contains("unable to open database file"), "{why}");
         }
         sealed(file, false);
+        assert!(launch().expect("both read").already_migrated);
         assert_eq!(tables(&rust), was);
     }
     assert!(launch_back().expect("both read").is_some(), "what waits there is still the newer word");
@@ -1062,6 +1063,35 @@ async fn a_file_that_cannot_be_read_now_is_asked_again_at_the_next_launch() {
     assert!(launch().is_err());
     sealed(&swift, false);
     assert!(launch().expect("both read").set_aside.is_some());
+}
+
+/// One that stays shut must not keep an app from opening for good.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swift_file_that_stays_shut_stops_three_launches_in_a_row_and_no_more() {
+    use std::os::unix::fs::PermissionsExt;
+    let device = Device::new("file-shut").await;
+    device.copy();
+    let (swift, rust) = (device.swift_path(), device.home.path.clone());
+    let Device { swift: client, home: _home, folder: _folder } = device;
+    drop(client);
+    let was = tables(&rust);
+    let mode = |mode| std::fs::set_permissions(&swift, std::fs::Permissions::from_mode(mode)).unwrap();
+    let launch = || migrate_from_swift_sqlite(&swift, &rust);
+    // The second time as the first: a launch that reads the file begins the count again.
+    for _ in 0..2 {
+        mode(0o000);
+        for at in 1..=3 {
+            assert!(launch().is_err(), "launch {at}");
+        }
+        for _ in 0..2 {
+            let gone_on = launch().expect("the store is gone on from as it is");
+            assert!(gone_on.already_migrated && gone_on.set_aside.is_none());
+        }
+        mode(0o644);
+        assert!(launch().expect("both read").already_migrated);
+        assert_eq!(tables(&rust), was);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
