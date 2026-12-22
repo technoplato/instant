@@ -37,6 +37,7 @@ pub use crate::persist::{
     Settings, WhenFull,
 };
 use crate::persist::{self, Meters, OpenOptions, Store, Tx};
+use instant_core::attrs::AttrsStore;
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 
@@ -463,6 +464,13 @@ impl Durable {
     /// they are all in their tables ([`persist::Store::let_go_of_the_run`]).
     pub(crate) async fn let_go_of_the_run(&self) -> Result<()> {
         self.between(|store| store.let_go_of_the_run()).await
+    }
+
+    /// Bring the next rows an older store held as one change, which no other
+    /// client's comes between ([`persist::older_rows::bring_a_turn`]). The
+    /// older store is read on the store's thread for it.
+    pub(crate) async fn bring_a_turn(&self, facts: usize, attrs: Option<AttrsStore>) -> Result<persist::OlderRows> {
+        self.between(move |store| persist::older_rows::bring_a_turn(store, facts, attrs)).await
     }
 
     /// Run `f` on the store between two transactions, in its place among the

@@ -308,8 +308,9 @@ impl Meters {
 }
 
 /// Numbers the store keeps in memory so that the common path reads nothing
-/// to learn them. Each is a count of rows; a transaction works on its own
-/// copy, which replaces the store's only when the transaction commits.
+/// to learn them ([`Tx::work_out`]). Each is a count of rows; a transaction
+/// works on its own copy, which replaces the store's only when the
+/// transaction commits.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Known {
     /// Refusals held.
@@ -352,10 +353,16 @@ pub struct FilePages {
 const STATEMENTS_KEPT: usize = 128;
 
 /// One SQLite file, opened for one client.
+///
+/// Another client may have the same file open, in this process or in another
+/// one. Each reads and writes it as the other left it.
 pub struct Store {
     conn: Connection,
     clock: ClockFn,
     refused: Retention,
+    /// The state of the file that everything below about its rows was worked
+    /// out from ([`version`]). `None` when it has to be worked out.
+    seen: Option<i64>,
     known: Known,
     meters: Arc<Meters>,
     /// Where a peer's large frames are kept ([`peer`]): a folder beside the
@@ -370,6 +377,13 @@ pub struct Store {
     /// How many rows the run ([`found`]) holds when it next is worth putting
     /// into the tables between two jobs.
     run_is_long_at: u64,
+}
+
+/// SQLite's number for the state of the file: it moves when another
+/// connection changes the file, and not for what this one commits. Inside a
+/// transaction it is that of the state the transaction sees.
+fn version(conn: &Connection) -> Result<i64> {
+    Ok(conn.prepare_cached("PRAGMA data_version")?.query_row((), |r| r.get(0))?)
 }
 
 /// The system's clock, in milliseconds since 1970.
@@ -388,9 +402,7 @@ impl Store {
         // Before anything else is read: every table's first page, at once.
         head::read_head(&conn);
         Self::size_pages(&conn)?;
-        // WAL: a reader never blocks the writer, and a commit appends to one
-        // file instead of rewriting pages in place.
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        Self::log_ahead(&conn)?;
         Self::prepare(conn, options, peer_dir)
     }
 
@@ -403,6 +415,27 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         Self::size_pages(&conn)?;
         Self::prepare(conn, options, None)
+    }
+
+    /// WAL: a reader never blocks the writer, and a commit appends to one
+    /// file instead of rewriting pages in place.
+    ///
+    /// The file says so once and for all, and the client that writes that
+    /// down needs the file to itself for the moment. When several open a new
+    /// file at once, SQLite tells the others "locked" without the wait it
+    /// gives every other statement, so it is made here, as long.
+    fn log_ahead(conn: &Connection) -> Result<()> {
+        let asked = std::time::Instant::now();
+        loop {
+            match conn.pragma_update(None, "journal_mode", "WAL") {
+                Err(rusqlite::Error::SqliteFailure(why, _))
+                    if why.code == rusqlite::ErrorCode::DatabaseBusy && asked.elapsed() < BUSY_TIMEOUT =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                done => return Ok(done?),
+            }
+        }
     }
 
     /// Ask for pages of [`PAGE_SIZE`] bytes. This decides the size only for a
@@ -437,6 +470,7 @@ impl Store {
             conn,
             clock: options.clock.unwrap_or_else(|| Arc::new(now_ms)),
             refused: options.refused,
+            seen: None,
             known: Known::default(),
             meters: Arc::new(Meters::default()),
             peer_dir,
@@ -446,12 +480,8 @@ impl Store {
             run_is_long_at: found::LONG_AT_FIRST,
         };
         schema::migrate(&mut store.conn)?;
-        found::prepare(&store.conn)?;
-        store.gather_again()?;
-        let (newest, last_made) = outbox::prepare(&store.conn)?;
-        store.known = store.read(|tx| tx.count_known())?;
-        store.known.next_seq = store.known.next_seq.max(newest + 1);
-        store.known.last_made = last_made;
+        // The first transaction works out what is kept in memory of the file.
+        store.read(|_| Ok(()))?;
         // The rule may be new to this file, or stricter than the one it was
         // last opened under. Asked only when it could remove a row, so an
         // open that has nothing to retire writes nothing.
@@ -488,26 +518,31 @@ impl Store {
     /// [`Store::write`] for a caller that decides at the end: `f` returns its
     /// value and whether to keep what it did. Undoing is not an error here.
     pub fn write_if<T>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> (T, bool)) -> Result<T> {
-        self.keep_if(TransactionBehavior::Immediate, f)
+        self.transact(TransactionBehavior::Immediate, f)
     }
 
-    /// [`Store::write`] for work that changes only this connection's own
-    /// tables in memory. The file is not locked and nothing goes into its
-    /// log, so it is not counted as a commit.
-    pub(crate) fn write_in_memory<T>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
-        self.keep_if(TransactionBehavior::Deferred, |tx| match f(tx) {
-            Ok(value) => (Ok(value), true),
-            Err(error) => (Err(error), false),
-        })?
+    /// Run `f` against one consistent view of the store. Nothing it does is
+    /// kept, and the file is not locked for it.
+    pub fn read<T>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
+        self.transact(TransactionBehavior::Deferred, |tx| (f(tx), false))?
     }
 
-    fn keep_if<T>(&mut self, how: TransactionBehavior, f: impl FnOnce(&mut Tx<'_>) -> (T, bool)) -> Result<T> {
-        let now = (self.clock)();
-        let commits = u64::from(matches!(how, TransactionBehavior::Immediate));
+    /// Run `f` in one transaction, and keep what it did when it says to.
+    ///
+    /// `f` finds in memory what the store keeps there of the file. When
+    /// another connection changed the file since, the transaction works that
+    /// out again first, from the state it sees and holds to its end: whatever
+    /// anybody does meanwhile, `f` never reads one state and remembers
+    /// another. That much is kept even when nothing `f` did is.
+    fn transact<T>(&mut self, how: TransactionBehavior, f: impl FnOnce(&mut Tx<'_>) -> (T, bool)) -> Result<T> {
+        let writes = matches!(how, TransactionBehavior::Immediate);
         let tx = self.conn.transaction_with_behavior(how)?;
+        let version = version(&tx)?;
+        let stale = self.seen != Some(version);
         let mut tx = Tx {
             tx,
-            now,
+            version,
+            now: (self.clock)(),
             refused: self.refused,
             known: self.known,
             counts: PersistMetrics::default(),
@@ -518,6 +553,12 @@ impl Store {
             names: &mut self.names,
             behind: &mut self.behind,
         };
+        if stale {
+            self.seen = None;
+            tx.work_out()?;
+            tx.tx.execute_batch("SAVEPOINT worked_out")?;
+            self.known = tx.known;
+        }
         let (value, keep) = f(&mut tx);
         let Tx {
             tx,
@@ -528,48 +569,38 @@ impl Store {
             behind,
             ..
         } = tx;
-        if !keep {
-            // Dropping the transaction rolls it back, and a file it wrote
-            // for a peer's frame goes with it.
+        let ended = if keep {
+            tx.commit()
+        } else if stale {
+            tx.execute_batch("ROLLBACK TO worked_out").and_then(|()| tx.commit())
+        } else {
+            // Dropped, it is rolled back.
             drop(tx);
-            files.undone();
-            // A name the transaction added was undone with it.
-            names.forget();
-            behind.undone();
-            return Ok(value);
-        }
-        if let Err(error) = tx.commit() {
-            files.undone();
-            names.forget();
-            behind.undone();
-            return Err(error.into());
-        }
-        files.committed();
-        self.known = known;
-        counts.commits = commits;
-        self.meters.add(&counts);
-        Ok(value)
-    }
-
-    /// Run `f` against one consistent view of the store. Nothing it does is
-    /// kept.
-    pub fn read<T>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
-        let now = (self.clock)();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let mut tx = Tx {
-            tx,
-            now,
-            refused: self.refused,
-            known: self.known,
-            counts: PersistMetrics::default(),
-            // Nothing a read does is kept, so it writes and removes no file.
-            files: peer::PeerFiles::new(self.peer_dir.as_deref(), false),
-            names: &mut self.names,
-            behind: &mut self.behind,
+            Ok(())
         };
-        f(&mut tx)
+        if ended.is_ok() {
+            self.seen = Some(version);
+            if keep {
+                files.committed();
+                self.known = known;
+                counts.commits = u64::from(writes);
+                self.meters.add(&counts);
+                return Ok(value);
+            }
+        }
+        // A file it wrote for a peer's frame goes with what it did, and so
+        // does a name it added.
+        files.undone();
+        if writes {
+            names.forget();
+            behind.undone();
+        }
+        match ended {
+            Err(error) if keep => Err(error.into()),
+            // What `f` says stands. With an error, SQLite undid what was
+            // worked out as well, and the next transaction does it again.
+            _ => Ok(value),
+        }
     }
 
     /// What the store has written since it was opened.
@@ -623,6 +654,8 @@ impl Store {
 /// none can run outside one.
 pub struct Tx<'a> {
     pub(crate) tx: rusqlite::Transaction<'a>,
+    /// The state of the file it sees ([`version`]).
+    version: i64,
     /// The time this transaction started.
     pub(crate) now: i64,
     pub(crate) refused: Retention,
@@ -653,6 +686,34 @@ impl Tx<'_> {
         read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Option<T>> {
         optional(self.tx.prepare_cached(sql)?.query_row(params, read))
+    }
+
+    /// Work out from the file's rows what the store keeps of them in memory,
+    /// so as not to read it for every job: the names and the counts, and what
+    /// finds an entity ([`found`]) and a waiting write ([`outbox`]).
+    fn work_out(&mut self) -> Result<()> {
+        // A newer build may have the file open as well.
+        schema::version(&self.tx)?;
+        self.names.forget();
+        self.behind.undone();
+        self.gather_again()?;
+        let (newest, last_made) = self.find_writes()?;
+        let given = self.known.next_seq;
+        self.known = self.count_known()?;
+        self.known.next_seq = self.known.next_seq.max(newest + 1).max(given);
+        self.known.last_made = last_made;
+        Ok(())
+    }
+
+    /// Whether the file is as it was when a transaction of this client's saw
+    /// it at `version`, but for what this client itself did since.
+    pub(crate) fn alone_since(&self, version: i64) -> bool {
+        self.version == version
+    }
+
+    /// The state of the file this transaction sees, for [`Tx::alone_since`].
+    pub(crate) fn version(&self) -> i64 {
+        self.version
     }
 
     /// [`Known`], counted from the rows.

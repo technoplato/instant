@@ -48,11 +48,8 @@ pub(in crate::persist) fn in_step(store: &mut Store, when: &str) {
 /// The store as the next process finds it: with nothing in the run, and
 /// nothing known of it.
 pub(in crate::persist) fn opened_again(store: &mut Store) {
-    for table in Table::ALL {
-        store.conn.execute(table.sql().forget_all, ()).expect("lose the run");
-    }
-    store.names.forget();
-    store.gather_again().expect("find again what the run found");
+    store.seen = None;
+    store.read(|_| Ok(())).expect("find again what the run found");
 }
 
 fn count(store: &mut Store, table: &str) -> i64 {
@@ -498,6 +495,37 @@ fn two_clients_of_one_file_find_what_the_other_wrote() {
     }
     drop((one, two));
     in_step(&mut open(&path), "for the next process");
+}
+
+/// Whatever it does, a client that is alone with its file works nothing out
+/// a second time.
+#[test]
+fn a_client_alone_with_its_file_works_nothing_out_again() {
+    let path = file("alone");
+    let mut store = open(&path);
+    let seen = store.seen;
+    assert!(seen.is_some(), "the open worked it out");
+    store.write(|tx| tx.device_index(&["notes/at".to_string()])).expect("make an index");
+    made(&mut store, 0..400);
+    let undone = store.write(|tx| {
+        take(tx, making(400..500))?;
+        Err::<(), _>(Error::Invariant("undone".into()))
+    });
+    assert!(undone.is_err());
+    store.write(|tx| tx.settle_whole_run()).expect("settle");
+    taken(&mut store, vec![json!(["delete-entity", id(13), "notes"])]);
+    store.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).expect("empty the log");
+    store.vacuum().expect("write the file again");
+    made(&mut store, 400..401);
+    in_step(&mut store, "after all of that");
+    assert_eq!(store.seen, seen);
+    // And one that reads beside it is told of each change.
+    let mut other = open(&path);
+    let before = other.seen;
+    made(&mut store, 401..402);
+    in_step(&mut other, "the other");
+    assert_ne!(other.seen, before);
+    assert_eq!(store.seen, seen, "a client that only reads changed nothing");
 }
 
 /// A name one of them gave a number is one the other reads, so that a change

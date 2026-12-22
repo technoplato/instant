@@ -236,6 +236,8 @@ async fn a_copy_ends_while_another_client_never_stops_writing() {
     let dir = temp_dir("never-stops");
     let path = waiting_in(&dir);
     let (reactor, durable) = open(&path).await;
+    // The page is asked for, so what it is found by is kept.
+    reactor.device_read(newest()).await.expect("read");
     let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writing = {
         let (path, over) = (path.clone(), over.clone());

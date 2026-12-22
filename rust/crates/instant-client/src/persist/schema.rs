@@ -6,7 +6,7 @@
 
 use super::{Error, Result};
 use rusqlite::types::Value;
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 /// The newest schema this build writes.
 const VERSION: i64 = 13;
@@ -721,9 +721,9 @@ fn one_row_a_write(tx: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Bring the file to this build's schema, in one transaction. A file from a
-/// newer build is refused: this one does not know what its rows mean.
-pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
+/// The version of the file's schema. One of a newer build is refused: this
+/// one does not know what its rows mean.
+pub(super) fn version(conn: &Connection) -> Result<i64> {
     let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if found > VERSION {
         return Err(Error::NewerSchema {
@@ -731,10 +731,21 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
             supported: VERSION,
         });
     }
+    Ok(found)
+}
+
+/// Bring the file to this build's schema, in one transaction.
+pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
+    if version(conn)? == VERSION {
+        return Ok(());
+    }
+    // Asked again when nobody else can write: another client that opened the
+    // file at the same time may have brought it here.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found = version(&tx)?;
     if found == VERSION {
         return Ok(());
     }
-    let tx = conn.transaction()?;
     if found < 1 {
         tx.execute_batch(V1)?;
     }

@@ -28,8 +28,9 @@
 //! The run is not kept, and nothing is lost with it: it says only what the
 //! entities say themselves. `counters.device_settled` is the number up to
 //! which every entity is found by the tables alone. An open works out what
-//! finds the ones after it ([`Tx::gather_again`]): a tail of the table, read
-//! in order, and as short as the run is allowed to be long. The entities an
+//! finds the ones after it ([`Tx::gather_again`]), and so does a client that
+//! finds that another one changed the file: a tail of the table, read in
+//! order, and as short as the run is allowed to be long. The entities an
 //! older store held are gone over by their own copy instead
 //! ([`super::older_rows`]), which may gather far more.
 //!
@@ -41,7 +42,7 @@ use std::collections::BTreeSet;
 
 use instant_core::compact::{Eid, SVal};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection};
+use rusqlite::{params, params_from_iter};
 
 use super::codec::decode_eid;
 use super::device::{key_of, namespace_of, Entity};
@@ -75,21 +76,15 @@ const READ_AT_ONCE: i64 = 256;
 /// The run, and what a reader asks. They are this connection's own, in
 /// memory (`temp_store`).
 const IN_MEMORY: &str = r#"
-CREATE TEMP TABLE run_ids (e BLOB PRIMARY KEY NOT NULL, n INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TEMP TABLE run_scopes (ns INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (ns, n)) WITHOUT ROWID;
-CREATE TEMP TABLE run_values (attr INTEGER NOT NULL, v BLOB NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (attr, v, n)) WITHOUT ROWID;
-CREATE TEMP TABLE run_index (attr INTEGER NOT NULL, k BLOB NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (attr, k, n)) WITHOUT ROWID;
-CREATE TEMP VIEW found_ids AS SELECT e, n FROM temp.run_ids UNION ALL SELECT e, n FROM main.device_ids;
-CREATE TEMP VIEW found_scopes AS SELECT ns, n FROM temp.run_scopes UNION ALL SELECT ns, n FROM main.device_scopes;
-CREATE TEMP VIEW found_values AS SELECT attr, v, n FROM temp.run_values UNION ALL SELECT attr, v, n FROM main.device_values;
-CREATE TEMP VIEW found_index AS SELECT attr, k, n FROM temp.run_index UNION ALL SELECT attr, k, n FROM main.device_index;
+CREATE TEMP TABLE IF NOT EXISTS run_ids (e BLOB PRIMARY KEY NOT NULL, n INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TEMP TABLE IF NOT EXISTS run_scopes (ns INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (ns, n)) WITHOUT ROWID;
+CREATE TEMP TABLE IF NOT EXISTS run_values (attr INTEGER NOT NULL, v BLOB NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (attr, v, n)) WITHOUT ROWID;
+CREATE TEMP TABLE IF NOT EXISTS run_index (attr INTEGER NOT NULL, k BLOB NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (attr, k, n)) WITHOUT ROWID;
+CREATE TEMP VIEW IF NOT EXISTS found_ids AS SELECT e, n FROM temp.run_ids UNION ALL SELECT e, n FROM main.device_ids;
+CREATE TEMP VIEW IF NOT EXISTS found_scopes AS SELECT ns, n FROM temp.run_scopes UNION ALL SELECT ns, n FROM main.device_scopes;
+CREATE TEMP VIEW IF NOT EXISTS found_values AS SELECT attr, v, n FROM temp.run_values UNION ALL SELECT attr, v, n FROM main.device_values;
+CREATE TEMP VIEW IF NOT EXISTS found_index AS SELECT attr, k, n FROM temp.run_index UNION ALL SELECT attr, k, n FROM main.device_index;
 "#;
-
-/// Make the run and the views over `conn`, whose tables are already there.
-pub(super) fn prepare(conn: &Connection) -> Result<()> {
-    conn.execute_batch(IN_MEMORY)?;
-    Ok(())
-}
 
 /// One of the tables that find an entity, in the order they are written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -436,14 +431,15 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Whether a process that ended left entities only its run found.
-    fn some_are_lost(&mut self) -> Result<bool> {
-        Ok(self.last_number()? > self.settled()?.max(OWN - 1))
-    }
-
-    /// Work out again what finds each entity the tables may not find, and
-    /// put it into the run.
-    fn gather_again(&mut self) -> Result<()> {
+    /// Work out what finds each entity the tables may not find, and put that
+    /// and nothing else into the run. It is in memory: the file is read and
+    /// not written.
+    pub(super) fn gather_again(&mut self) -> Result<()> {
+        self.tx.execute_batch(IN_MEMORY)?;
+        for table in Table::ALL {
+            self.exec(table.sql().forget_all, ())?;
+        }
+        self.names.gathering.rows = Some(0);
         let mut after = self.settled()?.max(OWN - 1);
         loop {
             let numbers: Vec<i64> = {
@@ -465,16 +461,6 @@ impl Tx<'_> {
 }
 
 impl Store {
-    /// Find again what only the run of an ended process found. A store that
-    /// was left with nothing in its run writes nothing here, and neither
-    /// does one that was not: what is worked out is in memory.
-    pub(super) fn gather_again(&mut self) -> Result<()> {
-        if self.read(|tx| tx.some_are_lost())? {
-            self.write_in_memory(|tx| tx.gather_again())?;
-        }
-        Ok(())
-    }
-
     /// Whether the run is long enough to be put into its tables, once there
     /// is nothing else to do. Not while an older store's rows are brought:
     /// their copy gathers more, and puts them there itself.
@@ -503,7 +489,9 @@ impl Store {
     /// Give back the memory a run of hundreds of thousands of rows took.
     /// SQLite keeps the pages of a table in memory after its rows are gone,
     /// for as long as the connection is open; told to keep temporary tables
-    /// elsewhere, and then in memory again, it lets go of all of them.
+    /// elsewhere, and then in memory again, it lets go of all of them, every
+    /// table there is. The next transaction makes them and works out again
+    /// what was in them.
     ///
     /// The few rows a change put there meanwhile are written first. A run
     /// that is long again is left as it is.
@@ -517,9 +505,10 @@ impl Store {
         }
         // The statements over the run are of tables that are about to go.
         self.conn.flush_prepared_statement_cache();
+        self.seen = None;
         self.conn.pragma_update(None, "temp_store", "FILE")?;
         self.conn.pragma_update(None, "temp_store", "MEMORY")?;
-        prepare(&self.conn)
+        Ok(())
     }
 }
 

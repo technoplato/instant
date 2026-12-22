@@ -851,6 +851,13 @@ impl Tx<'_> {
 /// ([`crate::Reactor::bring_older_rows`]); this is for a store with no
 /// client on it.
 pub fn bring_older_rows(store: &mut Store, facts: usize) -> Result<OlderRows> {
+    bring_a_turn(store, facts, None)
+}
+
+/// [`bring_older_rows`]: the entities, what finds them and how far the copy
+/// came are one change. The last turn does the deletes of meanwhile again,
+/// by the catalog `attrs` ([`Tx::delete_again`]).
+pub(crate) fn bring_a_turn(store: &mut Store, facts: usize, attrs: Option<AttrsStore>) -> Result<OlderRows> {
     let Some((place, names, touched)) = store.read(|tx| match tx.older_rows_place()? {
         Some(place) => Ok(Some((place, tx.swift_names()?, tx.unanswered_touched()?))),
         None => Ok(None),
@@ -874,9 +881,17 @@ pub fn bring_older_rows(store: &mut Store, facts: usize) -> Result<OlderRows> {
     })?;
     let Turn { entities, last, done } = walk.turn(&source.by_ref(), facts)?;
     store.write(|tx| {
+        // Another client may have brought the last of them since, and what
+        // went after that is not written down as gone.
+        if tx.older_rows_place()?.is_none() {
+            return Ok(OlderRows::default());
+        }
         let (entities, _) = tx.older_rows_take(entities)?;
         tx.settle_whole_run()?;
         tx.older_rows_reached(last.as_deref(), done)?;
+        if let Some(mut attrs) = attrs.filter(|_| done) {
+            tx.delete_again(&mut attrs)?;
+        }
         Ok(OlderRows { entities, waiting: !done })
     })
 }

@@ -475,15 +475,53 @@ impl Reactor {
 
     /// [`Reactor::bring_older_rows`], what finds the entities written each
     /// time `most` rows of it are gathered.
-    async fn bring_older_rows_once(&self, facts: usize, most: u64) -> Result<u64> {
+    async fn bring_older_rows_once(&self, facts: usize, mut most: u64) -> Result<u64> {
+        let mine = self.state.read().await.device.older_rows.clone();
+        let _mine = mine.lock().await;
+        self.bring_older_files().await?;
+        let (durable, changes) = self.durable_of_device().await?;
+        if durable.read(|tx| tx.older_rows_place()).await?.is_none() {
+            return Ok(0);
+        }
+        let mut brought = 0;
+        // What is gathered is in this client's memory, and goes when another
+        // client of the file changes it. The copy then goes on from the last
+        // entity it said was in and gathers half as much, until that fits
+        // between two of the other's changes.
+        while most > 0 && !self.bring_gathering(facts, most, &mut brought).await? {
+            most /= 2;
+        }
+        // The other never stops: each turn is one change, and none is lost.
+        let mut waiting = most == 0;
+        while waiting {
+            let turn = durable.bring_a_turn(facts, self.catalog().await).await?;
+            brought += turn.entities;
+            waiting = turn.waiting;
+            changes.note_any();
+            tokio::task::yield_now().await;
+        }
+        durable.let_go_of_the_run().await?;
+        Ok(brought)
+    }
+
+    /// What the server's attributes are, as far as this client knows them.
+    async fn catalog(&self) -> Option<AttrsStore> {
+        let s = self.state.read().await;
+        s.attrs_store.as_ref().or(s.declared_attrs.as_ref()).cloned()
+    }
+
+    /// Bring what is still behind, from where the store says the copy is, and
+    /// write what finds the entities each time `most` rows of it are
+    /// gathered. Counts in `brought` the entities it wrote.
+    ///
+    /// Returns whether the last is in. It is not when another client of the
+    /// file changed it while rows were gathered.
+    async fn bring_gathering(&self, facts: usize, most: u64, brought: &mut u64) -> Result<bool> {
         use crate::persist::older_rows::{Source, Turn, Walk};
 
         /// Rows of the run put into their tables by one job: a few pages.
         const SETTLED_A_JOB: usize = 4_096;
 
-        let mine = self.state.read().await.device.older_rows.clone();
-        let _mine = mine.lock().await;
-        self.bring_older_files().await?;
         let (durable, changes) = self.durable_of_device().await?;
         let waiting = durable
             .read(|tx| match tx.older_rows_place()? {
@@ -491,7 +529,7 @@ impl Reactor {
                 None => Ok(None),
             })
             .await?;
-        let Some((place, names, touched)) = waiting else { return Ok(0) };
+        let Some((place, names, touched)) = waiting else { return Ok(true) };
         let mut after = place.after.clone();
         let older = tokio::task::spawn_blocking(move || {
             let source = Source::open(&place.source)?;
@@ -502,7 +540,8 @@ impl Reactor {
         .map_err(|e| ClientError::Persistence(format!("the older store could not be opened: {e}")))?
         .map_err(|e| ClientError::Persistence(e.to_string()))?;
         let older = Arc::new(Mutex::new(older));
-        let mut brought = 0;
+        // The state of the file when the first of what is gathered now was.
+        let mut since: Option<i64> = None;
         let mut told = std::time::Instant::now();
         loop {
             let reader = older.clone();
@@ -517,36 +556,53 @@ impl Reactor {
             // What comes first is in with this turn.
             let shown = after.is_none() && last.is_some();
             after = last.or(after);
-            let (written, gathered) = durable.run(move |tx| tx.older_rows_take(entities)).await?;
-            brought += written;
+            let taken = durable.run(move |tx| {
+                let since = since.unwrap_or(tx.version());
+                if !tx.alone_since(since) || tx.older_rows_place()?.is_none() {
+                    return Ok(None);
+                }
+                tx.older_rows_take(entities).map(|(written, gathered)| Some((since, written, gathered)))
+            });
+            let Some((state, written, gathered)) = taken.await? else { return Ok(false) };
+            since = Some(state);
+            *brought += written;
             if done || gathered >= most {
                 // A few pages a job: what a host sends meanwhile runs
                 // between two of them.
-                while durable.run(|tx| tx.settle_run(SETTLED_A_JOB)).await? {
-                    tokio::task::yield_now().await;
+                loop {
+                    let settled = durable.run(move |tx| match tx.alone_since(state) {
+                        true => tx.settle_run(SETTLED_A_JOB).map(Some),
+                        false => Ok(None),
+                    });
+                    match settled.await? {
+                        Some(true) => tokio::task::yield_now().await,
+                        Some(false) => break,
+                        None => return Ok(false),
+                    }
                 }
                 let last = after.clone();
-                let attrs = {
-                    let s = self.state.read().await;
-                    s.attrs_store.as_ref().or(s.declared_attrs.as_ref()).cloned()
-                };
-                durable
-                    .run(move |tx| {
-                        tx.older_rows_reached(last.as_deref(), done)?;
-                        match attrs {
-                            Some(mut attrs) if done => tx.delete_again(&mut attrs).map(|_| ()),
-                            _ => Ok(()),
-                        }
-                    })
-                    .await?;
+                let attrs = if done { self.catalog().await } else { None };
+                let said = durable.run(move |tx| {
+                    if !tx.alone_since(state) {
+                        return Ok(false);
+                    }
+                    tx.older_rows_reached(last.as_deref(), done)?;
+                    if let Some(mut attrs) = attrs {
+                        tx.delete_again(&mut attrs)?;
+                    }
+                    Ok(true)
+                });
+                if !said.await? {
+                    return Ok(false);
+                }
+                since = None;
             }
             if done || shown || told.elapsed() >= std::time::Duration::from_secs(1) {
                 changes.note_any();
                 told = std::time::Instant::now();
             }
             if done {
-                durable.let_go_of_the_run().await?;
-                return Ok(brought);
+                return Ok(true);
             }
             tokio::task::yield_now().await;
         }

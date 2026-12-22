@@ -11,10 +11,10 @@
 //!
 //! A waiting write is one row: what it is sent as, what it sets and what its
 //! host made it from are one value of it ([`super::body`]). What finds a row
-//! by its write's id is in this process's memory, for one process has the
-//! store open. So a write made is one page of the file, a write accepted is
-//! that page again, and one done with is that page a third time, with others
-//! that are done:
+//! by its write's id is in the client's memory, worked out from the rows at
+//! the open, and again when another client of the file changed them. So a
+//! write made is one page of the file, a write accepted is that page again,
+//! and one done with is that page a third time, with others that are done:
 //!
 //! ```text
 //!   place 1  w7 pending                temp.write_at      w7 ▶ 1, w9 ▶ 3
@@ -30,47 +30,23 @@
 
 use super::body::{pack, Body};
 use super::{Error, Result, Retention, Tx, WhenFull};
-use rusqlite::{params, Connection};
+use rusqlite::params;
 
 /// How many places are kept for writes to come: a line of this many is a
 /// long one while there is a connection, and with none it grows past them.
 const PLACES: i64 = 16;
 
-/// What finds a waiting write, in memory (`temp_store`). SQLite's own tables,
-/// so what a transaction changed here is undone when it is.
+/// What finds a waiting write, in memory (`temp_store`), and nothing in it
+/// yet. SQLite's own tables, so what a transaction changed here is undone
+/// when it is.
 const IN_MEMORY: &str = r#"
-CREATE TEMP TABLE write_at (event_id TEXT PRIMARY KEY NOT NULL, place INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TEMP TABLE free_places (place INTEGER PRIMARY KEY);
-CREATE TEMP TABLE accepted (seq INTEGER PRIMARY KEY, place INTEGER NOT NULL);
+CREATE TEMP TABLE IF NOT EXISTS write_at (event_id TEXT PRIMARY KEY NOT NULL, place INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TEMP TABLE IF NOT EXISTS free_places (place INTEGER PRIMARY KEY);
+CREATE TEMP TABLE IF NOT EXISTS accepted (seq INTEGER PRIMARY KEY, place INTEGER NOT NULL);
+DELETE FROM temp.write_at;
+DELETE FROM temp.free_places;
+DELETE FROM temp.accepted;
 "#;
-
-/// Work out from the rows what finds each. Returns the highest number a
-/// waiting write has, and the latest time one says it was made; 0 for none.
-pub(super) fn prepare(conn: &Connection) -> Result<(i64, i64)> {
-    conn.execute_batch(IN_MEMORY)?;
-    let mut write_at = conn.prepare("INSERT OR IGNORE INTO temp.write_at (event_id, place) VALUES (?1, ?2)")?;
-    let mut free = conn.prepare("INSERT INTO temp.free_places (place) VALUES (?1)")?;
-    let mut accepted = conn.prepare("INSERT OR IGNORE INTO temp.accepted (seq, place) VALUES (?1, ?2)")?;
-    let mut select = conn.prepare("SELECT place, state, seq, created_at_ms, event_id FROM main.outbox")?;
-    let mut rows = select.query(())?;
-    let (mut newest, mut latest) = (0, 0);
-    while let Some(row) = rows.next()? {
-        let place: i64 = row.get(0)?;
-        let state: Option<String> = row.get(1)?;
-        let Some(state) = state else {
-            free.execute([place])?;
-            continue;
-        };
-        let seq: i64 = row.get(2)?;
-        newest = newest.max(seq);
-        latest = latest.max(row.get(3)?);
-        write_at.execute(params![row.get::<_, String>(4)?, place])?;
-        if state == "confirmed" {
-            accepted.execute([seq, place])?;
-        }
-    }
-    Ok((newest, latest))
-}
 
 /// One thing a write sets: an entity and a facet of it.
 ///
@@ -293,6 +269,36 @@ fn unreadable(place: i64, why: String) -> Error {
 
 impl Tx<'_> {
     // ----- the outbox ------------------------------------------------------
+
+    /// Work out from the rows what finds each. Returns the highest number a
+    /// waiting write has, and the latest time one says it was made; 0 for
+    /// none.
+    pub(super) fn find_writes(&self) -> Result<(i64, i64)> {
+        self.tx.execute_batch(IN_MEMORY)?;
+        let prepare = |sql| self.tx.prepare_cached(sql);
+        let mut write_at = prepare("INSERT OR IGNORE INTO temp.write_at (event_id, place) VALUES (?1, ?2)")?;
+        let mut free = prepare("INSERT INTO temp.free_places (place) VALUES (?1)")?;
+        let mut accepted = prepare("INSERT OR IGNORE INTO temp.accepted (seq, place) VALUES (?1, ?2)")?;
+        let mut select = prepare("SELECT place, state, seq, created_at_ms, event_id FROM main.outbox")?;
+        let mut rows = select.query(())?;
+        let (mut newest, mut latest) = (0, 0);
+        while let Some(row) = rows.next()? {
+            let place: i64 = row.get(0)?;
+            let state: Option<String> = row.get(1)?;
+            let Some(state) = state else {
+                free.execute([place])?;
+                continue;
+            };
+            let seq: i64 = row.get(2)?;
+            newest = newest.max(seq);
+            latest = latest.max(row.get(3)?);
+            write_at.execute(params![row.get::<_, String>(4)?, place])?;
+            if state == "confirmed" {
+                accepted.execute([seq, place])?;
+            }
+        }
+        Ok((newest, latest))
+    }
 
     /// Hold a write. Returns its number: a later one's is higher. Called
     /// again with an event id already held, it changes nothing and returns

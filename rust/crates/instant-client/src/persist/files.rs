@@ -269,7 +269,14 @@ impl Tx<'_> {
     }
 
     /// Write what a turn read, and where it stopped, as one change.
+    ///
+    /// Once every record is in, one the device removes is not written down as
+    /// gone. So when another client of the file brought the last of them
+    /// while this one read, its turn is not taken.
     pub(crate) fn older_files_take(&mut self, turn: FilesTurn) -> Result<OlderFiles> {
+        if self.older_files_place()?.is_none() {
+            return Ok(OlderFiles::default());
+        }
         let FilesTurn { records, last, done } = turn;
         let records = self.older_files_import(&records)?;
         if done {
