@@ -17,11 +17,27 @@
 //! that carries `page-info` (or `aggregate`) replaces what the query held; a
 //! delta that does not leaves it as it was.
 
-use super::{QuerySub, ResultSource};
+use super::{QuerySub, Reactor, ResultSource};
 use crate::query_data::ResultInfo;
 use instant_core::compact::val::value_to_json;
+use instant_core::paging::PageInfo;
 use instant_core::value::Value as CoreValue;
 use std::sync::Arc;
+
+impl Reactor {
+    /// Where the page the store keeps for `query` starts and ends, for its
+    /// top-level name `key`, as the server said when it last answered.
+    ///
+    /// It asks nobody and subscribes to nothing. A host that shows the
+    /// device's rows of a page before it asks the server for it shows them
+    /// with their bounds.
+    ///
+    /// `None` when no result of the query is kept, and for one that is no
+    /// page.
+    pub async fn kept_page_info(&self, _query: &serde_json::Value, _key: &str) -> Option<PageInfo> {
+        None
+    }
+}
 
 impl ResultSource<'_> {
     /// The result's page info and aggregate: `result[0].data["page-info"]`

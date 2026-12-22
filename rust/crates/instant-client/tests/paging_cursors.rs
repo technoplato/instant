@@ -553,10 +553,15 @@ async fn a_page_and_its_page_info_come_back_from_disk() {
     // The next launch, with nothing to connect to.
     let durable = Durable::open(&path, DurableOptions::default()).expect("open the store again");
     let reactor = Reactor::open(cfg, ClientOptions::default(), durable).await.expect("open the client again");
+    // Where it starts and ends is known before the page is asked for.
+    let kept = reactor.kept_page_info(&q, "todos").await;
+    let another = json!({"todos": {"$": {"order": {"serverCreatedAt": "asc"}, "first": 2}}});
+    assert_eq!(reactor.kept_page_info(&another, "todos").await, None, "nobody ever asked for this one");
     let mut results = reactor.subscribe(q).await;
     wait_for_ids(&mut results, &["t3", "t4"]).await;
     let state = results.borrow().clone();
     let page = state.page_info("todos").expect("the stored page info");
+    assert_eq!(kept.as_ref(), Some(&page));
     assert_eq!(page.end_cursor, Some(Cursor::of_row(ID, "t4", 1004)));
     assert!(!page.has_next_page && page.has_previous_page, "as the last delta left it");
     assert!(
