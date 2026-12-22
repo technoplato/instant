@@ -3,7 +3,7 @@
 //! ```text
 //!   the Swift file (opened read-only, never written)
 //!     ├─ instant_outbox + bodies ──▶ pending    ─▶ outbox, in the order made
-//!     │                              confirmed  ─▶ outbox, accepted, with its transaction id
+//!     │  or instant_outbox_log       confirmed  ─▶ outbox, accepted, with its transaction id
 //!     │                              failed     ─▶ refused, with the server's answer
 //!     │                              unreadable ─▶ quarantined, whole
 //!     │                              every row  ─▶ migrated_writes, byte for byte
@@ -666,22 +666,39 @@ struct Found {
     quarantine_lifecycle: Value,
 }
 
+/// The writes the Swift client is not done with, in the order they were made.
+///
+/// A later version of it keeps each in one row of a log, its body in it, and
+/// the older tables beside it, empty. An older version finds its writes in
+/// those tables again, so whatever is there is the newer word of the two.
 fn outbox_rows(source: &Connection) -> Result<Vec<Found>> {
-    let outbox = columns(source, "instant_outbox")?;
+    let mut rows = rows_of(source, "instant_outbox")?;
+    if has_table(source, "instant_outbox_log")? {
+        let named: HashSet<String> = rows.iter().map(|row| row.event_id.clone()).collect();
+        let log = rows_of(source, "instant_outbox_log")?;
+        rows.extend(log.into_iter().filter(|row| !named.contains(&row.event_id)));
+        rows.sort_by(|a, b| (a.created_at_ms, &a.event_id).cmp(&(b.created_at_ms, &b.event_id)));
+    }
+    Ok(rows)
+}
+
+/// The writes in one of the two tables the Swift client may keep them in.
+fn rows_of(source: &Connection, table: &'static str) -> Result<Vec<Found>> {
+    let outbox = columns(source, table)?;
     for needed in ["mutation_id", "status", "created_at_ms"] {
         if !outbox.iter().any(|c| c == needed) {
             return Err(Error::Invariant(format!(
-                "the Swift store's outbox has no {needed} column: this build cannot read it"
+                "the Swift store's {table} has no {needed} column: this build cannot read it"
             )));
         }
     }
-    let bodies = if has_table(source, "instant_outbox_bodies")? {
+    let bodies = if table == "instant_outbox" && has_table(source, "instant_outbox_bodies")? {
         columns(source, "instant_outbox_bodies")?
     } else {
         Vec::new()
     };
-    // A body is in the bodies table, or (a file older than that table) in
-    // the outbox row itself.
+    // A body is in the bodies table, or (in the log, and in a file older
+    // than that table) in the write's row itself.
     let body_columns = [
         "json",
         "lifecycle_json",
@@ -704,18 +721,23 @@ fn outbox_rows(source: &Connection) -> Result<Vec<Found>> {
             "NULL".to_string()
         }
     };
+    // What else is kept of the row is its delivery state, which both tables
+    // hold. The names the log has beside it are worked out from the body.
+    let state = columns(source, "instant_outbox")?;
     let plain: Vec<&String> = outbox
         .iter()
-        .filter(|c| !body_columns.contains(&c.as_str()))
+        .filter(|c| state.contains(c) && !body_columns.contains(&c.as_str()))
         .collect();
     let join = if bodies.is_empty() {
         ""
     } else {
         "LEFT JOIN instant_outbox_bodies b ON b.mutation_id = o.mutation_id"
     };
+    // A row of the log with no id is one whose write is done.
     let sql = format!(
         "SELECT o.mutation_id, o.status, o.created_at_ms, {}, {}, {}, {}, {}, {}, {}, {}, COALESCE({}, 1) <> 0
-           FROM instant_outbox o {join}
+           FROM {table} o {join}
+          WHERE o.mutation_id IS NOT NULL
           ORDER BY o.created_at_ms, o.mutation_id",
         optional_column("delivery_state"),
         optional_column("failure_message"),
@@ -731,7 +753,7 @@ fn outbox_rows(source: &Connection) -> Result<Vec<Found>> {
     let rows = select
         .query_map([], |r| {
             Ok(Found {
-                source_table: "instant_outbox",
+                source_table: table,
                 event_id: r.get(0)?,
                 status: r.get(1)?,
                 created_at_ms: r.get(2)?,
@@ -1304,6 +1326,7 @@ fn copy_rows(
 const READ: &[&str] = &[
     "instant_outbox",
     "instant_outbox_bodies",
+    "instant_outbox_log",
     "instant_outbox_quarantined",
     "instant_auth_sessions",
     "instant_local_ids",
