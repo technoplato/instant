@@ -19,6 +19,9 @@ mod support;
 #[path = "support/by_hand.rs"]
 #[allow(dead_code)]
 mod by_hand;
+#[path = "support/line.rs"]
+#[allow(dead_code)]
+mod line;
 
 use instant_client::durable::{Durable, DurableOptions};
 use instant_client::persist::device::{Rows, Scope};
@@ -345,6 +348,87 @@ async fn a_write_that_uses_an_attribute_a_taken_one_made_stays_shown() {
         assert_eq!(values(&rows, "todos/mood"), both, "the next launch; a query was open: {a_query_is_open}");
         reactor.stop().await;
     }
+}
+
+/// An app is updated: its new version declares a field, and the device has
+/// not heard from the server since. What it writes of the field is shown at
+/// once, with the rest of the write, and at the next launch; it is sent by
+/// the server's own id for the field once a session says it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_field_declared_since_the_last_session_is_shown_before_the_next() {
+    let home = line::Home::used("grown").await;
+    let declared = || {
+        let fields = ["id", "title", "color"].map(|field| {
+            json!({"id": format!("todos/{field}"), "value-type": "blob", "cardinality": "one",
+                   "forward-identity": [format!("declared-{field}"), "todos", field]})
+        });
+        serde_json::from_value(json!(fields)).expect("a catalog")
+    };
+    let painted = json!([
+        ["add-triple", "t1", "todos/id", "t1"],
+        ["add-triple", "t1", "todos/title", "painted"],
+        ["add-triple", "t1", "todos/color", "red"],
+    ]);
+    let (title, color) = (held(&[("t1", "painted")]), held(&[("t1", "red")]));
+    for launch in ["the launch it is made in", "the next"] {
+        let (reactor, durable) = home.opened().await;
+        reactor.declare_attrs(declared()).await;
+        let mut listed = reactor.subscribe(json!({"todos": {}})).await;
+        if launch == "the launch it is made in" {
+            reactor.enqueue_named_as("w1".into(), painted.clone(), None, None).await.expect("held");
+        }
+        let rows = reactor.device_read(Scope::of("todos")).await.expect("read");
+        assert_eq!((titles(&rows), values(&rows, "todos/color")), (title.clone(), color.clone()), "{launch}");
+        let red = Scope::of("todos").with("todos/color", json!("red"));
+        assert_eq!(titles(&reactor.device_read(red).await.expect("read by the field")), title, "{launch}");
+        wait_for_count(&mut listed, "todos", 1).await;
+        assert_eq!(listed.borrow().data().expect("rows")["todos"][0]["color"], json!("red"), "{launch}");
+        durable.flush().await.expect("flush");
+        reactor.stop().await;
+    }
+
+    let of_the_servers = json!({"id": "a-todos-color", "value-type": "blob", "cardinality": "one",
+                                "forward-identity": ["f-todos-color", "todos", "color"]});
+    let mock = home.serve(Opts { extra_attrs: vec![of_the_servers], ..Opts::default() }).await;
+    let (reactor, _durable) = home.opened().await;
+    reactor.declare_attrs(declared()).await;
+    reactor.start().await.expect("start");
+    line::eventually("the write is taken", async || reactor.liveness().await.pending_writes == 0).await;
+    let sent = &mock.frames_with_op("transact")[0].1["tx-steps"];
+    assert_eq!(sent[2], json!(["add-triple", "t1", "a-todos-color", "red"]));
+    let rows = reactor.device_read(Scope::of("todos")).await.expect("read");
+    assert_eq!((titles(&rows), values(&rows, "todos/color")), (title, color), "once it is taken");
+    reactor.stop().await;
+}
+
+/// The user changes while a write waits and no server can be reached: someone
+/// signs in over a guest, a token is renewed, someone signs out. What waits is
+/// this device's whoever the user is: it stays on every list, with what is
+/// written after, and the next session, the new user's, sends all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waits_stays_shown_when_the_user_changes_with_no_server() {
+    let home = line::Home::used("another-user").await;
+    let (reactor, _durable) = home.started().await;
+    let mut listed = line::todos(&reactor).await;
+    let read = async || titles(&reactor.device_read(Scope::of("todos")).await.expect("read the device"));
+
+    let mut all = vec![("t1", "as a guest")];
+    line::write(&reactor, "t1", "as a guest").await;
+    let someone = json!({"id": "u2", "refresh_token": "theirs"});
+    for (user, id, title) in [(Some(someone), "t2", "signed in"), (None, "t3", "signed out")] {
+        reactor.set_stored_user(user, true).await.expect("another user");
+        assert_eq!(read().await, held(&all), "what waited, once {title}");
+        line::write(&reactor, id, title).await;
+        all.push((id, title));
+        assert_eq!(read().await, held(&all), "with what is written once {title}");
+        line::shows(&mut listed, &all).await;
+    }
+
+    let mock = home.serve(Opts::default()).await;
+    line::eventually("the next session sends all of it", async || reactor.liveness().await.pending_writes == 0).await;
+    assert_eq!(mock.frames_with_op("transact").len(), 3);
+    assert_eq!(read().await, held(&all), "once the server has them");
+    reactor.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
