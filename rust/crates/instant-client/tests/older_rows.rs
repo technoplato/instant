@@ -24,7 +24,7 @@ use instant_client::persist::{
     SwiftMigrationOptions,
 };
 use instant_client::{ClientOptions, ConnectionConfig, QueryState, Reactor};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ use support::*;
 #[path = "support/swift_store.rs"]
 #[allow(dead_code)]
 mod swift_store;
-use swift_store::SWIFT_SCHEMA;
+use swift_store::{body, insert, retract, rollback, text, SWIFT_SCHEMA};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("instant-client-older-rows-{name}-{}", std::process::id()));
@@ -292,4 +292,329 @@ async fn a_client_brings_the_rest_behind_and_keeps_what_the_server_said_since() 
     assert_eq!(all[&note(1)]["notes/title"], [json!("the server's newer title")]);
     assert_eq!(all[&note(40)]["notes/title"], [json!("note 40")]);
     reactor.stop().await;
+}
+
+/// A client on the store at `rust`, as an app opens one: a query no server
+/// has answered shows what the device holds.
+async fn client(rust: &Path, mock: &Mock) -> Reactor {
+    let durable = Durable::open(rust, DurableOptions::default()).expect("open the store");
+    let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
+    let mut options = ClientOptions::default()
+        .with_local_answers(true)
+        .with_backoff(Duration::from_millis(20), Duration::from_millis(60));
+    // A frame for each write, answered by itself.
+    options.max_batch_writes = 1;
+    let reactor = Reactor::open(cfg, options, durable).await.expect("open the client");
+    reactor.start().await.expect("start");
+    reactor
+}
+
+/// Notes by their ids, each value they hold by its attribute.
+type Notes = BTreeMap<String, BTreeMap<String, Vec<Value>>>;
+
+/// Whether note `n` is held with this title, its own number and these tags.
+fn is(notes: &Notes, n: u32, title: &str, tags: &[Value]) -> bool {
+    let Some(held) = notes.get(&note(n)) else { return false };
+    let holds = |attr: &str, values: &[Value]| held.get(attr).map_or(&[][..], |held| &held[..]) == values;
+    holds("notes/title", &[json!(title)]) && holds("notes/n", &[json!(f64::from(n) + 0.5)]) && holds("notes/tags", tags)
+}
+
+/// The device's notes, as a host reads them with no query.
+async fn notes_of(reactor: &Reactor) -> Notes {
+    held(&reactor.device_read(Scope::of("notes")).await.expect("read the device"))
+}
+
+async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !check().await {
+        assert!(tokio::time::Instant::now() < deadline, "never true within ten seconds: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A Swift store of `notes` notes, copied, with none of its rows brought.
+fn copied_with_its_rows_behind(dir: &Path, notes: u32) -> PathBuf {
+    let (swift, _writer) = swift_store_of(dir, notes);
+    let rust = dir.join("rust.sqlite");
+    let receipt =
+        migrate_from_swift_sqlite_with(&swift, &rust, None, SwiftMigrationOptions { rows_at_once: 1 }).unwrap();
+    assert!(receipt.older_rows_waiting);
+    rust
+}
+
+// ---------------------------------------------------------------------------
+// An entity asked for, or changed, before its rows were brought
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_taken_while_its_entity_is_still_behind_keeps_the_rest_of_the_entity() {
+    let dir = temp_dir("write-behind");
+    let rust = copied_with_its_rows_behind(&dir, 40);
+    let mock = Mock::start(Opts { hold_transacts: true, ..Opts::default() }).await;
+    let reactor = client(&rust, &mock).await;
+    let id = note(30);
+    let whole = |title: &str| {
+        BTreeMap::from([
+            ("notes/id".to_string(), vec![json!(id)]),
+            ("notes/n".to_string(), vec![json!(30.5)]),
+            ("notes/title".to_string(), vec![json!(title)]),
+        ])
+    };
+    let by_id = async || held(&reactor.device_entities(vec![id.clone()]).await.expect("read by id")).remove(&id);
+
+    // Asked for by its id, it is there before the copy comes to it.
+    assert_eq!(by_id().await, Some(whole("note 30")));
+
+    // A write no server has answered is laid over the whole entity.
+    let steps = json!([["add-triple", id, "notes/title", "typed"]]);
+    reactor.enqueue_named_as("w-1".to_string(), steps, None, None).await.expect("held");
+    assert_eq!(by_id().await, Some(whole("typed")));
+
+    // The server takes it, and the entity is written with all it had.
+    wait_until(5_000, || mock.frames_with_op("transact").len() == 1).await.expect("it is sent");
+    mock.send(Ctl::ReplyTransact { idx: 0, ok: true });
+    eventually("the write is taken", async || reactor.waiting(&[]).await.is_empty()).await;
+    assert_eq!(by_id().await, Some(whole("typed")));
+
+    reactor.bring_older_rows(30).await.expect("bring the rest");
+    let all = notes_of(&reactor).await;
+    assert_eq!(all.len(), 40);
+    assert_eq!(all[&id], whole("typed"), "the copy came to it after");
+    reactor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_with_some_fields_of_an_entity_still_behind_keeps_the_others() {
+    let dir = temp_dir("fields-behind");
+    let rust = copied_with_its_rows_behind(&dir, 40);
+    let mock = Mock::start(Opts::default()).await;
+    mock.put("notes", &note(7), json!({"title": "said since"}));
+    mock.put("notes", &note(8), json!({"title": "note 8"}));
+    let reactor = client(&rust, &mock).await;
+    let mut titles_only = reactor.subscribe(json!({"notes": {"$": {"fields": ["title"]}}})).await;
+    let answered = |state: &QueryState| matches!(state, QueryState::Data(data) if data.from_server());
+    tokio::time::timeout(Duration::from_secs(10), titles_only.wait_for(answered))
+        .await
+        .expect("the server answers")
+        .expect("the subscription lives");
+
+    // Both are in the rows at once, the one stated as it was held too, and
+    // neither lost what the query did not ask for.
+    let whole = |notes: &Notes| is(notes, 7, "said since", &[]) && is(notes, 8, "note 8", &[]);
+    eventually("both notes are held whole", async || whole(&notes_of(&reactor).await)).await;
+
+    reactor.bring_older_rows(30).await.expect("bring the rest");
+    let notes = notes_of(&reactor).await;
+    assert_eq!(notes.len(), 40);
+    assert!(whole(&notes), "{notes:?}");
+    reactor.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// What the Swift client's own unanswered writes did to its rows
+// ---------------------------------------------------------------------------
+
+/// That client writes a write's values into its rows when the write is made,
+/// and keeps beside the write how to take them back. Four notes, and what
+/// eight writes did to them:
+///
+/// ```text
+///   note 1   typed, then typed again             two unanswered writes, one over the other
+///   note 2   tagged                              a second value of many
+///            titled twice, the second accepted   the first shows nowhere
+///   note 3   deleted                             it is in no row
+///   note 4   its number cleared
+///   note 9   made
+/// ```
+fn swift_store_with_unanswered_writes(dir: &Path) -> (PathBuf, Connection) {
+    let (path, swift) = swift_store_of(dir, 4);
+    let number = |n: &str| format!(r#"{{"number":{{"_0":{n}}}}}"#);
+    let (one, two, three, four, nine) = (note(1), note(2), note(3), note(4), note(9));
+    let of_three = [
+        insert(&three, "notes/id", &text(&three)),
+        insert(&three, "notes/n", &number("3.5")),
+        insert(&three, "notes/title", &text("note 3")),
+    ];
+    let missing = |id: &str| format!(r#"{{"requireEntityMissing":{{"entityID":"{id}","namespace":"notes"}}}}"#);
+    let title = |id: &str, title: &str| insert(id, "notes/title", &text(title));
+    let untitle = |id: &str, title: &str| retract(id, "notes/title", &text(title));
+    let writes: Vec<(&str, i64, &str, Vec<String>, Vec<String>)> = vec![
+        ("w-typed", 10, "pending", vec![title(&one, "typed")], vec![untitle(&one, "typed"), title(&one, "note 1")]),
+        ("w-under", 15, "pending", vec![title(&two, "under")], vec![untitle(&two, "under"), title(&two, "note 2")]),
+        (
+            "w-again",
+            20,
+            "pending",
+            vec![title(&one, "typed again")],
+            vec![untitle(&one, "typed again"), title(&one, "typed")],
+        ),
+        (
+            "w-made",
+            30,
+            "pending",
+            vec![missing(&nine), insert(&nine, "notes/id", &text(&nine)), title(&nine, "made")],
+            vec![format!(r#"{{"deleteEntity":{{"_0":"{nine}"}}}}"#)],
+        ),
+        ("w-taken", 35, "confirmed", vec![title(&two, "taken")], vec![untitle(&two, "taken"), title(&two, "under")]),
+        (
+            "w-gone",
+            40,
+            "pending",
+            vec![format!(r#"{{"deleteEntityInNamespace":{{"entityID":"{three}","namespace":"notes"}}}}"#)],
+            of_three.to_vec(),
+        ),
+        (
+            "w-tagged",
+            50,
+            "pending",
+            vec![insert(&two, "notes/tags", &text("new"))],
+            vec![retract(&two, "notes/tags", &text("new"))],
+        ),
+        (
+            "w-cleared",
+            60,
+            "pending",
+            vec![retract(&four, "notes/n", &number("4.5"))],
+            vec![insert(&four, "notes/n", &number("4.5"))],
+        ),
+    ];
+    for (id, at_ms, status, operations, back) in &writes {
+        let taken = (*status == "confirmed").then_some("50");
+        swift
+            .execute(
+                "INSERT INTO instant_outbox (mutation_id, status, created_at_ms, server_transaction_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, status, at_ms, taken],
+            )
+            .unwrap();
+        swift
+            .execute(
+                "INSERT INTO instant_outbox_bodies (mutation_id, json) VALUES (?1, ?2)",
+                params![id, body(id, *at_ms, operations, &rollback(id, back))],
+            )
+            .unwrap();
+    }
+    swift
+        .execute_batch(&format!(
+            r#"
+            UPDATE instant_triples SET value_json = '{typed}' WHERE entity_id = '{one}' AND attribute_id = 'notes/title';
+            UPDATE instant_triples SET value_json = '{taken}' WHERE entity_id = '{two}' AND attribute_id = 'notes/title';
+            INSERT INTO instant_triples VALUES ('{two}', 'notes/tags', '{old}', '12', 7), ('{two}', 'notes/tags', '{new}', 't', 50);
+            DELETE FROM instant_triples WHERE entity_id = '{three}';
+            DELETE FROM instant_triples WHERE entity_id = '{four}' AND attribute_id = 'notes/n';
+            INSERT INTO instant_triples VALUES ('{nine}', 'notes/id', '{id}', 't', 30), ('{nine}', 'notes/title', '{made}', 't', 30);
+            "#,
+            typed = text("typed again"),
+            taken = text("taken"),
+            old = text("old"),
+            new = text("new"),
+            id = text(&nine),
+            made = text("made"),
+        ))
+        .unwrap();
+    (path, swift)
+}
+
+/// The notes of [`swift_store_with_unanswered_writes`] as the server has them.
+fn as_the_server_has_them(notes: &Notes) -> bool {
+    notes.len() == 4
+        && is(notes, 1, "note 1", &[])
+        && is(notes, 2, "taken", &[json!("old")])
+        && is(notes, 3, "note 3", &[])
+        && is(notes, 4, "note 4", &[])
+}
+
+#[test]
+fn what_an_unanswered_write_did_to_the_rows_is_taken_back_as_they_are_brought() {
+    // All at the first launch, and a turn at a time.
+    for (name, rows_at_once) in [("back-at-once", 1_000), ("back-behind", 1)] {
+        let dir = temp_dir(name);
+        let (swift, _writer) = swift_store_with_unanswered_writes(&dir);
+        let rust = dir.join("rust.sqlite");
+        let receipt = migrate_from_swift_sqlite_with(&swift, &rust, None, SwiftMigrationOptions { rows_at_once }).unwrap();
+        assert_eq!((receipt.to_outbox, receipt.to_confirmed), (7, 1));
+        let mut store = Store::open(&rust, OpenOptions::default()).unwrap();
+        while bring_older_rows(&mut store, 2).expect("a turn").waiting {}
+        let notes = held(&store.device_read(&Scope::of("notes")).unwrap());
+        assert!(as_the_server_has_them(&notes), "{name}: {notes:#?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_write_of_the_swift_clients_leaves_the_rows_as_the_server_has_them() {
+    let dir = temp_dir("back-refused");
+    let (swift, _writer) = swift_store_with_unanswered_writes(&dir);
+    let rust = dir.join("rust.sqlite");
+    migrate_from_swift_sqlite(&swift, &rust).unwrap();
+    let tags = json!({
+        "id": "a-notes-tags", "value-type": "blob", "cardinality": "many", "unique?": false, "index?": false,
+        "forward-identity": ["f-notes-tags", "notes", "tags"],
+    });
+    let mock = Mock::start(Opts { hold_transacts: true, extra_attrs: vec![tags], ..Opts::default() }).await;
+    let reactor = client(&rust, &mock).await;
+    wait_until(5_000, || mock.frames_with_op("transact").len() == 7).await.expect("each is sent");
+
+    // While no server has answered, the rows read as the Swift client showed them.
+    let notes = notes_of(&reactor).await;
+    let first = |n: u32, attr: &str| notes.get(&note(n)).and_then(|held| held.get(attr)?.first().cloned());
+    assert_eq!(first(1, "notes/title"), Some(json!("typed again")), "{notes:#?}");
+    assert_eq!(first(9, "notes/title"), Some(json!("made")));
+    assert_eq!(first(4, "notes/n"), None);
+    assert_eq!(first(4, "notes/title"), Some(json!("note 4")));
+    assert_eq!(notes[&note(2)]["notes/tags"], [json!("new"), json!("old")]);
+    assert!(!notes.contains_key(&note(3)), "{notes:#?}");
+
+    for idx in 0..7 {
+        let (kind, message) = ("permission-denied".to_string(), "Permission denied: not perms-pass?".to_string());
+        mock.send(Ctl::ReplyTransactWith { idx, status: 400, kind, message });
+    }
+    eventually("every write is refused", async || reactor.waiting(&[]).await.is_empty()).await;
+    let notes = notes_of(&reactor).await;
+    assert!(as_the_server_has_them(&notes), "{notes:#?}");
+    reactor.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// What comes first
+// ---------------------------------------------------------------------------
+
+#[test]
+fn what_the_swift_client_showed_at_a_launch_is_brought_before_the_rest() {
+    let dir = temp_dir("first");
+    let (swift, writer) = swift_store_of(&dir, 40);
+    // Three results: the newest loaded, an older one loaded, one let go of.
+    for (query, at_ms, unloaded, notes) in
+        [(1, 200, None, [31, 33]), (2, 100, None, [35, 31]), (3, 300, Some(300), [20, 21])]
+    {
+        writer
+            .execute(
+                "INSERT INTO instant_live_query_results (query_id, query_key, triple_count, updated_at_ms, json, unloaded_at_ms)
+                 VALUES (?1, 'q' || ?1, 2, ?2, '{}', ?3)",
+                params![query, at_ms, unloaded],
+            )
+            .unwrap();
+        for n in notes {
+            writer
+                .execute(
+                    "INSERT INTO instant_live_query_triples VALUES (?1, ?2, 'notes/title', ?3)",
+                    params![query, note(n), text(&format!("note {n}"))],
+                )
+                .unwrap();
+        }
+    }
+    let rust = dir.join("rust.sqlite");
+    let shown = |store: &mut Store| -> Vec<String> { titles(&store.device_read(&Scope::of("notes")).unwrap()) };
+
+    // Six facts at the launch: the newest result's two notes, whole.
+    migrate_from_swift_sqlite_with(&swift, &rust, None, SwiftMigrationOptions { rows_at_once: 6 }).unwrap();
+    let mut store = Store::open(&rust, OpenOptions::default()).unwrap();
+    assert_eq!(shown(&mut store), ["note 31", "note 33"]);
+
+    // The first turn brings the other loaded result, the next begins the rest.
+    assert!(bring_older_rows(&mut store, 6).unwrap().waiting);
+    assert_eq!(shown(&mut store), ["note 31", "note 33", "note 35"]);
+    assert!(bring_older_rows(&mut store, 6).unwrap().waiting);
+    assert_eq!(shown(&mut store)[..2], ["note 1", "note 31"]);
+    while bring_older_rows(&mut store, 30).unwrap().waiting {}
+    assert_eq!(shown(&mut store).len(), 40);
 }

@@ -336,9 +336,10 @@ fn swift_store_of(dir: &Path, lines: &[Line]) -> PathBuf {
 
 /// Bring an older store across as an app does: the copy a launch makes, then
 /// the rest behind the client, with `screens` read before any of it is in.
-async fn moved(swift: &Path, rust: &Path, screens: &[String]) -> (SwiftMigration, u64) {
+/// `url` is the server the store is kept for from then on.
+async fn moved(swift: &Path, rust: &Path, screens: &[String], url: &str) -> (SwiftMigration, u64) {
     let receipt = migrate_from_swift_sqlite(swift, rust).expect("bring the store across");
-    let (reactor, durable) = open(rust, NOWHERE).await;
+    let (reactor, durable) = open(rust, url).await;
     for attr in screens {
         show(&reactor, attr).await;
     }
@@ -362,7 +363,7 @@ async fn bringing_an_older_stores_rows_writes_no_more_than_three_times_the_finis
 
     let (before, t0) = (disk::written(), Instant::now());
     let screens: Vec<String> = SCREENS.iter().map(|attr| attr.to_string()).collect();
-    let (receipt, brought) = moved(&swift, &rust, &screens).await;
+    let (receipt, brought) = moved(&swift, &rust, &screens, NOWHERE).await;
     let filled = filled(&rust, before);
     filled.say("an older store's rows", t0.elapsed());
 
@@ -474,7 +475,7 @@ async fn bringing_thousands_of_refused_writes_writes_no_more_than_three_times_th
     let rust = dir.join("rust.sqlite");
 
     let (before, t0) = (disk::written(), Instant::now());
-    let (receipt, _) = moved(&swift, &rust, &[]).await;
+    let (receipt, _) = moved(&swift, &rust, &[], NOWHERE).await;
     let filled = filled(&rust, before);
     filled.say("an older store's refused writes", t0.elapsed());
 
@@ -494,11 +495,11 @@ async fn a_second_open_writes_next_to_nothing() {
     let swift = swift_store_of(&dir, &lines(7_000));
     let rust = dir.join("rust.sqlite");
     let screens: Vec<String> = SCREENS.iter().map(|attr| attr.to_string()).collect();
-    moved(&swift, &rust, &screens).await;
+    moved(&swift, &rust, &screens, NOWHERE).await;
     closed(&rust);
 
     let (before, t0) = (disk::written(), Instant::now());
-    let (receipt, brought) = moved(&swift, &rust, &screens).await;
+    let (receipt, brought) = moved(&swift, &rust, &screens, NOWHERE).await;
     closed(&rust);
     let written = disk::written().since(&before);
     eprintln!("a second open: {written:?} in {:.2} s", t0.elapsed().as_secs_f64());
@@ -520,10 +521,10 @@ async fn a_saves_whole_life_is_a_few_pages() {
     let swift = swift_store_of(&dir, &held);
     let rust = dir.join("rust.sqlite");
     let screens: Vec<String> = SCREENS.iter().map(|attr| attr.to_string()).collect();
-    moved(&swift, &rust, &screens).await;
+    let mock = Mock::start(Opts { extra_attrs: lines_catalog(), ..Opts::default() }).await;
+    moved(&swift, &rust, &screens, &mock.url()).await;
     closed(&rust);
 
-    let mock = Mock::start(Opts { extra_attrs: lines_catalog(), ..Opts::default() }).await;
     let (reactor, durable) = open(&rust, &mock.url()).await;
     reactor.start().await.expect("start");
     let mut status = reactor.subscribe_connection_status();
@@ -680,6 +681,35 @@ async fn the_answers_a_real_store_kept() {
     assert!(filled.times() <= TIMES, "{:.1} times the finished file, {} bytes a row", filled.times(), filled.a_row());
 }
 
+/// One write of a host's, from when it was sent to when it was kept.
+struct Wait {
+    all: Duration,
+    /// Until the store's thread began it: behind the jobs before it.
+    queued: Duration,
+    /// Written while it was queued, and in all.
+    before_it: DiskWrites,
+    written: DiskWrites,
+    /// When, from the first one.
+    at: Duration,
+}
+
+impl Wait {
+    fn say(&self) {
+        eprintln!(
+            "  {:.1} ms at {:.1} s: {:.1} ms behind others ({:.2} MB to the log, {:.2} MB to the file), \
+             {:.1} ms its own ({:.2} MB, {:.2} MB)",
+            self.all.as_secs_f64() * 1e3,
+            self.at.as_secs_f64(),
+            self.queued.as_secs_f64() * 1e3,
+            self.before_it.log as f64 / 1e6,
+            self.before_it.store as f64 / 1e6,
+            (self.all - self.queued).as_secs_f64() * 1e3,
+            self.written.since(&self.before_it).log as f64 / 1e6,
+            self.written.since(&self.before_it).store as f64 / 1e6,
+        );
+    }
+}
+
 /// By hand, on a copy of a real store (see the top of this file). What it
 /// makes beside that copy it removes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -714,16 +744,31 @@ async fn a_real_store_at_its_real_size() {
         show(&reactor, attr).await;
     }
 
-    // A host's writes go on meanwhile: how long each waits for its commit.
+    // A host's writes go on meanwhile: how long each waits for its commit,
+    // behind what, and how much was written while it did.
     let copying = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let host = tokio::spawn({
         let (durable, copying) = (durable.clone(), copying.clone());
         async move {
-            let mut waits: Vec<Duration> = Vec::new();
+            let mut waits: Vec<Wait> = Vec::new();
+            let begun = Instant::now();
             while copying.load(std::sync::atomic::Ordering::Relaxed) {
-                let t0 = Instant::now();
-                durable.run(|tx| tx.save_fence("a line", "said")).await.expect("a host's write");
-                waits.push(t0.elapsed());
+                let (t0, at) = (Instant::now(), disk::written());
+                let (queued, before_it) = durable
+                    .run(move |tx| {
+                        let queued = (t0.elapsed(), disk::written().since(&at));
+                        tx.save_fence("a line", "said")?;
+                        Ok(queued)
+                    })
+                    .await
+                    .expect("a host's write");
+                waits.push(Wait {
+                    all: t0.elapsed(),
+                    queued,
+                    before_it,
+                    written: disk::written().since(&at),
+                    at: begun.elapsed(),
+                });
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             waits
@@ -738,8 +783,8 @@ async fn a_real_store_at_its_real_size() {
     let behind = t0.elapsed();
     copying.store(false, std::sync::atomic::Ordering::Relaxed);
     let mut waits = host.await.expect("the host's writes");
-    waits.sort();
-    let wait = |part: usize| waits[(waits.len() - 1) * part / 100].as_secs_f64() * 1e3;
+    waits.sort_by_key(|wait| wait.all);
+    let wait = |part: usize| waits[(waits.len() - 1) * part / 100].all.as_secs_f64() * 1e3;
     eprintln!(
         "{} writes of a host's meanwhile waited {:.1} ms (half), {:.1} ms (95 of 100), {:.1} ms (the longest)",
         waits.len(),
@@ -747,14 +792,37 @@ async fn a_real_store_at_its_real_size() {
         wait(95),
         wait(100)
     );
+    for long in waits.iter().rev().take(8) {
+        long.say();
+    }
     durable.flush().await.expect("flush");
     drop((reactor, durable));
     let filled = filled(&rust, before);
     filled.say(&format!("a real store ({} indexes, {brought} entities behind)", screens.len()), behind);
 
     let (before, t0) = (disk::written(), Instant::now());
-    moved(&swift, &rust, &screens).await;
+    let since = |what: &str, t: Instant| eprintln!("  {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    let t = Instant::now();
+    assert!(migrate_from_swift_sqlite(&swift, &rust).expect("look at the older store").already_migrated);
+    since("the older store looked at", t);
+    let t = Instant::now();
+    let (reactor, durable) = open(&rust, NOWHERE).await;
+    since("opened", t);
+    for (nth, attr) in screens.iter().enumerate() {
+        let t = Instant::now();
+        let rows = show(&reactor, attr).await;
+        if nth < 5 || t.elapsed() > Duration::from_millis(50) {
+            since(&format!("screen {nth}, {rows} rows"), t);
+        }
+    }
+    let t = Instant::now();
+    assert_eq!(reactor.bring_older_rows(A_TURN).await.expect("nothing more to bring"), 0);
+    since("nothing left to bring", t);
+    let t = Instant::now();
+    durable.flush().await.expect("flush");
+    drop((reactor, durable));
     closed(&rust);
+    since("closed", t);
     let again = disk::written().since(&before);
     part("a second open", before, t0);
     let _ = std::fs::remove_dir_all(&dir);

@@ -866,8 +866,8 @@ mod tests {
         let all = |sql: &str| -> String { one(&conn, &format!("SELECT group_concat(said, ' ') FROM ({sql})")) };
         assert_eq!(
             all("SELECT n || ':' || hex(e) || ':' || local || ':' || hex(data) AS said FROM device_entities ORDER BY n"),
-            "1:01:0:11 2:07:0:77 3:0A:1:AA",
-            "in the order of their ids"
+            "1:01:2:11 2:07:2:77 3:0A:3:AA",
+            "in the order of their ids, and each as changed since the copy: nothing says which were"
         );
         assert_eq!(all("SELECT hex(e) || ':' || n AS said FROM device_ids ORDER BY e"), "01:1 07:2 0A:3");
         assert_eq!(all("SELECT ns || ':' || n AS said FROM device_scopes ORDER BY ns, n"), "1:1 1:2 1:3");

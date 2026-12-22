@@ -87,8 +87,10 @@ impl Home {
     /// A client of the store, not started yet.
     pub(crate) async fn opened(&self) -> (Reactor, Durable) {
         // Quick reconnects, and a frame for each write, so that what is on
-        // the wire is one write by its own id.
+        // the wire is one write by its own id. A query no server has
+        // answered shows what the device holds, as an app opens it.
         let mut options = ClientOptions::default()
+            .with_local_answers(true)
             .with_backoff(Duration::from_millis(20), Duration::from_millis(60))
             .with_write_retry(3, Duration::from_millis(10));
         options.max_batch_writes = 1;

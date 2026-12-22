@@ -51,6 +51,23 @@ CREATE TABLE instant_triples (
   PRIMARY KEY (entity_id, attribute_id, value_json)
 ) WITHOUT ROWID;
 CREATE TABLE instant_files (app_id TEXT NOT NULL, file_id TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY (app_id, file_id));
+CREATE TABLE instant_live_query_results (
+  query_id INTEGER PRIMARY KEY,
+  query_key TEXT NOT NULL UNIQUE,
+  triple_count INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  json TEXT NOT NULL,
+  page_info_json TEXT,
+  unloaded_at_ms INTEGER
+);
+CREATE TABLE instant_live_query_triples (
+  query_id INTEGER NOT NULL,
+  entity_id TEXT NOT NULL,
+  attribute_id TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  PRIMARY KEY (query_id, entity_id, attribute_id, value_json),
+  FOREIGN KEY (query_id) REFERENCES instant_live_query_results (query_id) ON DELETE CASCADE
+) WITHOUT ROWID;
 "#;
 
 /// A body as the Swift client codes a write: its id, when it was made, its
@@ -77,6 +94,16 @@ pub(crate) fn insert(entity: &str, attribute: &str, value: &str) -> String {
 
 pub(crate) fn text(value: &str) -> String {
     format!(r#"{{"string":{{"_0":"{value}"}}}}"#)
+}
+
+pub(crate) fn retract(entity: &str, attribute: &str, value: &str) -> String {
+    format!(r#"{{"retract":{{"_0":{}}}}}"#, triple(entity, attribute, value))
+}
+
+/// How to take a write back, as the Swift client keeps it beside the write:
+/// what goes after its body's other members ([`body`]).
+pub(crate) fn rollback(id: &str, operations: &[String]) -> String {
+    format!(r#","rollbackTransaction":{{"id":"rollback-{id}","operations":[{}]}}"#, operations.join(","))
 }
 
 /// A lookup of the todo whose title is `t`.

@@ -78,10 +78,11 @@ async fn a_write_dated_earlier_goes_before_the_later_ones_on_the_screen_and_to_t
     let (reactor, _durable) = home.started().await;
     let mut rows = todos(&reactor).await;
 
-    // Said last, and made between the two.
+    // Said last, and made between the two. The last sets another field too,
+    // so that it does not take the first one's place.
     made(&reactor, "first", titled("t1", "one past"), minutes(1)).await;
-    made(&reactor, "last", titled("t1", "four past"), minutes(4)).await;
-    made(&reactor, "between", titled_and_done("t1", "two past"), minutes(2)).await;
+    made(&reactor, "last", titled_and_done("t1", "four past"), minutes(4)).await;
+    made(&reactor, "between", titled("t1", "two past"), minutes(2)).await;
     assert_eq!(waiting(&reactor).await, ["first", "between", "last"]);
     shows(&mut rows, &[("t1", "four past")]).await;
 
@@ -207,8 +208,9 @@ async fn a_write_that_says_anything_less_or_more_leaves_the_one_before_it() {
         ),
         ("a row taken out", json!([["delete-entity", "t1", "todos"]])),
     ];
-    for (what, steps) in after {
-        let (reactor, _durable) = Home::used("one-thing-short").await.started().await;
+    for (at, (what, steps)) in after.into_iter().enumerate() {
+        // Each has a file of its own: the last client may still be closing.
+        let (reactor, _durable) = Home::used(&format!("one-thing-short-{at}")).await.started().await;
         let kept = reactor.enqueue_write(first.clone()).await.expect("held").event_id().to_string();
         let second = reactor.enqueue_write(steps).await.expect("held").event_id().to_string();
         assert_eq!(waiting(&reactor).await, [kept, second], "{what}");

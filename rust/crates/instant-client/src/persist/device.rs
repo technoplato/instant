@@ -1615,13 +1615,13 @@ mod tests {
         assert_eq!(ids(&all), [SEG_A]);
         let text = all.entities[0].1.iter().find(|f| &*f.attr == "segments/text").unwrap();
         assert_eq!(text.value.to_json(), serde_json::json!("hello"));
-        // Once the older store is all brought over, nothing is written down
-        // of what goes.
+        // What went stays written down once the older store is all brought
+        // over: that store still holds it, and is told when it is used again.
         store.write(|tx| tx.set_device_note(IMPORTING, None)).unwrap();
         let gone: i64 = store
             .read(|tx| Ok(tx.row("SELECT COUNT(*) FROM device_gone", (), |r| r.get(0))?.unwrap_or(0)))
             .unwrap();
-        assert_eq!(gone, 0);
+        assert_eq!(gone, 1);
     }
 }
 

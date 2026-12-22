@@ -447,9 +447,10 @@ fn a_read_of_the_tables_and_the_run_searches_both_by_their_keys() {
             .expect(text);
         let searched = |table: &str| steps.iter().any(|step| step.contains("SEARCH") && step.contains(table));
         assert!(searched("device_") && searched("run_"), "{text}\n{steps:#?}");
+        // What went since the copy of an older store is read whole.
         assert!(
             !steps.iter().any(|step| step.contains("TEMP B-TREE")
-                || (step.contains("SCAN") && !step.contains("subquery"))),
+                || (step.contains("SCAN") && !step.contains("subquery") && !step.contains("device_gone"))),
             "{text}\n{steps:#?}"
         );
         // A walk goes on from where it stopped, and does not read again what it read.
