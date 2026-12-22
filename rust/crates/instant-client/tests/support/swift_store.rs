@@ -70,6 +70,53 @@ CREATE TABLE instant_live_query_triples (
 ) WITHOUT ROWID;
 "#;
 
+/// Moves the waiting writes where a later Swift client keeps them: each is one
+/// row of a log, with its body last, and the older tables are empty. The first
+/// row is one whose write is done: it stays, with no id, for the next write.
+#[allow(dead_code)]
+pub(crate) const INTO_ONE_ROW_EACH: &str = r#"
+CREATE TABLE instant_outbox_log (
+  slot INTEGER PRIMARY KEY,
+  mutation_id TEXT,
+  status TEXT,
+  created_at_ms INTEGER,
+  delivery_state TEXT,
+  delivery_metadata_version INTEGER,
+  transport_step_count INTEGER,
+  encoded_body_bytes INTEGER,
+  failure_message TEXT,
+  confirmation_proven INTEGER,
+  optimistic_overlay_active INTEGER,
+  delivery_claim_state TEXT,
+  mutation_revision INTEGER,
+  server_transaction_id TEXT,
+  confirmation_source TEXT,
+  effect_entities TEXT,
+  write_keys TEXT,
+  lifecycle_bytes INTEGER,
+  lifecycle_json TEXT,
+  quarantine_lifecycle_json TEXT,
+  json TEXT,
+  quarantine_json TEXT
+);
+CREATE TABLE instant_attribute_codes (code INTEGER PRIMARY KEY, attribute_id TEXT NOT NULL UNIQUE);
+INSERT INTO instant_attribute_codes VALUES (1, 'todos/title');
+INSERT INTO instant_outbox_log (status, created_at_ms, server_transaction_id, json)
+VALUES ('confirmed', 5, '7', zeroblob(40));
+INSERT INTO instant_outbox_log (mutation_id, status, created_at_ms, delivery_state, delivery_metadata_version,
+  transport_step_count, encoded_body_bytes, failure_message, confirmation_proven, optimistic_overlay_active,
+  delivery_claim_state, mutation_revision, server_transaction_id, confirmation_source, effect_entities, write_keys,
+  lifecycle_bytes, lifecycle_json, quarantine_lifecycle_json, json, quarantine_json)
+SELECT o.mutation_id, o.status, o.created_at_ms, o.delivery_state, o.delivery_metadata_version,
+  o.transport_step_count, o.encoded_body_bytes, o.failure_message, o.confirmation_proven, o.optimistic_overlay_active,
+  o.delivery_claim_state, o.mutation_revision, o.server_transaction_id, o.confirmation_source, '["e1"]', '{"e1":[1]}',
+  b.lifecycle_bytes, b.lifecycle_json, b.quarantine_lifecycle_json, b.json, b.quarantine_json
+FROM instant_outbox AS o LEFT JOIN instant_outbox_bodies AS b ON b.mutation_id = o.mutation_id
+ORDER BY o.mutation_id DESC;
+DELETE FROM instant_outbox_bodies;
+DELETE FROM instant_outbox;
+"#;
+
 /// A body as the Swift client codes a write: its id, when it was made, its
 /// operations, and whatever else (`extra`, starting with a comma).
 pub(crate) fn body(id: &str, created_at_ms: i64, operations: &[String], extra: &str) -> String {

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 #[path = "support/swift_store.rs"]
 mod swift_store;
-use swift_store::{body, failure, insert, text, triple, BY_TITLE, SWIFT_SCHEMA};
+use swift_store::{body, failure, insert, text, triple, BY_TITLE, INTO_ONE_ROW_EACH, SWIFT_SCHEMA};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -1192,6 +1192,84 @@ fn a_file_from_before_bodies_had_their_own_table_is_read() {
 }
 
 // ---------------------------------------------------------------------------
+// A later Swift client's one row a write
+// ---------------------------------------------------------------------------
+
+/// What a store made of a Swift file holds of its writes: the line, the
+/// refusals, and the archive with where each came to be.
+type Held = (Vec<(String, String)>, Vec<(String, i64)>, Vec<(String, String, Option<Vec<u8>>, String)>, Vec<String>);
+
+fn held(rust: &Path) -> Held {
+    let mut store = open(rust);
+    let line = store.read(|tx| tx.load_outbox()).unwrap();
+    let refused = store.read(|tx| tx.refused_page(None, page())).unwrap();
+    let kept = store.read(|tx| tx.migrated_writes()).unwrap();
+    drop(store);
+    let conn = Connection::open(rust).unwrap();
+    let mut rows = conn.prepare("SELECT row FROM migrated_writes ORDER BY rowid").unwrap();
+    let rows = rows.query_map([], |r| r.get(0)).unwrap().map(|row| row.unwrap()).collect();
+    (
+        line.into_iter().map(|row| (row.event_id, row.steps)).collect(),
+        refused.into_iter().map(|row| (row.event_id, row.created_at_ms)).collect(),
+        kept.into_iter().map(|row| (row.event_id, row.status, row.body, row.landed)).collect(),
+        rows,
+    )
+}
+
+/// Its older tables are there, and empty: read alone, nothing would seem to
+/// wait, and what the user wrote would be left behind without a word.
+#[test]
+fn writes_kept_one_row_each_come_across_as_those_in_the_older_tables_do() {
+    let (one, other) = (temp_dir("older-tables"), temp_dir("one-row"));
+    let (older, later) = (swift_store(&one), swift_store(&other));
+    later.writer.execute_batch(INTO_ONE_ROW_EACH).unwrap();
+    let before = (read_file(&later.path), read_file(&log_of(&later.path)));
+
+    let (of_older, of_later) = (one.join("rust.sqlite"), other.join("rust.sqlite"));
+    let expected = migrate_from_swift_sqlite(&older.path, &of_older).unwrap();
+    let mut receipt = migrate_from_swift_sqlite(&later.path, &of_later).unwrap();
+    assert_eq!((receipt.writes_found, receipt.found_pending), (15, 8));
+    assert_eq!(receipt.left_in_source, ["instant_attribute_codes"]);
+    receipt.left_in_source.clear();
+    (receipt.migrated_at_ms, receipt.duration_micros) = (expected.migrated_at_ms, expected.duration_micros);
+    assert_eq!(receipt, expected);
+    assert_eq!(held(&of_later), held(&of_older));
+    assert!(before == (read_file(&later.path), read_file(&log_of(&later.path))), "the Swift file changed");
+}
+
+/// The Swift client takes a write it finds in its older tables for the newer
+/// word of the two: an older version of it was there since.
+#[test]
+fn a_write_in_the_older_tables_too_is_read_once_and_from_there() {
+    let dir = temp_dir("both");
+    let swift = swift_store(&dir);
+    swift.writer.execute_batch(INTO_ONE_ROW_EACH).unwrap();
+    for (id, at, title) in [("m-01-create", 1000, "said again"), ("m-12-tie-aa", 13000, "between")] {
+        let body = body(id, at, &[insert("e1", "notes/title", &text(title))], "");
+        swift
+            .writer
+            .execute(
+                "INSERT INTO instant_outbox (mutation_id, status, created_at_ms) VALUES (?1, 'pending', ?2)",
+                params![id, at],
+            )
+            .unwrap();
+        swift
+            .writer
+            .execute("INSERT INTO instant_outbox_bodies (mutation_id, json) VALUES (?1, ?2)", params![id, body])
+            .unwrap();
+    }
+
+    let rust = dir.join("rust.sqlite");
+    let receipt = migrate_from_swift_sqlite(&swift.path, &rust).unwrap();
+    assert_eq!((receipt.writes_found, receipt.found_pending), (16, 9));
+    let line = open(&rust).read(|tx| tx.load_outbox()).unwrap();
+    let ids: Vec<&str> = line.iter().map(|row| row.event_id.as_str()).collect();
+    assert_eq!(ids.first(), Some(&"m-01-create"));
+    assert_eq!(ids[ids.len() - 3..], ["m-12-tie-a", "m-12-tie-aa", "m-12-tie-b"]);
+    assert_eq!(line[0].steps, r#"[["add-triple","e1","notes/title","said again"]]"#);
+}
+
+// ---------------------------------------------------------------------------
 // A real store
 // ---------------------------------------------------------------------------
 
@@ -1220,13 +1298,18 @@ fn a_real_store_named_by_the_environment_comes_across_whole() {
     // What the Swift file says it holds, asked of it directly.
     let source =
         Connection::open_with_flags(&swift, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let has_log = source.prepare("SELECT 1 FROM instant_outbox_log").is_ok();
+    let writes = if has_log {
+        "(SELECT mutation_id, status, created_at_ms FROM instant_outbox UNION ALL
+          SELECT mutation_id, status, created_at_ms FROM instant_outbox_log WHERE mutation_id IS NOT NULL)"
+    } else {
+        "instant_outbox"
+    };
     let by_status = |status: &str| -> u64 {
         source
-            .query_row(
-                "SELECT COUNT(*) FROM instant_outbox WHERE status = ?1",
-                [status],
-                |r| r.get::<_, i64>(0),
-            )
+            .query_row(&format!("SELECT COUNT(*) FROM {writes} WHERE status = ?1"), [status], |r| {
+                r.get::<_, i64>(0)
+            })
             .unwrap() as u64
     };
     let (pending, failed, confirmed) = (
@@ -1235,10 +1318,10 @@ fn a_real_store_named_by_the_environment_comes_across_whole() {
         by_status("confirmed"),
     );
     let total: i64 = source
-        .query_row("SELECT COUNT(*) FROM instant_outbox", [], |r| r.get(0))
+        .query_row(&format!("SELECT COUNT(*) FROM {writes}"), [], |r| r.get(0))
         .unwrap();
     let ordered: Vec<String> = source
-        .prepare("SELECT mutation_id FROM instant_outbox ORDER BY created_at_ms, mutation_id")
+        .prepare(&format!("SELECT mutation_id FROM {writes} ORDER BY created_at_ms, mutation_id"))
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -1349,7 +1432,7 @@ fn a_real_store_named_by_the_environment_comes_across_whole() {
     let kept = store.read(|tx| tx.migrated_writes()).unwrap();
     let from_outbox: Vec<&str> = kept
         .iter()
-        .filter(|w| w.source_table == "instant_outbox")
+        .filter(|w| w.source_table != "instant_outbox_quarantined")
         .map(|w| w.event_id.as_str())
         .collect();
     assert_eq!(
