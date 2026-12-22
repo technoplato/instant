@@ -293,7 +293,7 @@ impl<'a> Json<'a> {
         })
     }
 
-    fn array(&self) -> Option<&[Json<'a>]> {
+    pub(super) fn array(&self) -> Option<&[Json<'a>]> {
         match self {
             Json::Array(items) => Some(items),
             _ => None,
@@ -349,24 +349,24 @@ pub(crate) fn body_text(stored: rusqlite::types::ValueRef<'_>) -> Result<String,
 // ---------------------------------------------------------------------------
 
 /// The one case a Swift enum's coding names, and what it holds.
-fn case_of<'j, 'a>(value: &'j Json<'a>, what: &str) -> Result<(&'j str, &'j Json<'a>), Why> {
+pub(super) fn case_of<'j, 'a>(value: &'j Json<'a>, what: &str) -> Result<(&'j str, &'j Json<'a>), Why> {
     match value {
         Json::Object(members) if members.len() == 1 => Ok((&members[0].0, &members[0].1)),
         _ => Err(format!("{what} is not one case of its kind")),
     }
 }
 
-fn held<'j, 'a>(inner: &'j Json<'a>, what: &str) -> Result<&'j Json<'a>, Why> {
+pub(super) fn held<'j, 'a>(inner: &'j Json<'a>, what: &str) -> Result<&'j Json<'a>, Why> {
     inner
         .get("_0")
         .ok_or_else(|| format!("{what} holds no value"))
 }
 
-fn member<'j, 'a>(of: &'j Json<'a>, name: &str, what: &str) -> Result<&'j Json<'a>, Why> {
+pub(super) fn member<'j, 'a>(of: &'j Json<'a>, name: &str, what: &str) -> Result<&'j Json<'a>, Why> {
     of.get(name).ok_or_else(|| format!("{what} has no {name}"))
 }
 
-fn text_of<'j>(of: &'j Json<'_>, name: &str, what: &str) -> Result<&'j str, Why> {
+pub(super) fn text_of<'j>(of: &'j Json<'_>, name: &str, what: &str) -> Result<&'j str, Why> {
     member(of, name, what)?
         .str()
         .ok_or_else(|| format!("{what}'s {name} is not text"))

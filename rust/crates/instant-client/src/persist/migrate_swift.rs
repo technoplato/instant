@@ -51,7 +51,7 @@
 //! other's locks (see this crate's `bundled-sqlite` feature).
 
 use super::inflate::Sha256;
-use super::older_rows::{Source, Turn};
+use super::older_rows::{way_back, Names, Source, Turn, SHOWN_AT_ONCE};
 use super::swift_body::{body_text, lower, Json, Why};
 use super::{optional, Error, OpenOptions, PageLimit, Refusal, RefusalKind, Result, Store, Tx};
 use rusqlite::types::{Value, ValueRef};
@@ -323,8 +323,11 @@ fn migrate(
         }
         // One view of the Swift file for all of it.
         let view = source.unchecked_transaction()?;
-        let mut receipt = copy(&view, tx, owner.map(|(app_id, _)| app_id))?;
-        copy_rows(&view, tx, swift_db, options, &mut receipt)?;
+        let catalog = Source::over(&view).attributes()?;
+        let mut names = Names::of_catalog(&catalog);
+        let mut receipt = copy(&view, tx, owner.map(|(app_id, _)| app_id), &mut names)?;
+        receipt.attributes = tx.keep_swift_attributes(&catalog)?;
+        copy_rows(&view, tx, swift_db, options, &mut names, &mut receipt)?;
         receipt.source_bytes = source_bytes;
         receipt.set_aside = set_aside;
         receipt.duration_micros = started.elapsed().as_micros() as u64;
@@ -886,6 +889,7 @@ impl Tx<'_> {
         &mut self,
         found: &Found,
         many: &HashSet<String>,
+        names: &mut Names,
         receipt: &mut SwiftMigration,
     ) -> Result<Landed> {
         if found.source_table == "instant_outbox_quarantined" {
@@ -935,9 +939,18 @@ impl Tx<'_> {
                     .and_then(Json::str)
                     .map(String::from)
             });
-            Ok((lowered, answer, server_tx))
+            // One this build cannot take out of the rows stays in them, as
+            // the Swift client shows it.
+            let back = match found.status.as_str() {
+                "pending" => way_back(&body, names).unwrap_or_else(|why| {
+                    tracing::warn!("instant-client: what a waiting write did to the rows stays in them: {why}");
+                    Default::default()
+                }),
+                _ => Default::default(),
+            };
+            Ok((lowered, answer, server_tx, back))
         })();
-        let (lowered, answer, server_tx) = match read {
+        let (lowered, answer, server_tx, back) = match read {
             Ok(read) => read,
             // A write the server holds is not held aside for a body this
             // build cannot read: there is nothing to send. Its bytes stay
@@ -964,7 +977,10 @@ impl Tx<'_> {
         }
         receipt.steps += lowered.step_count;
         match found.status.as_str() {
-            "pending" => Ok(Landed::Outbox),
+            "pending" => {
+                self.keep_way_back(receipt.writes_found as i64, &back)?;
+                Ok(Landed::Outbox)
+            }
             "confirmed" => {
                 // As an answer arriving now would: it covers the refused
                 // slots it sets that were made before it.
@@ -1166,18 +1182,18 @@ fn read_held_aside(r: &rusqlite::Row<'_>) -> rusqlite::Result<HeldAside> {
 /// migration's transaction.
 const ROWS_A_READ: usize = 8_192;
 
-/// The Swift catalog, kept as stored, and the rows the Swift client held of
-/// the server's answers: all of them here when they are few, and otherwise
-/// a note that they wait ([`super::older_rows`]).
+/// The rows the Swift client held of the server's answers: all of them here
+/// when they are few, and otherwise what it showed at a launch and a note
+/// that the rest wait ([`super::older_rows`]).
 fn copy_rows(
     source: &Connection,
     tx: &mut Tx<'_>,
     swift_db: &Path,
     options: SwiftMigrationOptions,
+    names: &mut Names,
     receipt: &mut SwiftMigration,
 ) -> Result<()> {
     let source = Source::over(source);
-    receipt.attributes = tx.keep_swift_attributes(&source.attributes()?)?;
     // The records of stored files: a launch brings as many of them as it
     // brings facts, and 2,000 at the most.
     let files_at_once = options.rows_at_once.min(super::files::AT_ONCE);
@@ -1188,18 +1204,24 @@ fn copy_rows(
         let turn = source.files_turn(None, files_at_once as usize + 1)?;
         receipt.files = tx.older_files_import(&turn.records)?;
     }
+    let touched = tx.unanswered_touched()?;
     if source.holds_more_than(options.rows_at_once)? {
         tx.older_rows_begin(swift_db)?;
         receipt.older_rows_waiting = true;
+        let most = options.rows_at_once.min(SHOWN_AT_ONCE);
+        receipt.older_entities += tx.older_rows_first(&source, names, &touched, true, most)?;
         return Ok(());
     }
-    let mut names = tx.swift_names()?;
+    // What an unanswered write deleted is in no row of the file: it is asked
+    // for by its id.
+    receipt.older_entities += tx.older_rows_first(&source, names, &touched, false, u64::MAX)?;
     let mut after: Option<String> = None;
     loop {
-        let Turn { entities, last, done } = source.turn(&mut names, after.as_deref(), ROWS_A_READ)?;
+        let Turn { entities, last, done } = source.turn(names, after.as_deref(), ROWS_A_READ)?;
+        let entities = tx.all_before_unanswered(entities)?;
         receipt.older_entities += tx.device_import(entities)?;
         if done {
-            return Ok(());
+            return tx.forget_way_back();
         }
         after = last.or(after);
     }
@@ -1219,7 +1241,7 @@ const READ: &[&str] = &[
     "instant_files",
 ];
 
-fn copy(source: &Connection, tx: &mut Tx<'_>, app_id: Option<&str>) -> Result<SwiftMigration> {
+fn copy(source: &Connection, tx: &mut Tx<'_>, app_id: Option<&str>, names: &mut Names) -> Result<SwiftMigration> {
     if !has_table(source, "instant_outbox")? {
         return Err(Error::Invariant(
             "this is not a store the Swift client wrote: it has no instant_outbox table".into(),
@@ -1260,7 +1282,7 @@ fn copy(source: &Connection, tx: &mut Tx<'_>, app_id: Option<&str>) -> Result<Sw
         sha.update(&(body.len() as u32).to_be_bytes());
         sha.update(body);
 
-        let landed = tx.land(found, &many, &mut receipt)?;
+        let landed = tx.land(found, &many, names, &mut receipt)?;
         match landed {
             Landed::Outbox => receipt.to_outbox += 1,
             Landed::Confirmed => receipt.to_confirmed += 1,

@@ -613,8 +613,19 @@ INSERT INTO counters (name, value) VALUES ('device_settled', 0);
 ///
 /// The writes an older version held keep their order: each says it was made
 /// after the one before it.
+///
+/// `older_back` is for an older store whose rows are being brought: what an
+/// unanswered write of it did to them, to be taken back out as they come
+/// ([`super::older_rows`]). It is empty once they are in.
 const V13: &str = r#"
 ALTER TABLE outbox RENAME TO outbox_v12;
+
+CREATE TABLE older_back (
+  e    BLOB NOT NULL,
+  at   INTEGER NOT NULL,
+  back BLOB NOT NULL,
+  PRIMARY KEY (e, at)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE outbox (
   place           INTEGER PRIMARY KEY,

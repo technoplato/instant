@@ -476,7 +476,7 @@ impl Reactor {
     /// [`Reactor::bring_older_rows`], what finds the entities written each
     /// time `most` rows of it are gathered.
     async fn bring_older_rows_once(&self, facts: usize, most: u64) -> Result<u64> {
-        use crate::persist::older_rows::{Source, Turn};
+        use crate::persist::older_rows::{Source, Turn, Walk};
 
         /// Rows of the run put into their tables by one job: a few pages.
         const SETTLED_A_JOB: usize = 4_096;
@@ -487,30 +487,35 @@ impl Reactor {
         let (durable, changes) = self.durable_of_device().await?;
         let waiting = durable
             .read(|tx| match tx.older_rows_place()? {
-                Some(place) => Ok(Some((place, tx.swift_names()?))),
+                Some(place) => Ok(Some((place, tx.swift_names()?, tx.unanswered_touched()?))),
                 None => Ok(None),
             })
             .await?;
-        let Some((place, names)) = waiting else { return Ok(0) };
-        let path = place.source.clone();
-        let source = tokio::task::spawn_blocking(move || Source::open(&path))
-            .await
-            .map_err(|e| ClientError::Persistence(format!("the older store could not be opened: {e}")))?
-            .map_err(|e| ClientError::Persistence(e.to_string()))?;
-        let source = Arc::new(Mutex::new((source, names)));
-        let mut after = place.after;
+        let Some((place, names, touched)) = waiting else { return Ok(0) };
+        let mut after = place.after.clone();
+        let older = tokio::task::spawn_blocking(move || {
+            let source = Source::open(&place.source)?;
+            let walk = Walk::begin(&source.by_ref(), names, place.after, touched)?;
+            crate::persist::Result::Ok((source, walk))
+        })
+        .await
+        .map_err(|e| ClientError::Persistence(format!("the older store could not be opened: {e}")))?
+        .map_err(|e| ClientError::Persistence(e.to_string()))?;
+        let older = Arc::new(Mutex::new(older));
         let mut brought = 0;
         let mut told = std::time::Instant::now();
         loop {
-            let (reader, from) = (source.clone(), after.clone());
+            let reader = older.clone();
             let Turn { entities, last, done } = tokio::task::spawn_blocking(move || {
                 let mut held = reader.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let (source, names) = &mut *held;
-                source.by_ref().turn(names, from.as_deref(), facts)
+                let (source, walk) = &mut *held;
+                walk.turn(&source.by_ref(), facts)
             })
             .await
             .map_err(|e| ClientError::Persistence(format!("the older store could not be read: {e}")))?
             .map_err(|e| ClientError::Persistence(e.to_string()))?;
+            // What comes first is in with this turn.
+            let shown = after.is_none() && last.is_some();
             after = last.or(after);
             let (written, gathered) = durable.run(move |tx| tx.older_rows_take(entities)).await?;
             brought += written;
@@ -523,7 +528,7 @@ impl Reactor {
                 let last = after.clone();
                 durable.run(move |tx| tx.older_rows_reached(last.as_deref(), done)).await?;
             }
-            if done || told.elapsed() >= std::time::Duration::from_secs(1) {
+            if done || shown || told.elapsed() >= std::time::Duration::from_secs(1) {
                 changes.note_any();
                 told = std::time::Instant::now();
             }

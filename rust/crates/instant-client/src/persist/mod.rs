@@ -364,6 +364,9 @@ pub struct Store {
     durability: Durability,
     /// The names the device's rows use ([`device`]), read once.
     names: device::Names,
+    /// The older store whose rows are being brought, for an entity of it
+    /// that has not come ([`older_rows`]).
+    behind: older_rows::Behind,
     /// How many rows the run ([`found`]) holds when it next is worth putting
     /// into the tables between two jobs.
     run_is_long_at: u64,
@@ -439,6 +442,7 @@ impl Store {
             peer_dir,
             durability: options.durability,
             names: device::Names::default(),
+            behind: older_rows::Behind::default(),
             run_is_long_at: found::LONG_AT_FIRST,
         };
         schema::migrate(&mut store.conn)?;
@@ -512,6 +516,7 @@ impl Store {
                 self.durability == Durability::Full,
             ),
             names: &mut self.names,
+            behind: &mut self.behind,
         };
         let (value, keep) = f(&mut tx);
         let Tx {
@@ -520,6 +525,7 @@ impl Store {
             mut counts,
             files,
             names,
+            behind,
             ..
         } = tx;
         if !keep {
@@ -529,11 +535,13 @@ impl Store {
             files.undone();
             // A name the transaction added was undone with it.
             names.forget();
+            behind.undone();
             return Ok(value);
         }
         if let Err(error) = tx.commit() {
             files.undone();
             names.forget();
+            behind.undone();
             return Err(error.into());
         }
         files.committed();
@@ -559,6 +567,7 @@ impl Store {
             // Nothing a read does is kept, so it writes and removes no file.
             files: peer::PeerFiles::new(self.peer_dir.as_deref(), false),
             names: &mut self.names,
+            behind: &mut self.behind,
         };
         f(&mut tx)
     }
@@ -625,6 +634,7 @@ pub struct Tx<'a> {
     pub(crate) files: peer::PeerFiles<'a>,
     /// The names the device's rows use, kept between transactions.
     pub(crate) names: &'a mut device::Names,
+    pub(crate) behind: &'a mut older_rows::Behind,
 }
 
 impl Tx<'_> {
@@ -745,6 +755,7 @@ impl Tx<'_> {
                 self.counts = counts;
                 // A name the step added is undone with it.
                 self.names.forget();
+                self.behind.undone();
                 self.exec("ROLLBACK TO step", ())?;
                 self.exec("RELEASE step", ())?;
                 Err(error)

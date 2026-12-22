@@ -5,7 +5,9 @@
 //!   the Swift file (opened read-only, never written)
 //!     ├─ instant_attributes ─▶ swift_attributes   every row, at the first launch
 //!     ├─ instant_triples ────▶ device_entities    up to 50,000 facts: at the first launch
-//!     │                                           more: a turn at a time, behind the client
+//!     │                                           more: a turn at a time, behind the client,
+//!     │                                           what the Swift client showed at a launch first
+//!     ├─ instant_outbox ─────▶ older_back         what its unanswered writes did to those rows
 //!     └─ instant_files ──────▶ files              up to 2,000 records: at the first launch
 //!                                                 more: a turn at a time, before the facts
 //! ```
@@ -26,9 +28,19 @@
 //!
 //! An entity is written only when the device holds nothing of it, and not
 //! when it went while the rows were being brought ([`Tx::device_import`]):
-//! what the server said since stands.
+//! what the server said since stands. One that is asked for by its id, or
+//! that an answer or a write changes, before the copy has come to it is read
+//! from the Swift file then ([`Tx::still_behind`]), so that a change is laid
+//! over all that is held of it.
+//!
+//! The Swift client puts what a write says into its rows when the write is
+//! made, and keeps beside the write how to take it out again. The rows here
+//! are what the server said and what it took, and a read lays an unanswered
+//! write over them. So what such a write put into the Swift file's rows is
+//! taken out as they come ([`Back`]): a server that refuses it leaves
+//! nothing of it to be seen.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -36,13 +48,18 @@ use instant_core::compact::{Eid, SVal};
 use instant_core::value::Value;
 use rusqlite::{params, Connection, OpenFlags};
 
-use super::device::{Fact, IMPORTING};
+use super::codec::{decode_eid, put_sval, put_varint, read_sval, unzigzag, zigzag, Reader};
+use super::device::{key_of, sort, Entity, Fact, IMPORTING};
 use super::files::{FileKey, FileRecord, FilesTurn};
-use super::swift_body::{value_text, Json};
+use super::swift_body::{case_of, held, member, text_of, value_text, Json, Why};
 use super::{Result, Store, Tx};
 
 /// How many facts a first launch brings in its own transaction.
 pub(crate) const AT_ONCE: u64 = 50_000;
+
+/// How many facts it brings of a store that holds more than that: of what
+/// the Swift client showed at a launch, for the first screen.
+pub(super) const SHOWN_AT_ONCE: u64 = 10_000;
 
 /// A file past this size is not counted: it holds more than a launch brings.
 const COUNTED_UNDER: u64 = 256 << 20;
@@ -77,17 +94,28 @@ pub(crate) struct Source {
 /// What a turn read: whole entities, and where it stopped.
 pub(crate) struct Turn {
     pub(crate) entities: Vec<(Eid, Vec<Fact>)>,
-    /// The id of the last entity read; `None` when the turn read none.
+    /// The id every entity up to which was read; `None` when the turn did
+    /// not come further in the order of the ids.
     pub(crate) last: Option<String>,
     /// Nothing is left after it.
     pub(crate) done: bool,
 }
 
-/// What each attribute id of the Swift catalog is called, `namespace/name`.
+/// What each attribute id of the Swift catalog is called, `namespace/name`,
+/// and whether an entity may hold many values of it.
 #[derive(Default)]
-pub(crate) struct Names(HashMap<String, Arc<str>>);
+pub(crate) struct Names(HashMap<String, (Arc<str>, bool)>);
 
 impl Names {
+    /// By the rows of the Swift catalog, as stored.
+    pub(crate) fn of_catalog(rows: &[(String, String)]) -> Names {
+        let mut names = Names::default();
+        for (id, json) in rows {
+            names.add(id.clone(), json);
+        }
+        names
+    }
+
     fn add(&mut self, id: String, json: &str) {
         // An attribute this build cannot read names nothing.
         let Ok(attr) = serde_json::from_str::<serde_json::Value>(json) else { return };
@@ -96,14 +124,15 @@ impl Names {
         else {
             return;
         };
-        self.0.insert(id, Arc::from(format!("{ns}/{name}")));
+        let many = attr.get("cardinality").and_then(|c| c.as_str()) == Some("many");
+        self.0.insert(id, (Arc::from(format!("{ns}/{name}")), many));
     }
 
     /// The name a fact under `id` is kept by. An id the catalog does not
     /// hold is its own name when it is shaped as one (the Swift client's
     /// own ids are), and names nothing otherwise.
     fn of(&mut self, id: &str) -> Option<Arc<str>> {
-        if let Some(name) = self.0.get(id) {
+        if let Some((name, _)) = self.0.get(id) {
             return Some(name.clone());
         }
         let (ns, label) = id.split_once('/')?;
@@ -111,19 +140,125 @@ impl Names {
             return None;
         }
         let name: Arc<str> = Arc::from(id);
-        self.0.insert(id.to_string(), name.clone());
+        self.0.insert(id.to_string(), (name.clone(), false));
         Some(name)
+    }
+
+    fn holds_many(&self, id: &str) -> bool {
+        self.0.get(id).is_some_and(|(_, many)| *many)
+    }
+
+    /// The fact a row of the Swift file says. One with no name to keep it
+    /// under, or of a kind this build does not know, is left where it is.
+    fn fact(&mut self, attribute: &str, coded: &str, time: i64) -> Option<Fact> {
+        let value = value_of(&Json::parse(coded).ok()?)?;
+        Some(Fact { attr: self.of(attribute)?, value, time })
     }
 }
 
 /// A value as the Swift client coded it, as the device keeps one.
-fn value_of(coded: &str) -> Option<SVal> {
-    let json = Json::parse(coded).ok()?;
+fn value_of(coded: &Json<'_>) -> Option<SVal> {
     let mut sent = String::new();
-    value_text(&json, &mut sent).ok()?;
+    value_text(coded, &mut sent).ok()?;
     let value = Json::parse(&sent).ok()?.to_value()?;
     Some(SVal::from_value(&Value::from_json(&value)))
 }
+
+// ---------------------------------------------------------------------------
+// What an unanswered write did to the rows
+// ---------------------------------------------------------------------------
+
+/// One step of taking an unanswered write back out of an entity's rows.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Back {
+    /// The write made the entity: nothing of it was there.
+    Made,
+    /// The write put this in.
+    Put { attr: Arc<str>, value: SVal, many: bool },
+    /// The write took this out.
+    Took { fact: Fact, many: bool },
+}
+
+/// How a write is taken back out of the rows, by entity, as the Swift client
+/// keeps it in the write's body. Nothing for a write that did nothing to
+/// them; an error for one this build cannot read in full.
+pub(crate) fn way_back(
+    body: &Json<'_>,
+    names: &mut Names,
+) -> std::result::Result<BTreeMap<String, Vec<Back>>, Why> {
+    let mut back: BTreeMap<String, Vec<Back>> = BTreeMap::new();
+    let operations = body.get("rollbackTransaction").and_then(|rollback| rollback.get("operations"));
+    let Some(operations) = operations.filter(|_| {
+        body.get("optimisticOverlayState").and_then(Json::str) == Some("applied")
+    }) else {
+        return Ok(back);
+    };
+    for operation in operations.array().ok_or("the operations are not a list")? {
+        let (kind, of) = case_of(operation, "an operation")?;
+        let of = held(of, "an operation")?;
+        if kind == "deleteEntity" {
+            let id = of.str().ok_or("a deleted entity's id is not text")?;
+            back.entry(id.to_string()).or_default().push(Back::Made);
+            continue;
+        }
+        let entity = text_of(of, "entityID", "a triple")?;
+        let attribute = text_of(of, "attributeID", "a triple")?;
+        let value = value_of(member(of, "value", "a triple")?).ok_or("a value of a kind this build does not know")?;
+        // A fact with no name is in no row here.
+        let Some(attr) = names.of(attribute) else { continue };
+        let many = names.holds_many(attribute);
+        let step = match kind {
+            "retract" => Back::Put { attr, value, many },
+            "insert" => {
+                let made = of.get("txTime").and_then(|time| time.get("milliseconds")).and_then(Json::number);
+                let time = made.and_then(|digits| digits.parse().ok()).unwrap_or(0);
+                Back::Took { fact: Fact { attr, value, time }, many }
+            }
+            other => return Err(format!("an operation of a kind this build does not know: {other}")),
+        };
+        back.entry(entity.to_string()).or_default().push(step);
+    }
+    Ok(back)
+}
+
+/// `facts` as they were before the write that `back` takes out.
+///
+/// A write the server took since may have said another value: that one
+/// stays. So of an attribute that holds one value, what the write took out
+/// comes back only where what it put in was still there, or, had it put
+/// nothing in, where nothing is.
+fn take_back(facts: &mut Vec<Fact>, back: &[Back]) {
+    let mut said_since: Vec<&str> = Vec::new();
+    for step in back {
+        match step {
+            Back::Made => facts.clear(),
+            Back::Put { attr, value, many } => {
+                let held = facts.len();
+                facts.retain(|fact| fact.attr != *attr || fact.value != *value);
+                if !many && facts.len() == held {
+                    said_since.push(attr);
+                }
+            }
+            Back::Took { fact, many: true } => {
+                if !facts.iter().any(|held| held.attr == fact.attr && held.value == fact.value) {
+                    facts.push(fact.clone());
+                }
+            }
+            Back::Took { fact, many: false } => {
+                if !said_since.contains(&&*fact.attr) && !facts.iter().any(|held| held.attr == fact.attr) {
+                    facts.push(fact.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The bytes a step is kept as: which it is, and whether its attribute holds
+/// many values.
+const MADE: u8 = 0;
+const PUT: u8 = 1;
+const TOOK: u8 = 2;
+const OF_MANY: u8 = 4;
 
 /// A file's record as the Swift client coded it: one JSON object, a time
 /// as `{"milliseconds": n}`. `None` for one this build cannot read.
@@ -238,6 +373,58 @@ impl SourceRef<'_> {
         Ok(turn)
     }
 
+    /// Every fact the file holds of one entity.
+    fn entity(&self, names: &mut Names, id: &str) -> Result<Vec<Fact>> {
+        if !self.has("instant_triples")? {
+            return Ok(Vec::new());
+        }
+        let mut select = self.conn.prepare_cached(
+            "SELECT attribute_id, value_json, tx_time_ms FROM instant_triples
+             WHERE entity_id = ?1 ORDER BY attribute_id, value_json",
+        )?;
+        let mut rows = select.query([id])?;
+        let mut facts = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (attribute, coded, time): (String, String, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            facts.extend(names.fact(&attribute, &coded, time));
+        }
+        Ok(facts)
+    }
+
+    /// Hand `each` the ids of what the Swift client has in memory at a
+    /// launch, until it says that is enough: the entities of the results it
+    /// keeps loaded, the newest result's first. An id may come twice.
+    fn each_shown(&self, each: &mut dyn FnMut(String) -> Result<bool>) -> Result<()> {
+        // An older file does not say which results are loaded.
+        if !self.has("instant_live_query_triples")?
+            || !self
+                .conn
+                .prepare("SELECT 1 FROM pragma_table_info('instant_live_query_results') WHERE name = 'unloaded_at_ms'")?
+                .exists([])?
+        {
+            return Ok(());
+        }
+        let results = self
+            .conn
+            .prepare(
+                "SELECT query_id FROM instant_live_query_results WHERE unloaded_at_ms IS NULL
+                 ORDER BY updated_at_ms DESC, query_id DESC",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let mut of_result =
+            self.conn.prepare("SELECT DISTINCT entity_id FROM instant_live_query_triples WHERE query_id = ?1")?;
+        for result in results {
+            let mut ids = of_result.query([result])?;
+            while let Some(row) = ids.next()? {
+                if !each(row.get(0)?)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The entities after `after`, in the order of their ids, until about
     /// `facts` facts are read: whole entities only, and at least one when
     /// any is left.
@@ -268,12 +455,8 @@ impl SourceRef<'_> {
                 open = Some((id, Vec::new()));
             }
             let (attribute, coded, time): (String, String, i64) = (row.get(1)?, row.get(2)?, row.get(3)?);
-            // A fact with no name to keep it under, or of a kind this build
-            // does not know, is left where it is.
-            if let (Some(attr), Some(value)) = (names.of(&attribute), value_of(&coded)) {
-                if let Some((_, facts)) = open.as_mut() {
-                    facts.push(Fact { attr, value, time });
-                }
+            if let Some((_, facts)) = open.as_mut() {
+                facts.extend(names.fact(&attribute, &coded, time));
             }
         }
         drop(rows);
@@ -290,21 +473,90 @@ impl SourceRef<'_> {
             return Ok(turn);
         }
         // One entity filled the turn. It is read whole, however wide.
-        let mut select = self.conn.prepare_cached(
-            "SELECT attribute_id, value_json, tx_time_ms FROM instant_triples
-             WHERE entity_id = ?1 ORDER BY attribute_id, value_json",
-        )?;
-        let mut rows = select.query([&id])?;
-        let mut whole = Vec::new();
-        while let Some(row) = rows.next()? {
-            let (attribute, coded, time): (String, String, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            if let (Some(attr), Some(value)) = (names.of(&attribute), value_of(&coded)) {
-                whole.push(Fact { attr, value, time });
-            }
-        }
-        turn.entities.push((Eid::of(&id), whole));
+        turn.entities.push((Eid::of(&id), self.entity(names, &id)?));
         turn.last = Some(id);
         Ok(turn)
+    }
+}
+
+/// A walk of the Swift file's rows: what comes first, then every entity in
+/// the order of its id.
+pub(crate) struct Walk {
+    names: Names,
+    /// What comes first, and how much of it was read.
+    first: Vec<String>,
+    read: usize,
+    /// Every entity up to this one was read. `None` until what comes first
+    /// is; then the empty text, which is before every id.
+    after: Option<String>,
+}
+
+impl Walk {
+    /// Go on from `after`. With none the walk is at its start, and first come
+    /// the entities `touched` names (what the unanswered writes changed) and
+    /// those the Swift client showed at a launch.
+    pub(crate) fn begin(
+        source: &SourceRef<'_>,
+        names: Names,
+        after: Option<String>,
+        touched: Vec<String>,
+    ) -> Result<Walk> {
+        let mut first = Vec::new();
+        if after.is_none() {
+            let mut seen: HashSet<String> = touched.iter().cloned().collect();
+            first = touched;
+            source.each_shown(&mut |id| {
+                if seen.insert(id.clone()) {
+                    first.push(id);
+                }
+                Ok(true)
+            })?;
+        }
+        Ok(Walk { names, first, read: 0, after })
+    }
+
+    /// The next whole entities, until about `facts` facts are read.
+    pub(crate) fn turn(&mut self, source: &SourceRef<'_>, facts: usize) -> Result<Turn> {
+        if self.after.is_none() {
+            let mut entities = Vec::new();
+            let mut read = 0;
+            while let Some(id) = self.first.get(self.read).filter(|_| read < facts.max(1)) {
+                let held = source.entity(&mut self.names, id)?;
+                read += held.len().max(1);
+                entities.push((Eid::of(id), held));
+                self.read += 1;
+            }
+            if self.read == self.first.len() {
+                self.after = Some(String::new());
+            }
+            if !entities.is_empty() {
+                return Ok(Turn { entities, last: self.after.clone(), done: false });
+            }
+        }
+        let turn = source.turn(&mut self.names, self.after.as_deref(), facts)?;
+        self.after = turn.last.clone().or(self.after.take());
+        Ok(turn)
+    }
+}
+
+/// The older store as this store's own connection reads it: for an entity
+/// the copy has not come to.
+#[derive(Default)]
+pub(crate) enum Behind {
+    /// None was asked for.
+    #[default]
+    Unasked,
+    Open(Source, Names),
+    /// Everything has come, or the older store is not there to be read.
+    Nothing,
+}
+
+impl Behind {
+    /// A transaction was undone, perhaps the one that brought the last rows.
+    pub(crate) fn undone(&mut self) {
+        if matches!(self, Behind::Nothing) {
+            *self = Behind::Unasked;
+        }
     }
 }
 
@@ -346,6 +598,156 @@ impl Tx<'_> {
         self.set_device_note(IMPORTING, Some("1"))
     }
 
+    /// Keep how a write is taken back out of the Swift file's rows. `at` is
+    /// its place among that client's writes.
+    pub(crate) fn keep_way_back(&mut self, at: i64, back: &BTreeMap<String, Vec<Back>>) -> Result<()> {
+        for (id, steps) in back {
+            let mut data = Vec::new();
+            for step in steps {
+                let (kind, fact) = match step {
+                    Back::Made => (MADE, None),
+                    Back::Put { attr, value, many } => (PUT | if *many { OF_MANY } else { 0 }, Some((attr, value, 0))),
+                    Back::Took { fact, many } => {
+                        (TOOK | if *many { OF_MANY } else { 0 }, Some((&fact.attr, &fact.value, fact.time)))
+                    }
+                };
+                data.push(kind);
+                if let Some((attr, value, time)) = fact {
+                    put_varint(&mut data, self.name_id(attr)? as u64);
+                    put_sval(&mut data, value);
+                    put_varint(&mut data, zigzag(time));
+                }
+            }
+            self.exec(
+                "INSERT INTO older_back (e, at, back) VALUES (?1, ?2, ?3)",
+                params![key_of(&Eid::of(id)), at, data],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The steps kept under `data`, up to one this build does not read.
+    fn read_way_back(&mut self, data: &[u8]) -> Result<Vec<Back>> {
+        let mut reader = Reader::new(data);
+        let mut steps = Vec::new();
+        while let Some(kind) = reader.byte() {
+            if kind == MADE {
+                steps.push(Back::Made);
+                continue;
+            }
+            let Some(((name, value), time)) = reader.varint().zip(read_sval(&mut reader)).zip(reader.varint()) else {
+                break;
+            };
+            let Some(attr) = self.name_of(name as i64)? else { break };
+            let many = kind & OF_MANY != 0;
+            steps.push(match kind & !OF_MANY {
+                PUT => Back::Put { attr, value, many },
+                TOOK => Back::Took { fact: Fact { attr, value, time: unzigzag(time) }, many },
+                _ => break,
+            });
+        }
+        Ok(steps)
+    }
+
+    /// The entities the older store's unanswered writes changed, by id.
+    pub(crate) fn unanswered_touched(&self) -> Result<Vec<String>> {
+        let mut read = self.tx.prepare_cached("SELECT DISTINCT e FROM older_back")?;
+        let ids = read
+            .query_map((), |r| Ok(decode_eid(r.get_ref(0)?.as_blob().unwrap_or_default())))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids.into_iter().flatten().filter_map(|id| id.to_text()).collect())
+    }
+
+    /// `facts`, all the older store holds under `key`, as they were before
+    /// the writes no server has answered: the newest of them taken out first.
+    fn before_unanswered(&mut self, key: &[u8], facts: &mut Vec<Fact>) -> Result<()> {
+        let kept = self
+            .tx
+            .prepare_cached("SELECT back FROM older_back WHERE e = ?1 ORDER BY at DESC")?
+            .query_map(params![key], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<Vec<u8>>>>()?;
+        for data in kept {
+            let steps = self.read_way_back(&data)?;
+            take_back(facts, &steps);
+        }
+        Ok(())
+    }
+
+    /// [`Tx::before_unanswered`], for what a turn read.
+    pub(crate) fn all_before_unanswered(
+        &mut self,
+        mut entities: Vec<(Eid, Vec<Fact>)>,
+    ) -> Result<Vec<(Eid, Vec<Fact>)>> {
+        if self.row("SELECT 1 FROM older_back LIMIT 1", (), |_| Ok(()))?.is_some() {
+            for (id, facts) in &mut entities {
+                self.before_unanswered(&key_of(id), facts)?;
+            }
+        }
+        Ok(entities)
+    }
+
+    /// Bring at once, until about `most` facts are read, the entities
+    /// `touched` names and, with `shown`, those the Swift client showed at a
+    /// launch. Returns how many were written.
+    pub(crate) fn older_rows_first(
+        &mut self,
+        source: &SourceRef<'_>,
+        names: &mut Names,
+        touched: &[String],
+        shown: bool,
+        most: u64,
+    ) -> Result<u64> {
+        let mut entities = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut read = 0;
+        let mut take = |id: String| -> Result<bool> {
+            if seen.insert(id.clone()) {
+                let facts = source.entity(names, &id)?;
+                read += facts.len().max(1) as u64;
+                entities.push((Eid::of(&id), facts));
+            }
+            Ok(read < most)
+        };
+        let mut more = most > 0;
+        for id in touched {
+            more = more && take(id.clone())?;
+        }
+        if shown && more {
+            source.each_shown(&mut take)?;
+        }
+        let entities = self.all_before_unanswered(entities)?;
+        self.device_import(entities)
+    }
+
+    /// The entity under `key` as the older store holds it, when its rows are
+    /// still coming and this one has not come, nor gone since. `None` when
+    /// that store holds nothing of it.
+    ///
+    /// The caller knows the device's own rows do not hold it.
+    pub(super) fn still_behind(&mut self, key: &[u8], id: &Eid) -> Result<Option<Entity>> {
+        if !self.gone_is_kept()? || self.is_gone(key)? {
+            return Ok(None);
+        }
+        let Some(text) = id.to_text() else { return Ok(None) };
+        if matches!(self.behind, Behind::Unasked) {
+            *self.behind = match self.older_rows_place()? {
+                None => Behind::Nothing,
+                Some(place) => match Source::open(&place.source) {
+                    Ok(source) => Behind::Open(source, self.swift_names()?),
+                    Err(why) => {
+                        tracing::warn!("instant-client: the older store was not opened to read one entity: {why}");
+                        Behind::Nothing
+                    }
+                },
+            };
+        }
+        let Behind::Open(source, names) = &mut *self.behind else { return Ok(None) };
+        let mut facts = source.by_ref().entity(names, &text)?;
+        self.before_unanswered(key, &mut facts)?;
+        sort(&mut facts);
+        Ok((!facts.is_empty()).then_some(Entity { facts, local: false }))
+    }
+
     /// Where the rows are being brought from and up to where they were;
     /// `None` when none are waiting.
     pub(crate) fn older_rows_place(&mut self) -> Result<Option<Place>> {
@@ -374,6 +776,7 @@ impl Tx<'_> {
     /// came is written down ([`Tx::older_rows_reached`]). Returns how many
     /// were written, and how many rows the run holds.
     pub(crate) fn older_rows_take(&mut self, entities: Vec<(Eid, Vec<Fact>)>) -> Result<(u64, u64)> {
+        let entities = self.all_before_unanswered(entities)?;
         let written = self.device_import_a_part(entities)?;
         Ok((written, self.run_rows()?))
     }
@@ -385,9 +788,17 @@ impl Tx<'_> {
             self.set_device_note(CURSOR, None)?;
             self.set_device_note(SOURCE, None)?;
             self.set_device_note(IMPORTING, None)?;
+            self.forget_way_back()?;
+            *self.behind = Behind::Nothing;
         } else if last.is_some() {
             self.set_device_note(CURSOR, last)?;
         }
+        Ok(())
+    }
+
+    /// Every row the older store's unanswered writes changed is in.
+    pub(crate) fn forget_way_back(&mut self) -> Result<()> {
+        self.exec("DELETE FROM older_back", ())?;
         Ok(())
     }
 }
@@ -399,15 +810,28 @@ impl Tx<'_> {
 /// ([`crate::Reactor::bring_older_rows`]); this is for a store with no
 /// client on it.
 pub fn bring_older_rows(store: &mut Store, facts: usize) -> Result<OlderRows> {
-    let Some((place, mut names)) = store.read(|tx| match tx.older_rows_place()? {
-        Some(place) => Ok(Some((place, tx.swift_names()?))),
+    let Some((place, names, touched)) = store.read(|tx| match tx.older_rows_place()? {
+        Some(place) => Ok(Some((place, tx.swift_names()?, tx.unanswered_touched()?))),
         None => Ok(None),
     })?
     else {
         return Ok(OlderRows::default());
     };
     let source = Source::open(&place.source)?;
-    let Turn { entities, last, done } = source.by_ref().turn(&mut names, place.after.as_deref(), facts)?;
+    let mut walk = Walk::begin(&source.by_ref(), names, place.after, touched)?;
+    // Nothing is kept of a turn but what it wrote, so what came first and is
+    // in is passed over here.
+    walk.first = store.read(|tx| {
+        let mut left = Vec::new();
+        for id in std::mem::take(&mut walk.first) {
+            let key = key_of(&Eid::of(&id));
+            if tx.device_held(&key)?.is_none() && !tx.is_gone(&key)? {
+                left.push(id);
+            }
+        }
+        Ok(left)
+    })?;
+    let Turn { entities, last, done } = walk.turn(&source.by_ref(), facts)?;
     store.write(|tx| {
         let (entities, _) = tx.older_rows_take(entities)?;
         tx.settle_whole_run()?;

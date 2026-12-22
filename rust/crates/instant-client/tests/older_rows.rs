@@ -410,6 +410,49 @@ async fn an_answer_with_some_fields_of_an_entity_still_behind_keeps_the_others()
     reactor.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_still_behind_does_not_come_back_to_an_entity_deleted_meanwhile() {
+    let dir = temp_dir("deleted-meanwhile");
+    let (swift, writer) = swift_store_of(&dir, 40);
+    // Note 35 links to note 3, and note 36 goes when it does.
+    for (holder, attribute) in [(35, LINKS), (36, "notes/owner")] {
+        writer
+            .execute(
+                "INSERT INTO instant_triples VALUES (?1, ?2, ?3, '12', 7)",
+                params![note(holder), attribute, format!(r#"{{"ref":{{"_0":"{}"}}}}"#, note(3))],
+            )
+            .unwrap();
+    }
+    let rust = dir.join("rust.sqlite");
+    migrate_from_swift_sqlite_with(&swift, &rust, None, SwiftMigrationOptions { rows_at_once: 1 }).unwrap();
+    let link = |label: &str, back: &str, cardinality: &str, on_delete: Value| {
+        json!({
+            "id": format!("a-notes-{label}"), "value-type": "ref", "cardinality": cardinality,
+            "unique?": false, "index?": false, "on-delete": on_delete,
+            "forward-identity": [format!("f-notes-{label}"), "notes", label],
+            "reverse-identity": [format!("r-notes-{label}"), "notes", back],
+        })
+    };
+    let extra_attrs = vec![
+        link("links", "linkedFrom", "many", Value::Null),
+        link("owner", "owned", "one", json!("cascade")),
+    ];
+    let mock = Mock::start(Opts { extra_attrs, ..Opts::default() }).await;
+    let reactor = client(&rust, &mock).await;
+    eventually("a session is open", async || mock.conn_count() > 0).await;
+    let gone = json!([["delete-entity", note(3), "notes"]]);
+    reactor.enqueue_named_as("w-gone".to_string(), gone, None, None).await.expect("held");
+    eventually("the delete is taken", async || reactor.waiting(&[]).await.is_empty()).await;
+
+    reactor.bring_older_rows(30).await.expect("bring the rest");
+    let notes = notes_of(&reactor).await;
+    assert!(!notes.contains_key(&note(3)), "it was deleted");
+    assert!(!notes[&note(35)].contains_key("notes/links"), "the link to it goes: {:?}", notes[&note(35)]);
+    assert!(!notes.contains_key(&note(36)), "what it owned goes with it");
+    assert_eq!(notes.len(), 38);
+    reactor.stop().await;
+}
+
 // ---------------------------------------------------------------------------
 // What the Swift client's own unanswered writes did to its rows
 // ---------------------------------------------------------------------------

@@ -232,7 +232,7 @@ pub fn namespace_of(name: &str) -> &str {
     name.split_once('/').map_or(name, |(ns, _)| ns)
 }
 
-fn sort(facts: &mut Vec<Fact>) {
+pub(super) fn sort(facts: &mut Vec<Fact>) {
     facts.sort_by(|x, y| x.attr.cmp(&y.attr).then_with(|| x.value.cmp(&y.value)));
     facts.dedup_by(|later, earlier| later.attr == earlier.attr && later.value == earlier.value);
 }
@@ -454,6 +454,12 @@ impl Tx<'_> {
         Ok(id)
     }
 
+    /// The name kept under a number.
+    pub(super) fn name_of(&mut self, id: i64) -> Result<Option<Arc<str>>> {
+        self.load_names()?;
+        Ok(self.names.by_id.get(&id).cloned())
+    }
+
     /// The number a name is kept under, if any row uses it.
     pub(super) fn known_name(&mut self, name: &str) -> Result<Option<i64>> {
         self.load_names()?;
@@ -477,9 +483,14 @@ impl Tx<'_> {
         Ok(found.map(|(n, local, data)| Held { n, entity: decode(&data, local, self.names) }))
     }
 
-    /// [`Tx::device_held`], for what it says and not where it is.
-    pub(crate) fn device_entity(&mut self, key: &[u8]) -> Result<Option<Entity>> {
-        Ok(self.device_held(key)?.and_then(|held| held.entity))
+    /// What the device holds of `id`, wherever it is: in its rows, or still
+    /// in an older store whose rows have not all come.
+    pub(crate) fn device_entity(&mut self, id: &Eid) -> Result<Option<Entity>> {
+        let key = key_of(id);
+        match self.device_held(&key)? {
+            Some(held) => Ok(held.entity),
+            None => self.still_behind(&key, id),
+        }
     }
 
     /// The entity numbered `n`, with its id.
@@ -560,13 +571,18 @@ impl Tx<'_> {
 
     /// Whether any entity that goes is written down, so that an older
     /// store's rows, still being brought over, do not bring it back.
-    fn gone_is_kept(&mut self) -> Result<bool> {
+    pub(super) fn gone_is_kept(&mut self) -> Result<bool> {
         if let Some(kept) = self.names.gone_kept {
             return Ok(kept);
         }
         let kept = self.device_note(IMPORTING)?.is_some();
         self.names.gone_kept = Some(kept);
         Ok(kept)
+    }
+
+    /// Whether the entity under `key` is one that went.
+    pub(super) fn is_gone(&self, key: &[u8]) -> Result<bool> {
+        Ok(self.row("SELECT 1 FROM device_gone WHERE e = ?1", params![key], |_| Ok(()))?.is_some())
     }
 
     /// Let go of the entity under `key`, which the device holds as `old`,
@@ -662,10 +678,8 @@ impl Tx<'_> {
                 Some((local, data)) => {
                     rows.entities.extend(decode(&data, local, self.names).map(|entity| (id.clone(), entity.facts)));
                 }
-                None => {
-                    let went = self.row("SELECT 1 FROM device_gone WHERE e = ?1", params![key], |_| Ok(()))?;
-                    rows.gone.extend(went.map(|()| id.clone()));
-                }
+                None if self.is_gone(&key)? => rows.gone.push(id.clone()),
+                None => {}
             }
         }
         Ok(rows)
@@ -723,9 +737,22 @@ impl Tx<'_> {
             // same lost nothing.
             covered |= self.cover_what_the_server_states(id, &new)?;
             let old = self.device_held(key)?;
-            let held = old.as_ref().and_then(|old| old.entity.as_ref());
+            // One an older store still holds is stated over all that store
+            // holds of it, as if it had come.
+            let behind = match &old {
+                Some(_) => None,
+                None => self.still_behind(key, id)?,
+            };
+            let held = old.as_ref().and_then(|old| old.entity.as_ref()).or(behind.as_ref());
             let entity = merged(held, new, brought, &many_links);
             if held == Some(&entity) {
+                if behind.is_some() {
+                    // It comes now, as it is: whoever reads the rows finds
+                    // what the server just stated.
+                    let n = self.write_entity(None, Tx::next_older, key, &entity, 0)?;
+                    rows.put_all(n, self.finds(id, &entity)?);
+                    changed.push(id.clone());
+                }
                 continue;
             }
             self.device_put(key, id, old.as_ref(), &entity, &mut rows)?;
@@ -848,9 +875,7 @@ impl Tx<'_> {
     /// a row it cannot read), and not what finds it. `None` for one that
     /// says nothing, or that went meanwhile.
     fn import(&mut self, unread: Option<i64>, key: &[u8], mut facts: Vec<Fact>) -> Result<Option<Held>> {
-        if facts.is_empty()
-            || self.row("SELECT 1 FROM device_gone WHERE e = ?1", params![key], |_| Ok(()))?.is_some()
-        {
+        if facts.is_empty() || self.is_gone(key)? {
             return Ok(None);
         }
         sort(&mut facts);
@@ -914,7 +939,7 @@ impl Tx<'_> {
         let mut beside: HashMap<Eid, Vec<Fact>> = HashMap::new();
         let mut held: Vec<(Eid, Entity)> = Vec::new();
         for id in &touched {
-            if let Some(entity) = self.device_entity(&key_of(id))? {
+            if let Some(entity) = self.device_entity(id)? {
                 held.push((id.clone(), entity));
             }
         }
@@ -1021,7 +1046,7 @@ impl Tx<'_> {
                 continue;
             }
             if links.iter().any(|link| link.owns) {
-                if let Some(entity) = self.device_entity(&key_of(&id))? {
+                if let Some(entity) = self.device_entity(&id)? {
                     for fact in &entity.facts {
                         for link in links.iter().filter(|link| link.owns && link.name == *fact.attr) {
                             let owned = fact.value.to_eid();
@@ -1064,7 +1089,7 @@ impl Tx<'_> {
         if let Some(state) = over.state(id) {
             return Ok(state.clone());
         }
-        Ok(self.device_entity(&key_of(id))?.map(|entity| entity.facts))
+        Ok(self.device_entity(id)?.map(|entity| entity.facts))
     }
 
     /// The entity a read met, as the device holds it under `over`.
