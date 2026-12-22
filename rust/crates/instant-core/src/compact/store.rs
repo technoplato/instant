@@ -163,6 +163,51 @@ impl Holders {
     }
 }
 
+/// A step of a transaction ([`CompactStore::transact_in_place`]).
+pub trait Step {
+    /// The step itself: `["add-triple", entity, attribute, value]` and its
+    /// like.
+    fn parts(&self) -> &[Value];
+
+    /// The time of a triple the step makes. `None`: a new one, later than
+    /// any this process has given.
+    fn made_at(&self) -> Option<i64> {
+        None
+    }
+}
+
+impl Step for [Value] {
+    fn parts(&self) -> &[Value] {
+        self
+    }
+}
+
+impl Step for Vec<Value> {
+    fn parts(&self) -> &[Value] {
+        self
+    }
+}
+
+/// A step, and the time of the triple it makes.
+///
+/// For a caller that applies one write again and again, or a part of it at a
+/// time: what the write made then has one time, whenever it is applied.
+#[derive(Clone, Copy, Debug)]
+pub struct MadeAt<'a> {
+    pub step: &'a [Value],
+    pub time: i64,
+}
+
+impl Step for MadeAt<'_> {
+    fn parts(&self) -> &[Value] {
+        self.step
+    }
+
+    fn made_at(&self) -> Option<i64> {
+        Some(self.time)
+    }
+}
+
 /// A value on its way to an entity.
 struct Add {
     a: AttrSym,
@@ -171,8 +216,9 @@ struct Add {
     only: bool,
     v: SVal,
     /// The time it carries. One without keeps the time of the triple that is
-    /// held already, or gets a new one.
+    /// held already, or gets the one its step makes it at.
     time: Option<(i64, u32)>,
+    made: Option<i64>,
 }
 
 /// One pending write's record: what it changed, so that it can be taken off.
@@ -325,6 +371,8 @@ pub struct CompactStore {
     /// Working table of `apply_result`, kept between results so that it is
     /// allocated once. Always empty outside one.
     partly: HashMap<Eid, u64>,
+    /// Its entities stand alone ([`CompactStore::apart`]).
+    apart: bool,
     pub cardinality_inference: Option<bool>,
     pub use_date_objects: Option<bool>,
 }
@@ -357,6 +405,7 @@ impl Clone for CompactStore {
             // A copy is not the store a kept answer follows.
             changes: None,
             partly: HashMap::new(),
+            apart: self.apart,
             cardinality_inference: self.cardinality_inference,
             use_date_objects: self.use_date_objects,
         }
@@ -421,8 +470,22 @@ impl CompactStore {
             recording: None,
             changes: None,
             partly: HashMap::new(),
+            apart: false,
             cardinality_inference: None,
             use_date_objects: None,
+        }
+    }
+
+    /// A store whose entities stand alone: who links to whom is not kept, so
+    /// a delete takes the entity it names and no other.
+    ///
+    /// For a caller that holds a few entities at a time and finds itself what
+    /// a delete takes with it: an entity of thousands of links goes in and
+    /// out at the cost of its triples.
+    pub fn apart() -> Self {
+        CompactStore {
+            apart: true,
+            ..CompactStore::new()
         }
     }
 
@@ -655,6 +718,9 @@ impl CompactStore {
     /// Bring the reverse-link index in step with an entity's change: one walk
     /// over what it was and what it is, which stand in the same order.
     fn relink(&mut self, id: &Eid, old: &[Datom], new: &[Datom]) {
+        if self.apart {
+            return;
+        }
         let CompactStore { links, attr_is_ref, .. } = self;
         let mut old = old.iter().filter(|d| attr_is_ref[d.a as usize]).peekable();
         let mut new = new.iter().filter(|d| attr_is_ref[d.a as usize]).peekable();
@@ -684,6 +750,13 @@ impl CompactStore {
         }
     }
 
+    /// Take an entity out of the store, whole, with what points at it left as
+    /// it is. Returns its triples.
+    pub fn let_go(&mut self, id: &Eid) -> Option<Datoms> {
+        let pass = self.pass;
+        self.set_entity(id, None, pass)
+    }
+
     /// Put `adds` among an entity's triples, one after the other, and replace
     /// the entity once: what it would be after each in turn.
     fn add_to(&mut self, id: &Eid, adds: Vec<Add>) {
@@ -697,7 +770,7 @@ impl CompactStore {
         // More values of attributes that hold many: put in order at the end,
         // all at once. With each, whether it came with its time.
         let mut more: Vec<(Datom, bool)> = Vec::new();
-        for Add { a, only, v, time } in adds {
+        for Add { a, only, v, time, made } in adds {
             let timed = time.is_some();
             let mut datom = Datom { v, t: 0, a, flags: 0 };
             let place = next.binary_search_by(|held| {
@@ -707,7 +780,7 @@ impl CompactStore {
             (datom.t, datom.flags) = match (time, place) {
                 (Some(time), _) => time,
                 (None, Ok(at)) => (next[at].t, next[at].flags),
-                (None, Err(_)) => (next_created_at(), 0),
+                (None, Err(_)) => (made.unwrap_or_else(next_created_at), 0),
             };
             match place {
                 _ if only => {
@@ -1219,6 +1292,7 @@ impl CompactStore {
                     only: attr.has_ea(),
                     v: SVal::from_value(&triple[2]),
                     time: triple.get(3).map(|t| self.encode_time(RawT::Value(t))),
+                    made: None,
                 });
             }
             if adds.is_empty() || added.peek().is_some_and(|next| next[0] == triple[0]) {
@@ -1462,6 +1536,10 @@ impl CompactStore {
     /// `store::add_triple`: add a triple, replacing the attribute's value
     /// when the attribute holds one value per entity.
     pub fn add_triple(&mut self, attrs: &AttrsStore, raw: &[Value]) {
+        self.add_one(attrs, raw, None);
+    }
+
+    fn add_one(&mut self, attrs: &AttrsStore, raw: &[Value], made: Option<i64>) {
         let Some((id, resolved_value)) = self.resolve(raw) else { return };
         if raw.len() < 3 {
             return;
@@ -1474,6 +1552,7 @@ impl CompactStore {
             only: attr.has_ea(),
             v: SVal::from_value(resolved_value.as_ref().unwrap_or(&raw[2])),
             time: None,
+            made,
         };
         self.add_to(&id, vec![add]);
     }
@@ -1523,6 +1602,7 @@ impl CompactStore {
             only: true,
             v: SVal::from_value(&immutable_deep_merge(&current.v.to_value(), update)),
             time: Some((current.t, current.flags)),
+            made: None,
         };
         self.add_to(&id, vec![merged]);
     }
@@ -1552,7 +1632,9 @@ impl CompactStore {
             let mut next: Vec<Datom> = Vec::new();
             for of_attr in held.chunk_by(|x, y| x.a == y.a) {
                 let Some(attr) = attrs.get_attr(self.attr_id(of_attr[0].a)) else { continue };
-                if let (Some("cascade"), Some(owned)) = (attr.on_delete_reverse.as_deref(), attr.rev_etype()) {
+                if let (Some("cascade"), Some(owned), false) =
+                    (attr.on_delete_reverse.as_deref(), attr.rev_etype(), self.apart)
+                {
                     with_it.extend(of_attr.iter().map(|d| (d.v.to_value(), Some(owned.to_string()))));
                 }
                 if etype.is_some_and(|etype| attr.fwd_etype() != etype) {
@@ -1616,7 +1698,11 @@ impl CompactStore {
                 reads_the_store: true,
             })
             .collect();
-        let mut fresh = CompactStore::from_triples(attrs, &triples, self.cardinality_inference, self.use_date_objects);
+        let mut fresh = CompactStore::new();
+        fresh.apart = self.apart;
+        fresh.cardinality_inference = self.cardinality_inference;
+        fresh.use_date_objects = self.use_date_objects;
+        fresh.apply_result(attrs, &triples);
         fresh.pass = self.pass;
         fresh.layers = names;
         fresh.base_snapshot = base_snapshot;
@@ -1626,11 +1712,12 @@ impl CompactStore {
     }
 
     /// `store::apply_tx_step`.
-    pub fn apply_tx_step(&mut self, attrs: &mut AttrsStore, step: &[Value]) {
+    pub fn apply_tx_step<S: Step + ?Sized>(&mut self, attrs: &mut AttrsStore, step: &S) {
+        let (step, made) = (step.parts(), step.made_at());
         let Some(action) = step.first().and_then(Value::as_str) else { return };
         let args = &step[1..];
         match action {
-            "add-triple" => self.add_triple(attrs, args),
+            "add-triple" => self.add_one(attrs, args, made),
             "deep-merge-triple" => self.merge_triple(attrs, args),
             "retract-triple" => self.retract_triple(attrs, args),
             "delete-entity" => self.delete_entity(attrs, args),
@@ -1663,13 +1750,13 @@ impl CompactStore {
     ///
     /// Consecutive plain `add-triple` steps of one entity (a row written
     /// with many fields) replace the entity once, not once per field.
-    pub fn transact_in_place(&mut self, attrs: &mut AttrsStore, steps: &[Vec<Value>]) {
-        if steps.iter().any(|step| step_reads_the_store(step)) {
+    pub fn transact_in_place<S: Step>(&mut self, attrs: &mut AttrsStore, steps: &[S]) {
+        if steps.iter().any(|step| step_reads_the_store(step.parts())) {
             self.note_read();
         }
-        let kept: Vec<&Vec<Value>> = steps
+        let kept: Vec<&S> = steps
             .iter()
-            .filter(|step| self.passes_mode(attrs, step))
+            .filter(|step| self.passes_mode(attrs, step.parts()))
             .collect();
         let mut at = 0;
         while at < kept.len() {
@@ -1686,17 +1773,21 @@ impl CompactStore {
 
     /// A run of plain `add-triple` steps of one entity, applied together:
     /// what [`Self::add_triple`] would leave after each in turn.
-    fn add_triples(&mut self, attrs: &AttrsStore, steps: &[&Vec<Value>]) {
-        let known = steps.iter().filter_map(|step| Some((attrs.get_attr(step[2].as_str()?)?, &step[3])));
+    fn add_triples<S: Step>(&mut self, attrs: &AttrsStore, steps: &[&S]) {
+        let known = steps.iter().filter_map(|step| {
+            let parts = step.parts();
+            Some((attrs.get_attr(parts[2].as_str()?)?, &parts[3], step.made_at()))
+        });
         let adds = known
-            .map(|(attr, v)| Add {
+            .map(|(attr, v, made)| Add {
                 a: self.intern_attr(&attr.id, attr.is_ref()),
                 only: attr.has_ea(),
                 v: SVal::from_value(v),
                 time: None,
+                made,
             })
             .collect();
-        self.add_to(&Eid::from_value(&steps[0][1]), adds);
+        self.add_to(&Eid::from_value(&steps[0].parts()[1]), adds);
     }
 
     fn passes_mode(&self, attrs: &mut AttrsStore, step: &[Value]) -> bool {
@@ -1804,20 +1895,18 @@ fn step_reads_the_store(step: &[Value]) -> bool {
 
 /// How many steps from the start of `steps` are plain `add-triple`s of one
 /// entity: its id a string, no lookup, no mode.
-fn plain_adds_of_one_entity(steps: &[&Vec<Value>]) -> usize {
+fn plain_adds_of_one_entity<S: Step>(steps: &[&S]) -> usize {
     fn plain(step: &[Value]) -> bool {
         step.len() >= 4
             && step[0].as_str() == Some("add-triple")
             && step[1].is_string()
             && !step[3].as_array().is_some_and(|v| v.len() == 2)
     }
-    let Some(first) = steps.first().filter(|step| plain(step)) else {
+    let mut steps = steps.iter().map(|step| step.parts());
+    let Some(first) = steps.next().filter(|step| plain(step)) else {
         return 0;
     };
-    steps
-        .iter()
-        .take_while(|step| plain(step) && step[1] == first[1])
-        .count()
+    1 + steps.take_while(|step| plain(step) && step[1] == first[1]).count()
 }
 
 /// The entity a link's value points at.

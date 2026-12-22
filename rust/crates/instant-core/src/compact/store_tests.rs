@@ -194,3 +194,80 @@ fn an_entity_of_many_triples_restated_as_held_has_not_changed() {
     let read = probe::triples_read();
     assert!(read <= 16 * IN_ALL as u64, "{read} triples read, for {IN_ALL} in all");
 }
+
+/// The triples of an entity as `(attribute, value, time)`.
+fn held(store: &CompactStore, id: &str) -> Vec<(String, String, Option<i64>)> {
+    let said = |datom: &Datom| {
+        let value = datom.v.to_value();
+        let value = value.as_str().map_or_else(|| value.to_string(), str::to_string);
+        (store.attr_id(datom.a).to_string(), value, datom.time())
+    };
+    let mut held: Vec<_> = store.entity(&Eid::of(id)).into_iter().flat_map(|datoms| datoms.iter().map(said)).collect();
+    held.sort();
+    held
+}
+
+fn said(attr: &str, value: &str, time: i64) -> (String, String, Option<i64>) {
+    (attr.to_string(), value.to_string(), Some(time))
+}
+
+/// A write that is applied again later, or a part of it at a time, makes the
+/// same triples each time, their times too.
+#[test]
+fn what_a_step_makes_has_the_time_its_caller_gives_it() {
+    let mut attrs = world();
+    let steps = [
+        step("add-triple", "a", "note-id", "a"),
+        step("add-triple", "a", "note-text", "one"),
+        step("deep-merge-triple", "a", "note-text", "two"),
+        step("add-triple", "a", "note-author", "ann"),
+        step("add-triple", "a", "note-text", "three"),
+    ];
+    let at = |times: [i64; 5]| -> Vec<MadeAt<'_>> {
+        steps.iter().zip(times).map(|(step, time)| MadeAt { step, time }).collect()
+    };
+    // Two writes, together and one after the other.
+    let mut together = CompactStore::new();
+    together.transact_in_place(&mut attrs, &at([10, 10, 10, 20, 20]));
+    let mut apart = CompactStore::new();
+    apart.transact_in_place(&mut attrs, &at([10, 10, 10, 20, 20])[..3]);
+    apart.transact_in_place(&mut attrs, &at([10, 10, 10, 20, 20])[3..]);
+    let expected = [said("note-author", "ann", 20), said("note-id", "a", 10), said("note-text", "three", 20)];
+    assert_eq!(held(&together, "a"), expected);
+    assert_eq!(held(&apart, "a"), expected);
+
+    // What is said as it is held keeps the time it has.
+    together.transact_in_place(&mut attrs, &at([30; 5])[..1]);
+    together.transact_in_place(&mut attrs, &at([30; 5])[3..]);
+    assert_eq!(held(&together, "a"), expected);
+}
+
+/// A caller that applies the steps of one entity at a time, and knows itself
+/// what a delete takes with it.
+#[test]
+fn entities_that_stand_apart_come_and_go_alone() {
+    let mut attrs = world();
+    let mut store = CompactStore::apart();
+    let mut steps: Vec<Vec<Value>> = vec![step("add-triple", "board", "board-id", "board")];
+    steps.extend((0..NOTES).map(|n| step("add-triple", "board", "board-notes", &note(n))));
+    steps.push(step("add-triple", &note(1), "note-id", &note(1)));
+    store.transact_in_place(&mut attrs, &steps);
+    assert_eq!(store.links_to(&Eid::of(&note(1))), [], "who links to whom is not kept");
+
+    // In and out at the cost of its triples.
+    probe::reset();
+    let board = store.let_go(&Eid::of("board")).expect("held");
+    assert_eq!(board.len(), 1 + NOTES);
+    assert_eq!((store.entity_count(), store.len()), (1, 1));
+    assert_eq!(probe::triples_read(), 0);
+
+    // The delete of a board leaves the note it owned, and that of the note
+    // the board's link to it.
+    store.transact_in_place(&mut attrs, &steps);
+    store.transact_in_place(&mut attrs, &[vec![val!("delete-entity"), val!(note(1)), val!("notes")]]);
+    assert_eq!(store.entity(&Eid::of("board")).map(|board| board.len()), Some(1 + NOTES));
+    store.transact_in_place(&mut attrs, &steps);
+    store.transact_in_place(&mut attrs, &[vec![val!("delete-entity"), val!("board"), val!("boards")]]);
+    assert!(store.entity(&Eid::of("board")).is_none());
+    assert!(store.entity(&Eid::of(&note(1))).is_some());
+}
