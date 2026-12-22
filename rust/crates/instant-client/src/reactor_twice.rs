@@ -51,7 +51,7 @@ struct Said {
 }
 
 impl Said {
-    fn add(&mut self, steps: &Value, attrs: Option<&AttrsStore>) {
+    fn add(&mut self, steps: &Value, attrs: &AttrsStore) {
         for (place, slot) in slots_by_step(steps, attrs) {
             let step = &steps[place];
             // An entity named by a lookup may be another one by now.
@@ -62,10 +62,7 @@ impl Said {
             }
             // How many values an attribute holds is in the catalog. Without
             // that, a value says something of itself alone.
-            let known = step[2]
-                .as_str()
-                .zip(attrs)
-                .is_some_and(|(written, attrs)| named_attrs::attribute_of(written, attrs).is_some());
+            let known = step[2].as_str().is_some_and(|written| named_attrs::attribute_of(written, attrs).is_some());
             if slot.said.is_some() && known {
                 self.set.insert((slot.entity.clone(), slot.facet.clone()));
             }
@@ -95,7 +92,7 @@ impl Said {
 
     /// The places of the steps that still say something after what is said
     /// here. `None` when all do.
-    fn leaves(&self, steps: &Value, attrs: Option<&AttrsStore>) -> Option<Vec<usize>> {
+    fn leaves(&self, steps: &Value, attrs: &AttrsStore) -> Option<Vec<usize>> {
         let slots = slots_by_step(steps, attrs);
         let undone: HashSet<usize> = slots
             .iter()
@@ -149,7 +146,7 @@ pub(super) fn said_again(s: &mut ReactorState, mut taken: Vec<String>) -> Vec<St
     if !s.pending_mutations[..last].iter().any(waits) {
         return taken;
     }
-    let attrs = s.attrs_store.as_ref();
+    let attrs = s.catalogs.all();
     let mut said = Said::default();
     let mut left: Vec<(usize, Vec<usize>)> = Vec::new();
     for (place, write) in s.pending_mutations[..=last].iter().enumerate().rev() {
@@ -195,7 +192,7 @@ pub(super) fn said_again_before(s: &mut ReactorState) {
 fn keep_only(s: &mut ReactorState, place: usize, steps: &[usize]) {
     let number = s.next_event_id;
     s.next_event_id += 1;
-    let attrs = s.attrs_store.as_ref();
+    let attrs = s.catalogs.all();
     let write = &mut s.pending_mutations[place];
     write.tx_steps = Arc::new(steps.iter().map(|step| write.tx_steps[*step].clone()).collect());
     write.tx_steps_json = steps.iter().map(|step| write.tx_steps_json[*step].clone()).collect();
@@ -261,7 +258,7 @@ fn judge(s: &ReactorState, place: usize) -> Verdict {
     if unshown.is_empty() {
         return Verdict::Taken;
     }
-    let attrs = s.attrs_store.as_ref();
+    let attrs = s.catalogs.all();
     let slots: HashMap<usize, Slot> = slots_by_step(steps, attrs).into_iter().collect();
 
     // Only a write that names one of the same entities can say it too.

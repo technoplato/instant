@@ -161,10 +161,11 @@ pub struct FfiOpenOptions {
     pub local_answers: bool,
     /// The attributes the host declares, as JSON: an array, each as the
     /// server states one (`id`, `forward-identity`, `value-type`,
-    /// `cardinality`…). A store that never had a session holds no catalog;
-    /// with these and `local_answers` it shows a write that names its
-    /// attributes (`namespace/name`). They are used for nothing else, and
-    /// not at all once the store holds the server's catalog.
+    /// `cardinality`…). What the device holds is shown by the server's and
+    /// by those of these that the server has not said. So a device that
+    /// never had a session shows its own writes (a query, with
+    /// `local_answers`), and so does an app whose new version names a new
+    /// field. Nothing is sent or stored by them.
     #[uniffi(default = None)]
     pub declared_attrs: Option<String>,
     /// Let go of each refused write once later accepted writes of this

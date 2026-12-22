@@ -61,9 +61,10 @@ public final class RustEngine: @unchecked Sendable {
     /// answers. Off, such a query has nothing to pull until then.
     public var localAnswers: Bool
     /// The attributes the host declares, as JSON: an array, each as the server states one (`id`,
-    /// `forward-identity`, `value-type`, `cardinality`…). A store that never had a session holds no catalog; with
-    /// these and `localAnswers` it shows a write that names its attributes (`namespace/name`). They are used for
-    /// nothing else, and not at all once the store holds the server's catalog.
+    /// `forward-identity`, `value-type`, `cardinality`…). What the device holds is shown by the server's and by
+    /// those of these that the server has not said. So a device that never had a session shows its own writes (a
+    /// query, with `localAnswers`), and so does an app whose new version names a new field. Nothing is sent or
+    /// stored by them.
     public var declaredAttributes: String?
     /// Let go of each refused write once later accepted writes of this device have set everything it set. Those
     /// already covered go when the store opens, each later one as it is covered. A refusal nothing covers is the

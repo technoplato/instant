@@ -61,7 +61,7 @@ pub type Ident = (String, String, String);
 
 /// An attribute definition as stored in the InstantDB server's attr catalog.
 /// JSON keys use kebab-case (e.g. "forward-identity", "value-type").
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstantDBAttr {
     pub id: String,
 

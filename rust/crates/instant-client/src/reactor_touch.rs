@@ -34,18 +34,9 @@ pub(super) struct Touched {
 }
 
 impl Touched {
-    /// Every namespace.
-    pub(super) fn everything() -> Touched {
-        Touched {
-            all: true,
-            namespaces: HashSet::new(),
-        }
-    }
-
-    /// What `writes` touch, read by `attrs`. With no catalog nothing can be
-    /// placed, so everything is touched.
+    /// What `writes` touch, read by `attrs`.
     pub(super) fn by<'a>(
-        attrs: Option<&AttrsStore>,
+        attrs: &AttrsStore,
         writes: impl IntoIterator<Item = &'a PendingMutation>,
     ) -> Touched {
         let mut touched = Touched::default();
@@ -59,10 +50,7 @@ impl Touched {
     }
 
     /// What one write's steps touch.
-    pub(super) fn of_steps(attrs: Option<&AttrsStore>, steps: &[Vec<CoreValue>]) -> Touched {
-        let Some(attrs) = attrs else {
-            return Touched::everything();
-        };
+    pub(super) fn of_steps(attrs: &AttrsStore, steps: &[Vec<CoreValue>]) -> Touched {
         let mut touched = Touched::default();
         for step in steps {
             touched.add_step(attrs, step);
@@ -119,7 +107,7 @@ impl Touched {
     }
 
     /// Whether these writes can change the answer of `query`.
-    pub(super) fn may_change(&self, query: &Value, attrs: Option<&AttrsStore>) -> bool {
+    pub(super) fn may_change(&self, query: &Value, attrs: &AttrsStore) -> bool {
         if self.all {
             return true;
         }
@@ -139,8 +127,8 @@ pub(super) struct Reads {
 }
 
 impl Reads {
-    pub(super) fn of(query: &Value, attrs: Option<&AttrsStore>) -> Reads {
-        let (Some(q), Some(attrs)) = (query.as_object(), attrs) else {
+    pub(super) fn of(query: &Value, attrs: &AttrsStore) -> Reads {
+        let Some(q) = query.as_object() else {
             return Reads {
                 all: true,
                 namespaces: HashSet::new(),
@@ -267,13 +255,13 @@ mod tests {
     #[test]
     fn a_line_touches_its_namespace_and_both_ends_of_a_link() {
         let attrs = catalog();
-        let text = Touched::of_steps(Some(&attrs), &[step("add-triple", "seg-text")]);
+        let text = Touched::of_steps(&attrs, &[step("add-triple", "seg-text")]);
         assert!(!text.all);
         assert_eq!(
             text.namespaces,
             HashSet::from(["transcriptionSegments".to_owned()])
         );
-        let link = Touched::of_steps(Some(&attrs), &[step("add-triple", "seg-rec")]);
+        let link = Touched::of_steps(&attrs, &[step("add-triple", "seg-rec")]);
         assert_eq!(
             link.namespaces,
             HashSet::from(["transcriptionSegments".to_owned(), "recordings".to_owned()])
@@ -283,10 +271,10 @@ mod tests {
     #[test]
     fn what_cannot_be_placed_touches_everything() {
         let attrs = catalog();
-        assert!(Touched::of_steps(Some(&attrs), &[step("add-triple", "no-such-attr")]).all);
+        assert!(Touched::of_steps(&attrs, &[step("add-triple", "no-such-attr")]).all);
         assert!(
             Touched::of_steps(
-                Some(&attrs),
+                &attrs,
                 &[vec![
                     CoreValue::from("delete-entity"),
                     CoreValue::from("e1")
@@ -294,35 +282,36 @@ mod tests {
             )
             .all
         );
-        assert!(Touched::of_steps(Some(&attrs), &[vec![CoreValue::from("add-attr")]]).all);
-        assert!(Touched::of_steps(None, &[step("add-triple", "seg-text")]).all);
+        assert!(Touched::of_steps(&attrs, &[vec![CoreValue::from("add-attr")]]).all);
+        let none = AttrsStore::new(HashMap::new(), None);
+        assert!(Touched::of_steps(&none, &[step("add-triple", "seg-text")]).all);
     }
 
     #[test]
     fn a_query_reads_its_keys_its_links_and_its_where_paths() {
         let attrs = catalog();
-        let line = Touched::of_steps(Some(&attrs), &[step("add-triple", "seg-text")]);
-        let email = Touched::of_steps(Some(&attrs), &[step("add-triple", "user-email")]);
+        let line = Touched::of_steps(&attrs, &[step("add-triple", "seg-text")]);
+        let email = Touched::of_steps(&attrs, &[step("add-triple", "user-email")]);
 
         let tags = serde_json::json!({"tags": {}});
         assert!(
-            !line.may_change(&tags, Some(&attrs)),
+            !line.may_change(&tags, &attrs),
             "tags never read a line"
         );
 
         let lines = serde_json::json!({"transcriptionSegments": {}});
-        assert!(line.may_change(&lines, Some(&attrs)));
+        assert!(line.may_change(&lines, &attrs));
 
         // Recordings with their segments nested: a line changes them.
         let nested = serde_json::json!({"recordings": {"segments": {}}});
-        assert!(line.may_change(&nested, Some(&attrs)));
-        assert!(!email.may_change(&nested, Some(&attrs)));
+        assert!(line.may_change(&nested, &attrs));
+        assert!(!email.may_change(&nested, &attrs));
 
         // A where path through two links reaches $users.
         let by_owner = serde_json::json!({"transcriptionSegments": {"$": {"where": {"or": [{"recording.owner.email": "x"}]}}}});
-        assert!(email.may_change(&by_owner, Some(&attrs)));
+        assert!(email.may_change(&by_owner, &attrs));
 
         // A query this cannot read is read whole.
-        assert!(line.may_change(&serde_json::json!("not an object"), Some(&attrs)));
+        assert!(line.may_change(&serde_json::json!("not an object"), &attrs));
     }
 }

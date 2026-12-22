@@ -61,9 +61,9 @@ pub(super) struct Writes {
     pub(super) durable: Option<Durable>,
     /// The event ids the disk holds as outbox rows.
     held: HashSet<String>,
-    /// A fingerprint of the catalog last written (or read back at launch),
-    /// so that a session with the same catalog writes nothing.
-    saved_attrs: Option<u64>,
+    /// The server's attributes last written (or read back at launch): a
+    /// session that says the same ones writes nothing.
+    saved_attrs: Option<super::Attributes>,
     /// What is on the wire, and what the server's answers have taught about
     /// the writes still waiting ("Sending", below).
     line: Line,
@@ -196,7 +196,7 @@ fn takes_place_of(s: &ReactorState, steps: &Value, at: i64, id: &str) -> Option<
     if !waits_unsent || !in_order || !s.writes.turns.none_is_out() {
         return None;
     }
-    let attrs = s.attrs_store.as_ref().or(s.declared_attrs.as_ref())?;
+    let attrs = s.catalogs.all();
     let set = row_set(steps, attrs)?;
     (row_set(&last.tx_steps_json, attrs)? == set).then(|| (last.event_id, last.client_event_id.clone()))
 }
@@ -446,7 +446,7 @@ fn entity_key(value: &Value) -> String {
 /// slot, and such a refusal was never superseded. The name is also what
 /// stays the same when the server's ids are not known yet (a write made
 /// before any session) and once they are.
-fn slots_of(steps: &Value, attrs: Option<&AttrsStore>) -> Vec<Slot> {
+fn slots_of(steps: &Value, attrs: &AttrsStore) -> Vec<Slot> {
     slots_by_step(steps, attrs).into_iter().map(|(_, slot)| slot).collect()
 }
 
@@ -455,7 +455,7 @@ fn slots_of(steps: &Value, attrs: Option<&AttrsStore>) -> Vec<Slot> {
 /// A slot also carries what the step said, when the step is a plain insert
 /// on an entity named by its id: the value, which the server's own rows can
 /// then be held against ([`note_shown`]).
-fn slots_by_step(steps: &Value, attrs: Option<&AttrsStore>) -> Vec<(usize, Slot)> {
+fn slots_by_step(steps: &Value, attrs: &AttrsStore) -> Vec<(usize, Slot)> {
     let steps = steps.as_array().map(Vec::as_slice).unwrap_or_default();
     // An attribute the write itself declares is not in the catalog yet: what
     // it is called is in the step that declares it.
@@ -480,7 +480,7 @@ fn slots_by_step(steps: &Value, attrs: Option<&AttrsStore>) -> Vec<(usize, Slot)
         match parts.first().and_then(Value::as_str) {
             Some(action @ ("add-triple" | "deep-merge-triple" | "retract-triple")) if parts.len() >= 3 => {
                 let Some(written) = parts[2].as_str() else { continue };
-                let known = attrs.and_then(|a| a.get_attr(written));
+                let known = attrs.get_attr(written);
                 let many = known.is_some_and(|attr| !attr.has_ea());
                 let attribute = match known {
                     Some(attr) => format!("{}/{}", attr.fwd_etype(), attr.fwd_label()),
@@ -600,9 +600,9 @@ impl Reactor {
             if !catalog.is_empty() {
                 let catalog = AttrsStore::new(catalog, None);
                 if whole {
-                    s.writes.saved_attrs = Some(catalog_rows(&catalog).1);
+                    s.writes.saved_attrs = Some(catalog.attrs.clone());
                 }
-                s.attrs_store = Some(catalog);
+                s.catalogs.server_says(catalog);
             }
             s.writes.saved_user = Some(user.clone());
             s.writes.last_made = outbox.iter().map(|row| row.created_at_ms).max().unwrap_or(0);
@@ -686,7 +686,7 @@ impl Reactor {
         chunks: &[instant_core::instatx::TransactionChunk],
     ) -> Result<QueuedWrite> {
         self.make(event_id, None, None, |s| {
-            let attrs = s.attrs_store.as_mut().ok_or(ClientError::AttrsNotReady)?;
+            let attrs = s.catalogs.server().ok_or(ClientError::AttrsNotReady)?;
             let steps = instant_core::instaml::transform(
                 &instant_core::instaml::TransformCtx {
                     attrs_store: attrs,
@@ -698,7 +698,7 @@ impl Reactor {
             // Auto-schema mints an attribute for a field's first write. It
             // is in the catalog before the lock is let go, so the next
             // write is built from it and mints no second one.
-            super::absorb_add_attr_steps(attrs, &steps);
+            s.catalogs.learn(&steps);
             Ok(Value::Array(
                 steps
                     .into_iter()
@@ -733,7 +733,7 @@ impl Reactor {
         made_at_ms: Option<i64>,
     ) -> Result<QueuedWrite> {
         self.make(event_id, host_body, made_at_ms, |s| {
-            Ok(match &s.attrs_store {
+            Ok(match s.catalogs.server() {
                 Some(attrs) if named_attrs::may_be_named(&steps) => match named_attrs::resolve(&steps, attrs) {
                     Ok(Some(named)) => named,
                     Ok(None) | Err(_) => steps,
@@ -781,7 +781,7 @@ impl Reactor {
             let over = takes_place_of(s, &tx_steps, created_at_ms, &client_event_id);
             let turn = s.writes.turns.take(over.as_ref().map(|(event_id, _)| *event_id), &s.writes.line);
             let on_disk = s.writes.durable.as_ref().map(|durable| {
-                let slots = slots_of(&tx_steps, s.attrs_store.as_ref());
+                let slots = slots_of(&tx_steps, s.catalogs.all());
                 let (id, steps) = (client_event_id.clone(), tx_steps.to_string());
                 let over = over.as_ref().map(|(_, id)| id.clone());
                 durable.begin(move |tx| {
@@ -832,7 +832,7 @@ impl Reactor {
     /// one trip to the store: what a page of writes was made from is read
     /// with the page, not write by write.
     pub async fn held_writes(&self, event_ids: &[String]) -> Result<Vec<Option<crate::persist::HeldWrite>>> {
-        let attrs = self.state.read().await.attrs_store.clone();
+        let attrs = self.attrs_store().await;
         let event_ids = event_ids.to_vec();
         let mut held = self
             .store()
@@ -965,9 +965,9 @@ impl Reactor {
             ..Default::default()
         };
         // A catalog may have come since its steps were built with none.
-        if let Some(attrs) = s.attrs_store.clone() {
+        if let Some(attrs) = s.catalogs.server() {
             let store = s.writes.durable.as_ref().filter(|_| entering.on_disk);
-            let _ = name_write(&mut write, &attrs, store);
+            let _ = name_write(&mut write, attrs, store);
         }
         // The one whose place it takes, unless its host took it back.
         let over = entering
@@ -979,11 +979,10 @@ impl Reactor {
             write.replaced = gone.replaced;
             write.replaced.push(gone.event_id);
         }
-        let touched = write.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
-        let steps = write.tx_steps.clone();
+        let touched = write.touches(s.catalogs.all());
         let place = place_in(&s.pending_mutations, write.created_at_ms, &client_event_id);
         s.pending_mutations.insert(place, write);
-        super::device_rt::wrote(s, &steps);
+        super::device_rt::wrote(s, &s.pending_mutations[place]);
         s.pending_txs.insert(
             event_id,
             PendingTx {
@@ -1095,7 +1094,7 @@ impl Reactor {
         let (created_at_ms, turn, resent) = {
             let mut s = self.state.write().await;
             let s = &mut *s;
-            let attrs = s.attrs_store.clone();
+            let server = s.catalogs.server().cloned();
             let created_at_ms = s.writes.made_at(None);
             let turn = s.writes.turns.take(None, &s.writes.line);
             let resent = store.begin(move |tx| {
@@ -1107,10 +1106,10 @@ impl Reactor {
                         "refusal {id}'s steps are not JSON; it is left refused"
                     ))
                 })?;
-                let named = match &attrs {
+                let named = match &server {
                     Some(attrs) if named_attrs::may_be_named(&written) => {
                         match named_attrs::resolve(&written, attrs) {
-                            Ok(named) => named,
+                            Ok(named) => named.map(|steps| (slots_of(&steps, attrs), steps)),
                             Err(unknown) => return Ok(Err(unknown)),
                         }
                     }
@@ -1120,8 +1119,7 @@ impl Reactor {
                     return Ok(Ok(None));
                 };
                 let steps = match named {
-                    Some(steps) => {
-                        let slots = slots_of(&steps, attrs.as_ref());
+                    Some((slots, steps)) => {
                         tx.replace_steps(&resent.event_id, &steps.to_string(), &slots)?;
                         steps
                     }
@@ -1273,9 +1271,9 @@ impl Withdrawn {
         };
         let gone = s.pending_mutations.remove(index);
         tell(&mut s.pending_txs, &s.writes, &gone, || Err(ClientError::TakenBack));
-        super::device_rt::wrote(s, &gone.tx_steps);
+        super::device_rt::wrote(s, &gone);
         s.writes.line.forget(&gone.client_event_id, &s.pending_mutations);
-        let touched = gone.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
+        let touched = gone.touches(s.catalogs.all());
         Reactor::recompute_queries_touched(s, &touched, &[]);
         reconcile(s);
         count_unanswered(s);
@@ -1339,8 +1337,8 @@ impl Reactor {
             }
             let mut touched = super::touch::Touched::default();
             for write in gone {
-                super::device_rt::wrote(s, &write.tx_steps);
-                touched.extend(&write.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref())));
+                super::device_rt::wrote(s, &write);
+                touched.extend(&write.touches(s.catalogs.all()));
                 s.writes.held.remove(&write.client_event_id);
                 s.writes.line.suspect.retain(|id| id != &write.client_event_id);
                 tell(&mut s.pending_txs, &s.writes, &write, || Err(ClientError::TakenBack));
@@ -1586,7 +1584,7 @@ struct Shape<'a> {
     parts: Vec<(&'a str, &'a str, Mode)>,
 }
 
-fn shape_of<'a>(steps: &'a Value, attrs: Option<&AttrsStore>) -> Shape<'a> {
+fn shape_of<'a>(steps: &'a Value, attrs: &AttrsStore) -> Shape<'a> {
     let list = steps.as_array().map(Vec::as_slice).unwrap_or_default();
     let mut shape = Shape {
         steps: list.len(),
@@ -1614,9 +1612,7 @@ fn shape_of<'a>(steps: &'a Value, attrs: Option<&AttrsStore>) -> Shape<'a> {
         // server also resolves before the frame's own rows exist. Only a
         // value of an attribute known not to be a link is surely data.
         let value_is_data = !step.get(3).is_some_and(Value::is_array)
-            || attrs
-                .and_then(|a| a.get_attr(attribute))
-                .is_some_and(|attr| !attr.is_ref());
+            || attrs.get_attr(attribute).is_some_and(|attr| !attr.is_ref());
         let mode = match step.get(4) {
             None => Some(Mode::Either),
             Some(Value::Object(opts)) => match opts.get("mode").and_then(Value::as_str) {
@@ -1691,7 +1687,7 @@ impl<'a> Packing<'a> {
 
     /// Put `write` in the frame if it may go there. The first always may:
     /// a write is never cut, however many steps it has.
-    fn admit(&mut self, write: &'a PendingMutation, attrs: Option<&AttrsStore>) -> bool {
+    fn admit(&mut self, write: &'a PendingMutation, attrs: &AttrsStore) -> bool {
         let shape = shape_of(&write.tx_steps_json, attrs);
         let first = self.writes.is_empty();
         if first {
@@ -1775,12 +1771,16 @@ fn frame_id(members: &[String]) -> String {
 /// its queue ([`Line::wake`]). The frame it returns holds the line from here
 /// until the server answers it.
 pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Outgoing> {
+    if cx.is_over(s) {
+        return None;
+    }
+    name_writes(cx, s);
     if !say_given(cx, s) {
         return None;
     }
     let ReactorState {
         pending_mutations,
-        attrs_store,
+        catalogs,
         writes,
         ..
     } = s;
@@ -1816,7 +1816,7 @@ pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Ou
         if line.suspect.contains(&write.client_event_id) != of_suspects
             || yielding == Some(write.event_id)
             || (on_disk && write.given == Given::No)
-            || !packing.admit(write, attrs_store.as_ref())
+            || !packing.admit(write, catalogs.all())
         {
             break;
         }
@@ -2052,16 +2052,21 @@ pub(super) fn transact_ok(
 /// took them: they join the one held here, as in the TypeScript client. The
 /// server says them itself with a query's next answer, which may never come,
 /// and a write that waits may use them.
+///
+/// They are kept with the rest of the server's from here on. A client that
+/// writes by field names knew them since it made the write, for itself alone.
 fn learn_attributes(s: &mut ReactorState, members: &[String]) {
-    let Some(attrs) = &s.attrs_store else { return };
-    let mut learned = attrs.clone();
-    let makes = |m: &&PendingMutation| m.changes_attrs() && members.contains(&m.client_event_id);
-    for maker in s.pending_mutations.iter().filter(makes) {
-        super::absorb_add_attr_steps(&mut learned, &maker.tx_steps);
+    let makes = |m: &PendingMutation| m.changes_attrs() && members.contains(&m.client_event_id);
+    if !s.pending_mutations.iter().any(makes) {
+        return;
     }
-    if !Arc::ptr_eq(&learned.attrs, &attrs.attrs) {
-        s.attrs_store = Some(learned);
-        save_attrs(s);
+    let mut learned = false;
+    for maker in s.pending_mutations.iter().filter(|m| makes(m)) {
+        learned |= s.catalogs.learn(&maker.tx_steps);
+    }
+    save_attrs(s);
+    if learned {
+        super::device_rt::catalog_changed(s);
     }
 }
 
@@ -2098,8 +2103,7 @@ fn accept(s: &mut ReactorState, members: &[String], tx_id: Option<i64>) {
             None => {
                 // Confirmed without a tx-id: nothing to wait for.
                 let gone = s.pending_mutations.remove(i);
-                let attrs = s.attrs_store.as_ref().or(s.declared_attrs.as_ref());
-                removed_directly.extend(&gone.touches(attrs));
+                removed_directly.extend(&gone.touches(s.catalogs.all()));
                 any_removed_directly = true;
             }
         }
@@ -2231,7 +2235,7 @@ fn refuse(
     let waits = |m: &PendingMutation| m.client_event_id == id && m.tx_id.is_none();
     let Some(index) = s.pending_mutations.iter().position(waits) else { return };
     let removed = s.pending_mutations.remove(index);
-    super::device_rt::wrote(s, &removed.tx_steps);
+    super::device_rt::wrote(s, &removed);
     count_unanswered(s);
     s.writes.line.suspect.retain(|suspect| suspect != id);
     if let (Some(durable), true) = (&s.writes.durable, s.writes.held.remove(id)) {
@@ -2240,7 +2244,7 @@ fn refuse(
         let shown: Vec<Slot> = if removed.shown.is_empty() {
             Vec::new()
         } else {
-            slots_by_step(&removed.tx_steps_json, s.attrs_store.as_ref())
+            slots_by_step(&removed.tx_steps_json, s.catalogs.all())
                 .into_iter()
                 .filter(|(place, slot)| slot.said.is_some() && removed.shown.contains(place))
                 .map(|(_, slot)| slot)
@@ -2259,7 +2263,7 @@ fn refuse(
         message: error.message.clone(),
     });
     // Every query that showed the refused write, without it (#3468).
-    let touched = removed.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
+    let touched = removed.touches(s.catalogs.all());
     Reactor::recompute_queries_touched(s, &touched, &[]);
     tell(&mut s.pending_txs, &s.writes, &removed, || {
         Err(ClientError::ServerError(error.message.clone()))
@@ -2306,32 +2310,36 @@ pub(super) fn reconcile(s: &mut ReactorState) {
 // Writes that name their attributes
 // ---------------------------------------------------------------------------
 
-/// The server's catalog is here. Every waiting write that names an
-/// attribute by what it is called (one brought across from a store the Swift
-/// client wrote: see [`crate::named_attrs`]) is given the server's ids, in
-/// the line and on disk, before anything is sent on this connection.
+/// Give every waiting write that names an attribute by what it is called
+/// (one of a host that keeps names, or brought across from its store: see
+/// [`crate::named_attrs`]) the server's ids, in the line and on disk. Done
+/// as a session opens, and before each frame of writes for those made since.
 ///
 /// One that names what the server lacks becomes a refusal, in the Swift
 /// client's words: it is not sent, and no attribute is made for it. It is
 /// kept as it was written, to be sent again when the server has the
 /// attribute.
 pub(super) fn name_writes(cx: &SessionCtx<'_>, s: &mut ReactorState) {
-    let Some(attrs) = s.attrs_store.clone() else { return };
+    let is_unnamed = |m: &PendingMutation| m.tx_id.is_none() && m.holds_names();
+    let Some(attrs) = s.catalogs.server() else { return };
+    if !s.pending_mutations.iter().any(is_unnamed) {
+        return;
+    }
     let mut unknown: Vec<(String, String)> = Vec::new();
-    for write in s.pending_mutations.iter_mut().filter(|m| m.tx_id.is_none()) {
+    for write in s.pending_mutations.iter_mut().filter(|m| is_unnamed(m)) {
         let store = s
             .writes
             .durable
             .as_ref()
             .filter(|_| s.writes.held.contains(&write.client_event_id));
-        if let Err(why) = name_write(write, &attrs, store) {
+        if let Err(why) = name_write(write, attrs, store) {
             unknown.push((write.client_event_id.clone(), why));
         }
     }
     for (id, why) in unknown {
         tracing::warn!(
             event_id = %id,
-            "instant-client: a stored write names an attribute the server does not have ({why}); it is kept as a refusal and not sent"
+            "instant-client: a write names an attribute the server does not have ({why}); it is kept as a refusal and not sent"
         );
         let error = ServerError::new(None, Some("validation-failed".into()), Some(why), None, now_ms());
         refuse(cx.mutation_error_tx, s, &id, &error);
@@ -2346,12 +2354,12 @@ fn name_write(
     attrs: &AttrsStore,
     store: Option<&Durable>,
 ) -> std::result::Result<(), String> {
-    if !named_attrs::may_be_named(&write.tx_steps_json) {
+    if !write.holds_names() {
         return Ok(());
     }
     let Some(steps) = named_attrs::resolve(&write.tx_steps_json, attrs)? else { return Ok(()) };
     if let Some(store) = store {
-        let slots = slots_of(&steps, Some(attrs));
+        let slots = slots_of(&steps, attrs);
         let (id, text) = (write.client_event_id.clone(), steps.to_string());
         store.submit("name a write's attributes by the server's ids", move |tx| {
             tx.replace_steps(&id, &text, &slots).map(|_| ())
@@ -2426,31 +2434,27 @@ fn kept_user(stored: Option<&Option<String>>, named: Value, token: Option<&str>)
 }
 
 /// The catalog as the store keeps it, each attribute `(id, json)` in the
-/// order of the ids, and a fingerprint of all of it.
-fn catalog_rows(attrs: &AttrsStore) -> (Vec<(String, String)>, u64) {
+/// order of the ids.
+fn catalog_rows(attrs: &AttrsStore) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = attrs
         .attrs
         .values()
         .filter_map(|attr| Some((attr.id.clone(), serde_json::to_string(attr).ok()?)))
         .collect();
     rows.sort();
-    let mut fingerprint: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in rows.iter().flat_map(|(_, json)| json.as_bytes()) {
-        fingerprint = (fingerprint ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    (rows, fingerprint)
+    rows
 }
 
-/// Keep the attribute catalog, unless it is the one already kept.
+/// Keep the server's attributes, unless they are the ones already kept.
 pub(super) fn save_attrs(s: &mut ReactorState) {
-    let (Some(durable), Some(attrs)) = (&s.writes.durable, &s.attrs_store) else {
+    let (Some(durable), Some(server)) = (&s.writes.durable, s.catalogs.server()) else {
         return;
     };
-    let (rows, fingerprint) = catalog_rows(attrs);
-    if s.writes.saved_attrs == Some(fingerprint) {
+    if s.writes.saved_attrs.as_ref().is_some_and(|saved| Arc::ptr_eq(saved, &server.attrs)) {
         return;
     }
-    s.writes.saved_attrs = Some(fingerprint);
+    let rows = catalog_rows(server);
+    s.writes.saved_attrs = Some(server.attrs.clone());
     durable.submit("keep the attribute catalog", move |tx| {
         let pairs: Vec<(&str, &str)> = rows.iter().map(|(id, json)| (id.as_str(), json.as_str())).collect();
         tx.save_attrs(&pairs)
@@ -2760,7 +2764,7 @@ pub(super) async fn read_stored(state: &Arc<RwLock<ReactorState>>, hash: &str) -
 /// The entities carry no version, so no delta is applied to them.
 pub(super) fn show_stored(s: &mut ReactorState, hash: &str, stored: Stored) {
     let (meta, rows) = stored;
-    let (Some(attrs), Some(sub)) = (s.attrs_store.as_ref(), s.queries.get_mut(hash)) else {
+    let (Some(attrs), Some(sub)) = (s.catalogs.server(), s.queries.get_mut(hash)) else {
         return;
     };
     // A store out being computed (#3468) is a base already.

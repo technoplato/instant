@@ -66,7 +66,7 @@
 //! │  EDGE CASES:                                                │
 //! │  • Reconnect replays unconfirmed mutations + re-subscribes  │
 //! │  • Pending mutations applied in FIFO order on store overlay │
-//! │  • attrs_store must exist before queries can be processed   │
+//! │  • A catalog must be known before queries can be processed  │
 //! │  • FNV hash for query dedup (not cryptographic)             │
 //! │                                                             │
 //! │  CHANGELOG:                                                 │
@@ -111,6 +111,11 @@ mod page_rt;
 /// Which queries a write can change. In its own file.
 #[path = "reactor_touch.rs"]
 mod touch;
+
+/// The attributes known, and by whose word. In its own file.
+#[path = "reactor_catalogs.rs"]
+mod catalogs;
+use catalogs::{Attributes, Catalogs, ReadBy};
 
 /// The write path and the client's store on disk. In its own file.
 #[path = "reactor_writes.rs"]
@@ -311,9 +316,9 @@ struct QuerySub {
     /// this client's unconfirmed writes on top, shown until the server
     /// answers ([`ClientOptions::local_answers`]).
     local_only: bool,
-    /// And those writes are on it under the catalog the host declared
-    /// ([`Reactor::declare_attrs`]), for want of the server's.
-    under_declared: bool,
+    /// What the writes on `server_store` were laid by. By other attributes
+    /// they may do another thing: they come off, and go on again.
+    laid_by: Option<Attributes>,
     /// While its store and answer are out of the state, computed with the
     /// state lock free (#3468): the loan's number. `None` at every other time.
     lent: Option<u64>,
@@ -389,7 +394,7 @@ impl QuerySub {
             on_disk: writes::OnDisk::default(),
             answer: compact::IncrementalQuery::new(),
             local_only: false,
-            under_declared: false,
+            laid_by: None,
             lent: None,
             owed: false,
         }
@@ -402,7 +407,6 @@ impl QuerySub {
             self.server_store = None;
             self.answer = compact::IncrementalQuery::new();
             self.local_only = false;
-            self.under_declared = false;
         }
     }
 
@@ -614,14 +618,14 @@ type Steps = Arc<Vec<Vec<instant_core::value::Value>>>;
 struct WriteFacts {
     /// Whether any step adds, deletes or changes an attribute.
     changes_attrs: std::sync::OnceLock<bool>,
-    /// The namespaces the steps touch ([`touch`]), under the catalog they
-    /// were last read by (its identity): a new catalog reads them again.
-    touches: std::sync::Mutex<Option<(usize, Arc<touch::Touched>)>>,
+    /// Whether a step may name an attribute by what it is called.
+    holds_names: std::sync::OnceLock<bool>,
     /// The steps that change the attribute catalog, alone.
     catalog_steps: std::sync::OnceLock<Steps>,
-    /// The steps as the catalog the host declared reads them, and that
-    /// catalog. `None` when it lacks an attribute they name.
-    declared: std::sync::Mutex<Option<(AttrsStore, Option<Steps>)>>,
+    /// [`PendingMutation::steps_by`].
+    steps: ReadBy<Option<Steps>>,
+    /// The namespaces the steps touch ([`touch`]).
+    touches: ReadBy<Arc<touch::Touched>>,
 }
 
 impl PendingMutation {
@@ -633,19 +637,40 @@ impl PendingMutation {
             .get_or_init(|| self.tx_steps.iter().any(|step| store::step_changes_attrs(step)))
     }
 
-    /// The namespaces this write touches, read by `attrs`. Kept for the
-    /// catalog it was last read by; another catalog reads it again.
-    fn touches(&self, attrs: Option<&AttrsStore>) -> Arc<touch::Touched> {
-        let catalog = attrs.map_or(0, |attrs| Arc::as_ptr(&attrs.attrs) as usize);
-        let mut kept = self.facts.touches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        match &*kept {
-            Some((read_by, touched)) if *read_by == catalog => touched.clone(),
-            _ => {
-                let touched = Arc::new(touch::Touched::of_steps(attrs, &self.tx_steps));
-                *kept = Some((catalog, touched.clone()));
-                touched
-            }
+    /// Whether this write may name an attribute by what it is called: one
+    /// its host made so, and that no session has named by the server's ids
+    /// yet ([`crate::named_attrs`]).
+    fn holds_names(&self) -> bool {
+        *self
+            .facts
+            .holds_names
+            .get_or_init(|| crate::named_attrs::may_be_named(&self.tx_steps_json))
+    }
+
+    /// The steps as `attrs` reads them: a name in them is the attribute it
+    /// names there. `None` for a write with a name that is nothing's there:
+    /// it shows nothing.
+    fn steps_by(&self, attrs: &AttrsStore) -> Option<Steps> {
+        if !self.holds_names() {
+            return Some(self.tx_steps.clone());
         }
+        self.facts.steps.get(attrs, || match crate::named_attrs::resolve(&self.tx_steps_json, attrs) {
+            Ok(Some(named)) => Some(Arc::new(writes::core_steps(&named))),
+            Ok(None) => Some(self.tx_steps.clone()),
+            Err(_) => None,
+        })
+    }
+
+    /// The steps as `attrs` reads them, or as written when it cannot.
+    fn steps_or_as_written(&self, attrs: &AttrsStore) -> Steps {
+        self.steps_by(attrs).unwrap_or_else(|| self.tx_steps.clone())
+    }
+
+    /// The namespaces this write touches, as `attrs` reads it.
+    fn touches(&self, attrs: &AttrsStore) -> Arc<touch::Touched> {
+        self.facts.touches.get(attrs, || {
+            Arc::new(touch::Touched::of_steps(attrs, &self.steps_or_as_written(attrs)))
+        })
     }
 
     /// The steps that change the attribute catalog, alone.
@@ -655,26 +680,6 @@ impl PendingMutation {
             .catalog_steps
             .get_or_init(|| Arc::new(self.tx_steps.iter().filter(changes).cloned().collect()))
             .clone()
-    }
-
-    /// The steps, for a client that has only the catalog its host declared:
-    /// held as written, each attribute by what it is called
-    /// ([`crate::named_attrs`]), they are read by that one. `None` for a
-    /// write that names what the host did not declare: it shows nothing.
-    fn declared_steps(&self, attrs: &AttrsStore) -> Option<Steps> {
-        let mut kept = self.facts.declared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((read_by, steps)) = &*kept {
-            if Arc::ptr_eq(&read_by.attrs, &attrs.attrs) {
-                return steps.clone();
-            }
-        }
-        let steps = match crate::named_attrs::resolve(&self.tx_steps_json, attrs) {
-            Ok(Some(named)) => Some(Arc::new(writes::core_steps(&named))),
-            Ok(None) => Some(self.tx_steps.clone()),
-            Err(_) => None,
-        };
-        *kept = Some((attrs.clone(), steps.clone()));
-        steps
     }
 }
 
@@ -731,13 +736,11 @@ pub struct ReactorState {
     session_id: Option<String>,
     client_id: Option<String>,
     user: Option<Value>,
-    /// Attribute catalog from the server. Required for triple → store → instaql
-    /// processing. Updated on InitOk and RefreshOk.
-    attrs_store: Option<AttrsStore>,
-    /// The catalog the host declared ([`Reactor::declare_attrs`]). It stands
-    /// in for the server's only while there is none, and only to show this
-    /// client's own writes: nothing is sent or stored by it.
-    declared_attrs: Option<AttrsStore>,
+    /// How many times this client became another user. A session is opened
+    /// as one of them ([`SessionCtx::is_over`]).
+    users: u64,
+    /// The attributes known, and by whose word.
+    catalogs: Catalogs,
     /// [`ClientOptions::local_answers`].
     local_answers: bool,
     queries: HashMap<String, QuerySub>,
@@ -854,8 +857,8 @@ impl ReactorState {
             session_id: None,
             client_id: None,
             user: None,
-            attrs_store: None,
-            declared_attrs: None,
+            users: 0,
+            catalogs: Catalogs::default(),
             local_answers: options.local_answers,
             queries: HashMap::new(),
             pending_txs: HashMap::new(),
@@ -1479,6 +1482,18 @@ struct SessionCtx<'a> {
     outgoing_tx: &'a mpsc::UnboundedSender<Outgoing>,
     options: &'a ClientOptions,
     link: &'a Arc<std::sync::Mutex<LinkStats>>,
+    /// Which of the client's users it was opened as ([`ReactorState::users`]).
+    opened_as: u64,
+}
+
+impl SessionCtx<'_> {
+    /// The client is another user since this session was asked for. It stays
+    /// open until the connection hears of that, and it is the last user's:
+    /// nothing goes out over it, and of what still comes only an answer to a
+    /// write is taken, which is true whoever the user is now.
+    fn is_over(&self, s: &ReactorState) -> bool {
+        self.opened_as != s.users
+    }
 }
 
 impl Reactor {
@@ -1554,6 +1569,9 @@ impl Reactor {
         tokio::spawn(async move {
             let mut backoff = Backoff::with(options.backoff_base, options.backoff_max);
             let mut trouble = Trouble::default();
+            // Taken from the queue over a session that was over: the first
+            // to go out over the next.
+            let mut unsent: Option<Outgoing> = None;
             loop {
                 // Paused: no socket is held, and none is made until the
                 // client is resumed.
@@ -1609,9 +1627,9 @@ impl Reactor {
                 if !trouble.told {
                     let _ = status_tx.send(ConnectionStatus::Connecting);
                 }
-                let config = {
+                let (config, opened_as) = {
                     let s = state.read().await;
-                    s.config.clone()
+                    (s.config.clone(), s.users)
                 };
 
                 let connect = tokio::time::timeout(
@@ -1633,10 +1651,12 @@ impl Reactor {
                                     outgoing_tx: &outgoing_tx,
                                     options: &options,
                                     link: &link,
+                                    opened_as,
                                 },
                                 &config,
                                 transport,
                                 rx,
+                                &mut unsent,
                                 &mut outgoing_rx,
                                 &mut reconnect_rx,
                                 &mut shutdown_rx,
@@ -1747,6 +1767,7 @@ impl Reactor {
         config: &ConnectionConfig,
         transport: NativeTransport,
         rx: mpsc::UnboundedReceiver<Incoming>,
+        unsent: &mut Option<Outgoing>,
         outgoing_rx: &mut mpsc::UnboundedReceiver<Outgoing>,
         reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
         shutdown_rx: &mut mpsc::Receiver<()>,
@@ -1757,6 +1778,7 @@ impl Reactor {
             config,
             transport,
             rx,
+            unsent,
             outgoing_rx,
             reconnect_rx,
             shutdown_rx,
@@ -1783,6 +1805,7 @@ impl Reactor {
         config: &ConnectionConfig,
         transport: NativeTransport,
         mut rx: mpsc::UnboundedReceiver<Incoming>,
+        unsent: &mut Option<Outgoing>,
         outgoing_rx: &mut mpsc::UnboundedReceiver<Outgoing>,
         reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
         shutdown_rx: &mut mpsc::Receiver<()>,
@@ -1957,9 +1980,15 @@ impl Reactor {
                                     let to_send: Vec<Outgoing> = {
                                         let mut s = cx.state.write().await;
                                         let s = &mut *s;
+                                        // What is queued now is the next user's.
+                                        if cx.is_over(s) {
+                                            continue;
+                                        }
 
                                         let mut queued: Vec<Outgoing> = Vec::new();
-                                        while let Ok(out) = outgoing_rx.try_recv() {
+                                        while let Some(out) =
+                                            unsent.take().or_else(|| outgoing_rx.try_recv().ok())
+                                        {
                                             if resent_from_state(&out.msg) {
                                                 // Clean up any pre-init-ok request entry
                                                 // (e.g. AddQuery) for the discarded frame.
@@ -2045,6 +2074,13 @@ impl Reactor {
                                     };
                                     match resumed {
                                         Ok(Ok(())) => {
+                                            // Announced under the lock a user
+                                            // changes under: never a session
+                                            // that is over by then.
+                                            let mut s = cx.state.write().await;
+                                            if cx.is_over(&s) {
+                                                continue;
+                                            }
                                             authenticated_at = Some(Instant::now());
                                             *trouble = Trouble::default();
                                             if let Ok(mut l) = cx.link.lock() {
@@ -2058,7 +2094,6 @@ impl Reactor {
                                             let _ = cx
                                                 .status_tx
                                                 .send(ConnectionStatus::Authenticated);
-                                            let mut s = cx.state.write().await;
                                             stream_rt::reconnected(&mut s);
                                             writes::connection_ready(&mut s);
                                         }
@@ -2094,13 +2129,19 @@ impl Reactor {
                         l.progress.handled += u64::from(is_message);
                     }
                 }
-                Some(out) = outgoing_rx.recv(), if authenticated_at.is_some() => {
+                Some(out) = outgoing_rx.recv(), if authenticated_at.is_some() && unsent.is_none() => {
                     // A `transact` in the queue is the write path's place in
                     // it, not a frame: the write path says which writes go
                     // out here, if any do now (`reactor_writes.rs`, "Sending").
                     let out = match out.msg {
                         ClientMessage::Transact { .. } => {
                             writes::next_frame(cx, &mut *cx.state.write().await)
+                        }
+                        // It may be the next user's: it goes out first over
+                        // their session, and all behind it after it.
+                        _ if cx.is_over(&*cx.state.read().await) => {
+                            *unsent = Some(out);
+                            None
                         }
                         _ => Some(out),
                     };
@@ -2446,9 +2487,9 @@ impl Reactor {
         });
     }
 
-    /// Get a clone of the current attrs store, if the server has sent InitOk.
+    /// The server's attributes, once a session has said them on this device.
     pub async fn attrs_store(&self) -> Option<AttrsStore> {
-        self.state.read().await.attrs_store.clone()
+        self.state.read().await.catalogs.server().cloned()
     }
 
     /// Whether the app has a namespace of this name, or with `label` whether
@@ -2457,7 +2498,7 @@ impl Reactor {
     pub async fn knows(&self, namespace: &str, label: Option<&str>) -> bool {
         let s = self.state.read().await;
         let is = |end: &(String, String, String)| end.1 == namespace && label.is_none_or(|label| end.2 == label);
-        s.attrs_store.as_ref().or(s.declared_attrs.as_ref()).is_some_and(|catalog| {
+        s.catalogs.stated().is_some_and(|catalog| {
             catalog.attrs.values().any(|attr| is(&attr.forward_identity) || attr.reverse_identity.as_ref().is_some_and(is))
         })
     }
@@ -2472,8 +2513,12 @@ impl Reactor {
         let mut status_rx = self.status_rx.clone();
         loop {
             if *status_rx.borrow_and_update() == ConnectionStatus::Authenticated {
-                if let Some(attrs) = self.attrs_store().await {
-                    return Ok(attrs);
+                // The attributes are held between sessions, and the last
+                // user's session ends a moment after the user changes: the
+                // one that is open has said who it is.
+                let s = self.state.read().await;
+                if let (Some(_), Some(attrs)) = (&s.session_id, s.catalogs.server()) {
+                    return Ok(attrs.clone());
                 }
             }
             // A refused init is an answer: say so now, in the server's words.
@@ -2517,9 +2562,9 @@ impl Reactor {
             if s.config.refresh_token.is_some() {
                 s.config.admin_token = None;
             }
+            s.users += 1;
             s.user = None;
             s.session_id = None;
-            s.attrs_store = None;
             s.init_refused = None;
         }
         let _ = self.auth_tx.send(None);
@@ -2975,16 +3020,14 @@ impl Reactor {
 
     /// Show a query that has no rows (none from the server, none from the
     /// store) as nothing with this client's unconfirmed writes on top, when
-    /// the client was asked to ([`ClientOptions::local_answers`]) and holds
-    /// a catalog to read them by: the server's, or the one the host
-    /// declared.
+    /// the client was asked to ([`ClientOptions::local_answers`]) and knows
+    /// attributes to read them by.
     ///
     /// The server's answer starts from nothing as it always did
     /// ([`QuerySub::drop_local`]): what is shown here is never its base and
     /// never written to the store.
     fn show_local(s: &mut ReactorState, hash: &str) {
-        let declared = s.attrs_store.is_none();
-        if !s.local_answers || (declared && s.declared_attrs.is_none()) {
+        if !s.local_answers || s.catalogs.stated().is_none() {
             return;
         }
         let Some(sub) = s.queries.get_mut(hash) else {
@@ -2995,36 +3038,29 @@ impl Reactor {
         }
         sub.server_store = Some(CompactStore::new());
         sub.local_only = true;
-        sub.under_declared = declared;
         Self::recompute_queries(s, &[hash.to_owned()]);
     }
 
     /// Give the client the attributes the host declares, each as the server
     /// states one (`id`, `forward-identity`, `value-type`, `cardinality`…).
     ///
-    /// A client that has never had a session holds no catalog, and a write
-    /// that names its attributes (`namespace/name`) waits as written. With
-    /// these, such a write is shown by a query the client answers itself
-    /// ([`ClientOptions::local_answers`]). They are used for nothing else,
-    /// and not at all once the client holds the server's catalog: a write is
-    /// sent by the server's ids, named when a session opens.
+    /// What is shown is read by the server's attributes and by those of these
+    /// that it lacks: a client that has never had a session shows its own
+    /// writes, and so does one whose app declares a field the last session
+    /// did not know. Nothing is sent or stored by them: a write that names
+    /// one (`namespace/name`) waits as written, and has the server's id for
+    /// it when a session opens.
     pub async fn declare_attrs(&self, attrs: Vec<InstantDBAttr>) {
         let mut s = self.state.write().await;
         let s = &mut *s;
-        let catalog: HashMap<String, InstantDBAttr> = attrs
-            .into_iter()
-            .map(|attr| (attr.id.clone(), attr))
-            .collect();
-        s.declared_attrs = Some(AttrsStore::new(catalog, None));
-        let waiting: Vec<String> = s
-            .queries
-            .iter()
-            .filter(|(_, sub)| sub.server_store.is_none() && sub.lent.is_none())
-            .map(|(hash, _)| hash.clone())
-            .collect();
-        for hash in waiting {
-            Self::show_local(s, &hash);
+        let declared = attrs.into_iter().map(|attr| (attr.id.clone(), attr)).collect();
+        s.catalogs.host_declares(AttrsStore::new(declared, None));
+        device_rt::catalog_changed(s);
+        let hashes: Vec<String> = s.queries.keys().cloned().collect();
+        for hash in &hashes {
+            Self::show_local(s, hash);
         }
+        Self::recompute_queries(s, &hashes);
     }
 
     /// Every query, for tests that set a state up by hand: the reactor
@@ -3117,7 +3153,7 @@ impl Reactor {
 
     /// The queries `touched` can change, and those named in `also`.
     fn queries_touched(s: &ReactorState, touched: &touch::Touched, also: &[String]) -> Vec<String> {
-        let attrs = s.attrs_store.as_ref().or(s.declared_attrs.as_ref());
+        let attrs = s.catalogs.all();
         s.queries
             .iter()
             .filter(|(hash, sub)| also.contains(hash) || touched.may_change(&sub.query, attrs))
@@ -3151,18 +3187,16 @@ impl Reactor {
     fn recompute_queries_lending(s: &mut ReactorState, hashes: &[String], lend: bool) -> Vec<Lent> {
         let mut lent = Vec::new();
         let ReactorState {
-            attrs_store,
-            declared_attrs,
+            catalogs,
             queries,
             pending_mutations,
             ..
         } = s;
-        // With no catalog of the server's, the one the host declared shows
-        // what was laid under it, and nothing else is touched.
-        let declared = attrs_store.is_none();
-        let Some(attrs_store) = attrs_store.as_mut().or(declared_attrs.as_mut()) else {
+        // While nobody said any attribute, what is shown stays as it is.
+        if catalogs.stated().is_none() {
             return lent;
-        };
+        }
+        let attrs_store = catalogs.all_mut();
         for hash in hashes {
             let Some(sub) = queries.get_mut(hash) else { continue };
             if sub.lent.is_some() {
@@ -3172,18 +3206,12 @@ impl Reactor {
             }
             #[cfg(test)]
             tests::count_recompute();
-            if declared != sub.under_declared {
-                if declared {
-                    continue;
-                }
-                // The server's catalog has come, and the writes are named by
-                // it now: they go on again, over nothing, under it.
-                sub.under_declared = false;
-                sub.server_store = Some(CompactStore::new());
-                sub.answer = compact::IncrementalQuery::new();
-            }
             let processed_tx_id = sub.processed_tx_id;
             let Some(store) = sub.server_store.as_mut() else { continue };
+            if !sub.laid_by.as_ref().is_some_and(|by| Arc::ptr_eq(by, &attrs_store.attrs)) {
+                store.drop_pending();
+                sub.laid_by = Some(attrs_store.attrs.clone());
+            }
 
             // The writes this query's result does not hold yet. One already
             // in the server's snapshot (`tx_id <= processed_tx_id`) is
@@ -3194,14 +3222,14 @@ impl Reactor {
             // (#3468): a write to a namespace the query never reads is not
             // put on its store, so it costs this query nothing when it comes
             // and nothing when it goes.
-            let reads = touch::Reads::of(&sub.query, Some(&*attrs_store));
+            let reads = touch::Reads::of(&sub.query, attrs_store);
             let pending: Vec<&PendingMutation> = pending_mutations
                 .iter()
                 .filter(|mutation| {
                     !matches!(
                         (mutation.tx_id, processed_tx_id),
                         (Some(tx), Some(p)) if tx <= p
-                    ) && mutation.touches(Some(&*attrs_store)).meets(&reads)
+                    ) && mutation.touches(attrs_store).meets(&reads)
                 })
                 .collect();
 
@@ -3259,11 +3287,7 @@ impl Reactor {
             let on = store.pending_writes().count();
             for mutation in &pending[on..] {
                 store.begin_write(mutation.event_id);
-                if !declared {
-                    store.transact_in_place(attrs, &mutation.tx_steps);
-                    continue;
-                }
-                if let Some(steps) = mutation.declared_steps(attrs) {
+                if let Some(steps) = mutation.steps_by(attrs) {
                     store.transact_in_place(attrs, &steps);
                 }
             }
@@ -3332,15 +3356,16 @@ impl Reactor {
 
     /// Rewrite pending mutations to use canonical server attr IDs.
     /// Removes add-attr steps for attrs that already exist on the server.
-    /// Remaps attr IDs in add-triple/retract-triple steps.
+    /// Remaps attr IDs in add-triple/retract-triple steps. Returns whether
+    /// any write says otherwise now.
     fn rewrite_pending_mutations(
-        mutations: &mut Vec<PendingMutation>,
-        server_attrs: &mut AttrsStore,
-    ) {
+        mutations: &mut [PendingMutation],
+        server_attrs: &AttrsStore,
+    ) -> bool {
         use instant_core::value::Value as CoreValue;
 
+        let mut rewritten = false;
         for mutation in mutations.iter_mut() {
-            mutation.facts = Default::default();
             // Only an attribute a write adds itself can be the server's
             // under another id.
             let adds_one = |step: &Vec<CoreValue>| step.first().and_then(CoreValue::as_str) == Some("add-attr");
@@ -3373,9 +3398,7 @@ impl Reactor {
                             let etype = fwd_arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
                             let label = fwd_arr.get(2).and_then(|v| v.as_str()).unwrap_or("");
 
-                            if let Some(server_attr) =
-                                server_attrs.get_attr_by_fwd_ident(etype, label)
-                            {
+                            if let Some(server_attr) = server_attrs.fwd_ident(etype, label) {
                                 // Server already has this attr — map the ID.
                                 id_mapping
                                     .insert(optimistic_id.to_string(), server_attr.id.clone());
@@ -3390,20 +3413,24 @@ impl Reactor {
                 }
             }
 
+            // The server has none of them: the write stays as it is.
+            if id_mapping.is_empty() {
+                continue;
+            }
             // Apply ID mappings to remaining steps.
-            if !id_mapping.is_empty() {
-                for step in &mut steps_to_keep {
-                    // step[2] is typically the attr_id in add-triple/retract-triple.
-                    if step.len() >= 3 {
-                        if let Some(attr_id_str) = step[2].as_str() {
-                            if let Some(server_id) = id_mapping.get(attr_id_str) {
-                                step[2] = CoreValue::String(server_id.clone());
-                            }
+            for step in &mut steps_to_keep {
+                // step[2] is typically the attr_id in add-triple/retract-triple.
+                if step.len() >= 3 {
+                    if let Some(attr_id_str) = step[2].as_str() {
+                        if let Some(server_id) = id_mapping.get(attr_id_str) {
+                            step[2] = CoreValue::String(server_id.clone());
                         }
                     }
                 }
             }
 
+            rewritten = true;
+            mutation.facts = Default::default();
             mutation.tx_steps = Arc::new(steps_to_keep);
             mutation.shown = writes::twice::still_at(&mutation.shown, &kept);
 
@@ -3415,6 +3442,7 @@ impl Reactor {
                 .collect();
             mutation.tx_steps_json = Value::Array(json_steps);
         }
+        rewritten
     }
 
     /// Remove confirmed writes the client no longer needs to hold. Returns
@@ -3439,10 +3467,7 @@ impl Reactor {
         // What left the line leaves the disk.
         writes::reconcile(s);
         // And it can change only the queries that read what it wrote.
-        Some(touch::Touched::by(
-            s.attrs_store.as_ref().or(s.declared_attrs.as_ref()),
-            &gone,
-        ))
+        Some(touch::Touched::by(s.catalogs.all(), &gone))
     }
 
     /// Takes the confirmed writes that are done out of the line, and returns them.
@@ -3513,9 +3538,12 @@ impl Reactor {
         processed_isn: Option<String>,
     ) {
         let state = cx.state;
-        Self::did_as_asked(cx, processed_tx_id);
         let mut guard = state.write().await;
         let s = &mut *guard;
+        if cx.is_over(s) {
+            return;
+        }
+        Self::did_as_asked(cx, processed_tx_id);
         // The queries to compute once the lock is given up (#3468).
         let mut lent = Vec::new();
         let processed_isn: Option<Arc<str>> = processed_isn.map(Arc::from);
@@ -3530,7 +3558,7 @@ impl Reactor {
             .filter(|h| s.queries.contains_key(h))
             .unwrap_or_else(|| ReactorState::query_hash(q));
 
-        if let Some(ref attrs_store) = s.attrs_store {
+        if let Some(attrs_store) = s.catalogs.server() {
             // This query's store, from this query's triples only.
             let want_diff = s.writes.keeps_results();
             let mut diff = None;
@@ -3586,15 +3614,18 @@ impl Reactor {
             link,
             ..
         } = cx;
-        Self::did_as_asked(cx, processed_tx_id);
         let mut guard = state.write().await;
         let s = &mut *guard;
+        if cx.is_over(s) {
+            return;
+        }
+        Self::did_as_asked(cx, processed_tx_id);
 
         // Update attrs if the server sent new ones.
-        if let Some(attrs_val) = attrs {
-            if let Some(parsed) = parse_attrs(&attrs_val) {
-                s.attrs_store = Some(parsed);
+        if let Some(said) = attrs.as_ref().and_then(parse_attrs) {
+            if s.catalogs.server_says(said) {
                 writes::save_attrs(s);
+                device_rt::catalog_changed(s);
             }
         }
 
@@ -3705,7 +3736,7 @@ impl Reactor {
             let version = comp.version;
             let want_diff = s.writes.keeps_results();
             let mut diff = None;
-            if let Some(ref attrs_store) = s.attrs_store {
+            if let Some(attrs_store) = s.catalogs.server() {
                 if let Some(sub) = s.queries.get_mut(&hash) {
                     let want_diff = want_diff && sub.on_disk.wants_changes();
                     diff = sub.set_server_result(attrs_store, result, version, processed_tx_id, want_diff);
@@ -3927,36 +3958,44 @@ impl Reactor {
             } => {
                 let user = user_from_init_ok(user, auth);
                 let mut s = state.write().await;
+                let s = &mut *s;
+                if cx.is_over(s) {
+                    return Handled::Continue;
+                }
                 s.session_id = Some(session_id);
                 s.client_id = client_id;
                 s.user = user;
 
-                // Store the attribute catalog so we can process query results.
-                s.attrs_store = Some(
-                    attrs
-                        .as_ref()
-                        .and_then(parse_attrs)
-                        .unwrap_or_else(|| AttrsStore::new(HashMap::new(), None)),
-                );
+                // The attributes this session is read by. An app may have
+                // none; one that says nothing of them leaves what was known.
+                let said = attrs.as_ref().and_then(parse_attrs);
+                let said = said.or_else(|| {
+                    let none = || AttrsStore::new(HashMap::new(), None);
+                    s.catalogs.server().is_none().then(none)
+                });
+                if said.is_some_and(|said| s.catalogs.server_says(said)) {
+                    device_rt::catalog_changed(s);
+                }
 
                 // Rewrite pending mutations: remove add-attr steps for attrs
                 // that now exist on the server, and remap attr IDs.
-                if let Some(ref attrs_store) = s.attrs_store {
-                    let mut attrs_clone = attrs_store.clone();
-                    Self::rewrite_pending_mutations(&mut s.pending_mutations, &mut attrs_clone);
+                if s.pending_mutations.iter().any(PendingMutation::changes_attrs) {
+                    let rewritten = s
+                        .catalogs
+                        .server()
+                        .is_some_and(|attrs| Self::rewrite_pending_mutations(&mut s.pending_mutations, attrs));
+                    if rewritten {
+                        // A query's store has them on as they were: they come
+                        // off, and go on again as they now read.
+                        for sub in s.queries.values_mut() {
+                            sub.laid_by = None;
+                        }
+                    }
                 }
                 // A write that names its attributes by what they are called
                 // is given the server's ids, or kept as a refusal when the
                 // server has no such attribute.
-                writes::name_writes(cx, &mut s);
-                // The writes' steps may have changed just now: whatever of
-                // them a query's store has on comes off, to go back on as
-                // they now read the next time the query is computed.
-                for sub in s.queries.values_mut() {
-                    if let Some(store) = sub.server_store.as_mut() {
-                        store.drop_pending();
-                    }
-                }
+                writes::name_writes(cx, s);
 
                 s.init_refused = None;
                 s.requests.retain(|_, r| *r != Request::Init);
@@ -3965,7 +4004,7 @@ impl Reactor {
                 // is announced by `run_session` right after held queries/rooms/writes
                 // finish flushing so callers see an authenticated, resumed session.
                 let _ = auth_tx.send(s.user.clone());
-                writes::session_opened(&mut s);
+                writes::session_opened(s);
 
                 return Handled::InitOk;
             }
@@ -4033,6 +4072,9 @@ impl Reactor {
                 data,
             } => {
                 let mut s = state.write().await;
+                if cx.is_over(&s) {
+                    return Handled::Continue;
+                }
                 let keys = matching_room_keys(&s.rooms, room_type.as_deref(), &room_id);
                 for key in keys {
                     if let Some(room) = s.rooms.get_mut(&key) {
@@ -4049,6 +4091,9 @@ impl Reactor {
                 edits,
             } => {
                 let mut s = state.write().await;
+                if cx.is_over(&s) {
+                    return Handled::Continue;
+                }
                 let keys = matching_room_keys(&s.rooms, room_type.as_deref(), &room_id);
                 let mut malformed_total = 0usize;
                 for key in keys {
@@ -4077,6 +4122,9 @@ impl Reactor {
                 data,
             } => {
                 let s = state.read().await;
+                if cx.is_over(&s) {
+                    return Handled::Continue;
+                }
                 let keys = matching_room_keys(&s.rooms, room_type.as_deref(), &room_id);
                 for key in keys {
                     if let Some(room) = s.rooms.get(&key) {
@@ -4260,6 +4308,11 @@ impl Reactor {
                 let is_init = request == Some(Request::Init)
                     || original_op.as_deref() == Some("init")
                     || (!authenticated && request.is_none() && original_op.is_none());
+                let is_over = cx.is_over(s);
+                if is_init && is_over {
+                    // It is the last user it refused.
+                    return Handled::Continue;
+                }
                 if is_init {
                     // A server in trouble has not refused the client: it is
                     // asked again, and whoever waits for a session waits on.
@@ -4270,7 +4323,7 @@ impl Reactor {
                 }
 
                 // The client is asked to ask less, whatever the request was.
-                if error.is_rate_limit() {
+                if error.is_rate_limit() && !is_over {
                     if let Ok(mut l) = link.lock() {
                         let limit = Interruption::by_server(&error, error.message.clone());
                         l.limited = Some(limit.continuing(l.limited.as_ref()));
@@ -4297,7 +4350,9 @@ impl Reactor {
                     _ => None,
                 };
                 if let Some(hash) = query_hash.filter(|hash| s.queries.contains_key(hash)) {
-                    Self::query_failed(cx, s, &hash, &error);
+                    if !is_over {
+                        Self::query_failed(cx, s, &hash, &error);
+                    }
                     return Handled::Continue;
                 }
                 let ServerError { status, kind, message, .. } = error;
@@ -4732,7 +4787,7 @@ mod tests {
         let lines = serde_json::json!({"transcriptionSegments": {}});
         {
             let mut s = reactor.state.write().await;
-            s.attrs_store = Some(attrs);
+            s.catalogs.server_says(attrs);
             for ns in &namespaces {
                 let q = serde_json::json!({ns.as_str(): {}});
                 let (tx, _rx) = tokio::sync::watch::channel(QueryState::Loading);
@@ -5491,7 +5546,7 @@ mod tests {
             refresh_token: None,
             admin_token: None,
         });
-        state.attrs_store = Some(attrs_store.clone());
+        state.catalogs.server_says(attrs_store.clone());
 
         state.queries.insert(
             hash.clone(),
@@ -5624,7 +5679,6 @@ mod tests {
             refresh_token: None,
             admin_token: None,
         });
-        state.attrs_store = None;
 
         // Add a query with processedTxId = 100.
         let (tx, _rx) = tokio::sync::watch::channel(QueryState::Loading);
@@ -5970,7 +6024,7 @@ mod tests {
             refresh_token: None,
             admin_token: None,
         });
-        state.attrs_store = Some(attrs_store.clone());
+        state.catalogs.server_says(attrs_store.clone());
 
         let q1 = serde_json::json!({"users": {}});
         let h1 = ReactorState::query_hash(&q1);
@@ -6043,7 +6097,7 @@ mod tests {
             refresh_token: None,
             admin_token: None,
         });
-        state.attrs_store = Some(attrs_store.clone());
+        state.catalogs.server_says(attrs_store.clone());
 
         let q = serde_json::json!({"users": {}});
         let hash = ReactorState::query_hash(&q);
@@ -6159,7 +6213,7 @@ mod tests {
 
         // With no catalog of the server's and none declared, it is left as
         // it is shown.
-        state.attrs_store = None;
+        state.catalogs = Catalogs::default();
         Reactor::recompute_queries_with_optimistic(&mut state);
         assert_eq!(published_joe(&state, &hash)["handle"], "written again");
 
@@ -6258,12 +6312,7 @@ mod tests {
         assert_eq!(joe["nickname"], "jj");
         assert_eq!(joe["handle"], "joe-9");
         assert!(
-            state
-                .attrs_store
-                .as_mut()
-                .expect("catalog")
-                .get_attr_by_fwd_ident("users", "nickname")
-                .is_none(),
+            state.catalogs.all().fwd_ident("users", "nickname").is_none(),
             "the client's catalog does not gain an attribute the server has not confirmed"
         );
     }
@@ -6435,6 +6484,7 @@ mod tests {
             outgoing_tx: &reactor.outgoing_tx,
             options: &reactor.options,
             link: &reactor.link,
+            opened_as: reactor.state.try_read().expect("nobody writes").users,
         }
     }
 
@@ -6732,7 +6782,7 @@ mod tests {
         let reactor = dummy_reactor();
         {
             let mut s = reactor.state.write().await;
-            s.attrs_store = Some(attrs);
+            s.catalogs.server_says(attrs);
             s.queries.insert(
                 ReactorState::query_hash(&q),
                 QuerySub::new(q.clone(), result_tx),
@@ -6872,7 +6922,8 @@ mod tests {
         let reactor = dummy_reactor();
         {
             let mut s = reactor.state.write().await;
-            s.attrs_store = Some(AttrsStore::new(HashMap::new(), None));
+            s.session_id = Some("a session".into());
+            s.catalogs.server_says(AttrsStore::new(HashMap::new(), None));
         }
         let _ = reactor.status_tx.send(ConnectionStatus::Opened);
 

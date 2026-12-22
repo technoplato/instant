@@ -45,7 +45,7 @@ pub(super) fn apply(
         return false;
     };
     let keeps_results = state.writes.keeps_results();
-    let (Some(hash), Some(attrs)) = (hash, state.attrs_store.as_ref()) else {
+    let (Some(hash), Some(attrs)) = (hash, state.catalogs.server()) else {
         return false;
     };
     let Some(sub) = state.queries.get_mut(hash) else {

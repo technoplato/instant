@@ -34,9 +34,9 @@ fn catalog() -> AttrsStore {
 fn left(earlier: Value, later: Value) -> Vec<Value> {
     let attrs = catalog();
     let mut said = Said::default();
-    said.add(&later, Some(&attrs));
+    said.add(&later, &attrs);
     let steps = earlier.as_array().expect("steps");
-    match said.leaves(&earlier, Some(&attrs)) {
+    match said.leaves(&earlier, &attrs) {
         None => steps.clone(),
         Some(places) => places.into_iter().map(|place| steps[place].clone()).collect(),
     }

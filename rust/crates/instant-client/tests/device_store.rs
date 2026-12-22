@@ -425,7 +425,7 @@ async fn what_waits_stays_shown_when_the_user_changes_with_no_server() {
     }
 
     let mock = home.serve(Opts::default()).await;
-    line::eventually("the next session sends all of it", async || reactor.liveness().await.pending_writes == 0).await;
+    line::eventually("the next session sends all of it", async || line::waiting(&reactor).await.is_empty()).await;
     assert_eq!(mock.frames_with_op("transact").len(), 3);
     assert_eq!(read().await, held(&all), "once the server has them");
     reactor.stop().await;

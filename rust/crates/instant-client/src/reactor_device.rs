@@ -6,6 +6,7 @@
 //!   a query's base changed ─▶ gather (names, coverage, who else holds) ─▶ job
 //!   the server took writes ─▶ their steps and the catalog ─────────────▶ job
 //!   a write came or went ───▶ what it changes and does not name ───────▶ read
+//!   the attributes changed ─▶ what the waiting writes now change ──────▶ read
 //!   a host reads ───────────▶ the unanswered writes and the catalog ───▶ read
 //!                                                                         │
 //!   the host ◀── which entities changed ◀─────────────────────────────────┘
@@ -25,7 +26,7 @@ use instant_core::store::step_changes_attrs;
 use instant_core::value::Value as CoreValue;
 use tokio::sync::watch;
 
-use super::{Reactor, ReactorState};
+use super::{Attributes, PendingMutation, Reactor, ReactorState, Steps};
 use crate::error::{ClientError, Result};
 use crate::persist::device::{Brought, Coverage, Kept, Rows, Scope};
 use crate::persist::laid::{Wait, Waiting};
@@ -103,14 +104,12 @@ pub(super) struct DeviceState {
     /// The same for its rows. Apart from the records': a host waits for
     /// those alone, and the rows take far longer.
     older_rows: Arc<tokio::sync::Mutex<()>>,
-    /// Each attribute's name and kind by its id, under the catalog at
-    /// `catalog`.
+    /// Each attribute's name and kind by its id, as `read_by` has it.
     kept: HashMap<Arc<str>, Option<Kept>>,
-    /// What each query covers, by its hash, under the same catalog.
+    /// What each query covers, by its hash, as `read_by` has it.
     coverage: HashMap<String, Arc<Coverage>>,
-    /// Which catalog `kept` and `coverage` were read by: the address of its
-    /// map, which a changed catalog does not share.
-    catalog: usize,
+    /// The server's attributes `kept` and `coverage` were read by.
+    read_by: Option<Attributes>,
     /// The attributes a page's read has had an index made of: a later read
     /// by them sends the store nothing to make.
     indexed: Arc<std::sync::Mutex<HashSet<String>>>,
@@ -182,16 +181,15 @@ fn entity_of(step: &[CoreValue]) -> Option<&str> {
 pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Option<Gathered> {
     let waiting = if removed.is_empty() { Waiting::none() } else { waiting(s) };
     let ReactorState {
-        attrs_store,
-        declared_attrs,
+        catalogs,
         queries,
         device,
         ..
     } = s;
-    let attrs = attrs_store.as_ref().or(declared_attrs.as_ref())?;
-    let catalog = Arc::as_ptr(&attrs.attrs) as usize;
-    if device.catalog != catalog || device.coverage.len() > 512 {
-        device.catalog = catalog;
+    let attrs = catalogs.server()?;
+    let is_read_by = |held: &Attributes| Arc::ptr_eq(held, &attrs.attrs);
+    if !device.read_by.as_ref().is_some_and(is_read_by) || device.coverage.len() > 512 {
+        device.read_by = Some(attrs.attrs.clone());
         device.kept.clear();
         device.coverage.clear();
     }
@@ -239,12 +237,6 @@ pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Optio
     })
 }
 
-/// The catalog the device's rows are read by: the server's, or while there
-/// is none the one the host declared.
-fn catalog(s: &ReactorState) -> Option<&AttrsStore> {
-    s.attrs_store.as_ref().or(s.declared_attrs.as_ref())
-}
-
 /// The writes a read lays over the device's rows, oldest first, and the
 /// catalog they are read by.
 ///
@@ -254,7 +246,7 @@ fn catalog(s: &ReactorState) -> Option<&AttrsStore> {
 /// took, only the attributes it made are read here, for as long as the
 /// catalog may lack them; and all of it when the store could not keep it.
 fn waiting(s: &ReactorState) -> Arc<Waiting> {
-    let Some(attrs) = catalog(s) else { return Waiting::none() };
+    let attrs = s.catalogs.all();
     let not_kept = lock(&s.device.not_kept);
     let mut held = lock(&s.device.waiting);
     let line = s.pending_mutations.turn();
@@ -264,17 +256,14 @@ fn waiting(s: &ReactorState) -> Arc<Waiting> {
             return worked.waiting.clone();
         }
     }
-    let declared = s.attrs_store.is_none();
     let writes = s
         .pending_mutations
         .iter()
         .filter_map(|m| {
             let steps = if m.tx_id.is_some() && !not_kept.writes.contains(&m.client_event_id) {
                 m.changes_attrs().then(|| m.catalog_steps())?
-            } else if declared {
-                m.declared_steps(attrs)?
             } else {
-                m.tx_steps.clone()
+                m.steps_by(attrs)?
             };
             Some(Wait { steps, made_at_ms: m.created_at_ms, changes_catalog: m.changes_attrs() })
         })
@@ -288,15 +277,14 @@ fn waiting(s: &ReactorState) -> Arc<Waiting> {
 /// copy. Called while they are still in the line, unanswered.
 pub(super) fn took(s: &mut ReactorState, members: &[String]) {
     let Some(durable) = s.writes.durable.clone() else { return };
-    let Some(attrs) = catalog(s).cloned() else { return };
-    let declared = s.attrs_store.is_none();
+    let attrs = s.catalogs.all().clone();
     let members: HashSet<&str> = members.iter().map(String::as_str).collect();
     let mut taken = Vec::new();
     let mut names = Vec::new();
     for m in s.pending_mutations.iter() {
         let steps = if members.contains(m.client_event_id.as_str()) {
             names.push(m.client_event_id.clone());
-            if declared { m.declared_steps(&attrs) } else { Some(m.tx_steps.clone()) }
+            m.steps_by(&attrs)
         } else {
             // One taken before may have made the attributes these set.
             (m.tx_id.is_some() && m.changes_attrs()).then(|| m.catalog_steps())
@@ -337,26 +325,60 @@ fn named_by<'s>(steps: impl Iterator<Item = &'s Vec<CoreValue>>) -> Vec<Eid> {
     steps.filter_map(|step| entity_of(step)).filter(|id| seen.insert(id)).map(Eid::of).collect()
 }
 
-/// A write of these steps entered the line, or left it with no answer that
-/// the device's rows took (refused, taken back). Called once the line is as
-/// it is now.
+/// A write entered the line, or left it with no answer that the device's
+/// rows took (refused, taken back). Called once the line is as it is now.
 ///
 /// What it names reads differently from here on, and the host is told at
 /// once. A delete changes more than it names: the holders of links to what
 /// it deletes, and what goes with it. So does a step that finds its entity
 /// by a value, and one that changes the catalog the other writes are read
-/// by. The store works those out, and they are told right after.
-pub(super) fn wrote(s: &ReactorState, steps: &[Vec<CoreValue>]) {
+/// by.
+pub(super) fn wrote(s: &ReactorState, write: &PendingMutation) {
+    let steps = write.steps_or_as_written(s.catalogs.all());
     s.device.changes.note(named_by(steps.iter()));
     let reaches = |step: &Vec<CoreValue>| {
         step.first().and_then(CoreValue::as_str) == Some("delete-entity")
             || step.get(1).is_some_and(CoreValue::is_array)
             || step_changes_attrs(step)
     };
-    let Some(durable) = s.writes.durable.as_ref().filter(|_| steps.iter().any(reaches)) else { return };
+    if steps.iter().any(reaches) {
+        tell_what_is_reached(s);
+    }
+}
+
+/// The attributes known are others now, and a write that waits may do
+/// another thing by them. The host is told of each row that reads
+/// differently.
+pub(super) fn catalog_changed(s: &ReactorState) {
+    let attrs = s.catalogs.all();
+    fn rows(steps: &Steps) -> Vec<Option<&str>> {
+        steps.iter().map(|step| entity_of(step)).collect()
+    }
+    // A write that calls its attributes by name may name another row than it
+    // did: a link may be held at its other end now. Or it names one only
+    // since now, or no more. One that nobody read has nothing to differ from.
+    let mut named: Vec<Steps> = Vec::new();
+    for write in s.pending_mutations.iter() {
+        let Some(before) = write.facts.steps.last() else { continue };
+        let now = write.steps_by(attrs);
+        if before.as_ref().map(rows) != now.as_ref().map(rows) {
+            named.extend(before.into_iter().chain(now));
+        }
+    }
+    s.device.changes.note(named_by(named.iter().flat_map(|steps| steps.iter())));
+    let was_read = lock(&s.device.waiting).is_some();
+    if was_read && !s.pending_mutations.is_empty() {
+        tell_what_is_reached(s);
+    }
+}
+
+/// Tell the host what the waiting writes change beside what they name. The
+/// store works it out, and nobody waits for it.
+fn tell_what_is_reached(s: &ReactorState) {
+    let Some(durable) = &s.writes.durable else { return };
     let waiting = waiting(s);
     let changes = s.device.changes.clone();
-    // Sent here, and nobody waits for it.
+    // Sent here.
     drop(durable.begin_read(move |tx| {
         changes.note(tx.reached(&waiting)?);
         Ok(())
@@ -566,10 +588,10 @@ impl Reactor {
         Ok(brought)
     }
 
-    /// What the server's attributes are, as far as this client knows them.
+    /// The attributes the rows are read by, once any are known.
     async fn catalog(&self) -> Option<AttrsStore> {
         let s = self.state.read().await;
-        s.attrs_store.as_ref().or(s.declared_attrs.as_ref()).cloned()
+        s.catalogs.stated().map(|_| s.catalogs.all().clone())
     }
 
     /// Bring what is still behind, from where the store says the copy is, and
