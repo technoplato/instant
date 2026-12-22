@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 use crate::value::{OrderedFloat, Value};
 
+use super::raw::strict_eq;
+
 // ---------------------------------------------------------------------------
 // Uuid
 // ---------------------------------------------------------------------------
@@ -547,6 +549,18 @@ impl SVal {
             (_, Value::String(s)) => self.str_eq(s),
             (SVal::Json(a), b) => **a == *b,
             _ => false,
+        }
+    }
+
+    /// Equal with nothing glossed over, as [`strict_eq`] compares: `3` is not
+    /// `3.0`.
+    pub fn is_same(&self, other: &SVal) -> bool {
+        match (self, other) {
+            (SVal::Int(a), SVal::Int(b)) => a == b,
+            (SVal::Float(a), SVal::Float(b)) => a.0.to_bits() == b.0.to_bits(),
+            (SVal::Int(_), SVal::Float(_)) | (SVal::Float(_), SVal::Int(_)) => false,
+            (SVal::Json(a), SVal::Json(b)) => Arc::ptr_eq(a, b) || strict_eq(a, b),
+            _ => self == other,
         }
     }
 

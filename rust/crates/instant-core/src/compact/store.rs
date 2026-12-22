@@ -56,6 +56,7 @@
 //! `tests/compact_store_parity.rs` runs both on the same triples, steps and
 //! queries and holds their answers equal.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use hashbrown::HashMap;
@@ -95,14 +96,83 @@ impl Datom {
     }
 }
 
-/// An entity's triples, sorted by attribute and then by value.
+/// An entity's triples, sorted by attribute and then by value ([`order`]).
+/// It holds one triple of an attribute and a value, so two of them are
+/// compared in one walk, and a triple is found in one by halving.
 pub type Datoms = Arc<[Datom]>;
+
+/// The order an entity's triples stand in. Two in the same place are the
+/// same triple, whatever their times.
+#[inline]
+fn order(x: &Datom, y: &Datom) -> Ordering {
+    x.a.cmp(&y.a).then_with(|| x.v.cmp(&y.v))
+}
 
 #[derive(Clone)]
 struct Slot {
     datoms: Datoms,
     /// The last [`CompactStore::apply_result`] that saw this entity.
     seen: u32,
+}
+
+/// How many triples a mask of the arrived ones has bits for.
+const MARKED: usize = 64;
+
+/// How many holders, or values of one attribute, are looked through one by
+/// one.
+const FEW: usize = 32;
+
+/// Who links to one entity.
+#[derive(Clone, Default)]
+struct Holders {
+    /// The attribute and the entity that holds the link, in no order.
+    list: Vec<(AttrSym, Eid)>,
+    /// Where each stands in `list`, once there are more than [`FEW`]: one of
+    /// the thousands that point at an entity goes without a search.
+    places: Option<Box<HashMap<(AttrSym, Eid), usize>>>,
+}
+
+impl Holders {
+    fn put(&mut self, holder: (AttrSym, Eid)) {
+        if let Some(places) = &mut self.places {
+            places.insert(holder.clone(), self.list.len());
+        }
+        self.list.push(holder);
+        if self.places.is_none() && self.list.len() > FEW {
+            self.places = Some(Box::new(self.list.iter().cloned().zip(0..).collect()));
+        }
+    }
+
+    fn take(&mut self, holder: (AttrSym, Eid)) {
+        let at = match &mut self.places {
+            Some(places) => places.remove(&holder),
+            None => self.list.iter().inspect(|_| count_triples_read(1)).position(|held| *held == holder),
+        };
+        let Some(at) = at else { return };
+        self.list.swap_remove(at);
+        // The last of the list now stands in its place.
+        if let (Some(places), Some(moved)) = (&mut self.places, self.list.get(at)) {
+            places.insert(moved.clone(), at);
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let places = self.places.as_ref().map_or(0, |p| p.capacity() * (size_of::<((AttrSym, Eid), usize)>() + 1));
+        self.list.capacity() * size_of::<(AttrSym, Eid)>() + places
+    }
+}
+
+/// A value on its way to an entity.
+struct Add {
+    a: AttrSym,
+    /// The attribute holds one value per entity: this one takes the place of
+    /// whatever is held.
+    only: bool,
+    v: SVal,
+    /// The time it carries. One without keeps the time of the triple that is
+    /// held already, or gets a new one.
+    time: Option<(i64, u32)>,
 }
 
 /// One pending write's record: what it changed, so that it can be taken off.
@@ -225,8 +295,8 @@ impl ApplyStats {
 
 pub struct CompactStore {
     entities: HashMap<Eid, Slot>,
-    /// Who links to an entity: value -> (attribute, entity), link attributes only.
-    links: HashMap<Eid, Vec<(AttrSym, Eid)>>,
+    /// Who links to an entity, link attributes only.
+    links: HashMap<Eid, Holders>,
     /// Shared with every [`CompactDiff`] made from this store; copied only if
     /// a new attribute arrives while one of those is still held.
     attr_ids: Arc<Vec<Arc<str>>>,
@@ -310,6 +380,9 @@ struct Pass {
     /// Entities whose triples are arriving in several runs, each with the
     /// held triples that have arrived so far (a bit per triple).
     partly: HashMap<Eid, u64>,
+    /// Entities that arrive in several runs and are not told from what is
+    /// held by such a mask: put together once, when the result has ended.
+    gathered: HashMap<Eid, Gathered>,
     stats: ApplyStats,
     /// Working room for reading a string with escapes.
     scratch: String,
@@ -319,6 +392,16 @@ struct Pass {
     building: Vec<Datom>,
     /// The triples of an entity that holds none, shared by every new one.
     nothing: Datoms,
+}
+
+/// An entity whose triples are gathered from the runs they arrive in.
+struct Gathered {
+    /// What it held when the gathering began: values are shared from here.
+    held: Datoms,
+    /// What has arrived, in the order it did.
+    arrived: Vec<Datom>,
+    /// An earlier run of this result settled the entity: it is counted.
+    counted: bool,
 }
 
 impl CompactStore {
@@ -383,8 +466,8 @@ impl CompactStore {
         use std::mem::size_of;
         // A map slot is its key, its value and a byte of control.
         let mut bytes = self.entities.capacity() * (size_of::<Eid>() + size_of::<Slot>() + 1)
-            + self.links.capacity() * (size_of::<Eid>() + size_of::<Vec<(AttrSym, Eid)>>() + 1)
-            + self.links.values().map(|l| l.capacity() * size_of::<(AttrSym, Eid)>()).sum::<usize>()
+            + self.links.capacity() * (size_of::<Eid>() + size_of::<Holders>() + 1)
+            + self.links.values().map(Holders::heap_bytes).sum::<usize>()
             + self.attr_ids.iter().map(|id| id.len() + 16).sum::<usize>() * 2;
         let behind = |v: &SVal| match v {
             SVal::Str(s) => s.len() + 16,
@@ -449,7 +532,7 @@ impl CompactStore {
 
     /// The entities that link to `target`: (attribute, entity).
     pub fn links_to(&self, target: &Eid) -> &[(AttrSym, Eid)] {
-        self.links.get(target).map(Vec::as_slice).unwrap_or(&[])
+        self.links.get(target).map(|holders| holders.list.as_slice()).unwrap_or(&[])
     }
 
     /// An entity's triples of one attribute.
@@ -569,37 +652,117 @@ impl CompactStore {
         old
     }
 
-    /// Bring the reverse-link index in step with an entity's change.
+    /// Bring the reverse-link index in step with an entity's change: one walk
+    /// over what it was and what it is, which stand in the same order.
     fn relink(&mut self, id: &Eid, old: &[Datom], new: &[Datom]) {
-        let is_ref = &self.attr_is_ref;
-        let links = |datoms: &[Datom]| datoms.iter().any(|d| is_ref[d.a as usize]);
-        if !links(old) && !links(new) {
+        let CompactStore { links, attr_is_ref, .. } = self;
+        let mut old = old.iter().filter(|d| attr_is_ref[d.a as usize]).peekable();
+        let mut new = new.iter().filter(|d| attr_is_ref[d.a as usize]).peekable();
+        loop {
+            let side = match (old.peek(), new.peek()) {
+                (None, None) => return,
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(was), Some(is)) => order(was, is),
+            };
+            count_triples_read(1);
+            let gone = if side.is_le() { old.next() } else { None };
+            let come = if side.is_ge() { new.next() } else { None };
+            match (gone, come) {
+                (Some(gone), None) => {
+                    let target = link_target(&gone.v);
+                    if let Some(holders) = links.get_mut(&target) {
+                        holders.take((gone.a, id.clone()));
+                        if holders.list.is_empty() {
+                            links.remove(&target);
+                        }
+                    }
+                }
+                (None, Some(come)) => links.entry(link_target(&come.v)).or_default().put((come.a, id.clone())),
+                _ => {}
+            }
+        }
+    }
+
+    /// Put `adds` among an entity's triples, one after the other, and replace
+    /// the entity once: what it would be after each in turn.
+    fn add_to(&mut self, id: &Eid, adds: Vec<Add>) {
+        if adds.is_empty() {
             return;
         }
-        for gone in old.iter().filter(|d| self.attr_is_ref[d.a as usize]) {
-            if new.iter().inspect(|_| count_triples_read(1)).any(|d| d.a == gone.a && d.v == gone.v) {
-                continue;
-            }
-            let target = link_target(&gone.v);
-            if let Some(list) = self.links.get_mut(&target) {
-                let mut holders = list.iter().inspect(|_| count_triples_read(1));
-                if let Some(at) = holders.position(|(a, e)| *a == gone.a && e == id) {
-                    list.swap_remove(at);
+        let held = self.entity(id).map_or(&[] as &[Datom], |held| &held[..]);
+        count_triples_read(held.len());
+        let mut next = Vec::with_capacity(held.len() + adds.len());
+        next.extend_from_slice(held);
+        // More values of attributes that hold many: put in order at the end,
+        // all at once. With each, whether it came with its time.
+        let mut more: Vec<(Datom, bool)> = Vec::new();
+        for Add { a, only, v, time } in adds {
+            let timed = time.is_some();
+            let mut datom = Datom { v, t: 0, a, flags: 0 };
+            let place = next.binary_search_by(|held| {
+                count_triples_read(1);
+                order(held, &datom)
+            });
+            (datom.t, datom.flags) = match (time, place) {
+                (Some(time), _) => time,
+                (None, Ok(at)) => (next[at].t, next[at].flags),
+                (None, Err(_)) => (next_created_at(), 0),
+            };
+            match place {
+                _ if only => {
+                    let start = next.partition_point(|held| held.a < a);
+                    let end = start + next[start..].partition_point(|held| held.a == a);
+                    next.splice(start..end, [datom]);
                 }
-                if list.is_empty() {
-                    self.links.remove(&target);
-                }
+                Ok(at) => next[at] = datom,
+                Err(_) => more.push((datom, timed)),
             }
         }
-        for added in new.iter().filter(|d| self.attr_is_ref[d.a as usize]) {
-            if old.iter().inspect(|_| count_triples_read(1)).any(|d| d.a == added.a && d.v == added.v) {
-                continue;
+        more.sort_by(|(x, _), (y, _)| order(x, y));
+        // Said twice: the later one stays, with the time it carries.
+        more.dedup_by(|(later, timed), (earlier, _)| {
+            let same = order(later, earlier).is_eq();
+            if same {
+                std::mem::swap(&mut later.v, &mut earlier.v);
+                if *timed {
+                    (earlier.t, earlier.flags) = (later.t, later.flags);
+                }
             }
-            self.links
-                .entry(link_target(&added.v))
-                .or_default()
-                .push((added.a, id.clone()));
+            same
+        });
+        if more.len() < 8 {
+            for (datom, _) in more {
+                let at = next.partition_point(|held| order(held, &datom).is_lt());
+                next.insert(at, datom);
+            }
+        } else {
+            count_triples_read(next.len() + more.len());
+            next.extend(more.into_iter().map(|(datom, _)| datom));
+            // Two stretches in order: they are merged.
+            next.sort_by(order);
         }
+        let pass = self.pass;
+        self.set_entity(id, Some(Arc::from(next)), pass);
+    }
+
+    /// Take triples off an entity, and replace it once. Whether it held any
+    /// of them.
+    fn take_from(&mut self, id: &Eid, mut gone: Vec<(AttrSym, SVal)>) -> bool {
+        if gone.is_empty() {
+            return false;
+        }
+        gone.sort();
+        let stays = |d: &&Datom| gone.binary_search_by(|(a, v)| a.cmp(&d.a).then_with(|| v.cmp(&d.v))).is_err();
+        let Some(held) = self.entity(id) else { return false };
+        count_triples_read(held.len());
+        let next: Vec<Datom> = held.iter().filter(stays).cloned().collect();
+        if next.len() == held.len() {
+            return false;
+        }
+        let pass = self.pass;
+        self.set_entity(id, Some(Arc::from(next)), pass);
+        true
     }
 
     fn encode_time(&mut self, t: RawT<'_>) -> (i64, u32) {
@@ -647,6 +810,7 @@ impl CompactStore {
             held_before: self.entities.len(),
             held_seen: 0,
             partly: std::mem::take(&mut self.partly),
+            gathered: HashMap::new(),
             stats: ApplyStats::default(),
             scratch: String::new(),
             building: Vec::new(),
@@ -722,6 +886,19 @@ impl CompactStore {
                 .collect();
             pass.stats.entities_changed += 1;
             self.set_entity(&id, Some(Arc::from(kept)), number);
+        }
+        for (id, Gathered { held, mut arrived, counted }) in pass.gathered.drain() {
+            count_triples_read(arrived.len() + held.len());
+            put_in_order(&mut arrived);
+            let same = is_as_held(&arrived, &held);
+            match (counted, same) {
+                (true, _) => {}
+                (false, true) => pass.stats.entities_unchanged += 1,
+                (false, false) => pass.stats.entities_changed += 1,
+            }
+            if !same {
+                self.set_entity(&id, Some(Arc::from(arrived)), number);
+            }
         }
         // Whatever the result did not name at all is no longer in it.
         if pass.held_seen != pass.held_before {
@@ -828,6 +1005,11 @@ impl CompactStore {
     /// again beside each child), the entity is marked run by run
     /// (`Pass::partly`) and settled at the end. Either way an entity the
     /// result restates as held is never rebuilt.
+    ///
+    /// One that is new or changed is settled by its first run. If more runs
+    /// name it, or it has more triples than a mask has bits, its runs are
+    /// gathered (`Pass::gathered`) and it is put together once, at the end:
+    /// a parent of thousands is not built again beside each child.
     fn reconcile(&mut self, e: RawE<'_>, run: &mut Vec<Arriving<'_>>, pass: &mut Pass) {
         if run.is_empty() {
             return;
@@ -839,8 +1021,12 @@ impl CompactStore {
         };
         let Some((id, slot)) = found else {
             pass.stats.entities_added += 1;
+            let id = match e {
+                RawE::Str(text) => Eid::of(text),
+                RawE::Value(value) => Eid::from_value(value),
+            };
             let nothing = pass.nothing.clone();
-            return self.build_from(e, nothing.clone(), nothing, run, pass);
+            return self.build_from(&id, &nothing, &nothing, run, pass);
         };
         let first = slot.seen != pass.number;
         if first {
@@ -866,84 +1052,78 @@ impl CompactStore {
             run.clear();
             return;
         }
+        let (id, held) = (id.clone(), slot.datoms.clone());
         // The entity differs from what is held. What it is before this run:
-        let reuse = slot.datoms.clone();
-        let start: Datoms = match pass.partly.remove(id) {
-            // the held triples that had arrived, and no others;
-            Some(marked) => {
-                pass.stats.entities_changed += 1;
-                reuse
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| marked & (1 << i) != 0)
-                    .map(|(_, d)| d.clone())
-                    .collect::<Vec<Datom>>()
-                    .into()
+        // the held triples that had arrived, and no others,
+        if let Some(marked) = pass.partly.remove(&id) {
+            pass.stats.entities_changed += 1;
+            let start: Vec<Datom> = held
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| marked & (1 << i) != 0)
+                .map(|(_, d)| d.clone())
+                .collect();
+            return self.build_from(&id, &start, &held, run, pass);
+        }
+        // nothing, when this is its first run,
+        if first && held.len() <= MARKED {
+            pass.stats.entities_changed += 1;
+            return self.build_from(&id, &[], &held, run, pass);
+        }
+        // or what the runs before this one made it.
+        let mut gathered = match pass.gathered.remove(&id) {
+            Some(gathered) => gathered,
+            None if first => Gathered { held, arrived: Vec::new(), counted: false },
+            None if self.holds_all(&held, run, &mut pass.scratch) => {
+                run.clear();
+                return;
             }
-            // nothing, when this is its first run;
-            None if first => {
-                pass.stats.entities_changed += 1;
-                pass.nothing.clone()
-            }
-            // or what earlier runs of this result made it.
-            None => reuse.clone(),
+            None => Gathered { arrived: held.to_vec(), held, counted: true },
         };
-        self.build_from(e, start, reuse, run, pass);
+        self.keep(&gathered.held, run, &mut gathered.arrived, pass);
+        pass.gathered.insert(id, gathered);
     }
 
     /// Replace an entity with `start` plus a run's triples. A value found in
     /// `reuse` (what the entity held) is shared, not built.
-    fn build_from(&mut self, e: RawE<'_>, start: Datoms, reuse: Datoms, run: &mut Vec<Arriving<'_>>, pass: &mut Pass) {
-        // A settled entity that this run adds nothing to stays as it is.
-        if !start.is_empty()
-            && Arc::ptr_eq(&start, &reuse)
-            && run.iter().all(|arriving| {
-                start
-                    .iter()
-                    .any(|d| d.a == arriving.a && arriving.v.is(&d.v) && self.time_is(d, arriving.t))
-            })
-        {
-            run.clear();
-            return;
-        }
+    fn build_from(&mut self, id: &Eid, start: &[Datom], reuse: &[Datom], run: &mut Vec<Arriving<'_>>, pass: &mut Pass) {
         // Put in order in the pass's working room, then moved into the
         // entity's slice: the one allocation an entity costs.
         let mut next = std::mem::take(&mut pass.building);
-        next.clear();
         next.extend(start.iter().cloned());
+        self.keep(reuse, run, &mut next, pass);
+        put_in_order(&mut next);
+        let datoms: Datoms = next.drain(..).collect();
+        pass.building = next;
+        self.set_entity(id, Some(datoms), pass.number);
+    }
+
+    /// The triples of a run as the store keeps them, put behind `next`'s. A
+    /// value found in `reuse` is shared, not built.
+    fn keep(&mut self, reuse: &[Datom], run: &mut Vec<Arriving<'_>>, next: &mut Vec<Datom>, pass: &mut Pass) {
         next.reserve(run.len());
-        for arriving in run.drain(..) {
-            let same = reuse.iter().find(|d| d.a == arriving.a && arriving.v.is(&d.v));
+        for Arriving { a, v, t } in run.drain(..) {
+            let same = find_as_held(reuse, a, v, &mut pass.scratch);
             let v = match same {
                 Some(d) => d.v.clone(),
                 None => {
                     pass.stats.values_built += 1;
-                    arriving.v.build(&mut pass.scratch)
+                    v.build(&mut pass.scratch)
                 }
             };
-            let (t, flags) = match (arriving.t, same) {
+            let (t, flags) = match (t, same) {
                 (RawT::None, Some(d)) => (d.t, d.flags),
                 (t, Some(d)) if self.time_is(d, t) => (d.t, d.flags),
                 (t, _) => self.encode_time(t),
             };
-            upsert(
-                &mut next,
-                Datom {
-                    v,
-                    t,
-                    a: arriving.a,
-                    flags,
-                },
-            );
+            next.push(Datom { v, t, a, flags });
         }
-        let id = match e {
-            RawE::Str(text) => Eid::of(text),
-            RawE::Value(value) => Eid::from_value(value),
-        };
-        next.sort_by(|x, y| x.a.cmp(&y.a).then_with(|| x.v.cmp(&y.v)));
-        let datoms: Datoms = next.drain(..).collect();
-        pass.building = next;
-        self.set_entity(&id, Some(datoms), pass.number);
+    }
+
+    /// Whether every triple of a run is held as it arrived.
+    fn holds_all(&self, held: &[Datom], run: &[Arriving<'_>], scratch: &mut String) -> bool {
+        run.iter()
+            .all(|arriving| find_as_held(held, arriving.a, arriving.v, scratch).is_some_and(|d| self.time_is(d, arriving.t)))
     }
 
     /// Whether a run is exactly the held triples: each arriving triple is a
@@ -958,7 +1138,7 @@ impl CompactStore {
     /// as it arrived (the entity changed), or the entity holds more triples
     /// than a mask has bits.
     fn arrived(odd_times: &[Value], held: &[Datom], run: &[Arriving<'_>], so_far: u64) -> Option<u64> {
-        if held.len() > 64 {
+        if held.len() > MARKED {
             return None;
         }
         let mut mask = so_far;
@@ -1002,78 +1182,52 @@ impl CompactStore {
         let pass = self.pass;
         let mut stats = ApplyStats::default();
         // Whether each touched entity was held before the delta.
-        let mut touched: Vec<(Eid, bool)> = Vec::new();
-        let mut note = |store: &CompactStore, id: &Eid| {
-            if !touched.iter().any(|(t, _)| t == id) {
-                touched.push((id.clone(), store.has_entity(id)));
-            }
-        };
+        let mut touched: HashMap<Eid, bool> = HashMap::new();
 
         for id in &delta.removed_entities {
             let id = Eid::from_value(id);
-            note(self, &id);
+            let was_held = self.has_entity(&id);
+            touched.entry(id.clone()).or_insert(was_held);
             self.set_entity(&id, None, pass);
         }
-        for triple in &delta.removed {
-            if triple.len() < 3 {
+
+        // The triples of one entity usually arrive together: they are
+        // gathered and the entity is replaced once.
+        let mut gone: Vec<(AttrSym, SVal)> = Vec::new();
+        let mut removed = delta.removed.iter().filter(|triple| triple.len() >= 3).peekable();
+        while let Some(triple) = removed.next() {
+            if let Some(sym) = triple[1].as_str().and_then(|a| attrs.get_attr(a)).and_then(|a| self.attr_sym(&a.id)) {
+                gone.push((sym, SVal::from_value(&triple[2])));
+            }
+            if removed.peek().is_some_and(|next| next[0] == triple[0]) {
                 continue;
             }
-            let Some(sym) = triple[1].as_str().and_then(|a| attrs.get_attr(a)).and_then(|a| self.attr_sym(&a.id)) else {
-                continue;
-            };
             let id = Eid::from_value(&triple[0]);
-            let Some(held) = self.entity(&id).cloned() else { continue };
-            if !Self::values_of(&held, sym).iter().any(|d| d.v.eq_value(&triple[2])) {
-                continue;
+            if self.take_from(&id, std::mem::take(&mut gone)) {
+                touched.entry(id).or_insert(true);
             }
-            note(self, &id);
-            let next: Vec<Datom> = held
-                .iter()
-                .filter(|d| !(d.a == sym && d.v.eq_value(&triple[2])))
-                .cloned()
-                .collect();
-            self.set_entity(&id, Some(Arc::from(next)), pass);
         }
 
-        // Added triples of one entity usually arrive together: they are
-        // gathered and the entity is replaced once.
-        let mut open: Option<(Eid, Vec<Datom>)> = None;
-        for triple in &delta.added {
-            if triple.len() < 3 {
+        let mut adds: Vec<Add> = Vec::new();
+        let mut added = delta.added.iter().filter(|triple| triple.len() >= 3).peekable();
+        while let Some(triple) = added.next() {
+            if let Some(attr) = triple[1].as_str().and_then(|a| attrs.get_attr(a)) {
+                stats.triples += 1;
+                stats.values_built += 1;
+                adds.push(Add {
+                    a: self.intern_attr(&attr.id, attr.is_ref()),
+                    only: attr.has_ea(),
+                    v: SVal::from_value(&triple[2]),
+                    time: triple.get(3).map(|t| self.encode_time(RawT::Value(t))),
+                });
+            }
+            if adds.is_empty() || added.peek().is_some_and(|next| next[0] == triple[0]) {
                 continue;
             }
-            let Some(attr) = triple[1].as_str().and_then(|a| attrs.get_attr(a)) else {
-                continue;
-            };
-            let sym = self.intern_attr(&attr.id, attr.is_ref());
-            stats.triples += 1;
             let id = Eid::from_value(&triple[0]);
-            if !open.as_ref().is_some_and(|(open_id, _)| *open_id == id) {
-                if let Some((open_id, datoms)) = open.take() {
-                    self.set_entity(&open_id, Some(sorted(datoms)), pass);
-                }
-                note(self, &id);
-                let held = self.entity(&id).map(|d| d.to_vec()).unwrap_or_default();
-                open = Some((id, held));
-            }
-            let Some((_, datoms)) = open.as_mut() else { continue };
-            let v = SVal::from_value(&triple[2]);
-            stats.values_built += 1;
-            let (t, flags) = match triple.get(3) {
-                Some(Value::Int(t)) => (*t, 0),
-                Some(other) => self.encode_time(RawT::Value(other)),
-                None => match datoms.iter().find(|d| d.a == sym && d.v == v) {
-                    Some(d) => (d.t, d.flags),
-                    None => (next_created_at(), 0),
-                },
-            };
-            if attr.has_ea() {
-                datoms.retain(|d| d.a != sym);
-            }
-            upsert(datoms, Datom { v, t, a: sym, flags });
-        }
-        if let Some((open_id, datoms)) = open.take() {
-            self.set_entity(&open_id, Some(sorted(datoms)), pass);
+            let was_held = self.has_entity(&id);
+            touched.entry(id.clone()).or_insert(was_held);
+            self.add_to(&id, std::mem::take(&mut adds));
         }
 
         for (id, was_held) in touched {
@@ -1315,23 +1469,13 @@ impl CompactStore {
         let Some(attr) = raw[1].as_str().and_then(|a| attrs.get_attr(a)) else {
             return;
         };
-        let sym = self.intern_attr(&attr.id, attr.is_ref());
-        let v = SVal::from_value(resolved_value.as_ref().unwrap_or(&raw[2]));
-        let held = self.entity(&id).cloned();
-        let held_slice: &[Datom] = held.as_deref().unwrap_or(&[]);
-        // A triple already held keeps its time.
-        let (t, flags) = match Self::values_of(held_slice, sym).iter().find(|d| d.v == v) {
-            Some(d) => (d.t, d.flags),
-            None => (next_created_at(), 0),
+        let add = Add {
+            a: self.intern_attr(&attr.id, attr.is_ref()),
+            only: attr.has_ea(),
+            v: SVal::from_value(resolved_value.as_ref().unwrap_or(&raw[2])),
+            time: None,
         };
-        let mut next: Vec<Datom> = if attr.has_ea() {
-            held_slice.iter().filter(|d| d.a != sym).cloned().collect()
-        } else {
-            held_slice.to_vec()
-        };
-        upsert(&mut next, Datom { v, t, a: sym, flags });
-        let pass = self.pass;
-        self.set_entity(&id, Some(sorted(next)), pass);
+        self.add_to(&id, vec![add]);
     }
 
     /// `store::retract_triple`.
@@ -1344,26 +1488,12 @@ impl CompactStore {
             return;
         };
         let v = resolved_value.as_ref().unwrap_or(&raw[2]);
-        let held = self.attr_sym(&attr.id).and_then(|sym| {
-            let held = self.entity(&id)?;
-            Self::values_of(held, sym)
-                .iter()
-                .any(|d| d.v.eq_value(v))
-                .then(|| (sym, held.clone()))
-        });
-        let Some((sym, held)) = held else {
+        let gone = self.attr_sym(&attr.id).map(|sym| (sym, SVal::from_value(v)));
+        if !gone.is_some_and(|gone| self.take_from(&id, vec![gone])) {
             // Nothing to retract as the store stands: with an earlier
             // pending write taken off there might be.
             self.note_read();
-            return;
-        };
-        let next: Vec<Datom> = held
-            .iter()
-            .filter(|d| !(d.a == sym && d.v.eq_value(v)))
-            .cloned()
-            .collect();
-        let pass = self.pass;
-        self.set_entity(&id, Some(Arc::from(next)), pass);
+        }
     }
 
     /// `store::merge_triple`: deep-merge a value into the one an entity
@@ -1380,96 +1510,81 @@ impl CompactStore {
         if !attr.is_blob() {
             return;
         }
-        let held = self.attr_sym(&attr.id).and_then(|sym| {
-            let held = self.entity(&id)?;
-            let current = Self::values_of(held, sym).first()?.clone();
-            Some((sym, held.clone(), current))
-        });
-        let Some((sym, held, current)) = held else {
+        let current = self.attr_sym(&attr.id).and_then(|sym| Self::values_of(self.entity(&id)?, sym).first().cloned());
+        let Some(current) = current else {
             // Nothing to merge into as the store stands: with an earlier
             // pending write taken off there might be.
             self.note_read();
             return;
         };
         let update = resolved_value.as_ref().unwrap_or(&raw[2]);
-        let merged = immutable_deep_merge(&current.v.to_value(), update);
-        let datom = Datom {
-            v: SVal::from_value(&merged),
-            t: current.t,
-            a: sym,
-            flags: current.flags,
+        let merged = Add {
+            a: current.a,
+            only: true,
+            v: SVal::from_value(&immutable_deep_merge(&current.v.to_value(), update)),
+            time: Some((current.t, current.flags)),
         };
-        let mut next: Vec<Datom> = held.iter().filter(|d| d.a != sym).cloned().collect();
-        next.push(datom);
-        let pass = self.pass;
-        self.set_entity(&id, Some(sorted(next)), pass);
+        self.add_to(&id, vec![merged]);
     }
 
     /// `store::delete_entity`: `[id]` or `[id, etype]`, with cascades.
+    ///
+    /// Each goes before the ones that go with it, so none of those has a
+    /// link to take off it, and two that own each other go once each.
     pub fn delete_entity(&mut self, attrs: &AttrsStore, args: &[Value]) {
         let Some(lookup) = args.first() else { return };
-        let etype = args.get(1).and_then(Value::as_str);
-        let Some((id, _)) = self.resolve(std::slice::from_ref(lookup)) else { return };
+        let mut going = vec![(lookup.clone(), args.get(1).and_then(Value::as_str).map(str::to_string))];
+        while let Some((lookup, etype)) = going.pop() {
+            if let Some((id, _)) = self.resolve(std::slice::from_ref(&lookup)) {
+                self.delete_one(attrs, &id, etype.as_deref(), &mut going);
+            }
+        }
+    }
+
+    /// Delete one entity: all it is, or what it is as an `etype`. The ones
+    /// that go with it are named in `with_it`.
+    fn delete_one(&mut self, attrs: &AttrsStore, id: &Eid, etype: Option<&str>, with_it: &mut Vec<(Value, Option<String>)>) {
         let pass = self.pass;
 
-        // The entities this one owns: deleted with it, before it.
-        let mut owned: Vec<(Value, String)> = Vec::new();
-        if let Some(held) = self.entity(&id) {
-            for d in held.iter() {
-                let Some(attr) = attrs.get_attr(self.attr_id(d.a)) else { continue };
-                if attr.on_delete_reverse.as_deref() == Some("cascade") {
-                    if let Some(rev_etype) = attr.rev_etype() {
-                        owned.push((d.v.to_value(), rev_etype.to_string()));
-                    }
-                }
-            }
-        }
-        for (target, target_etype) in owned {
-            self.delete_entity(attrs, &[target, Value::String(target_etype)]);
-        }
-
         // Its own triples: all of them, or those of the named type.
-        if let Some(held) = self.entity(&id).cloned() {
-            let next: Vec<Datom> = held
-                .iter()
-                .filter(|d| match (etype, attrs.get_attr(self.attr_id(d.a))) {
-                    (None, _) | (_, None) => false,
-                    (Some(et), Some(attr)) => attr.fwd_etype() != et,
-                })
-                .cloned()
-                .collect();
-            self.set_entity(&id, Some(Arc::from(next)), pass);
+        if let Some(held) = self.entity(id).cloned() {
+            count_triples_read(held.len());
+            let mut next: Vec<Datom> = Vec::new();
+            for of_attr in held.chunk_by(|x, y| x.a == y.a) {
+                let Some(attr) = attrs.get_attr(self.attr_id(of_attr[0].a)) else { continue };
+                if let (Some("cascade"), Some(owned)) = (attr.on_delete_reverse.as_deref(), attr.rev_etype()) {
+                    with_it.extend(of_attr.iter().map(|d| (d.v.to_value(), Some(owned.to_string()))));
+                }
+                if etype.is_some_and(|etype| attr.fwd_etype() != etype) {
+                    next.extend_from_slice(of_attr);
+                }
+            }
+            self.set_entity(id, Some(Arc::from(next)), pass);
         }
 
-        // The links that point at it.
-        let pointing: Vec<(AttrSym, Eid)> = self.links_to(&id).to_vec();
-        let mut owners: Vec<(Value, String)> = Vec::new();
-        let target = id.to_sval();
-        for (sym, source) in pointing {
+        // The links that point at it: taken all at once, so that no holder
+        // has to be looked for among the others.
+        let Some(holders) = self.links.remove(id) else { return };
+        let mut stay = Holders::default();
+        for (sym, source) in holders.list {
             let attr = attrs.get_attr(self.attr_id(sym));
-            let delete = match (etype, attr) {
+            let of_this_type = match (etype, attr) {
                 (None, _) | (_, None) => true,
-                (Some(et), Some(attr)) => attr.rev_etype().map_or(true, |re| re == et),
+                (Some(etype), Some(attr)) => attr.rev_etype().map_or(true, |to| to == etype),
             };
-            if delete {
-                if let Some(held) = self.entity(&source).cloned() {
-                    let next: Vec<Datom> = held
-                        .iter()
-                        .filter(|d| !(d.a == sym && d.v == target))
-                        .cloned()
-                        .collect();
-                    self.set_entity(&source, Some(Arc::from(next)), pass);
+            if let Some(attr) = attr.filter(|attr| attr.on_delete.as_deref() == Some("cascade")) {
+                if attr.rev_etype().is_some_and(|to| Some(to) == etype) {
+                    with_it.push((source.to_value(), Some(attr.fwd_etype().to_string())));
                 }
             }
-            if let Some(attr) = attr {
-                if attr.on_delete.as_deref() == Some("cascade") && attr.rev_etype().is_some_and(|re| Some(re) == etype)
-                {
-                    owners.push((source.to_value(), attr.fwd_etype().to_string()));
-                }
+            if of_this_type {
+                self.take_from(&source, vec![(sym, id.to_sval())]);
+            } else {
+                stay.put((sym, source));
             }
         }
-        for (source, source_etype) in owners {
-            self.delete_entity(attrs, &[source, Value::String(source_etype)]);
+        if !stay.list.is_empty() {
+            self.links.insert(id.clone(), stay);
         }
     }
 
@@ -1572,27 +1687,16 @@ impl CompactStore {
     /// A run of plain `add-triple` steps of one entity, applied together:
     /// what [`Self::add_triple`] would leave after each in turn.
     fn add_triples(&mut self, attrs: &AttrsStore, steps: &[&Vec<Value>]) {
-        let id = Eid::from_value(&steps[0][1]);
-        let mut next: Vec<Datom> = self.entity(&id).map(|held| held.to_vec()).unwrap_or_default();
-        for step in steps {
-            count_triples_read(next.len());
-            let Some(attr) = step[2].as_str().and_then(|a| attrs.get_attr(a)) else {
-                continue;
-            };
-            let sym = self.intern_attr(&attr.id, attr.is_ref());
-            let v = SVal::from_value(&step[3]);
-            // A triple already held keeps its time.
-            let (t, flags) = match next.iter().find(|d| d.a == sym && d.v == v) {
-                Some(d) => (d.t, d.flags),
-                None => (next_created_at(), 0),
-            };
-            if attr.has_ea() {
-                next.retain(|d| d.a != sym);
-            }
-            upsert(&mut next, Datom { v, t, a: sym, flags });
-        }
-        let pass = self.pass;
-        self.set_entity(&id, Some(sorted(next)), pass);
+        let known = steps.iter().filter_map(|step| Some((attrs.get_attr(step[2].as_str()?)?, &step[3])));
+        let adds = known
+            .map(|(attr, v)| Add {
+                a: self.intern_attr(&attr.id, attr.is_ref()),
+                only: attr.has_ea(),
+                v: SVal::from_value(v),
+                time: None,
+            })
+            .collect();
+        self.add_to(&Eid::from_value(&steps[0][1]), adds);
     }
 
     fn passes_mode(&self, attrs: &mut AttrsStore, step: &[Value]) -> bool {
@@ -1674,9 +1778,7 @@ impl EntityLoader<'_> {
         if self.open.is_empty() {
             return false;
         }
-        self.open.sort_by(|x, y| x.a.cmp(&y.a).then_with(|| x.v.cmp(&y.v)));
-        // Two triples with the same attribute and value are one triple.
-        self.open.dedup_by(|later, earlier| later.a == earlier.a && later.v == earlier.v);
+        put_in_order(&mut self.open);
         // Moved into the shared slice; `open` keeps its room for the next.
         let datoms: Datoms = self.open.drain(..).collect();
         let pass = self.store.pass;
@@ -1723,18 +1825,41 @@ fn link_target(v: &SVal) -> Eid {
     v.to_eid()
 }
 
-/// Put a triple among an entity's: one with the same attribute and an equal
-/// value is replaced (the later one wins), any other is added.
-fn upsert(datoms: &mut Vec<Datom>, datom: Datom) {
-    match datoms.iter_mut().find(|d| d.a == datom.a && d.v == datom.v) {
-        Some(held) => *held = datom,
-        None => datoms.push(datom),
-    }
+/// Put an entity's triples in order. Of two with the same attribute and an
+/// equal value the later one stays.
+fn put_in_order(datoms: &mut Vec<Datom>) {
+    datoms.sort_by(order);
+    datoms.dedup_by(|later, earlier| {
+        let same = order(later, earlier).is_eq();
+        if same {
+            std::mem::swap(later, earlier);
+        }
+        same
+    });
 }
 
-fn sorted(mut datoms: Vec<Datom>) -> Datoms {
-    datoms.sort_by(|x, y| x.a.cmp(&y.a).then_with(|| x.v.cmp(&y.v)));
-    Arc::from(datoms)
+/// The held triple an arriving value restates, exactly ([`RawV::is`]).
+fn find_as_held<'h>(held: &'h [Datom], a: AttrSym, v: RawV<'_>, scratch: &mut String) -> Option<&'h Datom> {
+    let of_attr = CompactStore::values_of(held, a);
+    if of_attr.len() <= FEW {
+        count_triples_read(of_attr.len());
+        return of_attr.iter().find(|d| v.is(&d.v));
+    }
+    let built = v.build(scratch);
+    let at = of_attr.binary_search_by(|d| {
+        count_triples_read(1);
+        d.v.cmp(&built)
+    });
+    at.ok().map(|at| &of_attr[at]).filter(|d| v.is(&d.v))
+}
+
+/// Whether an entity put together anew is the one that was held, times and
+/// all.
+fn is_as_held(datoms: &[Datom], held: &[Datom]) -> bool {
+    datoms.len() == held.len()
+        && datoms.iter().zip(held).all(|(new, old)| {
+            (new.a, new.t, new.flags) == (old.a, old.t, old.flags) && new.v.is_same(&old.v)
+        })
 }
 
 /// The catalog's part of a transaction step: `add-attr`, `delete-attr` or

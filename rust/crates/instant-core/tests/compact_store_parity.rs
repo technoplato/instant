@@ -62,6 +62,10 @@ fn world() -> AttrsStore {
     comment_post.on_delete = Some("cascade".into());
     let mut number = attr("a-post-n", "posts", "n", "blob", "one");
     number.checked_data_type = Some("number".into());
+    // Deleting a user deletes the albums it holds: the cascade that goes the
+    // way the link does.
+    let mut albums = link("a-user-albums", "users", "albums", "albums", "owner", "many");
+    albums.on_delete_reverse = Some("cascade".into());
     let attrs = vec![
         attr("a-user-id", "users", "id", "blob", "one"),
         attr("a-user-handle", "users", "handle", "blob", "one"),
@@ -75,6 +79,8 @@ fn world() -> AttrsStore {
         attr("a-comment-id", "comments", "id", "blob", "one"),
         attr("a-comment-text", "comments", "text", "blob", "one"),
         comment_post,
+        attr("a-album-id", "albums", "id", "blob", "one"),
+        albums,
     ];
     AttrsStore::new(attrs.into_iter().map(|a| (a.id.clone(), a)).collect::<HashMap<_, _>>(), None)
 }
@@ -82,6 +88,7 @@ fn world() -> AttrsStore {
 const USERS: [&str; 4] = ["0f8c6f34-3b12-4c12-bd50-b43e13350f01", "user-2", "user-3", "a user id of more than twenty-two bytes"];
 const POSTS: [&str; 4] = ["9b9f87d9-71cf-4756-9f48-5b865b4615c1", "post-2", "post-3", "post-4"];
 const COMMENTS: [&str; 3] = ["comment-1", "comment-2", "comment-3"];
+const ALBUMS: [&str; 3] = ["album-1", "album-2", "3c0dd1a5-0a52-4b1f-8b4c-2f7f1c1f0a11"];
 
 /// xorshift64: the same steps on every run.
 struct Rng(u64);
@@ -140,7 +147,8 @@ fn some_step(rng: &mut Rng, dead: &BTreeSet<&'static str>) -> Option<Vec<Value>>
     let user = alive(rng.pick(&USERS));
     let post = alive(rng.pick(&POSTS));
     let comment = alive(rng.pick(&COMMENTS));
-    Some(match rng.below(16) {
+    let album = alive(rng.pick(&ALBUMS));
+    Some(match rng.below(18) {
         0 => vec![val!("add-triple"), val!(user?), val!("a-user-id"), val!(user?)],
         1 => vec![val!("add-triple"), val!(user?), val!("a-user-handle"), some_handle(rng, user?)],
         2 => vec![val!("add-triple"), val!(user?), val!("a-user-tags"), some_value(rng)],
@@ -162,6 +170,8 @@ fn some_step(rng: &mut Rng, dead: &BTreeSet<&'static str>) -> Option<Vec<Value>>
             val!("a-user-tags"),
             val!("found by handle"),
         ],
+        15 => vec![val!("add-triple"), val!(album?), val!("a-album-id"), val!(album?)],
+        16 => vec![val!("add-triple"), val!(user?), val!("a-user-albums"), val!(album?)],
         // Only when the entity exists, or only when it does not.
         _ => vec![
             val!("add-triple"),
@@ -225,7 +235,65 @@ fn queries() -> Vec<Value> {
         val!({"users": {"$": {"where": {"or": [{"handle": "alice"}, {"tags": "alice"}]}}}}),
         val!({"users": {"$": {"where": {"handle": {"$in": ["alice", "bob"]}}, "fields": ["handle"]}}}),
         val!({"comments": {"post": {"author": {}}}}),
+        val!({"albums": {"owner": {}}}),
     ]
+}
+
+/// One deletion, by type half the time, and what goes with it: none of those
+/// ids is written again.
+fn some_deletion(rng: &mut Rng, reference: &Store, dead: &mut BTreeSet<&'static str>) -> Vec<Value> {
+    let (id, etype) = match rng.below(4) {
+        0 => (rng.pick(&USERS), "users"),
+        1 => (rng.pick(&POSTS), "posts"),
+        2 => (rng.pick(&ALBUMS), "albums"),
+        _ => (rng.pick(&COMMENTS), "comments"),
+    };
+    dead.insert(id);
+    // A post takes its comments with it, a user the albums it holds.
+    if etype == "posts" {
+        dead.extend(COMMENTS.iter().filter(|c| store::has_triple(reference, &val!(**c), &val!("a-comment-post"), &val!(id))));
+    }
+    if etype == "users" {
+        dead.extend(ALBUMS.iter().filter(|a| store::has_triple(reference, &val!(id), &val!("a-user-albums"), &val!(**a))));
+    }
+    if rng.below(2) == 0 {
+        vec![val!("delete-entity"), val!(id), val!(etype)]
+    } else {
+        vec![val!("delete-entity"), val!(id)]
+    }
+}
+
+/// The reverse index holds each link that is held, and no other.
+fn assert_links_in_step(store: &CompactStore, at: &str) {
+    let mut held: Vec<String> = Vec::new();
+    let mut indexed: Vec<String> = Vec::new();
+    let mut targets: BTreeSet<String> = BTreeSet::new();
+    for (id, datoms) in store.entities() {
+        for d in datoms.iter().filter(|d| store.attr_is_link(d.a)) {
+            held.push(format!("{} {} {}", d.v.to_value(), d.a, id.to_value()));
+            if targets.insert(d.v.to_value().to_string()) {
+                let holders = store.links_to(&d.v.to_eid()).iter();
+                indexed.extend(holders.map(|(a, holder)| format!("{} {a} {}", d.v.to_value(), holder.to_value())));
+            }
+        }
+        assert!(datoms.windows(2).all(|two| (two[0].a, &two[0].v) < (two[1].a, &two[1].v)), "{at}: in order");
+    }
+    held.sort();
+    indexed.sort();
+    assert_eq!(held, indexed, "{at}");
+    for id in USERS.iter().chain(&POSTS).chain(&ALBUMS).filter(|id| !targets.contains(&val!(**id).to_string())) {
+        assert!(store.links_to(&compact::Eid::of(id)).is_empty(), "{at}: {id} is linked to by nobody");
+    }
+}
+
+/// Two lists of triples are the same, numbers of a kind, times and all.
+fn assert_same_triples(mut held: Vec<Vec<Value>>, mut expected: Vec<Vec<Value>>, at: &str) {
+    held.sort();
+    expected.sort();
+    assert_eq!(held.len(), expected.len(), "{at}");
+    for (a, b) in held.iter().zip(&expected) {
+        assert!(a.iter().zip(b).all(|(x, y)| compact::raw::strict_eq(x, y)), "{at}: {a:?} is not {b:?}");
+    }
 }
 
 #[test]
@@ -240,26 +308,7 @@ fn random_steps_leave_both_stores_with_the_same_facts_and_answers() {
 
         for step_no in 0..300 {
             let step = if rng.below(25) == 0 {
-                // Delete an entity, by type half the time.
-                let (id, etype) = match rng.below(3) {
-                    0 => (rng.pick(&USERS), "users"),
-                    1 => (rng.pick(&POSTS), "posts"),
-                    _ => (rng.pick(&COMMENTS), "comments"),
-                };
-                dead.insert(id);
-                // A post takes its comments with it; they are gone for good too.
-                if etype == "posts" {
-                    for c in COMMENTS {
-                        if store::has_triple(&reference, &val!(c), &val!("a-comment-post"), &val!(id)) {
-                            dead.insert(c);
-                        }
-                    }
-                }
-                if rng.below(2) == 0 {
-                    vec![val!("delete-entity"), val!(id), val!(etype)]
-                } else {
-                    vec![val!("delete-entity"), val!(id)]
-                }
+                some_deletion(&mut rng, &reference, &mut dead)
             } else {
                 match some_step(&mut rng, &dead) {
                     Some(step) => step,
@@ -287,6 +336,90 @@ fn random_steps_leave_both_stores_with_the_same_facts_and_answers() {
             }
         }
     }
+}
+
+/// Whole writes, most of them many steps of one entity: what the compact
+/// store does in one go is what the reference store does step by step.
+#[test]
+fn random_writes_of_many_steps_leave_both_stores_with_the_same_facts() {
+    for seed in 1..=16u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xA076_1D64_78BD_642F));
+        let mut reference_attrs = world();
+        let mut compact_attrs = world();
+        let mut reference = store::create_store(&reference_attrs, &[], None, None);
+        let mut compact = CompactStore::new();
+        let mut dead: BTreeSet<&'static str> = BTreeSet::new();
+
+        for write_no in 0..120 {
+            let user = rng.pick(&USERS);
+            let steps: Vec<Vec<Value>> = if rng.below(12) == 0 {
+                vec![some_deletion(&mut rng, &reference, &mut dead)]
+            } else if rng.below(3) == 0 || dead.contains(user) {
+                (0..1 + rng.below(6)).filter_map(|_| some_step(&mut rng, &dead)).collect()
+            } else {
+                // A run of one user's: more tags than are looked through one
+                // by one, now and then a field with one value in between.
+                (0..1 + rng.below(90))
+                    .map(|_| match rng.below(12) {
+                        0 => vec![val!("add-triple"), val!(user), val!("a-user-handle"), some_handle(&mut rng, user)],
+                        1 => vec![val!("add-triple"), val!(user), val!("a-user-bio"), some_value(&mut rng)],
+                        2 => vec![val!("add-triple"), val!(user), val!("a-user-tags"), some_value(&mut rng)],
+                        3 => vec![val!("add-triple"), val!(user), val!("a-no-such-attr"), some_value(&mut rng)],
+                        _ => vec![val!("add-triple"), val!(user), val!("a-user-tags"), Value::Int(rng.below(400) as i64)],
+                    })
+                    .collect()
+            };
+            store::transact_in_place(&mut reference, &mut reference_attrs, &steps);
+            compact.transact_in_place(&mut compact_attrs, &steps);
+            let at = format!("seed {seed}, write {write_no}");
+            assert_eq!(facts(compact.all_triples()), facts(store::get_all_triples(&reference)), "{at}: {steps:?}");
+            assert_links_in_step(&compact, &at);
+        }
+    }
+}
+
+/// Two that hold each other go together, once each.
+#[test]
+fn entities_that_own_each_other_go_together() {
+    let mut attrs = world();
+    let mut user_of = link("a-album-user", "albums", "user", "users", "in", "one");
+    user_of.on_delete_reverse = Some("cascade".into());
+    attrs.add_attr(user_of);
+    let mut compact = CompactStore::new();
+    let add = |e: &str, a: &str, v: &str| vec![val!("add-triple"), val!(e), val!(a), val!(v)];
+    compact.transact_in_place(
+        &mut attrs,
+        &[
+            add("user-2", "a-user-id", "user-2"),
+            add("user-2", "a-user-albums", "album-1"),
+            add("album-1", "a-album-id", "album-1"),
+            add("album-1", "a-album-user", "user-2"),
+            add("user-3", "a-user-id", "user-3"),
+            // One that owns itself.
+            add("user-3", "a-user-albums", "user-3"),
+        ],
+    );
+    compact.transact_in_place(&mut attrs, &[vec![val!("delete-entity"), val!("user-2"), val!("users")]]);
+    assert_eq!(compact.entity_count(), 1);
+    compact.transact_in_place(&mut attrs, &[vec![val!("delete-entity"), val!("user-3"), val!("users")]]);
+    assert!(compact.is_empty());
+}
+
+/// A chain of entities, each owned by the one before it, goes whole however
+/// long it is.
+#[test]
+fn a_long_chain_goes_with_its_first() {
+    let mut attrs = world();
+    let mut next = link("a-user-next", "users", "next", "users", "before", "one");
+    next.on_delete_reverse = Some("cascade".into());
+    attrs.add_attr(next);
+    let id = |n: usize| format!("user-{n}");
+    let triples: Vec<Vec<Value>> = (0..100_000)
+        .map(|n| vec![val!(id(n)), val!("a-user-next"), val!(id(n + 1)), Value::Int(1)])
+        .collect();
+    let mut compact = CompactStore::from_triples(&attrs, &triples, None, None);
+    compact.transact_in_place(&mut attrs, &[vec![val!("delete-entity"), val!(id(0)), val!("users")]]);
+    assert!(compact.is_empty());
 }
 
 #[test]
@@ -414,6 +547,138 @@ fn any_change_to_a_result_ends_at_the_store_a_rebuild_would_make() {
         }
         for q in [val!({"posts": {}}), val!({"posts": {"$": {"order": {"n": "desc"}}}})] {
             assert_eq!(compact_answer(&compact, &attrs, &q), reference_answer(&rebuilt, &attrs, &q));
+        }
+    }
+}
+
+/// The server's facts at one moment: a few users, posts and albums, one user
+/// with up to a hundred and fifty tags and albums.
+fn some_state(rng: &mut Rng) -> Vec<Vec<Value>> {
+    let mut state = Vec::new();
+    let mut put = |rng: &mut Rng, e: &str, a: &str, v: Value| {
+        state.push(vec![val!(e), val!(a), v, Value::Int(rng.below(3) as i64)]);
+    };
+    for user in USERS.into_iter().filter(|_| rng.below(5) > 0).collect::<Vec<_>>() {
+        put(rng, user, "a-user-id", val!(user));
+        let (handle, bio) = (some_handle(rng, user), some_value(rng));
+        put(rng, user, "a-user-handle", handle);
+        if rng.below(2) == 0 {
+            put(rng, user, "a-user-bio", bio);
+        }
+        let many = if user == USERS[0] { [0, 60, 64, 65, 150][rng.below(5)] } else { rng.below(4) };
+        for n in 0..many {
+            // Some of them move, most stay from one state to the next.
+            match (rng.below(40), n % 3) {
+                (0, _) => {}
+                (1, _) => put(rng, user, "a-user-tags", Value::from(n as f64)),
+                (_, 0) => put(rng, user, "a-user-albums", val!(format!("3c0dd1a5-0a52-4b1f-8b4c-{n:012}"))),
+                (_, _) => put(rng, user, "a-user-tags", Value::Int(n as i64)),
+            }
+        }
+    }
+    for post in POSTS.into_iter().filter(|_| rng.below(4) > 0).collect::<Vec<_>>() {
+        put(rng, post, "a-post-id", val!(post));
+        let author = rng.pick(&USERS);
+        put(rng, post, "a-post-author", val!(author));
+        put(rng, post, "a-post-title", val!("a title of more than twenty-two bytes"));
+    }
+    state
+}
+
+/// The same facts as an answer may bring them: entities in several runs, in
+/// any order, some facts said twice.
+fn in_pieces(rng: &mut Rng, state: &[Vec<Value>]) -> Vec<Vec<Value>> {
+    let mut answer = state.to_vec();
+    match rng.below(4) {
+        0 => {}
+        1 => answer.reverse(),
+        // Shuffled in part, or whole.
+        way => {
+            let moves = if way == 2 { answer.len() / 10 } else { answer.len() };
+            for _ in 0..moves {
+                let (a, b) = (rng.below(answer.len()), rng.below(answer.len()));
+                answer.swap(a, b);
+            }
+        }
+    }
+    for _ in 0..rng.below(8).min(answer.len()) {
+        let again = answer[rng.below(answer.len())].clone();
+        answer.insert(rng.below(answer.len() + 1), again);
+    }
+    answer
+}
+
+/// However an answer brings its facts, the store then holds exactly those,
+/// and names as changed exactly the entities that did.
+#[test]
+fn an_answer_in_pieces_leaves_what_it_says_and_names_what_changed() {
+    let by_entity = |triples: Vec<Vec<Value>>| {
+        let mut entities: HashMap<String, Vec<String>> = HashMap::new();
+        for t in triples {
+            entities.entry(t[0].to_string()).or_default().push(format!("{} {:?} {}", t[1], t[2], t[3]));
+        }
+        entities.values_mut().for_each(|facts| facts.sort());
+        entities
+    };
+    for seed in 1..=30u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xE703_7ED1_A0B4_28DB));
+        let attrs = world();
+        let mut compact = CompactStore::new();
+        let mut state = some_state(&mut rng);
+        for round in 0..25 {
+            // Now and then the server says the same again.
+            if rng.below(3) > 0 {
+                state = some_state(&mut rng);
+            }
+            let answer = in_pieces(&mut rng, &state);
+            let before = by_entity(compact.all_triples());
+            let (stats, diff) = compact.apply_result_with_diff(&attrs, &answer);
+
+            let at = format!("seed {seed}, round {round}");
+            let rebuilt = store::create_store(&attrs, &answer, None, None);
+            assert_same_triples(compact.all_triples(), store::get_all_triples(&rebuilt), &at);
+            assert_links_in_step(&compact, &at);
+            let after = by_entity(compact.all_triples());
+            let mut changed: Vec<&String> = after.keys().filter(|id| before.get(*id) != after.get(*id)).collect();
+            let mut told: Vec<String> = diff.upserted.iter().map(|(id, _)| id.to_value().to_string()).collect();
+            changed.sort();
+            told.sort();
+            assert_eq!(told.iter().collect::<Vec<_>>(), changed, "{at}: changed or new");
+            assert_eq!(diff.removed.len(), before.keys().filter(|id| !after.contains_key(*id)).count(), "{at}: gone");
+            assert_eq!(stats.entities_added, after.keys().filter(|id| !before.contains_key(*id)).count(), "{at}: added");
+            assert_eq!(stats.entities_added + stats.entities_changed + stats.entities_unchanged, after.len(), "{at}: {stats:?}");
+        }
+    }
+}
+
+/// A delta leaves what the reference store's does, times and all.
+#[test]
+fn random_deltas_leave_both_stores_with_the_same_triples() {
+    for seed in 1..=30u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x8EBC_6AF0_9C88_C6E3));
+        let attrs = world();
+        let first = some_state(&mut rng);
+        let mut compact = CompactStore::from_triples(&attrs, &first, None, None);
+        let mut reference = store::create_store(&attrs, &first, None, None);
+        for round in 0..25 {
+            let held = store::get_all_triples(&reference);
+            let next = some_state(&mut rng);
+            let some_of = |rng: &mut Rng, of: &[Vec<Value>]| -> Vec<Vec<Value>> {
+                let most = 1 + rng.below(4);
+                of.iter().filter(|_| rng.below(4) < most).cloned().collect()
+            };
+            let delta = compact::TriplesDelta {
+                base_version: 1,
+                removed_entities: USERS.iter().chain(&POSTS).filter(|_| rng.below(12) == 0).map(|id| val!(*id)).collect(),
+                removed: { let gone = some_of(&mut rng, &held); in_pieces(&mut rng, &gone) },
+                added: { let come = some_of(&mut rng, &next); in_pieces(&mut rng, &come) },
+                ..Default::default()
+            };
+            compact.apply_delta(&attrs, &delta);
+            instant_core::delta::apply_triples_delta(&mut reference, &attrs, &delta);
+            let at = format!("seed {seed}, round {round}");
+            assert_same_triples(compact.all_triples(), store::get_all_triples(&reference), &at);
+            assert_links_in_step(&compact, &at);
         }
     }
 }
