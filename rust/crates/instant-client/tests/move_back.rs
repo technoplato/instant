@@ -1022,6 +1022,48 @@ async fn a_swift_file_that_is_gone_or_does_not_read_was_not_used() {
     assert!(copy().already_migrated);
 }
 
+/// A device that is still locked, say: which of the two files is the newer is
+/// not known, so neither is gone on from.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_cannot_be_read_now_is_asked_again_at_the_next_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let device = Device::new("file-sealed").await;
+    device.copy();
+    waits_here(&device, "t9").await;
+    let (swift, rust) = (device.swift_path(), device.home.path.clone());
+    // A file this process has open is handed out again without the disk being
+    // asked. At a launch nobody has it open.
+    let Device { swift: client, home, folder: _folder } = device;
+    drop(client);
+    let sealed = |path: &Path, sealed: bool| {
+        let mode = if sealed { 0o000 } else { 0o644 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let launch = || migrate_from_swift_sqlite(&swift, &rust);
+    let launch_back = || HandBack::open(&swift, &rust, "app", &home.origin());
+    let was = tables(&rust);
+    for file in [&swift, &rust] {
+        sealed(file, true);
+        for why in [launch().err(), launch_back().err()] {
+            let why = why.expect("one of the two did not say how it stands").to_string();
+            assert!(why.contains("unable to open database file"), "{why}");
+        }
+        sealed(file, false);
+        assert_eq!(tables(&rust), was);
+    }
+    assert!(launch_back().expect("both read").is_some(), "what waits there is still the newer word");
+    // The other client went on alone since: that is seen, not guessed.
+    Connection::open(&swift)
+        .unwrap()
+        .execute("INSERT OR REPLACE INTO instant_sync_metadata VALUES ('store_revision', '18', 9)", [])
+        .unwrap();
+    sealed(&swift, true);
+    assert!(launch().is_err());
+    sealed(&swift, false);
+    assert!(launch().expect("both read").set_aside.is_some());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rows_go_on_coming_after_the_folder_both_files_lie_in_has_moved() {
     let device = Device::new("folder-moved").await;
