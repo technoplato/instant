@@ -34,9 +34,11 @@
 uniffi::setup_scaffolding!();
 
 mod hand_back;
+mod log;
 pub mod wire;
 
 pub use hand_back::*;
+pub use log::{FfiLogLevel, FfiLogLine};
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -201,6 +203,10 @@ pub trait FfiSignals: Send + Sync {
     /// Host transport: there is something to send. Call `host_drain` until
     /// it returns 0.
     fn host_wake(&self);
+    /// The client says this of its own work: a line for a host that keeps a
+    /// log. It may come while the client holds its own locks, on any thread
+    /// and inside any call of the host's, [`FfiStore::open`] among them.
+    fn said(&self, line: FfiLogLine);
 }
 
 /// Who hears that the device's own copy of the entities changed

@@ -1,6 +1,7 @@
 import com.instantdb.client.ffi.FfiConnectionEvent
 import com.instantdb.client.ffi.FfiDurability
 import com.instantdb.client.ffi.FfiException
+import com.instantdb.client.ffi.FfiLogLine
 import com.instantdb.client.ffi.FfiMutationState
 import com.instantdb.client.ffi.FfiOpenOptions
 import com.instantdb.client.ffi.FfiPageOrder
@@ -22,6 +23,7 @@ fun main(args: Array<String>) {
         override fun mutationChanged(mutationId: String, state: FfiMutationState) {}
         override fun hostOpen(connection: ULong, uri: String, maxMessageSize: ULong) {}
         override fun hostWake() {}
+        override fun said(line: FfiLogLine) {}
     }
     val store = FfiStore.open(
         FfiOpenOptions(

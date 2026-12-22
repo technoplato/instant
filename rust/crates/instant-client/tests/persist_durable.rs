@@ -5,9 +5,14 @@
 use instant_client::durable::{Durable, DurableOptions};
 use instant_client::persist::{Error, NewWrite, Tx};
 use instant_client::ClientError;
+use said::Said;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+
+#[path = "support/said.rs"]
+#[allow(dead_code)]
+mod said;
 
 fn store() -> Durable {
     Durable::in_memory(DurableOptions::default()).expect("a store in memory")
@@ -138,6 +143,30 @@ async fn a_caller_is_told_when_its_job_did_not_land_and_only_then() {
     assert!(lost.load(Ordering::SeqCst), "the job failed: its sender must stop believing it landed");
     assert!(!landed.load(Ordering::SeqCst), "the job landed: nothing to take back");
     assert_eq!(outbox(&durable).await, vec!["y"]);
+}
+
+/// Nobody waits for such a job, so that it failed is an error in the log of
+/// whoever heard what was said where the store was opened: its thread is
+/// nobody else's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_store_could_not_do_with_nobody_waiting_is_said_as_an_error() {
+    let said = Said::default();
+    let durable = said.hears(store);
+    durable.submit("keep the write", put_then_fail("a".into()));
+    durable.submit("keep another", put("b".into()));
+    durable.flush().await.expect("flush");
+    let lines = said.lines();
+    assert_eq!(lines.len(), 1, "one of the two failed: {lines:?}");
+    let line = &lines[0];
+    assert_eq!((line.level, line.name), (tracing::Level::ERROR, "store.work-failed"));
+    assert_eq!(line.fields["work"], "keep the write");
+    assert!(line.fields["error"].contains("this job gave up"), "{line:?}");
+    assert_eq!(line.thread.as_deref(), Some("instant-store"));
+
+    // What is sent to a store that is closed is no fault of the store's.
+    durable.close().await;
+    said.hears(|| durable.submit("keep one more", put("c".into())));
+    assert_eq!(said.lines().len(), 1, "{:?}", said.lines());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

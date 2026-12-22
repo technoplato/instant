@@ -36,8 +36,8 @@ use instant_core::value::Value;
 use instant_ffi::wire::{self, DecodedChange, DecodedPatch, DecodedRow, WriteBuffer};
 use instant_ffi::{
     FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiHeldFrame,
-    FfiMutationState, FfiOpenOptions, FfiPageOrder, FfiRefusal, FfiSignals, FfiSocketFailure,
-    FfiSocketTotals, FfiStore, FfiTransportMode,
+    FfiLogLevel, FfiLogLine, FfiMutationState, FfiOpenOptions, FfiPageOrder, FfiRefusal, FfiSignals,
+    FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -60,6 +60,7 @@ enum Signal {
     Mutation(String, FfiMutationState),
     HostOpen(u64, String),
     HostWake,
+    Said(FfiLogLine),
     /// What `flush` answered when called from inside a signal: was it
     /// refused as unavailable.
     FlushInsideASignal {
@@ -164,6 +165,19 @@ impl FfiSignals for Recorder {
             host.wake.notify_one();
         }
     }
+
+    fn said(&self, line: FfiLogLine) {
+        self.note(Signal::Said(line));
+    }
+}
+
+/// The lines of the client's log among these signals that `are`.
+fn said<'a>(seen: &'a [Signal], are: impl Fn(&FfiLogLine) -> bool) -> Vec<&'a FfiLogLine> {
+    let line = |signal: &'a Signal| match signal {
+        Signal::Said(line) => Some(line),
+        _ => None,
+    };
+    seen.iter().filter_map(line).filter(|line| are(line)).collect()
 }
 
 /// A host that owns the socket: what Swift does with URLSessionWebSocketTask,
@@ -3444,6 +3458,36 @@ fn set_title(store: &FfiStore, signals: &Recorder, mock: &Mock, todo: &str, sent
     mutation
 }
 
+/// What the client says of its own work is said to nobody in a process that
+/// is not Rust's, unless its host hears it.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn what_the_client_says_reaches_its_host() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("says");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+
+    // The server answers what nobody asked. A thread of the client's reads it.
+    mock.send(Ctl::SendRaw(json!({
+        "op": "error",
+        "status": 400,
+        "type": "validation-failed",
+        "message": "no such thing",
+        "client-event-id": "nobodys",
+    })));
+    let line = signals.until("the client says so", |seen| {
+        said(seen, |line| line.message.contains("nobodys")).first().map(|line| (*line).clone())
+    });
+    assert_eq!(line.level, FfiLogLevel::Warning);
+    assert_eq!(line.event, None);
+    assert!(line.message.contains("no such thing"), "{line:?}");
+    assert!(line.file.is_some_and(|file| file.ends_with("reactor.rs")));
+    store.close();
+}
+
 #[cfg(feature = "rust-socket")]
 #[test]
 fn a_store_asked_to_lets_go_of_each_refusal_a_later_accepted_write_covers() {
@@ -3487,6 +3531,15 @@ fn a_store_asked_to_lets_go_of_each_refusal_a_later_accepted_write_covers() {
     });
     assert_eq!(store.failed_count().unwrap(), 0);
     assert_eq!(refusals(&store), vec![]);
+    // Its host is told which, for its log: the only trace that is left of it.
+    let let_go = |seen: &[Signal]| -> Vec<String> {
+        said(seen, |line| line.event.as_deref() == Some("outbox.mutation.retired"))
+            .into_iter()
+            .inspect(|line| assert_eq!(line.level, FfiLogLevel::Notice))
+            .map(|line| line.fields["mutation_ids"].clone())
+            .collect()
+    };
+    assert_eq!(let_go(&signals.seen()), [refused.clone()], "said while the store opened");
 
     // From then on each goes when the write that covers it is accepted. One
     // nothing covers is the only copy of what was written, and stays.
@@ -3495,7 +3548,7 @@ fn a_store_asked_to_lets_go_of_each_refusal_a_later_accepted_write_covers() {
     let alone = set_title(&store, &signals, &mock, "t2", 3);
     mock.send(Ctl::ReplyTransact { idx: 0, ok: false });
     signals.until_true("the refusal is kept", || store.failed_count().unwrap() == 1);
-    set_title(&store, &signals, &mock, "t3", 4);
+    let overtaken = set_title(&store, &signals, &mock, "t3", 4);
     mock.send(Ctl::ReplyTransact { idx: 1, ok: false });
     signals.until_true("and the next", || store.failed_count().unwrap() == 2);
     let covering = set_title(&store, &signals, &mock, "t3", 5);
@@ -3509,6 +3562,8 @@ fn a_store_asked_to_lets_go_of_each_refusal_a_later_accepted_write_covers() {
     });
     assert_eq!(refusals(&store), vec![(alone, false)]);
     assert_eq!(store.failed_count().unwrap(), 1);
+    let both = signals.until("said by the store's own thread", |seen| Some(let_go(seen)).filter(|gone| gone.len() > 1));
+    assert_eq!(both, [refused, overtaken]);
     store.close();
 }
 

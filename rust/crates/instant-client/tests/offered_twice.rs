@@ -18,11 +18,15 @@
 #[path = "support/by_hand.rs"]
 #[allow(dead_code)]
 mod by_hand;
+#[path = "support/said.rs"]
+#[allow(dead_code)]
+mod said;
 mod support;
 
 use by_hand::*;
 use instant_client::durable::Durable;
 use instant_client::{ClientOptions, QueuedWrite, Reactor};
+use said::Said;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use support::*;
@@ -80,6 +84,12 @@ async fn all_is_settled(reactor: &Reactor, durable: &Durable) {
     assert_eq!(reactor.refused_counts().await.unwrap().total, 0, "a write was refused");
 }
 
+/// How often each of these things was said of a write.
+fn times(said: &Said, write: &str) -> [usize; 4] {
+    ["refusal-superseded", "refusal-parked", "refusal-awaiting-server-result", "superseded"]
+        .map(|what| said.of(&format!("outbox.mutation.{what}"), write).len())
+}
+
 /// A client whose list the server answered once with no row, and whose write
 /// `t1` was offered over that connection. It ended before the answer: the
 /// list is asked for, and the write offered, over a second one.
@@ -105,9 +115,11 @@ async fn offered_again(name: &str, mock: &Mock, taken: bool) -> (Reactor, Durabl
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_the_server_holds_already_is_taken_whatever_it_says_of_a_second_one() {
+    let said = Said::by_anyone();
     for rows_first in [true, false] {
         let mock = Mock::start(waiting_for_the_test()).await;
         let (reactor, durable, todos, write) = offered_again(&format!("held-{rows_first}"), &mock, true).await;
+        let id = write.event_id().to_string();
         if rows_first {
             answers(&reactor, &mock, 1, 7).await;
             refuse(&mock, 1).await;
@@ -119,6 +131,11 @@ async fn a_write_the_server_holds_already_is_taken_whatever_it_says_of_a_second_
         assert_eq!(outcome(write).await, Ok(Some(7)), "rows first: {rows_first}");
         assert_eq!(rows_of(&todos.borrow(), "todos"), ["t1"]);
         all_is_settled(&reactor, &durable).await;
+        // No failure, and still for whoever reads the log to find.
+        assert_eq!(times(&said, &id), [1, 0, usize::from(!rows_first), 0], "rows first: {rows_first}");
+        let line = &said.of("outbox.mutation.refusal-superseded", &id)[0];
+        assert_eq!(line.fields["error_message"], "not for you");
+        assert_eq!(line.fields["notice"], "true");
         reactor.stop().await;
     }
 }
@@ -232,10 +249,12 @@ async fn a_write_the_server_failed_after_it_had_it_in_is_taken() {
 /// else, and this one says something new, which waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_waits_for_the_later_write_that_says_all_of_it() {
+    let said = Said::by_anyone();
     for later_is_taken in [true, false] {
         let mock = Mock::start(waiting_for_the_test()).await;
         let (reactor, _durable, mut todos, older) =
             offered_again(&format!("later-{later_is_taken}"), &mock, false).await;
+        let id = older.event_id().to_string();
         let newer = reactor.enqueue_write(todo("t1", "newer")).await.expect("held");
         mock.put("todos", "t1", json!({"title": "another device's"}));
         answers(&reactor, &mock, 1, 7).await;
@@ -262,6 +281,7 @@ async fn a_refusal_waits_for_the_later_write_that_says_all_of_it() {
             })
             .await;
         }
+        assert_eq!(times(&said, &id), [0, 1, 0, usize::from(later_is_taken)], "later is taken: {later_is_taken}");
         reactor.stop().await;
     }
 }
@@ -418,6 +438,7 @@ async fn a_write_an_earlier_process_offered_is_taken_when_the_server_holds_it() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_nobody_answers_is_offered_again_over_a_new_connection() {
+    let said = Said::by_anyone();
     let mock = Mock::start(waiting_for_the_test()).await;
     // Longer than a busy machine may be with this test's answers.
     let limit = Duration::from_secs(2);
@@ -431,6 +452,10 @@ async fn a_write_nobody_answers_is_offered_again_over_a_new_connection() {
     let (conn, again, _) = request(&mock, "transact", 1).await;
     assert_eq!(conn, 1, "the first connection had its chance");
     assert!(again - made >= limit, "offered again {:?} after it was made", again - made);
+    let late = |write: &QueuedWrite| said.of("outbox.mutation.ack-timeout-batch", &write.event_id().to_string());
+    assert_eq!(late(&write).len(), 1, "said once: {:?}", late(&write));
+    assert_eq!(late(&write)[0].level, tracing::Level::WARN);
+    assert_eq!(late(&write)[0].fields["expired_count"], "1");
     mock.send(Ctl::ReplyTransact { idx: 0, ok: true });
     assert!(outcome(write).await.is_ok());
 
@@ -439,8 +464,10 @@ async fn a_write_nobody_answers_is_offered_again_over_a_new_connection() {
     request(&mock, "transact", 2).await;
     tokio::time::sleep(limit / 2).await;
     mock.send(Ctl::ReplyTransact { idx: 1, ok: true });
+    let id = slow.event_id().to_string();
     assert!(outcome(slow).await.is_ok());
     tokio::time::sleep(limit).await;
     assert_eq!(mock.conn_count(), 2);
+    assert!(said.of("outbox.mutation.ack-timeout-batch", &id).is_empty());
     reactor.stop().await;
 }

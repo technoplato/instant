@@ -99,19 +99,24 @@ public final class RustEngine: @unchecked Sendable {
     public var mutationChanged: @Sendable (_ mutationID: String, _ state: FfiMutationState) -> Void
     /// The connection did this, each thing once and in its order: for a host that keeps a log.
     public var connectionEvent: @Sendable (_ event: FfiConnectionEvent) -> Void
+    /// The client says this of its own work: a line for a host that keeps a log. It may come before `init` returns,
+    /// and while the client holds its own locks.
+    public var said: @Sendable (_ line: FfiLogLine) -> Void
 
     public init(
       queryChanged: @escaping @Sendable (UInt64) -> Void,
       connectionChanged: @escaping @Sendable () -> Void,
       outboxChanged: @escaping @Sendable (UInt64) -> Void,
       mutationChanged: @escaping @Sendable (String, FfiMutationState) -> Void,
-      connectionEvent: @escaping @Sendable (FfiConnectionEvent) -> Void = { _ in }
+      connectionEvent: @escaping @Sendable (FfiConnectionEvent) -> Void = { _ in },
+      said: @escaping @Sendable (FfiLogLine) -> Void = { _ in }
     ) {
       self.queryChanged = queryChanged
       self.connectionChanged = connectionChanged
       self.outboxChanged = outboxChanged
       self.mutationChanged = mutationChanged
       self.connectionEvent = connectionEvent
+      self.said = said
     }
   }
 
@@ -182,4 +187,5 @@ private final class Signals: FfiSignals, @unchecked Sendable {
     socket?.open(connection: connection, uri: uri, maxMessageSize: maxMessageSize)
   }
   func hostWake() { socket?.wake() }
+  func said(line: FfiLogLine) { events.said(line) }
 }

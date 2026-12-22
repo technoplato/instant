@@ -18,8 +18,8 @@ use std::time::Instant;
 
 use instant_client::{ClientOptions, ConnectionConfig, Durable, DurableOptions, Reactor};
 use instant_ffi::{
-    FfiConnectionEvent, FfiDurability, FfiMutationState, FfiOpenOptions, FfiSignals, FfiStore,
-    FfiTransportMode,
+    FfiConnectionEvent, FfiDurability, FfiLogLine, FfiMutationState, FfiOpenOptions, FfiSignals,
+    FfiStore, FfiTransportMode,
 };
 
 struct Quiet;
@@ -32,6 +32,7 @@ impl FfiSignals for Quiet {
     fn mutation_changed(&self, _: String, _: FfiMutationState) {}
     fn host_open(&self, _: u64, _: String, _: u64) {}
     fn host_wake(&self) {}
+    fn said(&self, _: FfiLogLine) {}
 }
 
 fn hex(text: &str) -> Vec<u8> {

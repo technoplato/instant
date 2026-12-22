@@ -7,9 +7,14 @@ use instant_client::persist::{
     WhenFull, WriteState,
 };
 use rusqlite::Connection;
+use said::Said;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+
+#[path = "support/said.rs"]
+#[allow(dead_code)]
+mod said;
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -511,6 +516,60 @@ fn a_store_opened_under_a_size_rule_applies_it_to_what_the_file_already_holds() 
         .write(|tx| tx.mark_confirmed("covers-open", Some(2)))
         .unwrap();
     assert_eq!(store.read(|tx| tx.refused_counts()).unwrap().total, 0);
+}
+
+/// A refusal that is let go of leaves no trace but a line in the log, which
+/// is not said of one that is still there after all.
+#[test]
+fn a_refusal_let_go_of_is_said_once_it_is_off_the_disk() {
+    let said = Said::default();
+    let let_go = || said.named("outbox.mutation.retired");
+    let options = OpenOptions {
+        refused: Retention::KeepNewest {
+            rows: 0,
+            when_full: WhenFull::RetireSuperseded,
+        },
+        ..OpenOptions::default()
+    };
+    let refused: Vec<String> = (0..14).map(|n| format!("refused-{n:02}")).collect();
+    let covers = |tx: &mut instant_client::persist::Tx<'_>| tx.mark_confirmed("covers", Some(1)).map(|_| ());
+    let gives_up = |_: ()| Err::<(), Error>(Error::Invariant("the caller gave up".into()));
+    said.hears(|| {
+        let mut store = Store::open_in_memory_with(options).unwrap();
+        for event in &refused {
+            enqueue(&mut store, event, &[slot(event, "a-title"), slot(event, "a-status")]);
+            store.write(|tx| tx.refuse(event, &permission_denied())).unwrap();
+        }
+        let all: Vec<Slot> = refused.iter().map(|event| Slot::whole_entity(event)).collect();
+        enqueue(&mut store, "covers", &all);
+
+        // A transaction that is undone, and a step of one that goes on.
+        assert!(store.write(|tx| covers(tx).and_then(gives_up)).is_err());
+        store
+            .write(|tx| {
+                assert!(tx.nested(|tx| covers(tx).and_then(gives_up)).is_err());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.read(|tx| tx.refused_counts()).unwrap().total, 14);
+        assert!(let_go().is_empty(), "they are all there: {:?}", let_go());
+
+        store
+            .write(|tx| {
+                covers(tx)?;
+                assert!(let_go().is_empty(), "the disk has nothing of it yet");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.read(|tx| tx.refused_counts()).unwrap().total, 0);
+    });
+
+    let lines = let_go();
+    assert_eq!(lines.len(), 1, "one line a transaction, however many went: {lines:?}");
+    let fields = &lines[0].fields;
+    assert_eq!((fields["count"].as_str(), fields["slots"].as_str()), ("14", "28"));
+    assert_eq!(fields["mutation_ids"], refused[..12].join(","), "enough to find the rest by");
+    assert_eq!((lines[0].level, fields["notice"].as_str()), (tracing::Level::INFO, "true"));
 }
 
 #[test]
