@@ -666,13 +666,17 @@ async fn a_refused_write_of_the_swift_clients_leaves_the_rows_as_the_server_has_
     assert_eq!(notes[&note(2)]["notes/tags"], [json!("new"), json!("old")]);
     assert!(!notes.contains_key(&note(3)), "{notes:#?}");
 
-    // They go one at a time, each when the one before it is answered.
-    for idx in 0..7 {
+    // They go one at a time, each when the one before it is answered. The
+    // title given before the one the server took does not: it would go over
+    // the newer one.
+    for idx in 0..6 {
         wait_until(5_000, || mock.frames_with_op("transact").len() > idx).await.expect("it is sent");
         let (kind, message) = ("permission-denied".to_string(), "Permission denied: not perms-pass?".to_string());
         mock.send(Ctl::ReplyTransactWith { idx, status: 400, kind, message });
     }
-    eventually("every write is refused", async || reactor.waiting(&[]).await.is_empty()).await;
+    eventually("no write waits", async || reactor.waiting(&[]).await.is_empty()).await;
+    assert_eq!(reactor.refused_counts().await.unwrap().total, 6);
+    assert!(mock.frames_with_op("transact").iter().all(|(_, sent)| !sent.to_string().contains("under")));
     let notes = notes_of(&reactor).await;
     assert!(as_the_server_has_them(&notes), "{notes:#?}");
     reactor.stop().await;

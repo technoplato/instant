@@ -356,6 +356,37 @@ async fn what_shows_is_the_newer_value_all_along() {
     reactor.stop().await;
 }
 
+/// A maker that waits for its write takes it back by no longer waiting. It
+/// still does once a later write has said part of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_said_in_part_is_still_its_makers_to_take_back() {
+    let mock = Mock::start(waiting_for_the_test()).await;
+    let options = one_by_one().with_write_answer_timeout(Duration::from_millis(50));
+    let (reactor, durable) = open("taken-back-in-part", &mock, options).await;
+    let reactor = std::sync::Arc::new(reactor);
+    let maker = tokio::spawn({
+        let reactor = reactor.clone();
+        async move { reactor.transact(steps("t1", &[("title", "older"), ("status", "open")])).await }
+    });
+    request(&mock, "transact", 0).await;
+    let later = reactor.enqueue_write(steps("t1", &[("title", "newer")])).await.expect("held");
+    request(&mock, "transact", 1).await;
+    mock.send(Ctl::ReplyTransact { idx: 1, ok: true });
+    assert!(outcome(later).await.is_ok());
+    let waiting = reactor.waiting(&[]).await;
+    assert_eq!(waiting.len(), 1, "the earlier one still has its status to say");
+
+    maker.abort();
+    assert!(maker.await.is_err_and(|ended| ended.is_cancelled()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !reactor.waiting(&[]).await.is_empty() {
+        assert!(Instant::now() < deadline, "it waits though its maker does not");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    all_is_settled(&reactor, &durable).await;
+    reactor.stop().await;
+}
+
 // ---------------------------------------------------------------------------
 // Another process, and no answer at all
 // ---------------------------------------------------------------------------

@@ -37,7 +37,7 @@ use crate::durable::{Durable, PageLimit, RefusedCounts, RefusedSummary};
 use crate::error::{ClientError, Result};
 use crate::failing::{self, Failure, ServerError};
 use crate::protocol::ClientMessage;
-use crate::reactor::{Clock, ConnectionStatus};
+use crate::reactor::{Clock, ConnectionStatus, Later};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, CompactStore, Eid};
 use crate::persist::{now_ms, EncodedDiff, EntityRows, Made, NewWrite, QueryMeta, Refusal, Slot, WriteState};
@@ -45,7 +45,10 @@ use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, RwLock};
+
+#[path = "reactor_twice.rs"]
+pub(super) mod twice;
 
 // ---------------------------------------------------------------------------
 // State
@@ -1178,9 +1181,8 @@ async fn wait_for_answer(reactor: &Reactor, queued: QueuedWrite) -> Result<Optio
     /// A caller that stops waiting (its future is dropped) takes back a
     /// write the server has not answered.
     struct Withdraw {
-        state: Arc<RwLock<ReactorState>>,
+        withdrawn: Withdrawn,
         handle: Option<tokio::runtime::Handle>,
-        event_id: u64,
         active: bool,
     }
 
@@ -1189,26 +1191,28 @@ async fn wait_for_answer(reactor: &Reactor, queued: QueuedWrite) -> Result<Optio
             if !self.active {
                 return;
             }
-            if let Ok(mut s) = self.state.try_write() {
-                withdraw(&mut s, self.event_id);
+            if let Ok(mut s) = self.withdrawn.state.try_write() {
+                self.withdrawn.take_back(&mut s);
             } else if let Some(handle) = self
                 .handle
                 .clone()
                 .or_else(|| tokio::runtime::Handle::try_current().ok())
             {
-                let (state, event_id) = (self.state.clone(), self.event_id);
-                handle.spawn(async move {
-                    withdraw(&mut *state.write().await, event_id);
-                });
+                let withdrawn = self.withdrawn.clone();
+                handle.spawn(async move { withdrawn.take_back(&mut *withdrawn.state.write().await) });
             }
         }
     }
 
-    let event_id = queued.event_id;
-    let mut guard = Withdraw {
+    let withdrawn = Withdrawn {
         state: reactor.state.clone(),
+        errors: reactor.mutation_error_tx.clone(),
+        write: queued.client_event_id,
+        waiter: queued.event_id,
+    };
+    let mut guard = Withdraw {
+        withdrawn: withdrawn.clone(),
         handle: tokio::runtime::Handle::try_current().ok(),
-        event_id,
         active: true,
     };
     let limit = reactor.options.transact_timeout;
@@ -1219,7 +1223,7 @@ async fn wait_for_answer(reactor: &Reactor, queued: QueuedWrite) -> Result<Optio
         }
         Ok(Err(_)) => {
             guard.active = false;
-            withdraw(&mut *reactor.state.write().await, event_id);
+            withdrawn.take_back(&mut *reactor.state.write().await);
             Err(ClientError::ConnectionClosed)
         }
         Err(_) => {
@@ -1228,7 +1232,7 @@ async fn wait_for_answer(reactor: &Reactor, queued: QueuedWrite) -> Result<Optio
                 // Connected, and the server never answered. As the
                 // TypeScript client does, the write is dropped: its caller is
                 // told it timed out, so no later connection may send it.
-                withdraw(&mut *reactor.state.write().await, event_id);
+                withdrawn.take_back(&mut *reactor.state.write().await);
                 Err(ClientError::Timeout(format!(
                     "transaction timed out after {limit:?}"
                 )))
@@ -1243,28 +1247,39 @@ async fn wait_for_answer(reactor: &Reactor, queued: QueuedWrite) -> Result<Optio
     }
 }
 
-/// Take back a write the server has not answered: out of the line, off the
-/// screen, off the disk.
+/// A write its maker no longer waits for, to be taken back when the server
+/// has not answered it: out of the line, off the screen, off the disk.
 ///
 /// One whose place another write has taken is not in the line: that one is
 /// another caller's, and stays.
-fn withdraw(s: &mut ReactorState, event_id: u64) {
-    s.pending_txs.remove(&event_id);
-    let Some(index) = s
-        .pending_mutations
-        .iter()
-        .position(|m| m.event_id == event_id && m.tx_id.is_none())
-    else {
-        return;
-    };
-    let gone = s.pending_mutations.remove(index);
-    tell(&mut s.pending_txs, &s.writes, &gone, || Err(ClientError::TakenBack));
-    super::device_rt::unwrote(s, &gone.tx_steps);
-    s.writes.line.forget(&gone.client_event_id, &s.pending_mutations);
-    let touched = gone.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
-    Reactor::recompute_queries_touched(s, &touched, &[]);
-    reconcile(s);
-    count_unanswered(s);
+#[derive(Clone)]
+struct Withdrawn {
+    state: Arc<RwLock<ReactorState>>,
+    errors: mpsc::UnboundedSender<MutationError>,
+    /// The id the write carries. Its number changes when a later write says
+    /// part of it, and this does not.
+    write: String,
+    /// The number its maker waits under: the one it was made with.
+    waiter: u64,
+}
+
+impl Withdrawn {
+    fn take_back(&self, s: &mut ReactorState) {
+        s.pending_txs.remove(&self.waiter);
+        let waits = |m: &PendingMutation| m.client_event_id == self.write && m.tx_id.is_none();
+        let Some(index) = s.pending_mutations.iter().position(waits) else {
+            return;
+        };
+        let gone = s.pending_mutations.remove(index);
+        tell(&mut s.pending_txs, &s.writes, &gone, || Err(ClientError::TakenBack));
+        super::device_rt::unwrote(s, &gone.tx_steps);
+        s.writes.line.forget(&gone.client_event_id, &s.pending_mutations);
+        let touched = gone.touches(s.attrs_store.as_ref().or(s.declared_attrs.as_ref()));
+        Reactor::recompute_queries_touched(s, &touched, &[]);
+        reconcile(s);
+        count_unanswered(s);
+        twice::a_later_write_ended(&self.state, &self.errors, s);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,6 +1347,7 @@ impl Reactor {
             }
             count_unanswered(s);
             Self::recompute_queries_touched(s, &touched, &[]);
+            twice::a_later_write_ended(&self.state, &self.mutation_error_tx, s);
             let ids = done.discarded.clone();
             s.writes.durable.as_ref().map(|durable| {
                 durable.begin(move |tx| {
@@ -1401,17 +1417,8 @@ struct Flight {
     /// Which send this is, so that a timer set for one frame leaves the next
     /// alone.
     turn: u64,
-    /// The timer that stops this frame holding the line.
-    deadline: Option<tokio::task::AbortHandle>,
-}
-
-impl Flight {
-    fn answered(mut self) -> Vec<String> {
-        if let Some(deadline) = self.deadline.take() {
-            deadline.abort();
-        }
-        self.members
-    }
+    /// What happens when no answer comes ([`next_frame`]).
+    _unanswered: Later,
 }
 
 /// What is on the wire, and what the server's answers have taught about the
@@ -1422,6 +1429,8 @@ struct Line {
     /// connection is told there may be a frame of writes to send
     /// ([`Line::wake`]). `None` in a state no connection will ever serve.
     outgoing: Option<mpsc::UnboundedSender<Outgoing>>,
+    /// How the connection is told to make way for a new one.
+    reconnect: Option<mpsc::UnboundedSender<()>>,
     /// The frame that holds the line: nothing else is sent until the server
     /// answers it, or has not for `write_answer_timeout`.
     in_flight: Option<Flight>,
@@ -1429,6 +1438,8 @@ struct Line {
     /// more, and their writes are not sent again on this connection (the
     /// server may yet apply them); an answer that still comes is taken.
     late: Vec<Flight>,
+    /// Refusals of writes the server may have taken before ([`twice`]).
+    doubts: Vec<twice::Doubt>,
     /// Writes of which at least one is refused as written: the last frame of
     /// several the server refused, less what it has answered since.
     suspect: Vec<String>,
@@ -1476,28 +1487,31 @@ impl Line {
         self.failures > 0 || self.refused_in_a_row >= 2
     }
 
-    /// Whether a frame the server has not answered holds this write.
+    /// Whether this write is not to be sent now: a frame the server has not
+    /// answered holds it, or its answer is not understood yet.
     fn is_out(&self, id: &str) -> bool {
         self.in_flight
             .iter()
             .chain(&self.late)
             .any(|flight| flight.members.iter().any(|member| member == id))
+            || self.doubts.iter().any(|doubt| doubt.write == id)
     }
 
     /// The writes of the frame sent with this id, which the server has now
     /// answered.
     fn take(&mut self, frame: &str) -> Option<Vec<String>> {
         if self.in_flight.as_ref().is_some_and(|flight| flight.id == frame) {
-            return self.in_flight.take().map(Flight::answered);
+            return self.in_flight.take().map(|flight| flight.members);
         }
         let late = self.late.iter().position(|flight| flight.id == frame)?;
-        Some(self.late.remove(late).answered())
+        Some(self.late.remove(late).members)
     }
 
     /// A write left the line without an answer (its caller took it back).
     /// A frame that holds no write any more holds nothing up.
     fn forget(&mut self, id: &str, still_held: &[PendingMutation]) {
         self.suspect.retain(|suspect| suspect != id);
+        self.doubts.retain(|doubt| doubt.write != id);
         let empty = self.in_flight.as_ref().is_some_and(|flight| {
             !flight
                 .members
@@ -1512,10 +1526,7 @@ impl Line {
     /// The frame on the wire stops holding the line. It stays known, so an
     /// answer that comes late still reaches its writes.
     fn stop_waiting_for_the_frame(&mut self) {
-        if let Some(mut flight) = self.in_flight.take() {
-            if let Some(deadline) = flight.deadline.take() {
-                deadline.abort();
-            }
+        if let Some(flight) = self.in_flight.take() {
             self.late.push(flight);
             self.wake();
         }
@@ -1524,9 +1535,11 @@ impl Line {
 
 impl Writes {
     /// Give the write path the connection's queue of messages to send, in
-    /// which it takes a place whenever there may be a frame to send.
-    pub(super) fn connect(&mut self, outgoing: mpsc::UnboundedSender<Outgoing>) {
+    /// which it takes a place whenever there may be a frame to send, and the
+    /// way to ask for another connection.
+    pub(super) fn connect(&mut self, outgoing: mpsc::UnboundedSender<Outgoing>, reconnect: mpsc::UnboundedSender<()>) {
         self.line.outgoing = Some(outgoing);
+        self.line.reconnect = Some(reconnect);
     }
 }
 
@@ -1534,12 +1547,18 @@ impl Writes {
 /// answered, so every unconfirmed write is in the line again, and the first
 /// frame goes now, or when the server said it may. What the answers taught
 /// about the writes still holds.
+///
+/// A write that was sent over an earlier one may be the server's already
+/// ([`twice`]).
 pub(super) fn connection_ready(s: &mut ReactorState) {
-    let line = &mut s.writes.line;
-    if let Some(flight) = line.in_flight.take() {
-        flight.answered();
+    for write in s.pending_mutations.iter_mut().filter(|write| write.tx_id.is_none()) {
+        write.again |= write.given == Given::Yes;
     }
+    twice::said_again_before(s);
+    let line = &mut s.writes.line;
+    line.in_flight = None;
     line.late.clear();
+    line.doubts.clear();
     if line.not_before.is_none_or(|at| at <= now_ms()) {
         line.waiting = None;
     }
@@ -1829,12 +1848,42 @@ pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Ou
 
     line.turn += 1;
     let turn = line.turn;
-    // A frame the server never answers must not hold every later write for
-    // ever. After the wait it stops holding the line. The timer keeps no
-    // client that is gone, nor its store, open.
-    let (state, wait) = (Arc::downgrade(cx.state), cx.options.write_answer_timeout);
-    let deadline = tokio::spawn(async move {
-        tokio::time::sleep(wait).await;
+    line.in_flight = Some(Flight {
+        id: id.clone(),
+        members,
+        turn,
+        _unanswered: Later(tokio::spawn(unanswered(
+            Arc::downgrade(cx.state),
+            cx.status_tx.subscribe(),
+            turn,
+            cx.options.write_answer_timeout,
+            cx.options.write_answer_limit,
+        ))),
+    });
+    Some(Outgoing {
+        id,
+        msg: ClientMessage::Transact { tx_steps },
+    })
+}
+
+/// What a frame of writes with no answer comes to, from when it is sent.
+///
+/// It must not hold every later write for ever: after `wait` it stops holding
+/// the line. And a connection that is open and never answers it leaves its
+/// writes neither taken nor refused: after `limit` it makes way for another,
+/// over which they are offered again.
+///
+/// An answer ends this. It keeps no client that is gone, nor its store, open.
+async fn unanswered(
+    state: std::sync::Weak<RwLock<ReactorState>>,
+    status: watch::Receiver<ConnectionStatus>,
+    turn: u64,
+    wait: Duration,
+    limit: Duration,
+) {
+    let sent = tokio::time::Instant::now();
+    tokio::time::sleep_until(sent + wait).await;
+    {
         let Some(state) = state.upgrade() else { return };
         let mut s = state.write().await;
         let line = &mut s.writes.line;
@@ -1844,17 +1893,20 @@ pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Ou
             );
             line.stop_waiting_for_the_frame();
         }
-    });
-    line.in_flight = Some(Flight {
-        id: id.clone(),
-        members,
-        turn,
-        deadline: Some(deadline.abort_handle()),
-    });
-    Some(Outgoing {
-        id,
-        msg: ClientMessage::Transact { tx_steps },
-    })
+    }
+    tokio::time::sleep_until(sent + limit).await;
+    let Some(state) = state.upgrade() else { return };
+    let s = state.read().await;
+    let line = &s.writes.line;
+    let Some(flight) = line.late.iter().find(|flight| flight.turn == turn) else { return };
+    let waits = |write: &PendingMutation| write.tx_id.is_none() && flight.members.contains(&write.client_event_id);
+    let is_open = *status.borrow() == ConnectionStatus::Authenticated;
+    if let (Some(reconnect), true, true) = (&line.reconnect, is_open, s.pending_mutations.iter().any(waits)) {
+        tracing::warn!(
+            "instant-client: the server has not answered a frame of writes for {limit:?}; they are offered again over a new connection"
+        );
+        let _ = reconnect.send(());
+    }
 }
 
 /// Whether the next frame may go as far as the disk is concerned: it says
@@ -1966,82 +2018,87 @@ pub(super) fn transact_ok(
         },
     };
 
+    let Some(mut members) = members else {
+        // A second answer to a write already answered, or to one that timed
+        // out. It belongs to nobody.
+        Reactor::unrouted(
+            cx.link,
+            &format!("transact-ok (tx-id {tx_id:?}) for client-event-id {frame:?}, which is not a pending write"),
+        );
+        return;
+    };
+    // The server takes writes: whatever was suspected of the ones it just
+    // took is cleared, and frames are full again.
+    let line = &mut s.writes.line;
+    line.suspect.retain(|id| !members.contains(id));
+    line.refused_in_a_row = 0;
+    line.failures = 0;
+    line.not_before = None;
+    line.wake();
+
+    // One its caller took back while the frame was out is not in the line any
+    // more, and one a later write has said again since was taken with that.
+    members.retain(|id| s.pending_mutations.iter().any(|m| &m.client_event_id == id && m.tx_id.is_none()));
+    let members = twice::said_again(s, members);
+    // What the server took goes into the device's one copy of every entity,
+    // read from the line while the writes are still in it.
+    super::device_rt::took(s, &members);
+    accept(s, &members, tx_id);
+    twice::a_later_write_ended(cx.state, cx.mutation_error_tx, s);
+}
+
+/// The server has these writes, all there is to them as of transaction
+/// `tx_id`: they are marked accepted on disk in one commit, each caller that
+/// waits is told, and the queries are brought up to date once for all of them.
+fn accept(s: &mut ReactorState, members: &[String], tx_id: Option<i64>) {
+    let line = &mut s.writes.line;
+    line.suspect.retain(|id| !members.contains(id));
+    line.doubts.retain(|doubt| !members.contains(&doubt.write));
     let mut removed_directly = super::touch::Touched::default();
     let mut any_removed_directly = false;
-    let mut affected_hashes: Vec<String> = Vec::new();
-    match members {
-        Some(members) => {
-            // What the server took goes into the device's one copy of every
-            // entity, read from the line while the writes are still in it.
-            super::device_rt::took(s, &members);
-            let now = s.clock.now();
-            let mut on_disk: Vec<String> = Vec::new();
-            for id in &members {
-                // A write its caller took back while the frame was out is
-                // not in the line any more.
-                let Some(i) = s
-                    .pending_mutations
-                    .iter()
-                    .position(|m| &m.client_event_id == id)
-                else {
-                    continue;
-                };
-                if s.writes.held.contains(id) {
-                    on_disk.push(id.clone());
-                }
-                // Tell this write's caller, if it still waits.
-                tell(&mut s.pending_txs, &s.writes, &s.pending_mutations[i], || Ok(tx_id));
-                match tx_id {
-                    Some(tx) => {
-                        s.pending_mutations[i].tx_id = Some(tx);
-                        s.pending_mutations[i].confirmed_at = Some(now);
-                    }
-                    None => {
-                        // Confirmed without a tx-id: nothing to wait for.
-                        let gone = s.pending_mutations.remove(i);
-                        let attrs = s.attrs_store.as_ref().or(s.declared_attrs.as_ref());
-                        removed_directly.extend(&gone.touches(attrs));
-                        any_removed_directly = true;
-                    }
-                }
-            }
-            count_unanswered(s);
-            if let (Some(durable), false) = (&s.writes.durable, on_disk.is_empty()) {
-                durable.submit("mark writes accepted", move |tx| {
-                    let ids: Vec<&str> = on_disk.iter().map(String::as_str).collect();
-                    tx.mark_confirmed_batch(&ids, tx_id).map(|_| ())
-                });
-            }
-            if let Some(tx) = tx_id {
-                // Recompute queries already at or past `tx` (an out-of-order
-                // `RefreshOk(102)` before `TransactOk(101)`) even if a
-                // lagging sibling keeps the writes in the line.
-                affected_hashes = s
-                    .queries
-                    .iter()
-                    .filter_map(|(h, sub)| sub.processed_tx_id.filter(|&p| p >= tx).map(|_| h.clone()))
-                    .collect();
-            }
-            // The server takes writes: whatever was suspected of the ones it
-            // just took is cleared, and frames are full again.
-            let line = &mut s.writes.line;
-            line.suspect.retain(|id| !members.contains(id));
-            line.refused_in_a_row = 0;
-            line.failures = 0;
-            line.not_before = None;
-            line.wake();
+    let now = s.clock.now();
+    let mut on_disk: Vec<String> = Vec::new();
+    for id in members {
+        let Some(i) = s
+            .pending_mutations
+            .iter()
+            .position(|m| &m.client_event_id == id && m.tx_id.is_none())
+        else {
+            continue;
+        };
+        if s.writes.held.contains(id) {
+            on_disk.push(id.clone());
         }
-        None => {
-            // A second answer to a write already answered, or to one that
-            // timed out. It belongs to nobody.
-            Reactor::unrouted(
-                cx.link,
-                &format!(
-                    "transact-ok (tx-id {tx_id:?}) for client-event-id {frame:?}, which is not a pending write"
-                ),
-            );
+        // Tell this write's caller, if it still waits.
+        tell(&mut s.pending_txs, &s.writes, &s.pending_mutations[i], || Ok(tx_id));
+        match tx_id {
+            Some(tx) => {
+                s.pending_mutations[i].tx_id = Some(tx);
+                s.pending_mutations[i].confirmed_at = Some(now);
+            }
+            None => {
+                // Confirmed without a tx-id: nothing to wait for.
+                let gone = s.pending_mutations.remove(i);
+                let attrs = s.attrs_store.as_ref().or(s.declared_attrs.as_ref());
+                removed_directly.extend(&gone.touches(attrs));
+                any_removed_directly = true;
+            }
         }
     }
+    count_unanswered(s);
+    if let (Some(durable), false) = (&s.writes.durable, on_disk.is_empty()) {
+        durable.submit("mark writes accepted", move |tx| {
+            let ids: Vec<&str> = on_disk.iter().map(String::as_str).collect();
+            tx.mark_confirmed_batch(&ids, tx_id).map(|_| ())
+        });
+    }
+    // Recompute queries already at or past `tx` (an out-of-order
+    // `RefreshOk(102)` before `TransactOk(101)`) even if a lagging sibling
+    // keeps the writes in the line.
+    let affected_hashes: Vec<String> = tx_id.map_or_else(Vec::new, |tx| {
+        let passed = |sub: &super::QuerySub| sub.processed_tx_id.is_some_and(|p| p >= tx);
+        s.queries.iter().filter(|(_, sub)| passed(sub)).map(|(hash, _)| hash.clone()).collect()
+    });
 
     // Clean up mutations that have been processed by all queries.
     let cleaned = Reactor::cleanup_confirmed_mutations(s);
@@ -2073,7 +2130,8 @@ pub(super) fn transact_ok(
 /// - **One write, a final answer.** The write is a refusal: it leaves the
 ///   line (the writes behind it are not held up, and no reconnect sends it
 ///   again), it is kept for its owner to look at, send again or discard, and
-///   whoever waits for it is told.
+///   whoever waits for it is told. Unless it was offered before, and the
+///   server may have taken it then ([`twice`]).
 /// - **Several writes, a final answer.** Nothing was applied, and at least
 ///   one of them is refused as written. None becomes a refusal on that: they
 ///   are suspects, and are sent again in halves until the refused one is
@@ -2090,10 +2148,11 @@ pub(super) fn failed(cx: &SessionCtx<'_>, s: &mut ReactorState, frame: &str, err
     // of that write. (A frame of several, all but one since taken back by
     // their callers, was still judged by the server as several.)
     let alone = members.len() == 1;
-    // A write its caller took back while the frame was out is gone.
+    // A write its caller took back while the frame was out is gone, and one
+    // a later write has said again since was taken with that.
     let live: Vec<String> = members
         .into_iter()
-        .filter(|id| s.pending_mutations.iter().any(|m| &m.client_event_id == id))
+        .filter(|id| s.pending_mutations.iter().any(|m| &m.client_event_id == id && m.tx_id.is_none()))
         .collect();
     let failure = error.of_a_write();
     let message = &error.message;
@@ -2101,6 +2160,11 @@ pub(super) fn failed(cx: &SessionCtx<'_>, s: &mut ReactorState, frame: &str, err
     match (failure, alone, live.as_slice()) {
         (_, _, []) => {}
         (Failure::Transient, _, several) => {
+            // It may have failed after it had them in. A limit is said
+            // before they are looked at.
+            for write in s.pending_mutations.iter_mut().filter(|write| several.contains(&write.client_event_id)) {
+                write.again |= !error.is_rate_limit();
+            }
             let line = &mut s.writes.line;
             line.failures = line.failures.saturating_add(1);
             line.not_before = line.not_before.max(error.retry_at_ms);
@@ -2120,7 +2184,7 @@ pub(super) fn failed(cx: &SessionCtx<'_>, s: &mut ReactorState, frame: &str, err
             if line.suspect.contains(id) {
                 line.suspect.clear();
             }
-            refuse(cx.mutation_error_tx, s, id, error);
+            twice::refused(cx, s, id, error);
         }
         (_, _, several) => {
             tracing::debug!(
@@ -2145,9 +2209,8 @@ fn refuse(
     id: &str,
     error: &ServerError,
 ) {
-    let Some(index) = s.pending_mutations.iter().position(|m| m.client_event_id == id) else {
-        return;
-    };
+    let waits = |m: &PendingMutation| m.client_event_id == id && m.tx_id.is_none();
+    let Some(index) = s.pending_mutations.iter().position(waits) else { return };
     let removed = s.pending_mutations.remove(index);
     super::device_rt::unwrote(s, &removed.tx_steps);
     count_unanswered(s);
@@ -2486,8 +2549,14 @@ impl Writes {
 /// ```
 ///
 /// With no write waiting, the usual state, this reads nothing. With a diff,
-/// only the entities the change touched are looked at.
-fn note_shown(s: &mut ReactorState, hash: &str, diff: Option<&CompactDiff>) {
+/// only the entities the change touched are looked at. `about` picks the
+/// writes it is asked of.
+fn note_shown(
+    s: &mut ReactorState,
+    hash: &str,
+    diff: Option<&CompactDiff>,
+    about: impl Fn(&PendingMutation) -> bool,
+) {
     if s.pending_mutations.is_empty() {
         return;
     }
@@ -2506,7 +2575,7 @@ fn note_shown(s: &mut ReactorState, hash: &str, diff: Option<&CompactDiff>) {
     if touched.as_ref().is_some_and(HashSet::is_empty) {
         return;
     }
-    for write in pending_mutations.iter_mut() {
+    for write in pending_mutations.iter_mut().filter(|write| about(write)) {
         for (place, step) in write.tx_steps.iter().enumerate() {
             if step.len() < 4 || step[0].as_str() != Some("add-triple") || step[1].as_str().is_none() {
                 continue;
@@ -2540,7 +2609,7 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
     if s.writes.durable.is_none() {
         return;
     }
-    note_shown(s, hash, diff.as_ref());
+    note_shown(s, hash, diff.as_ref(), |_| true);
     let Some(standing) = s.queries.get(hash).map(|sub| sub.on_disk.standing.clone()) else { return };
     let mut left = diff.as_ref().map_or_else(Vec::new, |diff| diff.removed.clone());
     let in_step = match &*of(&standing) {

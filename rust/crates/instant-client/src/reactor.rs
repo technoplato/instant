@@ -474,6 +474,12 @@ impl QuerySub {
         });
     }
 
+    /// Whether the server has still to answer it over the connection that is
+    /// open. One it refused for good it has answered.
+    fn is_unanswered(&self) -> bool {
+        !self.served && self.failing.as_ref().is_none_or(|failing| failing.why.means == Failure::Transient)
+    }
+
     /// It is asked for over a new connection, on which nothing of the last
     /// one's is still to come.
     fn asked_anew(&mut self) {
@@ -569,6 +575,10 @@ struct PendingMutation {
     /// Whether a server was ever given this write, and whether the disk says
     /// that one may have been (`reactor_writes.rs`, "Taking a write back").
     given: writes::Given,
+    /// It was offered before, and whether the server took it then is not
+    /// known: the connection ended before the answer, or the server failed
+    /// after it may have had it in (`reactor_twice.rs`).
+    again: bool,
     /// The writes whose place this one took before any server was given
     /// them, by their event ids: whoever waits for one is told what came of
     /// this one (`reactor_writes.rs`, "The order of the line").
@@ -1412,7 +1422,7 @@ impl Reactor {
         let (mutation_error_tx, mutation_error_rx) = mpsc::unbounded_channel();
         let (reconnect_tx, reconnect_rx) = mpsc::unbounded_channel();
         let mut state = ReactorState::with_options(config, &options, clock);
-        state.writes.connect(outgoing_tx.clone());
+        state.writes.connect(outgoing_tx.clone(), reconnect_tx.clone());
         Self {
             state: Arc::new(RwLock::new(state)),
             shutdown_tx: Mutex::new(None),
@@ -3255,11 +3265,20 @@ impl Reactor {
         use instant_core::value::Value as CoreValue;
 
         for mutation in mutations.iter_mut() {
+            mutation.facts = Default::default();
+            // Only an attribute a write adds itself can be the server's
+            // under another id.
+            let adds_one = |step: &Vec<CoreValue>| step.first().and_then(CoreValue::as_str) == Some("add-attr");
+            if !mutation.tx_steps.iter().any(adds_one) {
+                continue;
+            }
             // Build a mapping from optimistic attr IDs to server attr IDs.
             let mut id_mapping: HashMap<String, String> = HashMap::new();
             let mut steps_to_keep = Vec::new();
+            let mut kept: Vec<usize> = Vec::new();
 
-            for step in &mutation.tx_steps {
+            for (place, step) in mutation.tx_steps.iter().enumerate() {
+                kept.push(place);
                 let action = match step.first().and_then(|v| v.as_str()) {
                     Some(a) => a,
                     None => {
@@ -3285,6 +3304,7 @@ impl Reactor {
                                 // Server already has this attr — map the ID.
                                 id_mapping
                                     .insert(optimistic_id.to_string(), server_attr.id.clone());
+                                kept.pop();
                                 continue; // Skip the add-attr step.
                             }
                         }
@@ -3310,7 +3330,7 @@ impl Reactor {
             }
 
             mutation.tx_steps = steps_to_keep;
-            mutation.facts = Default::default();
+            mutation.shown = writes::twice::still_at(&mutation.shown, &kept);
 
             // Also rewrite the JSON version for re-sending on reconnect.
             let json_steps: Vec<Value> = mutation
@@ -3446,6 +3466,7 @@ impl Reactor {
                 sub.resubscribe_in_flight = false;
             }
             writes::base_changed(s, &hash, diff);
+            writes::twice::query_answered(cx, s, &hash);
 
             // Clean up confirmed mutations.
             let cleaned = Self::cleanup_confirmed_mutations(s);
@@ -3673,6 +3694,8 @@ impl Reactor {
             }
         }
 
+        writes::twice::the_rows_came(cx, s);
+
         // Clean up confirmed mutations and recompute what changed: the
         // queries refreshed, and those the cleaned-up writes can change
         // (#3468), never every query.
@@ -3733,6 +3756,7 @@ impl Reactor {
         sub.resubscribe_in_flight = false;
         sub.failing = Some(Failing { why: why.clone(), times, again });
         sub.publish_failure(why);
+        writes::twice::the_rows_came(cx, s);
     }
 
     /// A frame of query results whose rows were left in its text
