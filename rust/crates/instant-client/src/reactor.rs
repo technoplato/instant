@@ -119,6 +119,7 @@ mod writes;
 #[path = "reactor_device.rs"]
 mod device_rt;
 pub use device_rt::DeviceChanged;
+pub(crate) use writes::core_steps;
 pub use writes::{Answer, QueuedWrite, TakenBack, Waiting, WriteFailure};
 
 /// Who waits for which stream frame. In its own file.

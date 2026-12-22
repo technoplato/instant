@@ -569,7 +569,7 @@ fn slots_by_step(steps: &Value, attrs: Option<&AttrsStore>) -> Vec<(usize, Slot)
     slots
 }
 
-pub(super) fn core_steps(steps: &Value) -> Vec<Vec<instant_core::value::Value>> {
+pub(crate) fn core_steps(steps: &Value) -> Vec<Vec<instant_core::value::Value>> {
     steps
         .as_array()
         .map(|arr| {
@@ -1863,10 +1863,12 @@ pub(super) fn next_frame(cx: &SessionCtx<'_>, s: &mut ReactorState) -> Option<Ou
     line.turn += 1;
     let turn = line.turn;
     // A frame the server never answers must not hold every later write for
-    // ever. After the wait it stops holding the line.
-    let (state, wait) = (cx.state.clone(), cx.options.write_answer_timeout);
+    // ever. After the wait it stops holding the line. The timer keeps no
+    // client that is gone, nor its store, open.
+    let (state, wait) = (Arc::downgrade(cx.state), cx.options.write_answer_timeout);
     let deadline = tokio::spawn(async move {
         tokio::time::sleep(wait).await;
+        let Some(state) = state.upgrade() else { return };
         let mut s = state.write().await;
         let line = &mut s.writes.line;
         if line.in_flight.as_ref().is_some_and(|flight| flight.turn == turn) {
@@ -1940,9 +1942,10 @@ fn wait_before_sending(cx: &SessionCtx<'_>, s: &mut ReactorState, delay: Duratio
     line.turn += 1;
     let turn = line.turn;
     line.waiting = Some(turn);
-    let state = cx.state.clone();
+    let state = Arc::downgrade(cx.state);
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
+        let Some(state) = state.upgrade() else { return };
         let mut s = state.write().await;
         let line = &mut s.writes.line;
         if line.waiting == Some(turn) {

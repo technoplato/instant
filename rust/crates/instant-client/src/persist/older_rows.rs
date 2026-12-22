@@ -44,6 +44,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use instant_core::attrs::AttrsStore;
 use instant_core::compact::{Eid, SVal};
 use instant_core::value::Value;
 use rusqlite::{params, Connection, OpenFlags};
@@ -69,6 +70,9 @@ const SOURCE: &str = "older/source";
 /// The note that holds the id of the last entity that is wholly in: its row,
 /// and every row that finds it.
 const CURSOR: &str = "older/cursor";
+/// The start of the notes that say what was deleted while the rows were
+/// coming: the entity's id follows, and the note is its type.
+const DELETED: &str = "older/deleted/";
 
 /// How many rows that find an entity are gathered before they are written.
 /// Written in their order, they cost each page of their tables once; fewer at
@@ -794,6 +798,43 @@ impl Tx<'_> {
             self.set_device_note(CURSOR, last)?;
         }
         Ok(())
+    }
+
+    /// Keep the deletes among `writes`, which the server took: an entity
+    /// that has not come yet may link to what they deleted.
+    pub(super) fn remember_deletes(&mut self, writes: &[Vec<Vec<Value>>]) -> Result<()> {
+        for step in writes.iter().flatten() {
+            let text = |at: usize| step.get(at).and_then(Value::as_str);
+            if let (Some("delete-entity"), Some(id)) = (text(0), text(1)) {
+                self.set_device_note(&format!("{DELETED}{id}"), Some(text(2).unwrap_or_default()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// With every row in, do again the deletes the server took while they
+    /// were coming: a link to what was deleted goes, and so does what the
+    /// catalog `attrs` says the delete takes with it. Returns the entities
+    /// whose rows changed.
+    pub(crate) fn delete_again(&mut self, attrs: &mut AttrsStore) -> Result<Vec<Eid>> {
+        let kept = self
+            .tx
+            .prepare_cached("SELECT key, value FROM device_notes WHERE key >= ?1 AND key < ?2")?
+            .query_map(params![DELETED, "older/deleted0"], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        let mut steps = Vec::new();
+        for (key, etype) in kept {
+            let mut step = vec!["delete-entity".into(), key[DELETED.len()..].into()];
+            if !etype.is_empty() {
+                step.push(etype.as_str().into());
+            }
+            steps.push(step);
+            self.set_device_note(&key, None)?;
+        }
+        if steps.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.device_apply(attrs, &[steps])
     }
 
     /// Every row the older store's unanswered writes changed is in.

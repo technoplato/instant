@@ -424,8 +424,9 @@ CREATE TABLE swift_attributes (
 /// - `files`: the record of each stored file this device uploaded or holds
 ///   a copy of, by app. `local_path` is where the copy is, and empty when
 ///   the device holds none.
-/// - `files_gone`: records removed while an older store's records are still
-///   being brought over, so that those do not bring them back.
+/// - `files_gone`: records an older store held and the device let go of, so
+///   that those still being brought over do not bring them back, and that
+///   store is told should it be used again.
 /// - `quarantined.resolution`: what was done with a held write (`sent-again`,
 ///   `completed`, `discarded`), and when. A write with one is kept and no
 ///   longer listed as held.
@@ -617,8 +618,20 @@ INSERT INTO counters (name, value) VALUES ('device_settled', 0);
 /// `older_back` is for an older store whose rows are being brought: what an
 /// unanswered write of it did to them, to be taken back out as they come
 /// ([`super::older_rows`]). It is empty once they are in.
+///
+/// Two more things for the way back to an older store ([`super::hand_back`]),
+/// so that it is told what changed and does not look for it:
+///
+/// - `device_changed`: the rows that store held and that are not as it held
+///   them. The ones that came since are numbered past every older one, and
+///   are in no index.
+/// - `files.since`: 1 for a record that store does not hold as it is here. A
+///   file from before this version does not say, so there each has it.
 const V13: &str = r#"
 ALTER TABLE outbox RENAME TO outbox_v12;
+
+CREATE INDEX device_changed ON device_entities (n) WHERE local >= 2 AND n < 1073741824;
+ALTER TABLE files ADD COLUMN since INTEGER NOT NULL DEFAULT 1 CHECK (since IN (0, 1));
 
 CREATE TABLE older_back (
   e    BLOB NOT NULL,

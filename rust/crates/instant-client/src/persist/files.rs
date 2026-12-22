@@ -2,9 +2,11 @@
 //!
 //! ```text
 //!   files        one row a file, by app: its name, size, owner, when it was
-//!                made, and where its copy is on this device ("" for none)
-//!   files_gone   a record removed while an older store's records are still
-//!                coming across, so that they do not bring it back
+//!                made, where its copy is on this device ("" for none), and
+//!                whether an older store holds the record as it is here
+//!   files_gone   the records removed since an older store was copied: the
+//!                ones still to come across do not bring them back, and that
+//!                store is told of them should it be used again
 //! ```
 //!
 //! The store keeps the record and nothing of the file: its bytes are the
@@ -109,9 +111,9 @@ impl Tx<'_> {
     pub fn file_put(&mut self, file: &FileRecord) -> Result<()> {
         self.exec(
             "INSERT INTO files (app_id, file_id, name, content_type, byte_count, local_path, owner_user_id,
-                                created_at_ms, updated_at_ms, remote_url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT (app_id, file_id) DO UPDATE SET
+                                created_at_ms, updated_at_ms, remote_url, since)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
+             ON CONFLICT (app_id, file_id) DO UPDATE SET since = 1,
                name = excluded.name, content_type = excluded.content_type, byte_count = excluded.byte_count,
                local_path = excluded.local_path, owner_user_id = excluded.owner_user_id,
                created_at_ms = excluded.created_at_ms, updated_at_ms = excluded.updated_at_ms,
@@ -150,15 +152,35 @@ impl Tx<'_> {
         Ok(records)
     }
 
-    /// The records of an app under the ids after `after`, up to `to` when
-    /// there is one, in the order of their ids.
-    pub(super) fn files_between(&mut self, app_id: &str, after: &str, to: Option<&str>) -> Result<Vec<FileRecord>> {
+    /// The records of an app that are not as an older store holds them, or
+    /// with `all` every one, in the order of their ids: `records` of them
+    /// after the id `after`.
+    pub(super) fn files_since_the_copy(
+        &mut self,
+        app_id: &str,
+        all: bool,
+        after: &str,
+        records: usize,
+    ) -> Result<Vec<FileRecord>> {
         let mut select = self.tx.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM files WHERE app_id = ?1 AND file_id > ?2 AND (?3 IS NULL OR file_id <= ?3)
-              ORDER BY file_id"
+            "SELECT {COLUMNS} FROM files WHERE app_id = ?1 AND file_id > ?2 AND (since = 1 OR ?4)
+              ORDER BY file_id LIMIT ?3"
         ))?;
-        let records = select.query_map(params![app_id, after, to], read)?.collect::<rusqlite::Result<_>>()?;
+        let limit = i64::try_from(records).unwrap_or(i64::MAX);
+        let records = select.query_map(params![app_id, after, limit, all], read)?.collect::<rusqlite::Result<_>>()?;
         Ok(records)
+    }
+
+    /// The ids of an app's files that an older store has a record of and the
+    /// device let go of since.
+    pub(super) fn files_gone_since_the_copy(&mut self, app_id: &str) -> Result<Vec<String>> {
+        let mut select = self.tx.prepare_cached(
+            "SELECT file_id FROM files_gone g WHERE app_id = ?1
+                AND NOT EXISTS (SELECT 1 FROM files f WHERE f.app_id = g.app_id AND f.file_id = g.file_id)
+              ORDER BY file_id",
+        )?;
+        let ids = select.query_map([app_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
     }
 
     /// The records of `ids` alone, in the order the files were made. An id
@@ -180,11 +202,12 @@ impl Tx<'_> {
 
     /// Remove a file's record. `false` when the store held none.
     ///
-    /// While an older store's records are still coming across, the id is
-    /// remembered, held or not: the record that store has of it stays there.
+    /// In a store made from an older one the id is remembered, held or not:
+    /// that store holds a record of it still. One that is yet to come across
+    /// stays there, and that store is told should it be used again.
     pub fn file_delete(&mut self, app_id: &str, id: &str) -> Result<bool> {
         let removed = self.exec("DELETE FROM files WHERE app_id = ?1 AND file_id = ?2", params![app_id, id])?;
-        if self.device_note(SOURCE)?.is_some() {
+        if self.swift_migration()?.is_some() || self.device_note(SOURCE)?.is_some() {
             self.exec("INSERT OR IGNORE INTO files_gone (app_id, file_id) VALUES (?1, ?2)", params![app_id, id])?;
         }
         Ok(removed > 0)
@@ -224,8 +247,8 @@ impl Tx<'_> {
         for file in records {
             written += self.exec(
                 "INSERT INTO files (app_id, file_id, name, content_type, byte_count, local_path, owner_user_id,
-                                    created_at_ms, updated_at_ms, remote_url)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+                                    created_at_ms, updated_at_ms, remote_url, since)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0
                   WHERE NOT EXISTS (SELECT 1 FROM files_gone WHERE app_id = ?1 AND file_id = ?2)
                  ON CONFLICT (app_id, file_id) DO NOTHING",
                 params![
@@ -252,7 +275,6 @@ impl Tx<'_> {
         if done {
             self.set_device_note(CURSOR, None)?;
             self.set_device_note(SOURCE, None)?;
-            self.exec("DELETE FROM files_gone", [])?;
         } else if let Some((app_id, id)) = last {
             self.set_device_note(CURSOR, Some(&serde_json::json!([app_id, id]).to_string()))?;
         }

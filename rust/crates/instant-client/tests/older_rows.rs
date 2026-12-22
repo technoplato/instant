@@ -23,7 +23,7 @@ use instant_client::persist::{
     bring_older_rows, migrate_from_swift_sqlite, migrate_from_swift_sqlite_with, OpenOptions, Store,
     SwiftMigrationOptions,
 };
-use instant_client::{ClientOptions, ConnectionConfig, QueryState, Reactor};
+use instant_client::{ClientOptions, ConnectionConfig, ConnectionStatus, QueryState, Reactor};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -309,6 +309,16 @@ async fn client(rust: &Path, mock: &Mock) -> Reactor {
     reactor
 }
 
+/// Wait until a session is open, and with it the catalog that says what a
+/// write names.
+async fn connected(reactor: &Reactor) {
+    let mut status = reactor.subscribe_connection_status();
+    tokio::time::timeout(Duration::from_secs(10), status.wait_for(|now| *now == ConnectionStatus::Authenticated))
+        .await
+        .expect("connected in time")
+        .expect("the client lives");
+}
+
 /// Notes by their ids, each value they hold by its attribute.
 type Notes = BTreeMap<String, BTreeMap<String, Vec<Value>>>;
 
@@ -352,6 +362,7 @@ async fn a_write_taken_while_its_entity_is_still_behind_keeps_the_rest_of_the_en
     let rust = copied_with_its_rows_behind(&dir, 40);
     let mock = Mock::start(Opts { hold_transacts: true, ..Opts::default() }).await;
     let reactor = client(&rust, &mock).await;
+    connected(&reactor).await;
     let id = note(30);
     let whole = |title: &str| {
         BTreeMap::from([
@@ -595,7 +606,7 @@ async fn a_refused_write_of_the_swift_clients_leaves_the_rows_as_the_server_has_
     });
     let mock = Mock::start(Opts { hold_transacts: true, extra_attrs: vec![tags], ..Opts::default() }).await;
     let reactor = client(&rust, &mock).await;
-    wait_until(5_000, || mock.frames_with_op("transact").len() == 7).await.expect("each is sent");
+    connected(&reactor).await;
 
     // While no server has answered, the rows read as the Swift client showed them.
     let notes = notes_of(&reactor).await;
@@ -607,7 +618,9 @@ async fn a_refused_write_of_the_swift_clients_leaves_the_rows_as_the_server_has_
     assert_eq!(notes[&note(2)]["notes/tags"], [json!("new"), json!("old")]);
     assert!(!notes.contains_key(&note(3)), "{notes:#?}");
 
+    // They go one at a time, each when the one before it is answered.
     for idx in 0..7 {
+        wait_until(5_000, || mock.frames_with_op("transact").len() > idx).await.expect("it is sent");
         let (kind, message) = ("permission-denied".to_string(), "Permission denied: not perms-pass?".to_string());
         mock.send(Ctl::ReplyTransactWith { idx, status: 400, kind, message });
     }
@@ -615,6 +628,51 @@ async fn a_refused_write_of_the_swift_clients_leaves_the_rows_as_the_server_has_
     let notes = notes_of(&reactor).await;
     assert!(as_the_server_has_them(&notes), "{notes:#?}");
     reactor.stop().await;
+}
+
+/// A write of the Swift client's that failed for want of an answer still
+/// shows there, and that client sends it again by itself: here it waits. One
+/// it still showed and would not send again is refused here, and as any
+/// refused write it shows nowhere.
+#[test]
+fn a_write_that_timed_out_waits_and_one_given_up_on_leaves_the_rows() {
+    let dir = temp_dir("timed-out");
+    let (swift, writer) = swift_store_of(&dir, 2);
+    for (n, id, why) in [(1, "w-late", "The operation timed out."), (2, "w-wrong", "Expected a number.")] {
+        let made = [insert(&note(n), "notes/title", &text("typed"))];
+        let back = [
+            retract(&note(n), "notes/title", &text("typed")),
+            insert(&note(n), "notes/title", &text(&format!("note {n}"))),
+        ];
+        writer
+            .execute(
+                "INSERT INTO instant_outbox (mutation_id, status, created_at_ms, failure_message)
+                 VALUES (?1, 'failed', ?2, ?3)",
+                params![id, n, why],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO instant_outbox_bodies (mutation_id, json) VALUES (?1, ?2)",
+                params![id, body(id, i64::from(n), &made, &rollback(id, &back))],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "UPDATE instant_triples SET value_json = ?2 WHERE entity_id = ?1 AND attribute_id = 'notes/title'",
+                params![note(n), text("typed")],
+            )
+            .unwrap();
+    }
+    let rust = dir.join("rust.sqlite");
+    let receipt = migrate_from_swift_sqlite(&swift, &rust).unwrap();
+    assert_eq!((receipt.to_outbox, receipt.to_refused), (1, 1));
+    let mut store = Store::open(&rust, OpenOptions::default()).unwrap();
+    let waiting = store.read(|tx| tx.load_outbox()).unwrap();
+    assert_eq!(waiting.iter().map(|write| write.event_id.as_str()).collect::<Vec<_>>(), ["w-late"]);
+    assert!(waiting[0].offered, "a server may have been given it");
+    let notes = held(&store.device_read(&Scope::of("notes")).unwrap());
+    assert!(is(&notes, 1, "note 1", &[]) && is(&notes, 2, "note 2", &[]), "{notes:#?}");
 }
 
 // ---------------------------------------------------------------------------

@@ -296,7 +296,7 @@ pub fn decode_eid(bytes: &[u8]) -> Option<Eid> {
 }
 
 /// An attribute as a row names it.
-enum AttrId<'a> {
+pub(super) enum AttrId<'a> {
     Uuid(Uuid),
     Text(&'a str),
 }
@@ -304,7 +304,7 @@ enum AttrId<'a> {
 /// Read an entity's triples, handing each to `each`. `None` for bytes this
 /// codec did not write; `each` may have been called for the triples before
 /// the fault.
-fn read_datoms<'a>(data: &'a [u8], mut each: impl FnMut(AttrId<'a>, SVal, SVal)) -> Option<()> {
+pub(super) fn read_datoms<'a>(data: &'a [u8], mut each: impl FnMut(AttrId<'a>, SVal, SVal)) -> Option<()> {
     let mut r = Reader { rest: data };
     if r.byte()? != FORMAT {
         return None;

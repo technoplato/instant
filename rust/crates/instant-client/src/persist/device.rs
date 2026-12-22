@@ -532,10 +532,19 @@ impl Tx<'_> {
         let local = since | if entity.local { CHANGED_HERE } else { 0 };
         match held {
             Some(n) => {
-                self.exec(
-                    "UPDATE device_entities SET local = ?2, data = ?3 WHERE n = ?1",
+                // A row that keeps its marks is written without them: an
+                // index finds an older row by its marks, and would be
+                // written with them.
+                let marks_kept = self.exec(
+                    "UPDATE device_entities SET data = ?3 WHERE n = ?1 AND local = ?2",
                     params![n, local, data],
                 )?;
+                if marks_kept == 0 {
+                    self.exec(
+                        "UPDATE device_entities SET local = ?2, data = ?3 WHERE n = ?1",
+                        params![n, local, data],
+                    )?;
+                }
                 Ok(n)
             }
             None => {
@@ -635,51 +644,57 @@ impl Tx<'_> {
     // What is not as an older store held it
     // -----------------------------------------------------------------------
 
-    /// The entities that came, or changed, since the copy of an older store:
-    /// the newest first, from below the number `before` on, until `facts`
-    /// facts are read. With them, the number the next such read goes on
-    /// from, when there may be more.
-    pub(super) fn device_since_the_copy(&mut self, before: Option<i64>, facts: usize) -> Result<(Rows, Option<i64>)> {
+    /// The entities that came, or changed, since the copy of an older store,
+    /// or with `all` every one: the newest first, from below the number
+    /// `before` on, until `facts` facts are read. With them, the number the
+    /// next such read goes on from, when there may be more.
+    pub(super) fn device_since_the_copy(
+        &mut self,
+        all: bool,
+        before: Option<i64>,
+        facts: usize,
+    ) -> Result<(Rows, Option<i64>)> {
         self.load_names()?;
         let names = &*self.names;
-        let mut read = self.tx.prepare_cached(
-            "SELECT n, e, local, data FROM device_entities WHERE n < ?1 AND local & ?2 ORDER BY n DESC",
-        )?;
-        let mut found = read.query(params![before.unwrap_or(i64::MAX), SINCE_THE_COPY])?;
+        // The ones that came since are numbered past every older one; an
+        // older one that changed is in an index of its own.
+        let came = format!(
+            "SELECT n, e, local, data FROM device_entities WHERE n >= {OWN} AND n < ?1 ORDER BY n DESC",
+            OWN = found::OWN
+        );
+        let changed = format!(
+            "SELECT n, e, local, data FROM device_entities INDEXED BY device_changed
+              WHERE local >= {SINCE_THE_COPY} AND n < {OWN} AND n < ?1 ORDER BY n DESC",
+            OWN = found::OWN
+        );
+        let every = "SELECT n, e, local, data FROM device_entities WHERE n < ?1 ORDER BY n DESC".to_string();
         let mut rows = Rows::default();
         let mut taken = 0;
-        while let Some(row) = found.next()? {
-            let id = decode_eid(row.get_ref(1)?.as_blob().unwrap_or_default());
-            let entity = decode(row.get_ref(3)?.as_blob().unwrap_or_default(), row.get(2)?, names);
-            let Some((id, entity)) = id.zip(entity) else { continue };
-            taken += entity.facts.len().max(1);
-            rows.entities.push((id, entity.facts));
-            if taken >= facts {
-                return Ok((rows, Some(row.get(0)?)));
+        for sql in if all { vec![every] } else { vec![came, changed] } {
+            let mut read = self.tx.prepare_cached(&sql)?;
+            let mut found = read.query(params![before.unwrap_or(i64::MAX)])?;
+            while let Some(row) = found.next()? {
+                let id = decode_eid(row.get_ref(1)?.as_blob().unwrap_or_default());
+                let entity = decode(row.get_ref(3)?.as_blob().unwrap_or_default(), row.get(2)?, names);
+                let Some((id, entity)) = id.zip(entity) else { continue };
+                taken += entity.facts.len().max(1);
+                rows.entities.push((id, entity.facts));
+                if taken >= facts {
+                    return Ok((rows, Some(row.get(0)?)));
+                }
             }
         }
         Ok((rows, None))
     }
 
-    /// Of the entities `ids` name: those that came or changed since the
-    /// copy, and those that went. One that is as it was is in neither.
-    pub(super) fn device_named_since_the_copy(&mut self, ids: &[Eid]) -> Result<Rows> {
-        self.load_names()?;
+    /// The entities `ids` name, each as the server left it: no waiting write
+    /// is laid over it. One an older store still has to bring is read there.
+    pub(super) fn device_bare(&mut self, ids: &[Eid]) -> Result<Rows> {
         let mut rows = Rows::default();
         for id in ids {
-            let key = key_of(id);
-            let held = self.row(
-                "SELECT local, data FROM device_entities WHERE n = (SELECT n FROM found_ids WHERE e = ?1)",
-                params![key],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
-            )?;
-            match held {
-                Some((local, _)) if local & SINCE_THE_COPY == 0 => {}
-                Some((local, data)) => {
-                    rows.entities.extend(decode(&data, local, self.names).map(|entity| (id.clone(), entity.facts)));
-                }
-                None if self.is_gone(&key)? => rows.gone.push(id.clone()),
-                None => {}
+            match self.device_entity(id)?.filter(|entity| !entity.facts.is_empty()) {
+                Some(entity) => rows.entities.push((id.clone(), entity.facts)),
+                None => rows.gone.push(id.clone()),
             }
         }
         Ok(rows)
@@ -812,6 +827,9 @@ impl Tx<'_> {
             }
         }
         self.write_rows(&mut rows)?;
+        if self.gone_is_kept()? {
+            self.remember_deletes(writes)?;
+        }
         Ok(changed)
     }
 
@@ -892,47 +910,15 @@ impl Tx<'_> {
     /// writes applied in order to what the device holds of them.
     ///
     /// The writes' own rule applies them ([`CompactStore::transact_in_place`]),
-    /// over a store that holds only those entities: the cost follows what
-    /// the writes touch, never what the device holds.
-    ///
-    /// A delete touches more than the entity it names: every link that
-    /// points at it goes, and so does what the catalog says it takes with
-    /// it. Those entities are named by no write, so they are found in the
-    /// device's rows first ([`Tx::reached_by_deletes`]) and read with the
-    /// rest: the delete's own rule then finds them.
+    /// over a store that holds only those entities ([`Tx::touched_by`]): the
+    /// cost follows what the writes touch, never what the device holds.
     pub(crate) fn lay_over(
         &mut self,
         attrs: &mut AttrsStore,
         writes: &[Vec<Vec<Value>>],
         also: &[Eid],
     ) -> Result<Over> {
-        let mut touched: Vec<Eid> = Vec::new();
-        let mut seen: HashSet<Eid> = HashSet::new();
-        let mut deleted: HashSet<Eid> = HashSet::new();
-        for step in writes.iter().flatten() {
-            let Some(Value::String(id)) = step.get(1) else { continue };
-            let id = Eid::of(id);
-            if step.first().and_then(Value::as_str) == Some("delete-entity") {
-                deleted.insert(id.clone());
-            }
-            if seen.insert(id.clone()) {
-                touched.push(id);
-            }
-        }
-        for id in also {
-            if seen.insert(id.clone()) {
-                touched.push(id.clone());
-            }
-        }
-        if !deleted.is_empty() {
-            let reached = self.reached_by_deletes(attrs, writes)?;
-            for id in reached.read {
-                if seen.insert(id.clone()) {
-                    touched.push(id);
-                }
-            }
-            deleted.extend(reached.taken);
-        }
+        let (touched, deleted) = self.touched_by(attrs, writes, also)?;
 
         // What the device holds of each, into a store the writes can read.
         let mut store = CompactStore::new();
@@ -994,6 +980,50 @@ impl Tx<'_> {
         }
         let at = states.iter().enumerate().map(|(at, (id, _))| (id.clone(), at)).collect();
         Ok(Over { states, at })
+    }
+
+    /// The entities `writes` touch, and those of `also`; with them, the ones
+    /// a delete takes.
+    ///
+    /// A delete touches more than the entity it names: every link that
+    /// points at it goes, and so does what the catalog says it takes with
+    /// it. Those entities are named by no write, so they are found in the
+    /// device's rows ([`Tx::reached_by_deletes`]), and the delete's own rule
+    /// finds them where it is applied.
+    pub(super) fn touched_by(
+        &mut self,
+        attrs: &AttrsStore,
+        writes: &[Vec<Vec<Value>>],
+        also: &[Eid],
+    ) -> Result<(Vec<Eid>, HashSet<Eid>)> {
+        let mut touched: Vec<Eid> = Vec::new();
+        let mut seen: HashSet<Eid> = HashSet::new();
+        let mut deleted: HashSet<Eid> = HashSet::new();
+        for step in writes.iter().flatten() {
+            let Some(Value::String(id)) = step.get(1) else { continue };
+            let id = Eid::of(id);
+            if step.first().and_then(Value::as_str) == Some("delete-entity") {
+                deleted.insert(id.clone());
+            }
+            if seen.insert(id.clone()) {
+                touched.push(id);
+            }
+        }
+        for id in also {
+            if seen.insert(id.clone()) {
+                touched.push(id.clone());
+            }
+        }
+        if !deleted.is_empty() {
+            let reached = self.reached_by_deletes(attrs, writes)?;
+            for id in reached.read {
+                if seen.insert(id.clone()) {
+                    touched.push(id);
+                }
+            }
+            deleted.extend(reached.taken);
+        }
+        Ok((touched, deleted))
     }
 
     /// What the deletes among `writes` reach in the device's rows beyond the

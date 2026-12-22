@@ -80,7 +80,7 @@ pub use migrate_swift::{
     migrate_from_swift_sqlite, migrate_from_swift_sqlite_for, migrate_from_swift_sqlite_with, HeldAside,
     MigratedWrite, QuarantinedWrite, SetAside, SwiftMigration, SwiftMigrationOptions, TAKING_BACK,
 };
-pub use hand_back::{HandBack, HandedFiles, HandedWrite, Stands};
+pub use hand_back::{HandBack, HandedAnswer, HandedFiles, HandedWrite, Stands};
 pub use files::{bring_older_files, FileCopies, FileRecord, OlderFiles};
 pub use older_rows::{bring_older_rows, OlderRows};
 pub use outbox::{

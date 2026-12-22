@@ -526,7 +526,19 @@ impl Reactor {
                     tokio::task::yield_now().await;
                 }
                 let last = after.clone();
-                durable.run(move |tx| tx.older_rows_reached(last.as_deref(), done)).await?;
+                let attrs = {
+                    let s = self.state.read().await;
+                    s.attrs_store.as_ref().or(s.declared_attrs.as_ref()).cloned()
+                };
+                durable
+                    .run(move |tx| {
+                        tx.older_rows_reached(last.as_deref(), done)?;
+                        match attrs {
+                            Some(mut attrs) if done => tx.delete_again(&mut attrs).map(|_| ()),
+                            _ => Ok(()),
+                        }
+                    })
+                    .await?;
             }
             if done || shown || told.elapsed() >= std::time::Duration::from_secs(1) {
                 changes.note_any();

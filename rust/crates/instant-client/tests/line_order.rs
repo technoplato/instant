@@ -352,3 +352,18 @@ async fn what_comes_of_an_earlier_processs_writes_is_told_by_their_ids() {
     assert!(answers.try_recv().is_err(), "nothing else is told here");
     reactor.stop().await;
 }
+
+/// What waits for the server's answer must not keep the store of a client
+/// that is gone open: the last to close it puts the log into the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_stopped_lets_go_of_its_store_with_a_write_unanswered() {
+    let home = Home::new("let-go").await;
+    let mock = home.serve(Opts { hold_transacts: true, ..Opts::default() }).await;
+    let (reactor, durable) = home.started().await;
+    connected(&reactor).await;
+    write(&reactor, "t1", "never answered").await;
+    eventually("the server has it", async || sent(&mock).len() == 1).await;
+    reactor.stop().await;
+    drop((reactor, durable));
+    home.closed().await;
+}

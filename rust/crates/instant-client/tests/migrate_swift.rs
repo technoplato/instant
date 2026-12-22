@@ -1009,6 +1009,23 @@ fn a_second_run_reads_and_writes_nothing_even_with_the_swift_file_gone() {
     ));
 }
 
+/// The Swift client was ended right after it made its file: that is no store
+/// to copy, and no reason not to open.
+#[test]
+fn a_swift_file_with_nothing_in_it_holds_nothing_to_copy() {
+    let dir = temp_dir("nothing");
+    let rust = dir.join("rust.sqlite");
+    for (name, made) in [("no-bytes.sqlite", ""), ("no-tables.sqlite", "PRAGMA journal_mode = WAL")] {
+        let swift = dir.join(name);
+        std::fs::write(&swift, []).unwrap();
+        Connection::open(&swift).unwrap().execute_batch(made).unwrap();
+        assert_eq!(std::fs::metadata(&swift).unwrap().len() > 0, !made.is_empty());
+        let receipt = migrate_from_swift_sqlite(&swift, &rust).expect("nothing to copy is no fault");
+        assert!(!receipt.already_migrated && receipt.attributes == 0);
+        assert!(!rust.exists(), "and no store is made for it");
+    }
+}
+
 #[test]
 fn a_run_that_fails_leaves_no_write_and_no_receipt_and_can_be_run_again() {
     let dir = temp_dir("fails");

@@ -76,6 +76,13 @@ pub enum FfiError {
     Connection { message: String },
 }
 
+/// The attributes a host declares ([`FfiOpenOptions::declared_attrs`]).
+fn declared_catalog(json: Option<&str>) -> Result<Option<Vec<instant_core::attrs::InstantDBAttr>>, FfiError> {
+    json.map(serde_json::from_str).transpose().map_err(|e| FfiError::BadInput {
+        message: format!("the declared attributes are not a catalog: {e}"),
+    })
+}
+
 fn store_error(error: impl std::fmt::Display) -> FfiError {
     FfiError::Store {
         message: error.to_string(),
@@ -1154,14 +1161,7 @@ impl FfiStore {
 
         let mut config = ConnectionConfig::anonymous(&options.app_id).with_ws_uri(&options.ws_uri);
         config.refresh_token = options.refresh_token.clone();
-        let declared = options
-            .declared_attrs
-            .as_deref()
-            .map(serde_json::from_str::<Vec<instant_core::attrs::InstantDBAttr>>)
-            .transpose()
-            .map_err(|e| FfiError::BadInput {
-                message: format!("the declared attributes are not a catalog: {e}"),
-            })?;
+        let declared = declared_catalog(options.declared_attrs.as_deref())?;
         let mut client_options = ClientOptions::default()
             .with_refresh_delta(options.refresh_delta)
             .with_compression(options.socket_compression)

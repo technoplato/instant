@@ -5,33 +5,51 @@
 //! ```text
 //!   hand_back(swift, rust) ─▶ None      nothing to take back
 //!                          ─▶ FfiHandBack
-//!        about, local_ids, writes ─▶ first, before the host's first screen
-//!        named(ids)               ─▶ the rows its writes need, as they are made
-//!        rows, gone, files        ─▶ the rest behind it, a part at a time
+//!        about, local_ids, attributes, writes ─▶ what is not a row
+//!        touched, entities(ids)               ─▶ the rows its writes stand on
+//!        rows, gone, files                    ─▶ the rest, a part at a time
+//!        answers, answer_rows(key)            ─▶ what it shows at a launch
 //! ```
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use instant_client::persist::{HandBack, HandedWrite, Stands};
+use instant_client::persist::{HandBack, HandedAnswer, HandedWrite, Stands};
 use instant_client::ConnectionConfig;
 use instant_core::compact::Eid;
 
-use crate::{store_error, wire, FfiError, FfiFile, FfiRefusedWrite, FfiWriteBody};
+use crate::{declared_catalog, store_error, wire, FfiError, FfiFile, FfiRefusedWrite, FfiWriteBody};
 
 /// Which copy a store is, and who is signed in there.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiHandedBack {
-    /// When the copy was made: the name of it. The Swift client writes it
-    /// into its own file, under [`taking_back_key`], before it changes
-    /// anything there, and removes it once all is in.
-    pub migrated_at_ms: i64,
-    /// The Swift client wrote that before, and did not finish.
+    /// What the Swift client writes into its own file, under
+    /// [`taking_back_key`], before it changes anything there.
+    pub mark: String,
+    /// What it puts in the place of that, in the transaction that puts the
+    /// rest in.
+    pub taken: String,
+    /// The Swift client wrote the mark before, and did not finish.
     pub begun: bool,
+    /// There is no Swift file: all the store holds is handed back.
+    pub all: bool,
     /// The user the store keeps, as [`crate::FfiStore::stored_user`] gives it.
     pub user_json: Option<String>,
     /// The Swift file's sign-in came with the copy. With no user now, they
     /// signed out since.
     pub signed_in_at_copy: bool,
+}
+
+/// A query the store keeps the last answer to.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiHandedAnswer {
+    /// What [`FfiHandBack::answer_rows`] is asked with.
+    pub key: String,
+    /// The query, as JSON text.
+    pub query: String,
+    /// When the answer came, or was last asked for.
+    pub used_at_ms: i64,
+    /// What the server said of its pages, as JSON text.
+    pub page_info: Option<String>,
 }
 
 /// Where a write stands that is not as the Swift file holds it.
@@ -57,6 +75,9 @@ pub struct FfiHandedWrite {
     pub created_at_ms: i64,
     /// A server may have been given it.
     pub offered: bool,
+    /// What was done with one the Swift client had set aside: `sent-again`,
+    /// `completed` or `discarded`.
+    pub resolution: Option<String>,
 }
 
 /// A part of the entities that came or changed since the copy.
@@ -88,16 +109,17 @@ pub struct FfiHandBack {
 }
 
 /// The key of the Swift file's `instant_sync_metadata` under which the Swift
-/// client says that it is taking a store back ([`FfiHandedBack::migrated_at_ms`]).
+/// client says that it is taking a store back ([`FfiHandedBack::mark`]).
 #[uniffi::export]
 pub fn taking_back_key() -> String {
     instant_client::persist::TAKING_BACK.to_owned()
 }
 
 /// Open the store at `rust_path` for what it holds beyond the Swift file at
-/// `swift_path`. `None` when there is nothing to take back: no store is
-/// there, it was not made from a Swift file, or the Swift client used that
-/// file on its own since.
+/// `swift_path`, or for all it holds when that file is not there. `None` when
+/// there is nothing to take back: no store is there, or the Swift client used
+/// its file on its own since the store was made from it, or has one the store
+/// was not made from.
 ///
 /// Call it before the Swift client opens its file: opening may change what
 /// says that the file is as it was copied.
@@ -124,10 +146,12 @@ impl FfiHandBack {
     pub fn about(&self) -> Result<FfiHandedBack, FfiError> {
         let mut store = self.store();
         Ok(FfiHandedBack {
-            migrated_at_ms: store.copy.migrated_at_ms,
+            mark: store.mark.clone(),
+            taken: store.taken(),
             begun: store.begun,
+            all: store.all(),
             user_json: store.user().map_err(store_error)?,
-            signed_in_at_copy: store.copy.signed_in,
+            signed_in_at_copy: store.copy.as_ref().is_some_and(|copy| copy.signed_in),
         })
     }
 
@@ -136,9 +160,15 @@ impl FfiHandBack {
         Ok(self.store().local_ids().map_err(store_error)?.into_iter().collect())
     }
 
+    /// The server's attributes, each as it states one, as JSON text.
+    pub fn attributes(&self) -> Result<Vec<String>, FfiError> {
+        self.store().attributes().map_err(store_error)
+    }
+
     /// The writes that are not as the Swift file holds them: those that
     /// wait, in the order they are to be sent in, then the refused ones,
-    /// then those that are settled.
+    /// then those that are settled. One that waits here as it does there is
+    /// told when a server may have been given it.
     pub fn writes(&self) -> Result<Vec<FfiHandedWrite>, FfiError> {
         let writes = self.store().writes().map_err(store_error)?;
         Ok(writes.into_iter().map(FfiHandedWrite::from).collect())
@@ -166,15 +196,43 @@ impl FfiHandBack {
         Ok(FfiHandedRows { rows: out, before })
     }
 
-    /// Of `ids`, the entities that came or changed since the copy, as
-    /// `IDR1`; those that went are listed after them. One that is as the
-    /// Swift file holds it is in neither.
-    pub fn named(&self, ids: Vec<String>) -> Result<Vec<u8>, FfiError> {
+    /// Every entity a waiting write touches, made since the copy or before.
+    /// What a delete takes with it is found by the links the server states,
+    /// or while the store knows none, by those of `declared_attributes`
+    /// ([`crate::FfiOpenOptions::declared_attrs`]).
+    pub fn touched(&self, declared_attrs: Option<String>) -> Result<Vec<String>, FfiError> {
+        let declared = declared_catalog(declared_attrs.as_deref())?.unwrap_or_default();
+        Ok(self.store().touched(declared).map_err(store_error)?.iter().filter_map(Eid::to_text).collect())
+    }
+
+    /// The entities `ids` name, changed or not, as `IDR1`, each as the server
+    /// left it: no waiting write is laid over it, not one the Swift file has
+    /// in its rows either. Those there is nothing of are listed after them.
+    pub fn entities(&self, ids: Vec<String>) -> Result<Vec<u8>, FfiError> {
         let ids: Vec<Eid> = ids.iter().map(|id| Eid::of(id)).collect();
-        let rows = self.store().named(&ids).map_err(store_error)?;
+        let rows = self.store().entities(&ids).map_err(store_error)?;
         let mut out = Vec::new();
         wire::encode_device_rows(&rows, &mut out);
         Ok(out)
+    }
+
+    /// Every query the store keeps the last answer to, the one used last
+    /// first. Each came since the copy, which brings none.
+    pub fn answers(&self) -> Result<Vec<FfiHandedAnswer>, FfiError> {
+        let answers = self.store().answers().map_err(store_error)?;
+        Ok(answers.into_iter().map(FfiHandedAnswer::from).collect())
+    }
+
+    /// What the last answer kept under `key` states of each entity in it, as
+    /// `IDR1`: no waiting write is laid over it. `None` when none is kept, or
+    /// it does not read.
+    pub fn answer_rows(&self, key: String) -> Result<Option<Vec<u8>>, FfiError> {
+        let rows = self.store().answer(&key).map_err(store_error)?;
+        Ok(rows.map(|rows| {
+            let mut out = Vec::new();
+            wire::encode_device_rows(&rows, &mut out);
+            out
+        }))
     }
 
     /// The entities the Swift file holds that went since.
@@ -183,8 +241,8 @@ impl FfiHandBack {
     }
 
     /// The records of stored files that are not as the Swift file holds
-    /// them: `records` of its records are read, from where the call that
-    /// gave `after` stopped.
+    /// them: `records` of them, from where the call that gave `after`
+    /// stopped. The first call names those the device let go of too.
     pub fn files(&self, after: Option<String>, records: u32) -> Result<FfiHandedFiles, FfiError> {
         let handed =
             self.store().files(&self.app_id, after.as_deref(), records as usize).map_err(store_error)?;
@@ -193,6 +251,17 @@ impl FfiHandBack {
             gone: handed.gone,
             after: handed.after,
         })
+    }
+}
+
+impl From<HandedAnswer> for FfiHandedAnswer {
+    fn from(answer: HandedAnswer) -> FfiHandedAnswer {
+        FfiHandedAnswer {
+            key: answer.key,
+            query: answer.query,
+            used_at_ms: answer.used_at_ms,
+            page_info: answer.page_info,
+        }
     }
 }
 
@@ -208,6 +277,7 @@ impl From<HandedWrite> for FfiHandedWrite {
             },
             created_at_ms: write.created_at_ms,
             offered: write.offered,
+            resolution: write.resolution,
         }
     }
 }

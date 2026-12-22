@@ -19,6 +19,8 @@ use instant_client::persist::{
 };
 use instant_client::persist::device::{Rows, Scope};
 use instant_client::Reactor;
+use instant_core::attrs::InstantDBAttr;
+use instant_core::compact::Eid;
 use rusqlite::{params, Connection};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -33,7 +35,7 @@ use line::*;
 #[path = "support/swift_store.rs"]
 #[allow(dead_code)]
 mod swift_store;
-use swift_store::{body, failure, insert, text, SWIFT_SCHEMA};
+use swift_store::{body, failure, insert, retract, rollback, text, SWIFT_SCHEMA};
 
 /// A device that has a Swift file and, once it was copied, a store beside it.
 struct Device {
@@ -54,6 +56,9 @@ impl Device {
         swift.pragma_update(None, "journal_mode", "WAL").unwrap();
         swift.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
         swift.execute_batch(SWIFT_SCHEMA).unwrap();
+        swift
+            .execute_batch("ALTER TABLE instant_outbox ADD COLUMN delivery_started INTEGER NOT NULL DEFAULT 1")
+            .unwrap();
         swift
             .execute_batch(
                 r#"
@@ -104,14 +109,17 @@ impl Device {
         let extra = if failed { failure("permission-denied", refusal) } else { String::new() };
         self.swift
             .execute(
-                "INSERT INTO instant_outbox (mutation_id, status, created_at_ms, delivery_state, failure_message)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO instant_outbox
+                   (mutation_id, status, created_at_ms, delivery_state, failure_message, delivery_started)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     id,
                     if failed { "failed" } else { "pending" },
                     at_ms,
                     failed.then_some("terminal"),
-                    failed.then_some(refusal)
+                    failed.then_some(refusal),
+                    // No server was given the ones that wait.
+                    failed
                 ],
             )
             .unwrap();
@@ -120,6 +128,19 @@ impl Device {
             .execute(
                 "INSERT INTO instant_outbox_bodies (mutation_id, json) VALUES (?1, ?2)",
                 params![id, body(id, at_ms, &operations, &extra)],
+            )
+            .unwrap();
+    }
+
+    /// A write the Swift client set aside, and nothing was done with since.
+    fn swift_held_aside(&self, id: &str, entity: &str, title: &str) {
+        let operations = [insert(entity, "todos/id", &text(entity)), insert(entity, "todos/title", &text(title))];
+        self.swift
+            .execute(
+                "INSERT INTO instant_outbox_quarantined
+                   (mutation_id, reason, quarantined_at_ms, created_at_ms, status, json, outbox_row_json)
+                 VALUES (?1, 'no-preparation-receipt', 700, 30, 'pending', ?2, '{}')",
+                params![id, body(id, 30, &operations, "")],
             )
             .unwrap();
     }
@@ -168,6 +189,10 @@ fn titles_of(rows: &Rows) -> BTreeMap<String, String> {
 
 fn ids_of(rows: &Rows) -> Vec<String> {
     rows.entities.iter().filter_map(|(id, _)| id.to_text()).collect()
+}
+
+fn text_of(ids: &[Eid]) -> Vec<String> {
+    ids.iter().filter_map(Eid::to_text).collect()
 }
 
 /// Each write by its id, how the Swift file holds it and where it stands.
@@ -220,7 +245,8 @@ async fn a_store_opened_and_not_used_holds_nothing_to_take_back() {
 
     let mut back = device.hand_back().expect("the store is the newer of the two");
     assert!(!back.begun);
-    assert_eq!(back.copy.migrated_at_ms, receipt.migrated_at_ms);
+    assert_eq!(back.mark, receipt.migrated_at_ms.to_string());
+    assert!(!back.all() && back.answers().unwrap().is_empty());
     assert_eq!(back.writes().unwrap(), []);
     let (rows, next) = back.rows(None, 1_000).unwrap();
     assert!(rows.entities.is_empty() && rows.gone.is_empty() && next.is_none(), "{rows:?}");
@@ -270,6 +296,8 @@ async fn what_the_device_did_since_the_copy_is_handed_back_and_nothing_else() {
         durable
             .run(|tx| {
                 tx.file_put(&recorded("file-3", "/new/file-3/a.m4a"))?;
+                // Let go of, and recorded again.
+                tx.file_delete("app", "file-1")?;
                 tx.file_put(&recorded("file-1", "/new/file-1/a.m4a"))?;
                 tx.file_delete("app", "file-2")
             })
@@ -332,13 +360,26 @@ async fn what_the_device_did_since_the_copy_is_handed_back_and_nothing_else() {
     ];
     assert_eq!(titles, expected.map(|(id, title)| (id.to_string(), title.to_string())).into());
     assert_eq!(order[..2], ["t8", "t7"], "the ones that came since are the newest");
-    assert_eq!(back.gone().unwrap().iter().filter_map(|id| id.to_text()).collect::<Vec<_>>(), ["t6"]);
+    assert_eq!(text_of(&back.gone().unwrap()), ["t6"]);
 
-    // The same by name, for the entities a write needs first.
-    let named = ["t3", "t6", "t8", "never"].map(instant_core::compact::Eid::of);
-    let rows = back.named(&named).unwrap();
-    assert_eq!(ids_of(&rows), ["t8"]);
-    assert_eq!(rows.gone.iter().filter_map(|id| id.to_text()).collect::<Vec<_>>(), ["t6"]);
+    // By name, for the entities a write stands on: each as the server left
+    // it, changed or not.
+    let named = ["t2", "t3", "t6", "t8", "never"].map(Eid::of);
+    let rows = back.entities(&named).unwrap();
+    let expected = [("t2", "taken since"), ("t3", "todo 3"), ("t8", "made here")];
+    assert_eq!(titles_of(&rows), expected.map(|(id, title)| (id.to_string(), title.to_string())).into());
+    assert_eq!(text_of(&rows.gone), ["t6", "never"]);
+
+    // The server's names of things, which that client may not have met.
+    let attributes = back.attributes().unwrap();
+    let known = |name: &str| {
+        attributes.iter().any(|attribute| {
+            let attribute: serde_json::Value = serde_json::from_str(attribute).unwrap();
+            let identity = &attribute["forward-identity"];
+            format!("{}/{}", identity[1].as_str().unwrap(), identity[2].as_str().unwrap()) == name
+        })
+    };
+    assert!(known("todos/title") && known("notes/title"), "{attributes:?}");
 
     // The files, a record at a time.
     let (mut changed, mut gone, mut after) = (Vec::new(), Vec::new(), None);
@@ -389,9 +430,170 @@ async fn a_store_whose_rows_are_still_coming_hands_back_only_what_was_done_since
     let mut back = device.hand_back().expect("the store is the newer of the two");
     let (rows, _) = back.rows(None, 1_000).unwrap();
     assert_eq!(titles_of(&rows), [("t2".to_string(), "taken since".to_string())].into());
-    assert_eq!(back.gone().unwrap().iter().filter_map(|id| id.to_text()).collect::<Vec<_>>(), ["t5"]);
+    assert_eq!(text_of(&back.gone().unwrap()), ["t5"]);
+    // One that has not come is read where it still is.
+    let named = ["t1", "t2", "t5"].map(Eid::of);
+    let rows = back.entities(&named).unwrap();
+    let expected = [("t1", "todo 1"), ("t2", "taken since")];
+    assert_eq!(titles_of(&rows), expected.map(|(id, title)| (id.to_string(), title.to_string())).into());
+    assert_eq!(text_of(&rows.gone), ["t5"]);
     let files = back.files("app", None, 100).unwrap();
     assert_eq!((files.changed, files.gone), (vec![], vec!["file-2".to_string()]), "one that has not come is not gone");
+}
+
+/// The Swift client keeps a write's values in its rows, and beside the write
+/// how to take them out again. What it lays its writes over is asked for by
+/// name, and is what the server left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entity_is_given_as_the_server_left_it_whatever_waits_on_it() {
+    for rows_at_once in [1_000, 1] {
+        let device = Device::new(&format!("as-the-server-left-it-{rows_at_once}")).await;
+        // The write of t2 that waits is in the rows already.
+        let changed = |from: &str, to: &str| {
+            let sql = "UPDATE instant_triples SET value_json = ?2 WHERE entity_id = 't2' AND value_json = ?1";
+            assert_eq!(device.swift.execute(sql, params![text(from), text(to)]).unwrap(), 1);
+        };
+        changed("todo 2", "taken since");
+        let undo = [
+            retract("t2", "todos/title", &text("taken since")),
+            insert("t2", "todos/title", &text("todo 2")),
+        ];
+        let made = [
+            insert("t2", "todos/id", &text("t2")),
+            insert("t2", "todos/title", &text("taken since")),
+        ];
+        device
+            .swift
+            .execute(
+                "UPDATE instant_outbox_bodies SET json = ?1 WHERE mutation_id = 's-taken'",
+                [body("s-taken", 10, &made, &rollback("s-taken", &undo))],
+            )
+            .unwrap();
+        migrate_from_swift_sqlite_with(
+            device.swift_path(),
+            &device.home.path,
+            None,
+            SwiftMigrationOptions { rows_at_once },
+        )
+        .expect("bring the store across");
+        let mut back = device.hand_back_unbound().expect("the store is the newer of the two");
+        let rows = back.entities(&[Eid::of("t2")]).unwrap();
+        assert_eq!(titles_of(&rows), [("t2".to_string(), "todo 2".to_string())].into(), "{rows_at_once} at once");
+    }
+}
+
+/// The Swift client lays the whole line over the rows it is given: so it is
+/// told every entity a waiting write names, and what a delete takes with it,
+/// which no write names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_entity_a_waiting_write_touches_is_told() {
+    let device = Device::new("touched").await;
+    let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    // Note 2 goes when note 1 does. Note 3 links to the one and note 4 to
+    // the other, so each loses a link; note 5 links to neither.
+    let link = |to: u32| format!(r#"{{"ref":{{"_0":"{}"}}}}"#, id(to));
+    let rows = [
+        (1, "notes/title", text("deleted")),
+        (2, "notes/owner", link(1)),
+        (3, "notes/links", link(1)),
+        (4, "notes/links", link(2)),
+        (5, "notes/links", link(4)),
+    ];
+    for (n, attribute, value) in rows {
+        let sql = "INSERT INTO instant_triples VALUES (?1, ?2, ?3, '12', 1000)";
+        device.swift.execute(sql, params![id(n), attribute, value]).unwrap();
+    }
+    let declared: Vec<InstantDBAttr> = [("links", "linkedFrom", None), ("owner", "owned", Some("cascade"))]
+        .map(|(label, back, on_delete)| {
+            let attribute = json!({
+                "id": format!("a-notes-{label}"), "value-type": "ref", "cardinality": "many",
+                "unique?": false, "index?": false, "on-delete": on_delete,
+                "forward-identity": [format!("f-notes-{label}"), "notes", label],
+                "reverse-identity": [format!("r-notes-{label}"), "notes", back],
+            });
+            serde_json::from_value(attribute).unwrap()
+        })
+        .to_vec();
+    device.copy();
+    let (reactor, durable) = device.home.started().await;
+    reactor.enqueue_write(json!([["delete-entity", id(1), "notes"]])).await.expect("held");
+    write(&reactor, "t9", "made here").await;
+    durable.flush().await.expect("flush");
+    reactor.stop().await;
+
+    let mut back = device.hand_back().expect("the store is the newer of the two");
+    let mut touched = |declared| {
+        let mut ids = text_of(&back.touched(declared).unwrap());
+        ids.sort();
+        ids
+    };
+    // Those of the Swift file's own waiting writes are among them.
+    let named = [id(1), "bad-1".into(), "t2".into(), "t9".into()];
+    assert_eq!(touched(Vec::new()), named, "no server has stated a link");
+    let all = [id(1), id(2), id(3), id(4), "bad-1".into(), "t2".into(), "t9".into()];
+    assert_eq!(touched(declared), all);
+}
+
+/// A server may have been given a write the Swift file holds as never sent:
+/// that client must know, or it would let another write take its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_still_waits_is_told_once_a_server_may_have_been_given_it() {
+    let device = Device::new("given").await;
+    device.copy();
+    let mock = device.home.serve(Opts { hold_transacts: true, ..Opts::default() }).await;
+    let (reactor, durable) = device.home.started().await;
+    connected(&reactor).await;
+    // One goes at a time, and the disk is told of the whole line before it.
+    eventually("the server has the first", async || sent(&mock).len() == 1).await;
+    durable.flush().await.expect("flush");
+    reactor.stop().await;
+    mock.stop_listening().await;
+
+    let mut back = device.hand_back().expect("the store is the newer of the two");
+    let writes = back.writes().unwrap();
+    assert_eq!(
+        told(&writes),
+        [("s-taken", Some("pending"), Stands::Waiting), ("s-late", Some("pending"), Stands::Waiting)]
+    );
+    assert!(writes.iter().all(|write| write.offered), "{writes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_done_with_a_write_held_aside_is_told() {
+    let device = Device::new("held-aside").await;
+    for id in ["a-let-go", "a-again", "a-still"] {
+        device.swift_held_aside(id, "t3", "held aside");
+    }
+    device.copy();
+    let (reactor, durable) = device.home.opened().await;
+    durable
+        .run(|tx| {
+            tx.settle_held_aside("a-let-go", "discarded")?;
+            tx.settle_held_aside("a-again", "sent-again")
+        })
+        .await
+        .expect("what was done with them");
+    reactor
+        .enqueue_named_as("a-again".to_string(), titled("t3", "held aside"), None, None)
+        .await
+        .expect("sent again");
+    durable.flush().await.expect("flush");
+    reactor.stop().await;
+
+    let mut back = device.hand_back().expect("the store is the newer of the two");
+    let writes = back.writes().unwrap();
+    let told: Vec<_> = writes
+        .iter()
+        .map(|write| (write.event_id.as_str(), write.held_as.as_deref(), write.stands, write.resolution.as_deref()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("a-again", Some("quarantined"), Stands::Waiting, Some("sent-again")),
+            ("a-let-go", Some("quarantined"), Stands::Settled, Some("discarded")),
+        ],
+        "and nothing of the one that is held aside still"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -405,7 +607,7 @@ async fn a_sign_out_since_the_copy_is_handed_back() {
     reactor.stop().await;
 
     let mut back = device.hand_back().expect("the store is the newer of the two");
-    assert!(back.copy.signed_in);
+    assert!(back.copy.as_ref().is_some_and(|copy| copy.signed_in));
     assert_eq!(back.user().unwrap(), None);
     assert!(back.local_ids().unwrap().contains(&("a name of this device's".to_string(), id)));
 }
@@ -418,7 +620,192 @@ async fn there_is_nothing_to_take_back_from_no_store_or_from_one_no_swift_file_w
     let (reactor, durable) = device.home.started().await;
     durable.flush().await.expect("flush");
     reactor.stop().await;
-    assert!(device.hand_back().is_none(), "a store of its own");
+    assert!(device.hand_back().is_none(), "the file is not the one it was made from");
+}
+
+/// What the Swift client shows at a launch is the last answer to each of the
+/// queries it was asked last: those that came while it was away are given to
+/// it, or it would show the ones it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_answer_to_every_query_is_handed_back() {
+    let device = Device::new("answers").await;
+    device.copy();
+    let mock = device.home.serve(Opts { hold_transacts: true, ..Opts::default() }).await;
+    mock.put("todos", "t1", json!({"id": "t1", "title": "first"}));
+    mock.put("todos", "t7", json!({"id": "t7", "title": "the server's own"}));
+    mock.put("notes", "n1", json!({"id": "n1", "title": "a note"}));
+    let (reactor, durable) = device.home.started().await;
+    connected(&reactor).await;
+    let mut notes = reactor.subscribe(json!({"notes": {}})).await;
+    let answered = |state: &instant_client::QueryState| matches!(state, instant_client::QueryState::Data(data) if data.from_server());
+    tokio::time::timeout(SOON, notes.wait_for(answered)).await.expect("an answer").expect("it lives");
+    let mut rows = todos(&reactor).await;
+    // The writes that wait are shown over the server's answer, and are not in it.
+    let waiting = [("bad-1", "refused since"), ("t2", "taken since")];
+    shows(&mut rows, &[waiting[0], ("t1", "first"), waiting[1], ("t7", "the server's own")]).await;
+    // The answer changes, and one of its rows goes.
+    mock.put("todos", "t1", json!({"id": "t1", "title": "second"}));
+    mock.delete("todos", "t7");
+    mock.send(Ctl::Refresh { only: vec!["todos".into()] });
+    shows(&mut rows, &[waiting[0], ("t1", "second"), waiting[1]]).await;
+    durable.flush().await.expect("flush");
+    reactor.stop().await;
+    mock.stop_listening().await;
+    drop((rows, notes, reactor, durable));
+    device.home.closed().await;
+    let changed = |sql: &str| Connection::open(&device.home.path).unwrap().execute(sql, []).unwrap();
+    assert_eq!(changed(r#"UPDATE queries SET page_info = '{"notes":{}}' WHERE query LIKE '%notes%'"#), 1);
+
+    let mut back = device.hand_back().expect("the store is the newer of the two");
+    let answers = back.answers().unwrap();
+    let queries: Vec<serde_json::Value> =
+        answers.iter().map(|answer| serde_json::from_str(&answer.query).unwrap()).collect();
+    assert_eq!(queries, [json!({"todos": {}}), json!({"notes": {}})], "the one used last is first");
+    assert!(answers.iter().all(|answer| answer.used_at_ms > 0));
+    assert_eq!(answers[1].page_info.as_deref(), Some(r#"{"notes":{}}"#));
+    let rows = back.answer(&answers[0].key).unwrap().expect("it is kept");
+    assert_eq!(titles_of(&rows), [("t1".to_string(), "second".to_string())].into());
+    let (_, facts) = &rows.entities[0];
+    let named: Vec<&str> = facts.iter().map(|fact| &*fact.attr).collect();
+    assert_eq!(named, ["todos/id", "todos/title"]);
+    assert!(facts.iter().all(|fact| fact.time > 0), "{facts:?}");
+    let rows = back.answer(&answers[1].key).unwrap().expect("it is kept");
+    assert_eq!(ids_of(&rows), ["n1"]);
+    assert!(back.answer("no such query").unwrap().is_none());
+    drop(back);
+
+    // A count is a number and no rows: the Swift client keeps none.
+    assert_eq!(changed("UPDATE queries SET aggregate = '{\"count\":1}' WHERE query LIKE '%notes%'"), 1);
+    assert_eq!(device.hand_back().expect("it is the newer").answers().unwrap().len(), 1);
+}
+
+/// A device whose first launch was on this client never had a Swift file:
+/// what it holds is nowhere else, its sign-in and its waiting writes too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_never_had_a_swift_file_is_handed_back_whole() {
+    let device = Device::new("whole").await;
+    let swift = device.folder.join("none.sqlite");
+    let open = || HandBack::open(&swift, &device.home.path, "app", &device.home.origin()).expect("open the way back");
+    assert!(open().is_none(), "no store");
+    let (reactor, durable) = device.home.opened().await;
+    durable.flush().await.expect("flush");
+    drop((reactor, durable));
+    device.home.closed().await;
+    assert!(open().is_none(), "a store that holds nothing");
+
+    let (refused, waits) = {
+        let mock = device.home.serve(Opts { refuse_writes_touching: Some("bad".into()), ..Opts::default() }).await;
+        mock.put("todos", "t1", json!({"id": "t1", "title": "the server's"}));
+        let (reactor, durable) = device.home.started().await;
+        connected(&reactor).await;
+        let mut rows = todos(&reactor).await;
+        shows(&mut rows, &[("t1", "the server's")]).await;
+        write(&reactor, "t2", "made here").await;
+        let refused = write(&reactor, "bad-1", "made here and refused").await;
+        settled(&reactor, 1).await;
+        durable.run(|tx| tx.file_put(&recorded("file-1", "/new/file-1/a.m4a"))).await.expect("a file");
+        reactor.set_stored_user(Some(json!({"id": "user-1", "refresh_token": "tok"})), false).await.expect("sign in");
+        reactor.stop().await;
+        mock.stop_listening().await;
+        drop((rows, reactor, durable));
+        let (reactor, durable) = device.home.started().await;
+        let waits = write(&reactor, "t3", "made here and waits").await;
+        durable.flush().await.expect("flush");
+        reactor.stop().await;
+        (refused, waits)
+    };
+    device.home.closed().await;
+
+    let whole = |back: &mut HandBack| {
+        assert!(back.all() && back.copy.is_none());
+        let writes = back.writes().unwrap();
+        assert_eq!(told(&writes), [(waits.as_str(), None, Stands::Waiting), (refused.as_str(), None, Stands::Refused)]);
+        let (rows, next) = back.rows(None, 1_000).unwrap();
+        let expected = [("t1", "the server's"), ("t2", "made here")];
+        assert_eq!(titles_of(&rows), expected.map(|(id, title)| (id.to_string(), title.to_string())).into());
+        assert!(next.is_none() && back.gone().unwrap().is_empty());
+        assert_eq!(text_of(&back.touched(Vec::new()).unwrap()), ["t3"]);
+        let files = back.files("app", None, 100).unwrap();
+        assert_eq!((files.changed, files.gone), (vec![recorded("file-1", "/new/file-1/a.m4a")], vec![]));
+        assert!(back.user().unwrap().expect("signed in").contains("user-1"));
+        assert_eq!(back.answers().unwrap().len(), 1);
+    };
+    let mut back = open().expect("all it holds is to be taken back");
+    assert!(!back.begun);
+    whole(&mut back);
+    let (mark, taken) = (back.mark.clone(), back.taken());
+    drop(back);
+
+    // The Swift client makes its file, and ends before it writes in it.
+    for made in ["", "PRAGMA journal_mode = WAL"] {
+        std::fs::write(&swift, []).unwrap();
+        Connection::open(&swift).unwrap().execute_batch(made).unwrap();
+        let mut back = open().expect("it is still to be taken back");
+        assert!(!back.begun);
+        whole(&mut back);
+        drop(back);
+        std::fs::remove_file(&swift).unwrap();
+    }
+
+    // It makes the file again, says so in it, and ends there.
+    device.swift.execute("VACUUM INTO ?1", [swift.to_str().unwrap()]).unwrap();
+    let file = Connection::open(&swift).unwrap();
+    let says = |mark: &str| {
+        let sql = "INSERT OR REPLACE INTO instant_sync_metadata VALUES (?1, ?2, 9)";
+        assert_eq!(file.execute(sql, [TAKING_BACK, mark]).unwrap(), 1);
+    };
+    says(&mark);
+    let mut back = open().expect("it is still to be taken back");
+    assert!(back.begun);
+    whole(&mut back);
+    drop(back);
+    // The host is back on this client before that was done: it goes on.
+    let copy = || migrate_from_swift_sqlite(&swift, &device.home.path).expect("look at the file");
+    let receipt = copy();
+    assert!(receipt.already_migrated && receipt.taking_back && receipt.set_aside.is_none());
+
+    // Done, the file is the newer of the two, and the store is put aside
+    // when the host comes back to this client.
+    says(&taken);
+    assert!(open().is_none());
+    let receipt = copy();
+    let aside = receipt.set_aside.expect("the store was put aside");
+    assert_eq!((aside.waiting, aside.refused), (0, 0), "its writes are in the file");
+    assert!(device.folder.join(&aside.file).exists());
+    assert_eq!((receipt.to_outbox, receipt.to_refused), (2, 3), "and the file was copied");
+    // The mark stays in the file, and says nothing of the new copy.
+    assert!(copy().already_migrated);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_whose_swift_file_is_gone_is_handed_back_whole() {
+    for (rows_at_once, made_again) in [(1_000, false), (1, false), (1_000, true)] {
+        let device = Device::new(&format!("whole-gone-{rows_at_once}-{made_again}")).await;
+        let options = SwiftMigrationOptions { rows_at_once };
+        migrate_from_swift_sqlite_with(device.swift_path(), &device.home.path, None, options).expect("copy");
+        let Device { folder, swift, home } = device;
+        drop(swift);
+        std::fs::remove_file(folder.join("app.sqlite")).unwrap();
+        if made_again {
+            let made = Connection::open(folder.join("app.sqlite")).unwrap();
+            made.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+        }
+        let open = || HandBack::open(folder.join("app.sqlite"), &home.path, "app", "http://nobody").expect("open");
+        let mut back = open().expect("what it holds is nowhere else");
+        assert!(back.all());
+        let writes = back.writes().unwrap();
+        assert_eq!(writes.iter().filter(|write| write.stands == Stands::Waiting).count(), 2);
+        assert_eq!(writes.iter().filter(|write| write.stands == Stands::Refused).count(), 3);
+        assert!(writes.iter().all(|write| write.held_as.is_none()), "no file holds them: {writes:?}");
+        // The rows and files that had not come went with the file.
+        let (rows, _) = back.rows(None, 1_000).unwrap();
+        let files = back.files("app", None, 100).unwrap().changed;
+        let come = if rows_at_once == 1 { (0, 0) } else { (6, 2) };
+        assert_eq!((rows.entities.len(), files.len()), come, "{rows_at_once} at once");
+        let missing = back.entities(&[Eid::of("t1")]).unwrap().gone.len();
+        assert_eq!(missing, usize::from(come.0 == 0));
+        assert!(back.user().unwrap().expect("signed in").contains("refresh-tok-1"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +834,16 @@ fn tables(path: &Path) -> Vec<String> {
     }
     all.sort();
     all
+}
+
+/// One write made over the store with no server there: it waits.
+async fn waits_here(device: &Device, entity: &str) {
+    let (reactor, durable) = device.home.started().await;
+    write(&reactor, entity, "waits here").await;
+    durable.flush().await.expect("flush");
+    reactor.stop().await;
+    drop((reactor, durable));
+    device.home.closed().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -563,11 +960,52 @@ async fn a_take_back_that_was_begun_comes_first() {
     assert_eq!(tables(&device.home.path), was);
     let back = device.hand_back_unbound().expect("it is still to be taken back");
     assert!(back.begun);
+    let taken = back.taken();
     drop(back);
-    // Done, it says so by taking the mark away: the file is the newer now.
-    device.swift.execute("DELETE FROM instant_sync_metadata WHERE key = ?1", [TAKING_BACK]).unwrap();
+    // Done, it says so in the place of the mark: the file is the newer now.
+    device.swift_counter(TAKING_BACK, &taken);
     assert!(device.hand_back_unbound().is_none());
     assert!(device.copy().set_aside.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_taken_back_is_said_of_one_copy_and_no_other() {
+    let device = Device::new("taken-once").await;
+    device.copy();
+    waits_here(&device, "t9").await;
+    // Taken back whole: the write that waited there is in the file too.
+    device.swift_counter(TAKING_BACK, &device.hand_back_unbound().expect("to be taken back").taken());
+    device.swift_counter("store_revision", "18");
+    let aside = device.copy().set_aside.expect("the store was put aside");
+    assert_eq!((aside.waiting, aside.refused), (0, 0));
+
+    // The next copy is used too, and this time the file goes on without what
+    // it holds: the note of the first time says nothing of it.
+    waits_here(&device, "t10").await;
+    device.swift_counter("store_revision", "19");
+    assert!(device.hand_back_unbound().is_none());
+    let aside = device.copy().set_aside.expect("the store was put aside");
+    assert_eq!((aside.waiting, aside.refused), (1, 0), "a write that is nowhere else is told");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_is_open_somewhere_else_is_not_put_aside() {
+    let device = Device::new("open-elsewhere").await;
+    device.copy();
+    let was = tables(&device.home.path);
+    // Another client of this process has it, and does nothing with it now.
+    let other = Connection::open(&device.home.path).unwrap();
+    let _: i64 = other.query_row("SELECT COUNT(*) FROM meta", [], |r| r.get(0)).unwrap();
+    device.swift_counter("store_revision", "18");
+    let copy = || migrate_from_swift_sqlite(device.swift_path(), &device.home.path);
+    let why = copy().expect_err("the other client would go on writing in the file put aside");
+    assert!(why.to_string().contains("open somewhere else"), "{why}");
+    // What that client writes is still in the store.
+    other.execute("INSERT INTO meta (key, value) VALUES ('of the other client', '1')", []).unwrap();
+    other.execute("DELETE FROM meta WHERE key = 'of the other client'", []).unwrap();
+    assert_eq!(tables(&device.home.path), was);
+    drop(other);
+    assert!(copy().expect("nobody else has it").set_aside.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

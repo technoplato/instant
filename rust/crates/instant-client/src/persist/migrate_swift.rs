@@ -68,9 +68,18 @@ const SOURCE: &str = "swift-sqlite";
 const SIGN_IN: &str = "swift/sign-in-sha256";
 
 /// The key of the Swift file's `instant_sync_metadata` that says the Swift
-/// client is taking back what a store holds beyond the file, and is not done:
-/// its value is that store's `migrated_at_ms`.
+/// client is taking back what a store holds beyond the file, and is not done.
+/// Its value names the store: the copy's `migrated_at_ms`, or [`ALL_OF_IT`].
 pub const TAKING_BACK: &str = "rust.taking-back";
+/// Its value while a store is taken back whole: there is no Swift file, so
+/// what that client makes holds nothing of its own yet.
+pub(super) const ALL_OF_IT: &str = "all";
+
+/// The value of [`TAKING_BACK`] once everything `mark` names is in: a store
+/// made later is not the one that was taken back.
+pub(super) fn taken(mark: &str) -> String {
+    format!("taken-back {mark}")
+}
 
 /// What a migration did: counts and one digest, nothing a store holds.
 ///
@@ -168,17 +177,20 @@ pub struct SwiftMigration {
 }
 
 /// A store put aside because the Swift client had used its own file since
-/// the store was made from it. It is whole, and nothing in it was sent on.
+/// the store was made from it, or was taken back into it. It is whole, and
+/// nothing in it was sent on.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SetAside {
     /// Its file's name, in the same folder.
     pub file: String,
     pub bytes: u64,
-    /// When it was made.
+    /// When it was made from the Swift file; for one that was not, when it
+    /// was put aside.
     pub migrated_at_ms: i64,
-    /// Writes made over it that no server had answered.
+    /// Writes made over it that no server had answered, and that are nowhere
+    /// else: none, when the Swift client took back what it held.
     pub waiting: u64,
-    /// Writes made over it that the server had refused.
+    /// The same, of those the server had refused.
     pub refused: u64,
 }
 
@@ -297,24 +309,26 @@ fn migrate(
             super::bound_to(&copy.store, app_id, origin)?;
         }
         match copy.since(swift_db)? {
-            Since::MovedOn => set_aside = Some(copy.set_aside(rust_db)?),
+            Since::TakenBack => set_aside = Some(copy.set_aside(rust_db, true)?),
+            Since::MovedOn => set_aside = Some(copy.set_aside(rust_db, false)?),
+            // It keeps what it holds: the file is read into it.
+            Since::NeverRead => {}
+            Since::Nothing if copy.receipt.is_none() => {}
             since => {
                 return Ok(SwiftMigration {
                     already_migrated: true,
-                    taking_back: since == Since::TakingBack,
-                    ..copy.receipt
+                    taking_back: matches!(since, Since::TakingBack { .. }),
+                    ..copy.receipt.unwrap_or_default()
                 });
             }
         }
     }
-    let mut store = Store::open(rust_db, OpenOptions::default())?;
-
-    let source = Connection::open_with_flags(
-        swift_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    source.busy_timeout(super::BUSY_TIMEOUT)?;
+    let source = to_read(swift_db)?;
     source.pragma_update(None, "query_only", "ON")?;
+    if has_nothing(&source)? {
+        return Ok(SwiftMigration::default());
+    }
+    let mut store = Store::open(rust_db, OpenOptions::default())?;
     let source_bytes = std::fs::metadata(swift_db).map(|m| m.len()).unwrap_or(0);
 
     let mut receipt = store.write(|tx| {
@@ -347,29 +361,37 @@ fn migrate(
 // Whether the copy still stands for the file
 // ---------------------------------------------------------------------------
 
-/// How the Swift file stands to a copy made of it.
+/// How the Swift file stands to a store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Since {
     /// Nothing was written to it: the copy, and what was made of it since,
     /// is the newer of the two.
     AsCopied,
-    /// The Swift client is taking what is newer back into it.
-    TakingBack,
+    /// The Swift client is taking what is newer back into it: all the store
+    /// holds, when it had no file.
+    TakingBack { all: bool },
+    /// It took all of that back, and used it since.
+    TakenBack,
     /// The Swift client used it on its own.
     MovedOn,
+    /// The store was not made from it.
+    NeverRead,
+    /// The Swift client holds nothing there: there is no file, or one it was
+    /// ended right after making.
+    Nothing,
 }
 
-/// A store made from a Swift file, open for what it says of the copy and
-/// nothing else: a store about to be put aside is not first brought to this
-/// build's schema, which for a large one is a second copy.
+/// A store, open for what it says of its copy of a Swift file and nothing
+/// else: a store about to be put aside is not first brought to this build's
+/// schema, which for a large one is a second copy.
 pub(super) struct Copy {
     pub(super) store: Connection,
-    pub(super) receipt: SwiftMigration,
+    /// `None` for a store no Swift file was read into.
+    pub(super) receipt: Option<SwiftMigration>,
 }
 
 impl Copy {
-    /// `None` when there is no store at `rust_db`, or one that no Swift file
-    /// was read into.
+    /// `None` when there is no store at `rust_db`.
     pub(super) fn of(rust_db: &Path) -> Result<Option<Copy>> {
         if !rust_db.exists() {
             return Ok(None);
@@ -386,24 +408,38 @@ impl Copy {
         }
         let json: Option<String> =
             optional(store.query_row("SELECT value FROM meta WHERE key = ?1", [RECEIPT], |r| r.get(0)))?;
-        json.map(|json| receipt_of(&json).map(|receipt| Copy { store, receipt })).transpose()
+        Ok(Some(Copy { store, receipt: json.map(|json| receipt_of(&json)).transpose()? }))
     }
 
-    /// What became of the Swift file since. One that is gone, or does not
-    /// read, was not used.
-    pub(super) fn since(&self, swift_db: &Path) -> Result<Since> {
-        if !swift_db.exists() {
-            return Ok(Since::AsCopied);
+    /// Whether the store holds anything a host would miss.
+    pub(super) fn holds_anything(&self) -> Result<bool> {
+        for table in ["outbox", "refused", "quarantined", "device_entities", "files", "local_ids"] {
+            let any = format!("SELECT 1 FROM {table} LIMIT 1");
+            if has_table(&self.store, table)? && self.store.prepare(&any)?.exists([])? {
+                return Ok(true);
+            }
         }
+        Ok(self.store.prepare("SELECT 1 FROM meta WHERE key = 'user'")?.exists([])?)
+    }
+
+    /// What became of the Swift file since. One that does not read was not
+    /// used.
+    pub(super) fn since(&self, swift_db: &Path) -> Result<Since> {
         let now = match Mark::in_file(swift_db) {
-            Ok(now) => now,
+            Ok(Some(now)) => now,
+            Ok(None) => return Ok(Since::Nothing),
             Err(why) => {
                 tracing::warn!("instant-client: the Swift file was not read to compare it with its copy: {why}");
-                return Ok(Since::AsCopied);
+                return Ok(if self.receipt.is_some() { Since::AsCopied } else { Since::NeverRead });
             }
         };
-        if now.taking_back.as_deref() == Some(&*self.receipt.migrated_at_ms.to_string()) {
-            return Ok(Since::TakingBack);
+        let mark = self.receipt.as_ref().map(|receipt| receipt.migrated_at_ms.to_string());
+        match now.taking_back.as_deref() {
+            Some(ALL_OF_IT) => return Ok(Since::TakingBack { all: true }),
+            Some(says) if mark.as_deref() == Some(says) => return Ok(Since::TakingBack { all: false }),
+            Some(says) if says == taken(mark.as_deref().unwrap_or(ALL_OF_IT)) => return Ok(Since::TakenBack),
+            _ if mark.is_none() => return Ok(Since::NeverRead),
+            _ => {}
         }
         let kept = |key: &str| -> Result<Option<String>> {
             optional(self.store.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)))
@@ -421,25 +457,34 @@ impl Copy {
     /// Put the store's file aside, under a name that says which copy it was.
     /// Its log is in it by then, so the file is all there is of it: the one
     /// rename is the step that counts.
-    fn set_aside(self, rust_db: &Path) -> Result<SetAside> {
+    fn set_aside(self, rust_db: &Path, taken_back: bool) -> Result<SetAside> {
         let count = |sql: &str| -> Result<u64> {
+            if taken_back {
+                return Ok(0);
+            }
             Ok(self.store.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64)
         };
         let failed = |why: std::io::Error| Error::Invariant(format!("the store could not be put aside: {why}"));
         let made_here = "event_id NOT IN (SELECT event_id FROM migrated_writes)";
         let mut aside = SetAside {
-            migrated_at_ms: self.receipt.migrated_at_ms,
+            migrated_at_ms: self.receipt.as_ref().map_or_else(super::now_ms, |receipt| receipt.migrated_at_ms),
             waiting: count(&format!("SELECT COUNT(*) FROM outbox WHERE state = 'pending' AND {made_here}"))?,
             refused: count(&format!("SELECT COUNT(*) FROM refused WHERE {made_here}"))?,
             ..SetAside::default()
         };
         self.store.close().map_err(|(_, why)| why)?;
+        // Leaving the write-ahead log puts it into the file, and is refused
+        // while anyone else has the store open: a client that had would go on
+        // writing in the file put aside.
         let whole = Connection::open(rust_db)?;
-        whole.busy_timeout(super::BUSY_TIMEOUT)?;
-        let busy: i64 = whole.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        let mode = whole.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0));
         whole.close().map_err(|(_, why)| why)?;
-        if busy != 0 {
-            return Err(Error::Invariant("the store to put aside is open somewhere else".into()));
+        match mode {
+            Ok(mode) if mode == "delete" => {}
+            Ok(_) | Err(rusqlite::Error::SqliteFailure(..)) => {
+                return Err(Error::Invariant("the store to put aside is open somewhere else".into()));
+            }
+            Err(why) => return Err(why.into()),
         }
 
         // `app.rust.sqlite` is kept as `app.<when it was made>.rust.sqlite`.
@@ -479,13 +524,16 @@ struct Mark {
 }
 
 impl Mark {
-    fn in_file(swift_db: &Path) -> Result<Mark> {
-        let swift = Connection::open_with_flags(
-            swift_db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        swift.busy_timeout(super::BUSY_TIMEOUT)?;
-        Mark::of(&swift)
+    /// `None` when the Swift client holds nothing there ([`Since::Nothing`]).
+    fn in_file(swift_db: &Path) -> Result<Option<Mark>> {
+        if !swift_db.exists() {
+            return Ok(None);
+        }
+        let swift = to_read(swift_db)?;
+        if has_nothing(&swift)? {
+            return Ok(None);
+        }
+        Mark::of(&swift).map(Some)
     }
 
     fn of(swift: &Connection) -> Result<Mark> {
@@ -521,6 +569,22 @@ impl Mark {
 // ---------------------------------------------------------------------------
 // Reading the Swift file
 // ---------------------------------------------------------------------------
+
+/// The Swift file, open to be read and nothing else.
+fn to_read(swift_db: &Path) -> Result<Connection> {
+    let source = Connection::open_with_flags(
+        swift_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    source.busy_timeout(super::BUSY_TIMEOUT)?;
+    Ok(source)
+}
+
+/// Whether there is not one table in it: the client that made it was ended
+/// before it wrote anything.
+fn has_nothing(source: &Connection) -> Result<bool> {
+    Ok(!source.prepare("SELECT 1 FROM sqlite_schema LIMIT 1")?.exists([])?)
+}
 
 fn has_table(source: &Connection, name: &str) -> Result<bool> {
     Ok(source
@@ -796,6 +860,22 @@ fn answer_of(body: &Json<'_>, found: &Found) -> Answer {
     }
 }
 
+/// Whether the Swift client sends a write it holds as failed again by itself,
+/// and shows it until then: one whose answer never came, or that a server
+/// could not take just then.
+fn goes_again(body: &Json<'_>, answer: &Answer) -> bool {
+    const FOR_NOW: [&str; 5] = [
+        "operation timed out",
+        "transaction timed out",
+        "service unavailable",
+        "temporarily unavailable",
+        "could not resolve",
+    ];
+    let message = answer.message.to_lowercase();
+    body.get("optimisticOverlayState").and_then(Json::str) == Some("applied")
+        && FOR_NOW.iter().any(|why| message.contains(why))
+}
+
 /// Where a write went.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Landed {
@@ -933,7 +1013,9 @@ impl Tx<'_> {
                 .and_then(|t| t.get("operations"))
                 .ok_or("the body holds no operations")?;
             let lowered = lower(operations, many)?;
-            let answer = (found.status == "failed").then(|| answer_of(&body, found));
+            let answer = (found.status == "failed")
+                .then(|| answer_of(&body, found))
+                .filter(|answer| !goes_again(&body, answer));
             let server_tx = found.server_tx.clone().or_else(|| {
                 body.get("serverTransactionID")
                     .and_then(Json::str)
@@ -942,11 +1024,12 @@ impl Tx<'_> {
             // One this build cannot take out of the rows stays in them, as
             // the Swift client shows it.
             let back = match found.status.as_str() {
-                "pending" => way_back(&body, names).unwrap_or_else(|why| {
-                    tracing::warn!("instant-client: what a waiting write did to the rows stays in them: {why}");
+                // What the server took is the server's.
+                "confirmed" => Default::default(),
+                _ => way_back(&body, names).unwrap_or_else(|why| {
+                    tracing::warn!("instant-client: what an unanswered write did to the rows stays in them: {why}");
                     Default::default()
                 }),
-                _ => Default::default(),
             };
             Ok((lowered, answer, server_tx, back))
         })();
@@ -976,19 +1059,16 @@ impl Tx<'_> {
             return Ok(Landed::Archive);
         }
         receipt.steps += lowered.step_count;
-        match found.status.as_str() {
-            "pending" => {
-                self.keep_way_back(receipt.writes_found as i64, &back)?;
-                Ok(Landed::Outbox)
-            }
-            "confirmed" => {
+        self.keep_way_back(receipt.writes_found as i64, &back)?;
+        match answer {
+            None if found.status == "confirmed" => {
                 // As an answer arriving now would: it covers the refused
                 // slots it sets that were made before it.
                 self.mark_confirmed(&found.event_id, tx_id)?;
                 Ok(Landed::Confirmed)
             }
-            _ => {
-                let answer = answer.expect("a failed write has an answer");
+            None => Ok(Landed::Outbox),
+            Some(answer) => {
                 self.refuse(
                     &found.event_id,
                     &Refusal {

@@ -1720,7 +1720,9 @@ fn a_swift_client_that_returns_is_handed_what_was_done_since_its_store_was_copie
 
     let back = hand_back().expect("the store is the newer of the two");
     let about = back.about().unwrap();
-    assert_eq!((about.migrated_at_ms, about.begun, about.signed_in_at_copy), (copied.migrated_at_ms, false, false));
+    assert_eq!(about.mark, copied.migrated_at_ms.to_string());
+    assert_eq!(about.taken, format!("taken-back {}", about.mark));
+    assert_eq!((about.begun, about.all, about.signed_in_at_copy), (false, false, false));
     let user: serde_json::Value = serde_json::from_str(&about.user_json.expect("signed in since")).unwrap();
     assert_eq!(user["refresh_token"], "token-1");
     assert_eq!(back.local_ids().unwrap().get("a name of this device's"), Some(&named));
@@ -1744,7 +1746,12 @@ fn a_swift_client_that_returns_is_handed_what_was_done_since_its_store_was_copie
     assert_eq!(part.before, None);
     let titles = device_titles(&part.rows);
     assert_eq!(titles, pairs(&[("e-m-1", "m-1"), ("e-m-2", "m-2"), ("t1", "the server's")]));
-    assert_eq!(device_titles(&back.named(vec!["t1".into(), "t9".into()]).unwrap()), pairs(&[("t1", "the server's")]));
+    assert_eq!(device_titles(&back.entities(vec!["t1".into(), "t9".into()]).unwrap()), pairs(&[("t1", "the server's")]));
+    assert_eq!(back.touched(None).unwrap(), ["t2"], "by the write that waits");
+    let answers = back.answers().unwrap();
+    assert_eq!(answers.iter().map(|answer| answer.query.as_str()).collect::<Vec<_>>(), [r#"{"todos":{}}"#]);
+    let answer = back.answer_rows(answers[0].key.clone()).unwrap().expect("the last one is kept");
+    assert_eq!(device_titles(&answer), pairs(&[("t1", "the server's")]));
     assert!(back.gone().unwrap().is_empty());
     let files = back.files(None, 100).unwrap();
     assert_eq!((files.changed, files.gone, files.after), (vec![], vec![], None));
