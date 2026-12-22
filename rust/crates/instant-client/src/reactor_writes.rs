@@ -450,12 +450,20 @@ fn slots_of(steps: &Value, attrs: &AttrsStore) -> Vec<Slot> {
     slots_by_step(steps, attrs).into_iter().map(|(_, slot)| slot).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many writes' steps were read for what they set, on this thread.
+    static WRITES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`slots_of`], each slot with the place of the step that sets it.
 ///
 /// A slot also carries what the step said, when the step is a plain insert
 /// on an entity named by its id: the value, which the server's own rows can
 /// then be held against ([`note_shown`]).
 fn slots_by_step(steps: &Value, attrs: &AttrsStore) -> Vec<(usize, Slot)> {
+    #[cfg(test)]
+    WRITES_READ.with(|read| read.set(read.get() + 1));
     let steps = steps.as_array().map(Vec::as_slice).unwrap_or_default();
     // An attribute the write itself declares is not in the catalog yet: what
     // it is called is in the step that declares it.

@@ -4,9 +4,9 @@
 //! and learns the server's id for it on each connection; it stores the name.
 //! So a write brought across from its store names its attributes too, and
 //! this client has to send it as that one would have: every name replaced by
-//! the id the server gave in `init-ok`, a link named from its far end turned
-//! to point forward, and a write that names something the server lacks kept
-//! as a refusal and never sent.
+//! the id the server gave in `init-ok`, and a link named from its far end
+//! turned to point forward. A write that names something the server lacks is
+//! not sent: it waits until the server has it (`schema_behind.rs`).
 //!
 //! Every test makes a store as the Swift client leaves one, brings it
 //! across, and runs a real client on the result against the in-process fake
@@ -224,10 +224,10 @@ async fn writes_left_unsent_go_out_in_the_order_made_under_the_servers_ids() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_write_naming_what_the_server_lacks_is_refused_here_and_never_sent() {
+async fn a_write_naming_what_the_server_lacks_waits_and_holds_nothing_up() {
     let dir = temp_dir("lacks");
     let swift = swift_store(&dir);
-    add(&swift, "m-lost", "pending", 10, &[insert("e1", "todos/missing", &text("x"))]);
+    add(&swift, "m-ahead", "pending", 10, &[insert("e1", "todos/missing", &text("x"))]);
     add(&swift, "m-fine", "pending", 20, &[insert("e2", "todos/title", &text("two"))]);
     drop(swift);
 
@@ -235,59 +235,44 @@ async fn a_write_naming_what_the_server_lacks_is_refused_here_and_never_sent() {
     let (reactor, durable) = open(&dir, &mock.url(), one_at_a_time()).await;
     let mut errors = reactor.subscribe_mutation_errors().await.unwrap();
 
-    let error = tokio::time::timeout(Duration::from_secs(5), errors.recv())
-        .await
-        .expect("the write's owner is told")
-        .unwrap();
-    assert_eq!(error.client_event_id, "m-lost");
-    assert_eq!(error.failure, Failure::Invalid);
-    assert_eq!(error.server_type.as_deref(), Some("validation-failed"));
-    assert_eq!(
-        error.message,
-        "Could not resolve 'todos/missing' from the attrs returned by init-ok."
-    );
-
-    // The write behind it is not held up, and goes under the server's id.
-    eventually("the write behind it is sent", async || sent(&mock).len() == 1).await;
-    eventually("the outbox empties", async || stored_steps(&durable).await.is_empty()).await;
-    assert_eq!(
-        sent(&mock),
-        vec![(
-            "m-fine".to_string(),
-            json!([["add-triple", "e2", attr_id("todos", "title"), "two"]])
-        )]
-    );
-
-    // Nothing of the other was sent: not the write, and no attribute made
-    // for the name it used.
-    let listed = reactor.refused_page(None, page()).await.unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].event_id, "m-lost");
-    assert_eq!(listed[0].kind, RefusalKind::Invalid);
-    assert_eq!(listed[0].server_type.as_deref(), Some("validation-failed"));
-    assert_eq!(listed[0].created_at_ms, 10);
-    // It is kept as it was written, to be sent again once the server has
-    // the attribute.
-    let body: Value =
-        serde_json::from_str(&reactor.refused_body(listed[0].id).await.unwrap().unwrap()).unwrap();
-    assert_eq!(body, json!([["add-triple", "e1", "todos/missing", "x"]]));
+    // The write behind it goes, under the server's id.
+    let as_written = json!([["add-triple", "e1", "todos/missing", "x"]]);
+    let only_it = [("m-ahead".to_string(), as_written)];
+    eventually("the write behind it is taken", async || stored_steps(&durable).await == only_it).await;
+    let title = json!([["add-triple", "e2", attr_id("todos", "title"), "two"]]);
+    assert_eq!(sent(&mock), [("m-fine".to_string(), title)]);
+    assert_eq!(reactor.refused_counts().await.unwrap().total, 0);
+    assert!(errors.try_recv().is_err(), "nobody is told of a refusal");
     reactor.stop().await;
 }
 
-/// The same of a write made while a session is open: the host names what the
-/// server lacks, and the server is never asked about it.
+/// A todo's owner, a link to a user, as the server holds it.
+fn owner() -> Value {
+    json!({
+        "id": "a-todos-owner",
+        "value-type": "ref",
+        "cardinality": "one",
+        "forward-identity": ["f-todos-owner", "todos", "owner"],
+        "reverse-identity": ["r-users-todos", "users", "todos"],
+        "unique?": false,
+        "index?": false,
+    })
+}
+
+/// A link named from its far end is sent from the end the server holds it at.
+/// With no entity there, no server could ever take it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_write_made_in_a_session_naming_what_the_server_lacks_is_refused_here() {
-    let dir = temp_dir("lacks-now");
+async fn a_link_that_points_at_nothing_is_refused_here_and_never_sent() {
+    let dir = temp_dir("points-at-nothing");
     drop(swift_store(&dir));
-    let mock = Mock::start(Opts::default()).await;
+    let mock = Mock::start(Opts { extra_attrs: vec![owner()], ..Opts::default() }).await;
     let (reactor, durable) = open(&dir, &mock.url(), one_at_a_time()).await;
     reactor.wait_for_attrs(Duration::from_secs(5)).await.unwrap();
     let mut errors = reactor.subscribe_mutation_errors().await.unwrap();
 
-    let lost = json!([["add-triple", "e1", "todos/missing", "x"]]);
+    let lost = json!([["add-triple", "u1", "users/todos", 7]]);
     let fine = json!([["add-triple", "e2", "todos/title", "two"]]);
-    reactor.enqueue_named_as("m-lost".into(), lost, None, None).await.expect("held");
+    reactor.enqueue_named_as("m-lost".into(), lost.clone(), None, Some(10)).await.expect("held");
     reactor.enqueue_named_as("m-fine".into(), fine, None, None).await.expect("held");
 
     let error = tokio::time::timeout(Duration::from_secs(5), errors.recv())
@@ -296,11 +281,24 @@ async fn a_write_made_in_a_session_naming_what_the_server_lacks_is_refused_here(
         .unwrap();
     assert_eq!((error.client_event_id.as_str(), error.failure), ("m-lost", Failure::Invalid));
     assert_eq!(error.server_type.as_deref(), Some("validation-failed"));
-    assert_eq!(error.message, "Could not resolve 'todos/missing' from the attrs returned by init-ok.");
+    assert_eq!(
+        error.message,
+        "Reverse relation 'users/todos' does not point to an entity id or lookup ref."
+    );
 
+    // The write behind it is not held up.
     eventually("the outbox empties", async || stored_steps(&durable).await.is_empty()).await;
     let went = json!([["add-triple", "e2", attr_id("todos", "title"), "two"]]);
-    assert_eq!(sent(&mock), vec![("m-fine".to_string(), went)]);
+    assert_eq!(sent(&mock), [("m-fine".to_string(), went)]);
+
+    // The other is kept as it was written, for its owner to look at.
+    let listed = reactor.refused_page(None, page()).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0].event_id.as_str(), listed[0].kind), ("m-lost", RefusalKind::Invalid));
+    assert_eq!(listed[0].server_type.as_deref(), Some("validation-failed"));
+    assert_eq!(listed[0].created_at_ms, 10);
+    let body = reactor.refused_body(listed[0].id).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), lost);
     reactor.stop().await;
 }
 
@@ -309,7 +307,7 @@ async fn a_refusal_brought_across_is_sent_again_under_the_servers_ids() {
     let dir = temp_dir("again");
     let swift = swift_store(&dir);
     add(&swift, "m-again", "failed", 10, &[insert("e1", "todos/title", &text("again"))]);
-    add(&swift, "m-never", "failed", 20, &[insert("e2", "todos/missing", &text("x"))]);
+    add(&swift, "m-ahead", "failed", 20, &[insert("e2", "todos/missing", &text("x"))]);
     drop(swift);
 
     let mock = Mock::start(Opts::default()).await;
@@ -336,25 +334,20 @@ async fn a_refusal_brought_across_is_sent_again_under_the_servers_ids() {
         )]
     );
 
-    // One that names what the server lacks cannot be sent: it stays the
-    // refusal it was, under the number it had, with the server's old answer.
-    let never = reactor.refused_id("m-never").await.unwrap().unwrap();
-    let why = match reactor.send_again(never).await {
-        Err(why) => why,
-        Ok(_) => panic!("a write that cannot be named was put back in the line"),
-    };
-    assert!(
-        why.to_string().contains("Could not resolve 'todos/missing'"),
-        "{why}"
-    );
-    let listed = reactor.refused_page(None, page()).await.unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(
-        (listed[0].id, listed[0].event_id.as_str(), listed[0].kind),
-        (never, "m-never", RefusalKind::PermissionDenied)
-    );
-    assert_eq!(listed[0].message, "not allowed");
-    assert!(stored_steps(&durable).await.iter().all(|(id, _)| id != "m-never"));
+    // One that names what the server lacks is in the line again too, and
+    // waits there.
+    let ahead = reactor.refused_id("m-ahead").await.unwrap().unwrap();
+    let queued = reactor
+        .send_again(ahead)
+        .await
+        .unwrap()
+        .expect("the refusal is there to send again");
+    assert_eq!(queued.event_id(), "m-ahead");
+    assert_eq!(reactor.refused_counts().await.unwrap().total, 0);
+    let as_written = json!([["add-triple", "e2", "todos/missing", "x"]]);
+    let only_it = [("m-ahead".to_string(), as_written)];
+    eventually("it waits alone", async || stored_steps(&durable).await == only_it).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(sent(&mock).len(), 1);
     reactor.stop().await;
 }
@@ -399,15 +392,7 @@ async fn a_link_named_from_its_far_end_and_a_lookup_are_sent_as_the_server_reads
     drop(swift);
 
     let mock = Mock::start(Opts {
-        extra_attrs: vec![json!({
-            "id": "a-todos-owner",
-            "value-type": "ref",
-            "cardinality": "one",
-            "forward-identity": ["f-todos-owner", "todos", "owner"],
-            "reverse-identity": ["r-users-todos", "users", "todos"],
-            "unique?": false,
-            "index?": false,
-        })],
+        extra_attrs: vec![owner()],
         ..Opts::default()
     })
     .await;

@@ -132,3 +132,37 @@ fn places_follow_the_steps_that_are_kept() {
     assert_eq!(still_at(&[0, 2, 3], &[0, 3]), [0, 1]);
     assert_eq!(still_at(&[1], &[0, 2]), Vec::<usize>::new());
 }
+
+/// Writes may wait for long while the ones made after them go: for an
+/// attribute the server does not have yet. Each write that is taken is held
+/// against each of them, and what those say is read once.
+#[tokio::test]
+async fn what_waits_is_read_once_however_many_writes_after_it_are_taken() {
+    let reactor = Reactor::new(ConnectionConfig::anonymous("app").with_ws_uri("ws://127.0.0.1:9"));
+    let mut s = reactor.state.write().await;
+    s.catalogs.server_says(catalog());
+    let titles = |number: u64, row: u64| {
+        let steps = json!([["add-triple", format!("t{row}"), "a-title", format!("said by {number}")]]);
+        PendingMutation {
+            event_id: number,
+            client_event_id: format!("w{number}"),
+            tx_steps: core_steps(&steps).into(),
+            tx_steps_json: steps,
+            ..Default::default()
+        }
+    };
+    s.pending_mutations.extend((0..300).map(|row| titles(row, row)));
+
+    let mut read = Vec::new();
+    for taken in [1_000, 1_001] {
+        s.pending_mutations.push(titles(taken, taken));
+        let before = WRITES_READ.get();
+        assert_eq!(said_again(&mut s, vec![format!("w{taken}")]), [format!("w{taken}")]);
+        read.push(WRITES_READ.get() - before);
+    }
+    assert!(read[1] < 5, "{read:?} writes were read as two were taken");
+
+    // What one of them says again is found among them all the same.
+    s.pending_mutations.push(titles(1_002, 7));
+    assert_eq!(said_again(&mut s, vec!["w1002".into()]), ["w1002", "w7"]);
+}
