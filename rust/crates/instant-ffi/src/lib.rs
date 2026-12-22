@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use instant_client::persist::{
-    FilePages, FileRecord, HeldAside, HeldWrite, PeerSegment, PeerView, SetAside, SwiftMigration,
+    self, FilePages, FileRecord, HeldAside, HeldWrite, PeerSegment, PeerView, SetAside, SwiftMigration,
 };
 use instant_client::{
     Cause, ClientOptions, ConnectionConfig, ConnectionStatus, Durability, Durable, DurableOptions,
@@ -62,6 +62,11 @@ pub enum FfiError {
     /// The store on disk could not be opened, read or written.
     #[error("store: {message}")]
     Store { message: String },
+    /// The same, for a reason that passes: the device is still locked, the
+    /// disk is full or does not answer, another connection is in the way. It
+    /// says nothing of what the store holds.
+    #[error("store, for now: {message}")]
+    StoreNotNow { message: String },
     /// What the host passed is not what the call takes.
     #[error("bad input: {message}")]
     BadInput { message: String },
@@ -83,6 +88,15 @@ fn declared_catalog(json: Option<&str>) -> Result<Option<Vec<instant_core::attrs
     })
 }
 
+impl From<persist::Error> for FfiError {
+    fn from(error: persist::Error) -> FfiError {
+        let message = error.to_string();
+        if error.may_pass() { FfiError::StoreNotNow { message } } else { FfiError::Store { message } }
+    }
+}
+
+/// What a client says of its store: the client is open, and tries again what
+/// passes by itself.
 fn store_error(error: impl std::fmt::Display) -> FfiError {
     FfiError::Store {
         message: error.to_string(),
@@ -792,14 +806,7 @@ pub fn migrate_from_swift_sqlite(
     let origin = ConnectionConfig::anonymous(&app_id)
         .with_ws_uri(&ws_uri)
         .api_uri();
-    instant_client::persist::migrate_from_swift_sqlite_for(
-        &swift_path,
-        &rust_path,
-        &app_id,
-        &origin,
-    )
-    .map(FfiSwiftMigration::from)
-    .map_err(store_error)
+    Ok(persist::migrate_from_swift_sqlite_for(&swift_path, &rust_path, &app_id, &origin)?.into())
 }
 
 /// What laying a peer's frame over a result did.

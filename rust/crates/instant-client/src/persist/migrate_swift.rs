@@ -324,6 +324,9 @@ fn migrate(
             }
         }
     }
+    if !swift_db.exists() {
+        return Err(Error::Invariant("there is no file of the Swift client's to copy".to_string()));
+    }
     let source = to_read(swift_db)?;
     source.pragma_update(None, "query_only", "ON")?;
     if has_nothing(&source)? {
@@ -423,12 +426,13 @@ impl Copy {
         Ok(self.store.prepare("SELECT 1 FROM meta WHERE key = 'user'")?.exists([])?)
     }
 
-    /// What became of the Swift file since. One that does not read was not
-    /// used.
+    /// What became of the Swift file since. A damaged one was not used. One
+    /// that cannot be read now does not say, and fails.
     pub(super) fn since(&self, swift_db: &Path) -> Result<Since> {
         let now = match Mark::in_file(swift_db) {
             Ok(Some(now)) => now,
             Ok(None) => return Ok(Since::Nothing),
+            Err(why) if why.may_pass() => return Err(why),
             Err(why) => {
                 tracing::warn!("instant-client: the Swift file was not read to compare it with its copy: {why}");
                 return Ok(if self.receipt.is_some() { Since::AsCopied } else { Since::NeverRead });

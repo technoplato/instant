@@ -541,7 +541,7 @@ fn what_the_device_holds_is_read_with_no_query_open_and_its_changes_are_named() 
     signals.until_true("the device holds both rows", || {
         device_titles(&store.device_read(all.clone()).unwrap()) == pairs(&[("t1", "one"), ("t2", "two")])
     });
-    assert!(heard.0.load(Ordering::SeqCst) > 0, "the listener heard the rows arrive");
+    signals.until_true("the listener hears the rows arrive", || heard.0.load(Ordering::SeqCst) > 0);
     let changed = store.device_changes().unwrap();
     assert!(!changed.all);
     let mut named = changed.ids.clone();

@@ -150,6 +150,31 @@ pub enum Error {
     Invariant(String),
 }
 
+impl Error {
+    /// Whether the same call may go well later with nothing done about the
+    /// file: a device that is still locked, a disk that is full or does not
+    /// answer, another connection in the way. It says nothing of what is in
+    /// the file. A damaged one, or another app's, stays what it is.
+    pub fn may_pass(&self) -> bool {
+        use rusqlite::ErrorCode::*;
+        let Error::Sqlite(rusqlite::Error::SqliteFailure(why, _)) = self else { return false };
+        matches!(
+            why.code,
+            CannotOpen
+                | PermissionDenied
+                | AuthorizationForStatementDenied
+                | ReadOnly
+                | DatabaseBusy
+                | DatabaseLocked
+                | FileLockingProtocolFailed
+                | OperationInterrupted
+                | SystemIoFailure
+                | DiskFull
+                | OutOfMemory
+        )
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// The time in milliseconds since 1970. A test puts its own in.
