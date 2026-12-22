@@ -1,0 +1,146 @@
+//! What a change of one entity costs, counted in triples read
+//! ([`crate::probe::triples_read`]).
+//!
+//! An entity that thousands of others hang from is an ordinary one: a board
+//! and its notes. A change of it, and its going, may read each of its
+//! triples a few times, never each against each.
+
+use std::collections::HashMap as StdMap;
+
+use super::*;
+use crate::{probe, val};
+
+/// Enough to tell each of them a few times from each against each.
+const NOTES: usize = 300;
+
+/// The triples of [`a_board_of_notes`].
+const IN_ALL: usize = 2 + NOTES + 3 * NOTES + 1;
+
+/// Boards and notes. A board holds its notes by a link with many values, and
+/// they go with it. A note names its author.
+fn world() -> AttrsStore {
+    let attr = |id: &str, etype: &str, label: &str, to: Option<(&str, &str)>, many: bool| InstantDBAttr {
+        id: id.into(),
+        value_type: if to.is_some() { "ref" } else { "blob" }.into(),
+        cardinality: if many { "many" } else { "one" }.into(),
+        forward_identity: (format!("f-{id}"), etype.into(), label.into()),
+        reverse_identity: to.map(|(to, back)| (format!("r-{id}"), to.into(), back.into())),
+        unique: label == "id",
+        index: label == "id",
+        required: false,
+        primary: false,
+        inferred_types: None,
+        catalog: None,
+        on_delete: None,
+        on_delete_reverse: None,
+        checked_data_type: None,
+        indexing: None,
+        setting_unique: None,
+        is_unsynced: None,
+    };
+    let mut notes = attr("board-notes", "boards", "notes", Some(("notes", "board")), true);
+    notes.on_delete_reverse = Some("cascade".into());
+    let attrs = [
+        attr("board-id", "boards", "id", None, false),
+        attr("board-title", "boards", "title", None, false),
+        notes,
+        attr("note-id", "notes", "id", None, false),
+        attr("note-text", "notes", "text", None, false),
+        attr("note-author", "notes", "author", Some(("people", "notes")), false),
+        attr("person-id", "people", "id", None, false),
+    ];
+    AttrsStore::new(attrs.into_iter().map(|a| (a.id.clone(), a)).collect::<StdMap<_, _>>(), None)
+}
+
+fn note(n: usize) -> String {
+    format!("00000000-0000-4000-8000-{n:012}")
+}
+
+fn triple(e: &str, a: &str, v: &str) -> Vec<Value> {
+    vec![val!(e), val!(a), val!(v), Value::Int(1)]
+}
+
+fn step(op: &str, e: &str, a: &str, v: &str) -> Vec<Value> {
+    vec![val!(op), val!(e), val!(a), val!(v)]
+}
+
+/// A board with its [`NOTES`], all by one author.
+fn a_board_of_notes(attrs: &AttrsStore) -> CompactStore {
+    let mut triples = vec![triple("board", "board-id", "board"), triple("board", "board-title", "a board")];
+    triples.extend((0..NOTES).map(|n| triple("board", "board-notes", &note(n))));
+    for n in 0..NOTES {
+        triples.push(triple(&note(n), "note-id", &note(n)));
+        triples.push(triple(&note(n), "note-text", "a text"));
+        triples.push(triple(&note(n), "note-author", "ann"));
+    }
+    triples.push(triple("ann", "person-id", "ann"));
+    let store = CompactStore::from_triples(attrs, &triples, None, None);
+    assert_eq!(store.len(), IN_ALL);
+    store
+}
+
+/// How many triples are read while `steps` are applied as one write.
+fn read_by(store: &mut CompactStore, attrs: &mut AttrsStore, steps: &[Vec<Value>]) -> u64 {
+    probe::reset();
+    store.transact_in_place(attrs, steps);
+    probe::triples_read()
+}
+
+#[test]
+fn a_change_of_an_entity_reads_each_of_its_triples_a_few_times() {
+    let mut attrs = world();
+    let mut store = a_board_of_notes(&attrs);
+    let most = 8 * NOTES as u64;
+    for (what, change) in [
+        ("a note linked", step("add-triple", "board", "board-notes", &note(NOTES))),
+        ("a new title", step("add-triple", "board", "board-title", "another title")),
+        ("a note unlinked", step("retract-triple", "board", "board-notes", &note(7))),
+    ] {
+        let read = read_by(&mut store, &mut attrs, &[change]);
+        assert!(read <= most, "{what}: {read} triples read, for a board of {NOTES} notes");
+    }
+    assert_eq!(store.links_to(&Eid::of(&note(7))), []);
+    assert_eq!(store.links_to(&Eid::of(&note(NOTES))).len(), 1);
+}
+
+/// Many changes of one entity in one write cost what each says, and the
+/// entity once.
+#[test]
+fn a_run_of_changes_of_one_entity_reads_its_triples_a_few_times() {
+    let mut attrs = world();
+    let mut store = a_board_of_notes(&attrs);
+    let steps: Vec<Vec<Value>> = (0..NOTES)
+        .flat_map(|n| {
+            [
+                step("add-triple", "board", "board-notes", &note(NOTES + n)),
+                step("add-triple", "board", "board-title", &format!("title {n}")),
+            ]
+        })
+        .collect();
+    let read = read_by(&mut store, &mut attrs, &steps);
+    let most = 8 * (2 * NOTES) as u64 + 40 * steps.len() as u64;
+    assert!(read <= most, "{read} triples read, for a board of {NOTES} notes and {} steps", steps.len());
+    let board = store.entity(&Eid::of("board")).expect("held");
+    assert_eq!(board.len(), 2 + 2 * NOTES);
+    assert!(board.windows(2).all(|two| (two[0].a, &two[0].v) < (two[1].a, &two[1].v)), "in order");
+}
+
+#[test]
+fn an_entity_that_takes_others_with_it_goes_at_the_cost_of_each_once() {
+    let mut attrs = world();
+    let mut store = a_board_of_notes(&attrs);
+    let read = read_by(&mut store, &mut attrs, &[vec![val!("delete-entity"), val!("board"), val!("boards")]]);
+    assert!(read <= 8 * IN_ALL as u64, "{read} triples read, for {IN_ALL} in all");
+    assert_eq!(store.entity_count(), 1, "only the author is left");
+    assert_eq!(store.links_to(&Eid::of("ann")), []);
+}
+
+#[test]
+fn an_entity_many_point_at_goes_at_the_cost_of_each_once() {
+    let mut attrs = world();
+    let mut store = a_board_of_notes(&attrs);
+    let read = read_by(&mut store, &mut attrs, &[vec![val!("delete-entity"), val!("ann"), val!("people")]]);
+    assert!(read <= 8 * IN_ALL as u64, "{read} triples read, for {IN_ALL} in all");
+    assert_eq!(store.entity_count(), 1 + NOTES);
+    assert_eq!(store.entity(&Eid::of(&note(3))).expect("held").len(), 2, "its author is gone");
+}

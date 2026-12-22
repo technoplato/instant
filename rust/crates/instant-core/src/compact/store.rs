@@ -62,6 +62,7 @@ use hashbrown::HashMap;
 
 use crate::attrs::{AttrsStore, InstantDBAttr};
 use crate::delta::TriplesDelta;
+use crate::probe::count_triples_read;
 use crate::store::next_created_at;
 use crate::utils::object::immutable_deep_merge;
 use crate::value::Value;
@@ -576,12 +577,13 @@ impl CompactStore {
             return;
         }
         for gone in old.iter().filter(|d| self.attr_is_ref[d.a as usize]) {
-            if new.iter().any(|d| d.a == gone.a && d.v == gone.v) {
+            if new.iter().inspect(|_| count_triples_read(1)).any(|d| d.a == gone.a && d.v == gone.v) {
                 continue;
             }
             let target = link_target(&gone.v);
             if let Some(list) = self.links.get_mut(&target) {
-                if let Some(at) = list.iter().position(|(a, e)| *a == gone.a && e == id) {
+                let mut holders = list.iter().inspect(|_| count_triples_read(1));
+                if let Some(at) = holders.position(|(a, e)| *a == gone.a && e == id) {
                     list.swap_remove(at);
                 }
                 if list.is_empty() {
@@ -590,7 +592,7 @@ impl CompactStore {
             }
         }
         for added in new.iter().filter(|d| self.attr_is_ref[d.a as usize]) {
-            if old.iter().any(|d| d.a == added.a && d.v == added.v) {
+            if old.iter().inspect(|_| count_triples_read(1)).any(|d| d.a == added.a && d.v == added.v) {
                 continue;
             }
             self.links
@@ -1573,6 +1575,7 @@ impl CompactStore {
         let id = Eid::from_value(&steps[0][1]);
         let mut next: Vec<Datom> = self.entity(&id).map(|held| held.to_vec()).unwrap_or_default();
         for step in steps {
+            count_triples_read(next.len());
             let Some(attr) = step[2].as_str().and_then(|a| attrs.get_attr(a)) else {
                 continue;
             };
@@ -1796,3 +1799,7 @@ fn same_definition(a: &InstantDBAttr, b: &InstantDBAttr) -> bool {
 fn attr_from_value(v: &Value) -> Option<InstantDBAttr> {
     serde_json::from_value::<InstantDBAttr>(serde_json::Value::from(v.clone())).ok()
 }
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

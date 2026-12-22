@@ -22,6 +22,7 @@ mod counters {
         pub(super) static STORE_COPIES: Cell<u64> = const { Cell::new(0) };
         pub(super) static CATALOG_COPIES: Cell<u64> = const { Cell::new(0) };
         pub(super) static QUERY_RUNS: Cell<u64> = const { Cell::new(0) };
+        pub(super) static TRIPLES_READ: Cell<u64> = const { Cell::new(0) };
         pub(super) static QUERY_RUN_HOOK: RefCell<Option<Box<dyn Fn()>>> =
             const { RefCell::new(None) };
     }
@@ -46,6 +47,14 @@ pub(crate) fn count_store_copy() {
 pub(crate) fn count_catalog_copy() {
     #[cfg(any(test, feature = "test-counters"))]
     counters::CATALOG_COPIES.with(|c| c.set(c.get() + 1));
+}
+
+/// This many triples of an entity were copied, or compared with others of
+/// it, while it changed.
+#[inline(always)]
+pub(crate) fn count_triples_read(_n: usize) {
+    #[cfg(any(test, feature = "test-counters"))]
+    counters::TRIPLES_READ.with(|c| c.set(c.get() + _n as u64));
 }
 
 /// One query was run against a store. Calls the thread's hook, if a test
@@ -88,6 +97,13 @@ pub fn query_runs() -> u64 {
     counters::QUERY_RUNS.with(|c| c.get())
 }
 
+/// How many triples of changing entities this thread has read since
+/// [`reset`].
+#[cfg(any(test, feature = "test-counters"))]
+pub fn triples_read() -> u64 {
+    counters::TRIPLES_READ.with(|c| c.get())
+}
+
 /// Call `hook` on this thread each time a query starts to run, so a test can
 /// look at the state of the world at that moment. `None` removes it.
 #[cfg(any(test, feature = "test-counters"))]
@@ -102,4 +118,5 @@ pub fn reset() {
     counters::STORE_COPIES.with(|c| c.set(0));
     counters::CATALOG_COPIES.with(|c| c.set(0));
     counters::QUERY_RUNS.with(|c| c.set(0));
+    counters::TRIPLES_READ.with(|c| c.set(0));
 }
