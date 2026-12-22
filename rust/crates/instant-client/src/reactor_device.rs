@@ -146,7 +146,8 @@ fn entity_of(step: &[CoreValue]) -> Option<&str> {
 }
 
 /// Gather what the device's copy needs to take a change of `hash`'s base,
-/// in which `removed` left the result.
+/// since whose last copy on disk `removed` left the result. One that came
+/// back is not removed.
 pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Option<Gathered> {
     let ReactorState {
         attrs_store,
@@ -203,7 +204,7 @@ pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Optio
                     other != hash && sub.server_store.as_ref().is_some_and(|store| store.has_entity(id))
                 });
                 let being_written = id.with_str(|text| written.contains(text)).unwrap_or(false);
-                !held_elsewhere && !being_written
+                !held_elsewhere && !being_written && !store.has_entity(id)
             })
             .cloned()
             .collect()

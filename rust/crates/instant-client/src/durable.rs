@@ -20,7 +20,10 @@
 //!
 //! A caller is told its job is done only after the commit that holds it has
 //! returned. That is the promise behind [`crate::Reactor::enqueue_write`]: when it
-//! returns, the write is on disk.
+//! returns, the write is on disk. When it is not, the caller is told why in
+//! SQLite's own words, also when the transaction never began and the job did
+//! not run: a full disk, a file that is sealed, another client that keeps the
+//! store.
 //!
 //! A job that only reads ([`Durable::read`]) runs in its place in the same
 //! order, in no transaction of the writer's: it takes no write lock, appends
@@ -71,10 +74,6 @@ impl Default for DurableOptions {
     }
 }
 
-/// What the writer thread calls once the transaction a job ran in has
-/// committed (`None`) or failed to (`Some(why)`).
-type Completion = Box<dyn FnOnce(Option<&str>) + Send>;
-
 /// Whether a job has the transaction to itself.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Company {
@@ -84,36 +83,84 @@ enum Company {
     Shared,
 }
 
-/// A job that has run.
-struct Ran {
-    /// Whether the job itself failed. Its own error is inside `done`.
-    failed: bool,
-    done: Completion,
+/// A change the store's thread is sent: run in a transaction, then told how
+/// that ended, whether or not it came to run.
+trait Change: Send {
+    /// Make it. False when it failed, and is undone.
+    fn make(&mut self, tx: &mut Tx<'_>, company: Company) -> bool;
+
+    /// The transaction committed (`None`), or it did not begin or commit, and
+    /// why.
+    fn ended(self: Box<Self>, failure: Option<String>);
 }
 
-type Job = Box<dyn for<'a, 'b> FnOnce(&'a mut Tx<'b>, Company) -> Ran + Send>;
+/// A [`Change`] made by `f`. `tell` is called once, whatever happens, with
+/// what `f` returned once that is on disk, or with why it is not: also when
+/// the job is dropped because the store closed before its turn.
+struct Job<T, F, E: FnOnce(std::result::Result<T, String>)> {
+    f: Option<F>,
+    made: Option<persist::Result<T>>,
+    tell: Option<E>,
+}
+
+impl<T, F, E> Job<T, F, E>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Tx<'_>) -> persist::Result<T> + Send + 'static,
+    E: FnOnce(std::result::Result<T, String>) + Send + 'static,
+{
+    fn work(f: F, tell: E) -> Work {
+        Work::Write(Box::new(Job { f: Some(f), made: None, tell: Some(tell) }))
+    }
+}
+
+impl<T, F, E> Change for Job<T, F, E>
+where
+    T: Send,
+    F: FnOnce(&mut Tx<'_>) -> persist::Result<T> + Send,
+    E: FnOnce(std::result::Result<T, String>) + Send,
+{
+    fn make(&mut self, tx: &mut Tx<'_>, company: Company) -> bool {
+        self.made = self.f.take().map(|f| match company {
+            Company::Alone => f(tx),
+            Company::Shared => tx.nested(f),
+        });
+        matches!(self.made, Some(Ok(_)))
+    }
+
+    fn ended(mut self: Box<Self>, failure: Option<String>) {
+        let told = match (failure, self.made.take()) {
+            (Some(why), _) => Err(why),
+            (None, Some(made)) => made.map_err(|error| error.to_string()),
+            // Not reached: a transaction that ended well ran every job of it.
+            (None, None) => return,
+        };
+        if let Some(tell) = self.tell.take() {
+            tell(told);
+        }
+    }
+}
+
+impl<T, F, E: FnOnce(std::result::Result<T, String>)> Drop for Job<T, F, E> {
+    fn drop(&mut self) {
+        if let Some(tell) = self.tell.take() {
+            tell(Err(CLOSED.to_string()));
+        }
+    }
+}
+
+/// What is said of a job the store closed before.
+const CLOSED: &str = "the store is closed";
 
 /// A job that reads: run against the store between two transactions, in none.
 type ReadJob = Box<dyn FnOnce(&mut Store) + Send>;
 
 /// What the store's thread is sent.
 enum Work {
-    Write(Job),
+    Write(Box<dyn Change>),
     Read(ReadJob),
     /// End, with the file closed, and say so.
     Close(tokio::sync::oneshot::Sender<()>),
-}
-
-/// Run `f` so that its failure undoes it and nothing else.
-fn step<T>(
-    tx: &mut Tx<'_>,
-    company: Company,
-    f: impl FnOnce(&mut Tx<'_>) -> persist::Result<T>,
-) -> persist::Result<T> {
-    match company {
-        Company::Alone => f(tx),
-        Company::Shared => tx.nested(f),
-    }
 }
 
 /// A handle to the store. Cheap to clone; the file closes when the last
@@ -170,8 +217,7 @@ impl Durable {
             .name("instant-store".into())
             .spawn(move || {
                 let mut batch: Vec<Work> = Vec::new();
-                let mut writes: Vec<Job> = Vec::new();
-                let mut ran: Vec<Ran> = Vec::new();
+                let mut writes: Vec<Box<dyn Change>> = Vec::new();
                 // Whether a long run is being put into its tables: a part at a
                 // time, while nothing else is asked.
                 let mut settling = false;
@@ -208,18 +254,18 @@ impl Durable {
                         match work {
                             Work::Write(job) => writes.push(job),
                             Work::Read(read) => {
-                                Self::commit(&mut store, &mut writes, &mut ran);
+                                Self::commit(&mut store, &mut writes);
                                 read(&mut store);
                             }
                             // What was sent after it is dropped, which tells
                             // whoever waits on it.
                             Work::Close(done) => {
-                                Self::commit(&mut store, &mut writes, &mut ran);
+                                Self::commit(&mut store, &mut writes);
                                 break 'open Some(done);
                             }
                         }
                     }
-                    Self::commit(&mut store, &mut writes, &mut ran);
+                    Self::commit(&mut store, &mut writes);
                 };
                 drop(store);
                 if let Some(done) = closed {
@@ -234,46 +280,24 @@ impl Durable {
         }
     }
 
-    /// Run the writes gathered so far in one transaction, and tell whoever
-    /// waits on each.
-    fn commit(store: &mut Store, writes: &mut Vec<Job>, ran: &mut Vec<Ran>) {
-        match writes.len() {
-            0 => return,
-            1 => return Self::run_alone(store, writes.pop().expect("one job")),
-            _ => {}
-        }
-        let committed = store.write(|tx| {
-            for job in writes.drain(..) {
-                ran.push(job(tx, Company::Shared));
-            }
-            Ok(())
-        });
-        // A transaction that never began ran none of them: they are dropped
-        // here, and whoever waits on one is told.
-        writes.clear();
-        let failure = committed.err().map(|e| e.to_string());
-        for job in ran.drain(..) {
-            (job.done)(failure.as_deref());
-        }
-    }
-
-    /// One job in a transaction of its own: no savepoint. The job's failure
-    /// rolls the transaction back, which undoes exactly that job.
-    fn run_alone(store: &mut Store, job: Job) {
-        let mut ran: Option<Ran> = None;
-        let outcome = store.write_if(|tx| {
-            let job = job(tx, Company::Alone);
-            let keep = !job.failed;
-            ran = Some(job);
-            ((), keep)
-        });
-        // Committed, or undone because the job failed: the job's own result
-        // is the answer. A commit that failed is the answer instead. A job
-        // that never ran (the transaction could not begin) was dropped with
-        // the closure, which tells whoever waits on it.
-        if let Some(job) = ran {
-            let failure = outcome.err().map(|e| e.to_string());
-            (job.done)(failure.as_deref());
+    /// Run the writes gathered so far in one transaction, and tell each how it
+    /// ended.
+    fn commit(store: &mut Store, writes: &mut Vec<Box<dyn Change>>) {
+        let ended = match writes.as_mut_slice() {
+            [] => return,
+            // One by itself needs no savepoint: its failure rolls the
+            // transaction back, which undoes exactly that job.
+            [alone] => store.write_if(|tx| ((), alone.make(tx, Company::Alone))),
+            several => store.write(|tx| {
+                for job in several {
+                    job.make(tx, Company::Shared);
+                }
+                Ok(())
+            }),
+        };
+        let failure = ended.err().map(|error| error.to_string());
+        for job in writes.drain(..) {
+            job.ended(failure.clone());
         }
     }
 
@@ -295,26 +319,11 @@ impl Durable {
         f: impl FnOnce(&mut Tx<'_>) -> persist::Result<T> + Send + 'static,
     ) -> impl std::future::Future<Output = Result<T>> + Send + 'static {
         let (done, wait) = tokio::sync::oneshot::channel();
-        let job: Job = Box::new(move |tx, company| {
-            let result = step(tx, company, f);
-            Ran {
-                failed: result.is_err(),
-                done: Box::new(move |commit_failure| {
-                    let _ = done.send(match commit_failure {
-                        Some(why) => Err(persistence(why)),
-                        None => result.map_err(persistence),
-                    });
-                }),
-            }
-        });
-        let sent = self.jobs.send(Work::Write(job)).is_ok();
-        async move {
-            if !sent {
-                return Err(persistence("the store's thread has ended"));
-            }
-            wait.await
-                .map_err(|_| persistence("the store could not run or commit the job"))?
-        }
+        // A store that is closed drops what it is sent, which tells `wait`.
+        let _ = self.jobs.send(Job::work(f, move |told| {
+            let _ = done.send(told);
+        }));
+        async move { wait.await.unwrap_or_else(|_| Err(CLOSED.to_string())).map_err(persistence) }
     }
 
     /// Run `f` against one consistent view of the store and wait for its
@@ -340,19 +349,7 @@ impl Durable {
         &self,
         f: impl FnOnce(&mut Tx<'_>) -> persist::Result<T> + Send + 'static,
     ) -> impl std::future::Future<Output = Result<T>> + Send + 'static {
-        let (done, wait) = tokio::sync::oneshot::channel();
-        let read: ReadJob = Box::new(move |store| {
-            let _ = done.send(store.read(f).map_err(persistence));
-        });
-        let sent = self
-            .jobs
-            .send(Work::Read(read))
-            .map_err(|_| persistence("the store's thread has ended"));
-        async move {
-            sent?;
-            wait.await
-                .map_err(|_| persistence("the store could not run the read"))?
-        }
+        self.between(|store| store.read(f))
     }
 
     /// Send `f` to the store without waiting. It runs after everything sent
@@ -374,46 +371,13 @@ impl Durable {
         f: impl FnOnce(&mut Tx<'_>) -> persist::Result<()> + Send + 'static,
         failed: impl FnOnce() + Send + 'static,
     ) {
-        /// Calls `failed` when dropped, unless the job landed first: so also
-        /// when the job is dropped without having run.
-        struct Unless<F: FnOnce()>(Option<F>);
-        impl<F: FnOnce()> Unless<F> {
-            fn landed(mut self) {
-                self.0 = None;
+        // Whether it is told here or on the store's thread, it is told once.
+        let _ = self.jobs.send(Job::work(f, move |told| {
+            if let Err(why) = told {
+                tracing::warn!("instant-client: the store could not {what}: {why}");
+                failed();
             }
-        }
-        impl<F: FnOnce()> Drop for Unless<F> {
-            fn drop(&mut self) {
-                if let Some(failed) = self.0.take() {
-                    failed();
-                }
-            }
-        }
-
-        let unless = Unless(Some(failed));
-        let job: Job = Box::new(move |tx, company| {
-            let result = step(tx, company, f);
-            Ran {
-                failed: result.is_err(),
-                done: Box::new(move |commit_failure| {
-                    let failure = match (commit_failure, result) {
-                        (Some(why), _) => Some(why.to_string()),
-                        (None, Err(e)) => Some(e.to_string()),
-                        (None, Ok(())) => None,
-                    };
-                    match failure {
-                        // `unless` is dropped here, which tells the sender.
-                        Some(why) => {
-                            tracing::warn!("instant-client: the store could not {what}: {why}")
-                        }
-                        None => unless.landed(),
-                    }
-                }),
-            }
-        });
-        if self.jobs.send(Work::Write(job)).is_err() {
-            tracing::warn!("instant-client: the store's thread has ended; could not {what}");
-        }
+        }));
     }
 
     /// Let go of the file, once every job sent before is done, whoever still
@@ -480,18 +444,11 @@ impl Durable {
         f: impl FnOnce(&mut Store) -> persist::Result<T> + Send + 'static,
     ) -> impl std::future::Future<Output = Result<T>> + Send + 'static {
         let (done, wait) = tokio::sync::oneshot::channel();
-        let job: ReadJob = Box::new(move |store| {
+        let _ = self.jobs.send(Work::Read(Box::new(move |store| {
             let _ = done.send(f(store).map_err(persistence));
-        });
-        let sent = self
-            .jobs
-            .send(Work::Read(job))
-            .map_err(|_| persistence("the store's thread has ended"));
-        async move {
-            sent?;
-            wait.await
-                .map_err(|_| persistence("the store could not run the job"))?
-        }
+        })));
+        // A store that is closed drops what it is sent, and `done` with it.
+        async move { wait.await.map_err(|_| persistence(CLOSED))? }
     }
 
     pub(crate) fn query_cache_limit(&self) -> usize {

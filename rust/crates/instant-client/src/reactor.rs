@@ -3438,9 +3438,9 @@ impl Reactor {
             let mut diff = None;
             if let Some(sub) = s.queries.get_mut(&hash) {
                 // The entities the result changed are gathered only when
-                // the disk holds the rows they change: a first answer is
+                // the disk holds rows they change: a first answer is
                 // written whole, and gathers nothing.
-                let want_diff = want_diff && sub.on_disk.is_in_step();
+                let want_diff = want_diff && sub.on_disk.wants_changes();
                 diff = sub.set_server_result(attrs_store, result, version, processed_tx_id, want_diff);
                 sub.note_isn(processed_isn.as_ref());
                 sub.resubscribe_in_flight = false;
@@ -3608,7 +3608,7 @@ impl Reactor {
             let mut diff = None;
             if let Some(ref attrs_store) = s.attrs_store {
                 if let Some(sub) = s.queries.get_mut(&hash) {
-                    let want_diff = want_diff && sub.on_disk.is_in_step();
+                    let want_diff = want_diff && sub.on_disk.wants_changes();
                     diff = sub.set_server_result(attrs_store, result, version, processed_tx_id, want_diff);
                     sub.resubscribe_in_flight = false;
                     sub.resubscribe_attempts = 0;

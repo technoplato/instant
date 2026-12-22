@@ -39,12 +39,11 @@ use crate::failing::{self, Failure, ServerError};
 use crate::protocol::ClientMessage;
 use crate::reactor::{Clock, ConnectionStatus};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
-use instant_core::compact::{CompactDiff, CompactStore};
+use instant_core::compact::{CompactDiff, CompactStore, Eid};
 use crate::persist::{now_ms, EncodedDiff, EntityRows, Made, NewWrite, QueryMeta, Refusal, Slot, WriteState};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, RwLock};
 
@@ -2428,26 +2427,41 @@ pub(super) async fn flush(state: &Arc<RwLock<ReactorState>>) {
 //                                        (shared slices)      (encoded on the
 //                                                              store's thread)
 
+/// How the rows on disk stand to a query's confirmed base.
+#[derive(Default)]
+enum Standing {
+    /// None were read or written: the next result is written whole.
+    #[default]
+    Unknown,
+    /// They are the base: the next change is written as the entities it
+    /// touched.
+    InStep,
+    /// They are an earlier base, for a change could not be written (the
+    /// store's thread says so). The next one is written whole, and with it
+    /// that these left the result since.
+    Behind(Vec<Eid>),
+}
+
 /// What the store on disk holds of one query's result, as the reactor knows.
 #[derive(Default)]
 pub(super) struct OnDisk {
-    /// Whether the rows on disk are this query's confirmed base, so that the
-    /// next change can be written as the entities it touched. Not so until
-    /// the rows were read from disk into the base, or written whole; and not
-    /// so again after a write of them failed (the store's thread says so).
-    in_step: Arc<AtomicBool>,
+    standing: Arc<Mutex<Standing>>,
     /// The version and the processed tx id last sent to the disk, so that a
     /// result restated with nothing new sends nothing.
     sent: Option<(Option<i64>, Option<i64>)>,
 }
 
 impl OnDisk {
-    /// Whether the rows on disk are the query's confirmed base, so that a
-    /// change of the base is worth gathering as the entities it touched.
-    /// While they are not, the next change is written whole.
-    pub(super) fn is_in_step(&self) -> bool {
-        self.in_step.load(Ordering::Acquire)
+    /// Whether the disk holds rows of the query, so that a change of the
+    /// base is worth gathering: as the entities it touched, or, when the
+    /// rows are of an earlier base, for what left it.
+    pub(super) fn wants_changes(&self) -> bool {
+        !matches!(*of(&self.standing), Standing::Unknown)
     }
+}
+
+fn of(standing: &Mutex<Standing>) -> MutexGuard<'_, Standing> {
+    standing.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Writes {
@@ -2515,10 +2529,10 @@ fn note_shown(s: &mut ReactorState, hash: &str, diff: Option<&CompactDiff>) {
 /// A query's confirmed base just changed (a whole result, or a delta): bring
 /// the disk in step.
 ///
-/// `diff` is what the change did to the base, when the caller gathered it.
-/// It is written as it is when the disk is known to hold the base it applies
-/// to. Otherwise the whole base is written, once, and later changes are
-/// written as diffs again.
+/// `diff` is what the change did to the base, when the caller gathered it
+/// ([`OnDisk::wants_changes`]). It is written as it is when the disk is known
+/// to hold the base it applies to. Otherwise the whole base is written, once,
+/// and later changes are written as diffs again.
 ///
 /// Called before the writes the server has not passed are put back on the
 /// store: what goes to disk is the server's result and never a local write.
@@ -2527,21 +2541,36 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
         return;
     }
     note_shown(s, hash, diff.as_ref());
+    let Some(standing) = s.queries.get(hash).map(|sub| sub.on_disk.standing.clone()) else { return };
+    let mut left = diff.as_ref().map_or_else(Vec::new, |diff| diff.removed.clone());
+    let in_step = match &*of(&standing) {
+        Standing::InStep => true,
+        Standing::Unknown => false,
+        Standing::Behind(before) => {
+            left.extend(before.iter().cloned());
+            false
+        }
+    };
     // The device's one copy of every entity takes the same change, in the
     // same transaction as the query's own rows.
-    let device = super::device_rt::gather(s, hash, diff.as_ref().map_or(&[], |diff| &diff.removed[..]));
+    let device = super::device_rt::gather(s, hash, &left);
     let Some(durable) = &s.writes.durable else { return };
     let Some(sub) = s.queries.get_mut(hash) else { return };
     let Some(store) = sub.server_store.as_ref() else { return };
     let (version, processed_tx_id) = (sub.version, sub.processed_tx_id);
-    let in_step = sub.on_disk.in_step.clone();
     let lost = {
-        let in_step = in_step.clone();
-        move || in_step.store(false, Ordering::Release)
+        let standing = standing.clone();
+        move || {
+            let mut standing = of(&standing);
+            match &mut *standing {
+                Standing::Behind(before) => before.extend(left),
+                other => *other = Standing::Behind(left),
+            }
+        }
     };
     let key = hash.to_string();
 
-    if let (Some(diff), true) = (diff, in_step.load(Ordering::Acquire)) {
+    if let (Some(diff), true) = (diff, in_step) {
         if diff.is_empty()
             && sub.on_disk.sent == Some((version, processed_tx_id))
             && !sub.beside_is_unsaved()
@@ -2583,7 +2612,7 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
         aggregate,
     };
     sub.on_disk.sent = Some((version, processed_tx_id));
-    in_step.store(true, Ordering::Release);
+    *of(&standing) = Standing::InStep;
     let subscribed: Vec<String> = s.queries.keys().cloned().collect();
     let keep = durable.query_cache_limit();
     durable.submit_or(
@@ -2661,7 +2690,7 @@ pub(super) fn show_stored(s: &mut ReactorState, hash: &str, stored: Stored) {
     }
     // The base is the disk's rows, unless some could not be taken as they
     // are: then the next result is written whole.
-    sub.on_disk.in_step.store(loaded.whole(), Ordering::Release);
+    *of(&sub.on_disk.standing) = if loaded.whole() { Standing::InStep } else { Standing::Behind(Vec::new()) };
     // And the disk holds the version and the transaction it was last told:
     // a first answer that restates the rows at the same two writes nothing.
     if loaded.whole() {

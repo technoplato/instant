@@ -63,7 +63,7 @@ pub(super) fn apply(
     store.drop_pending();
     // A client that keeps its rows on disk asks which entities the delta
     // touched; any other gathers nothing.
-    let diff = if keeps_results && sub.on_disk.is_in_step() {
+    let diff = if keeps_results && sub.on_disk.wants_changes() {
         Some(store.apply_delta_with_diff(attrs, &delta).1)
     } else {
         store.apply_delta(attrs, &delta);
