@@ -921,3 +921,34 @@ async fn a_room_is_joined_once_the_server_says_so_and_not_while_the_socket_is_do
     reactor.leave_room("daemon", "mac").await;
     assert!(!reactor.room_joined("daemon", "mac").await, "a room that was left");
 }
+
+/// The last user's connection is still open when the user changes. What the
+/// new user says to a room goes out over their own, never over that one.
+/// (On one thread the client finds the change and the message waiting
+/// together, and takes either first.)
+#[tokio::test]
+async fn what_a_new_user_says_is_not_said_over_the_last_users_session() {
+    let mock = Mock::start(Opts::default()).await;
+    let token = |n: usize| format!("token-{n}");
+    let cfg = ConnectionConfig::user("app", &token(0)).with_ws_uri(&mock.url());
+    let opts = ClientOptions::default().with_backoff(Duration::from_millis(1), Duration::from_millis(5));
+    let client = InstantAsync::with_options(cfg, opts).await.expect("connect to the fake server");
+    client.wait_until_ready().await.expect("a session");
+    for n in 1..=20 {
+        let (user, said) = (token(n), json!(token(n)));
+        let (changed, sent) = tokio::join!(
+            client.change_current_user(Some(&user)),
+            client.publish_topic("daemon", "mac", "who", &said),
+        );
+        changed.expect("another user");
+        sent.expect("taken to be sent");
+        let server = mock.clone();
+        let came = wait_until(2000, move || server.frames_with_op("client-broadcast").len() == n).await;
+        assert!(came.is_some(), "what user {n} said never came");
+    }
+    let opened_by: Vec<Value> =
+        mock.frames_with_op("init").into_iter().map(|(_, init)| init["refresh-token"].clone()).collect();
+    for (over, frame) in mock.frames_with_op("client-broadcast") {
+        assert_eq!(opened_by[over], frame["data"], "said over another user's session");
+    }
+}

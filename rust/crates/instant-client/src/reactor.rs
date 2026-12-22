@@ -6411,7 +6411,7 @@ mod tests {
     /// Hand one server message to the real handler. On a current-thread
     /// runtime it runs on the test's own thread, so the thread's counters in
     /// `instant_core::probe` see what it does.
-    async fn deliver(reactor: &Reactor, message: ServerMessage) {
+    pub(super) async fn deliver(reactor: &Reactor, message: ServerMessage) {
         deliver_over(&session_of(reactor), None, message).await;
     }
 

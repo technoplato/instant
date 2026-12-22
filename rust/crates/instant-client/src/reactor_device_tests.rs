@@ -11,6 +11,8 @@ use crate::connection::{ClientOptions, ConnectionConfig};
 use crate::durable::{Durable, DurableOptions};
 use crate::persist::page::{Order, Page};
 use crate::persist::{migrate_from_swift_sqlite_with, SwiftMigrationOptions};
+use crate::protocol::ServerMessage;
+use crate::reactor::tests::deliver;
 
 #[path = "../tests/support/swift_store.rs"]
 #[allow(dead_code)]
@@ -331,18 +333,34 @@ fn fact(attr: &str, value: serde_json::Value) -> crate::persist::device::Fact {
     }
 }
 
-/// A client with no server, whose host declared this catalog, and its store.
-async fn with_no_server(catalog: Vec<serde_json::Value>) -> (Reactor, Durable) {
+/// A client with no server, whose host declares nothing, and its store.
+async fn alone() -> (Reactor, Durable) {
     let durable = Durable::in_memory(DurableOptions::default()).expect("open a store");
     let nowhere = ConnectionConfig::admin("app", "tok").with_ws_uri("ws://127.0.0.1:9/runtime/session");
     let reactor = Reactor::open(nowhere, ClientOptions::default(), durable.clone()).await.expect("open the client");
+    (reactor, durable)
+}
+
+/// The same, whose host declared this catalog.
+async fn with_no_server(catalog: Vec<serde_json::Value>) -> (Reactor, Durable) {
+    let (reactor, durable) = alone().await;
     reactor.declare_attrs(serde_json::from_value(json!(catalog)).expect("a catalog")).await;
     (reactor, durable)
 }
 
-/// A client with no server: a board of `LINKED` notes in its rows, and
-/// `WAITING` writes no server has answered.
-async fn with_many_waiting() -> (Reactor, Durable, Vec<String>) {
+/// A session opens, and says this is what the app has.
+fn hello(catalog: Vec<serde_json::Value>) -> ServerMessage {
+    ServerMessage::InitOk {
+        session_id: "a session".to_string(),
+        client_id: None,
+        user: None,
+        auth: None,
+        attrs: Some(json!(catalog)),
+    }
+}
+
+/// Boards that link to their notes, and drafts of notes.
+fn of_boards_and_drafts() -> Vec<serde_json::Value> {
     let mut catalog: Vec<serde_json::Value> = Vec::new();
     for (space, names) in [("boards", ["id", "count"]), ("notes", ["id", "at"]), ("drafts", ["id", "text"])] {
         catalog.extend(names.map(|name| attribute(space, name, "blob", "one")));
@@ -351,7 +369,13 @@ async fn with_many_waiting() -> (Reactor, Durable, Vec<String>) {
     let mut link = attribute("boards", "notes", "ref", "many");
     link["reverse-identity"] = json!(["r-boards-notes", "notes", "boards"]);
     catalog.push(link);
-    let (reactor, durable) = with_no_server(catalog).await;
+    catalog
+}
+
+/// A client with no server: a board of `LINKED` notes in its rows, and
+/// `WAITING` writes no server has answered.
+async fn with_many_waiting() -> (Reactor, Durable, Vec<String>) {
+    let (reactor, durable) = with_no_server(of_boards_and_drafts()).await;
 
     let mut board = vec![fact("boards/id", json!(BOARD)), fact("boards/count", json!(0))];
     board.extend((0..LINKED).map(|n| fact("boards/notes", json!(note(n)))));
@@ -452,17 +476,28 @@ async fn reading_again_with_nothing_changed_lays_nothing() {
     assert_eq!(first.entities, again.entities);
 }
 
+/// Every session says the app's attributes, and they are seldom others than
+/// the last one said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_says_the_same_attributes_as_the_last_lays_nothing() {
+    let (reactor, durable, _) = with_many_waiting().await;
+    let named = [BOARD.to_string(), note(LINKED)];
+    deliver(&reactor, hello(of_boards_and_drafts())).await;
+    let (first, ..) = read_after(&reactor, &durable, &named).await;
+    deliver(&reactor, hello(of_boards_and_drafts())).await;
+    let (again, _, read) = read_after(&reactor, &durable, &named).await;
+    assert_eq!(read, 0, "nothing changed, and {read} triples were read to lay the writes again");
+    assert_eq!(first.entities, again.entities);
+}
+
 // ---------------------------------------------------------------------------
 // What a host is told when a write no server has answered comes, or goes
 // ---------------------------------------------------------------------------
 
 const FOLDER: &str = "00000000-0000-4000-b000-000000000001";
 
-/// ```text
-///   folder ──boards──▶ board ◀──board── note 1     goes when its board does
-///                                       note 2     stands alone
-/// ```
-async fn with_a_board_in_a_folder() -> (Reactor, Durable) {
+/// Folders of boards, and notes that go when their board does.
+fn of_folders() -> Vec<serde_json::Value> {
     let link = |space: &str, name: &str, holds: &str, back: &str| {
         let mut link = attribute(space, name, "ref", holds);
         link["reverse-identity"] = json!([format!("r-{space}-{name}"), "boards", back]);
@@ -475,7 +510,19 @@ async fn with_a_board_in_a_folder() -> (Reactor, Durable) {
         [("folders", "id"), ("boards", "id"), ("notes", "id"), ("notes", "text"), ("notes", "key")]
             .map(|(space, name)| attribute(space, name, "blob", "one")),
     );
-    let (reactor, durable) = with_no_server(catalog).await;
+    catalog
+}
+
+/// ```text
+///   folder ──boards──▶ board ◀──board── note 1     goes when its board does
+///                                       note 2     stands alone
+/// ```
+async fn with_a_board_in_a_folder() -> (Reactor, Durable) {
+    with_a_board_in_a_folder_of(of_folders()).await
+}
+
+async fn with_a_board_in_a_folder_of(declared: Vec<serde_json::Value>) -> (Reactor, Durable) {
+    let (reactor, durable) = with_no_server(declared).await;
     let of_note = |n: u32| {
         let id = note(n);
         vec![
@@ -579,4 +626,106 @@ async fn a_value_that_waits_for_its_attribute_is_told_and_shown_when_a_write_mak
     reactor.enqueue_write(json!([["add-attr", made]])).await.expect("held");
     assert_eq!(changed(&reactor, &durable).await, [note(2)]);
     assert_eq!(said(&all_of_it(&reactor).await, &note(2), "notes/mood"), Some(json!("calm")));
+}
+
+/// A host may name a link from its far end, before any session has said the
+/// link's own id. What changes is the row that holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_is_told_of_the_row_that_holds_a_link_named_from_its_far_end() {
+    let (reactor, durable) = with_a_board_in_a_folder().await;
+    let pinned = json!([["add-triple", BOARD, "boards/notes", note(2)]]);
+    let write = reactor.enqueue_named_as("pinned".into(), pinned, None, None).await.expect("held");
+    assert_eq!(changed(&reactor, &durable).await, [note(2)]);
+    assert_eq!(said(&all_of_it(&reactor).await, &note(2), "notes/board"), Some(json!(BOARD)));
+
+    reactor.discard_waiting(&[write.event_id().to_string()]).await.expect("taken back");
+    assert_eq!(changed(&reactor, &durable).await, [note(2)]);
+    assert_eq!(said(&all_of_it(&reactor).await, &note(2), "notes/board"), None);
+}
+
+/// What a waiting delete takes with it goes by the links the app has. The
+/// server says that notes go with their board, which this host never heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_is_told_of_what_reads_differently_when_the_server_says_other_attributes() {
+    let without_the_rule = || {
+        let mut catalog = of_folders();
+        catalog[0].as_object_mut().expect("a link").remove("on-delete");
+        catalog
+    };
+    let said_with_rows = ServerMessage::RefreshOk {
+        computations: None,
+        attrs: Some(json!(of_folders())),
+        processed_tx_id: None,
+        processed_isn: None,
+    };
+    for says_so in [hello(of_folders()), said_with_rows] {
+        let (reactor, durable) = with_a_board_in_a_folder_of(without_the_rule()).await;
+        reactor.enqueue_write(json!([["delete-entity", BOARD, "boards"]])).await.expect("held");
+        assert_eq!(changed(&reactor, &durable).await, sorted(&[FOLDER, BOARD, &note(1)]));
+        assert_eq!(all_of_it(&reactor).await.gone, [Eid::of(BOARD)]);
+
+        deliver(&reactor, says_so).await;
+        assert_eq!(changed(&reactor, &durable).await, [note(1)]);
+        assert_eq!(all_of_it(&reactor).await.gone, [Eid::of(BOARD), Eid::of(&note(1))]);
+    }
+}
+
+/// A write that names what neither the host nor the server ever said shows
+/// nothing. A session that says it brings the write out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_named_what_nobody_knew_is_told_and_shown_once_a_session_says_it() {
+    let (reactor, durable) = with_a_board_in_a_folder().await;
+    let calm = json!([["add-triple", note(2), "notes/mood", "calm"]]);
+    reactor.enqueue_named_as("calm".into(), calm, None, None).await.expect("held");
+    changed(&reactor, &durable).await;
+    assert_eq!(said(&all_of_it(&reactor).await, &note(2), "notes/mood"), None);
+
+    let mut catalog = of_folders();
+    let mut mood = attribute("notes", "mood", "blob", "one");
+    mood["id"] = json!("the server's id for it");
+    catalog.push(mood);
+    deliver(&reactor, hello(catalog)).await;
+    assert_eq!(changed(&reactor, &durable).await, [note(2)]);
+    assert_eq!(said(&all_of_it(&reactor).await, &note(2), "notes/mood"), Some(json!("calm")));
+}
+
+/// The server may hold a link at the other end than the host declares it.
+/// Another row holds it then, and the host is told of both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_is_told_of_both_rows_when_the_server_holds_a_link_the_other_way_round() {
+    let (reactor, durable) = with_a_board_in_a_folder().await;
+    let pinned = json!([["add-triple", note(2), "notes/board", BOARD]]);
+    reactor.enqueue_named_as("pinned".into(), pinned, None, None).await.expect("held");
+    assert_eq!(changed(&reactor, &durable).await, [note(2)]);
+
+    let mut catalog = of_folders();
+    catalog[0] = attribute("boards", "notes", "ref", "many");
+    catalog[0]["reverse-identity"] = json!(["r-boards-notes", "notes", "board"]);
+    deliver(&reactor, hello(catalog)).await;
+    assert_eq!(changed(&reactor, &durable).await, sorted(&[BOARD, &note(2)]));
+    let now = all_of_it(&reactor).await;
+    assert_eq!(said(&now, BOARD, "boards/notes"), Some(json!(note(2))));
+    assert_eq!(said(&now, &note(2), "notes/board"), None);
+}
+
+/// A host that declares nothing knows no attribute until a session says
+/// them, and shows nothing it wrote. All of it comes out then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_waits_is_told_and_shown_once_the_first_session_says_the_attributes() {
+    let (reactor, durable) = alone().await;
+    let named = json!([["add-triple", note(1), "notes/text", "by name"]]);
+    reactor.enqueue_named_as("named".into(), named, None, None).await.expect("held");
+    reactor.enqueue_write(json!([["add-triple", note(2), "an id", "by id"]])).await.expect("held");
+    changed(&reactor, &durable).await;
+    assert!(all_of_it(&reactor).await.entities.is_empty(), "no attribute is known");
+
+    let mut catalog = of_folders();
+    let mut mood = attribute("notes", "mood", "blob", "one");
+    mood["id"] = json!("an id");
+    catalog.push(mood);
+    deliver(&reactor, hello(catalog)).await;
+    assert_eq!(changed(&reactor, &durable).await, [note(1), note(2)]);
+    let now = all_of_it(&reactor).await;
+    assert_eq!(said(&now, &note(1), "notes/text"), Some(json!("by name")));
+    assert_eq!(said(&now, &note(2), "notes/mood"), Some(json!("by id")));
 }

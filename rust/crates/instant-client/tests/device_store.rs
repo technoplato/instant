@@ -431,6 +431,33 @@ async fn what_waits_stays_shown_when_the_user_changes_with_no_server() {
     reactor.stop().await;
 }
 
+/// A client that writes by the names of fields makes the attribute of one
+/// that nobody wrote before. The server has it once it took the write, and
+/// so has this client at its next launch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_field_first_written_here_is_known_at_the_next_launch() {
+    let mock = Mock::start(Opts { hold_transacts: true, ..Opts::default() }).await;
+    let path = temp_store("first-written-here");
+    let (reactor, durable) = open(&path, &mock.url()).await;
+    reactor.wait_for_attrs(Duration::from_secs(10)).await.expect("a session");
+    let calm = instant_core::value::Value::from_json(&json!({"mood": "calm"}));
+    let write = instant_core::instatx::tx("todos", "t1").update(calm);
+    let write = reactor.enqueue_chunks(&[write]).await.expect("held");
+    by_hand::request(&mock, "transact", 0).await;
+    mock.send(Ctl::ReplyTransact { idx: 0, ok: true });
+    write.confirmed().await.expect("the server takes it");
+    durable.flush().await.expect("flush");
+    reactor.stop().await;
+    drop((reactor, durable));
+
+    mock.stop_listening().await;
+    let (reactor, _durable) = open(&path, &mock.url()).await;
+    assert!(reactor.knows("todos", Some("mood")).await, "the field, with no server to ask");
+    let rows = reactor.device_read(Scope::of("todos")).await.expect("read the device");
+    assert_eq!(values(&rows, "todos/mood"), held(&[("t1", "calm")]));
+    reactor.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_device_says_which_entities_changed() {
     let mock = Mock::start(Opts::default()).await;

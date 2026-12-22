@@ -274,6 +274,36 @@ async fn a_write_naming_what_the_server_lacks_is_refused_here_and_never_sent() {
     reactor.stop().await;
 }
 
+/// The same of a write made while a session is open: the host names what the
+/// server lacks, and the server is never asked about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_made_in_a_session_naming_what_the_server_lacks_is_refused_here() {
+    let dir = temp_dir("lacks-now");
+    drop(swift_store(&dir));
+    let mock = Mock::start(Opts::default()).await;
+    let (reactor, durable) = open(&dir, &mock.url(), one_at_a_time()).await;
+    reactor.wait_for_attrs(Duration::from_secs(5)).await.unwrap();
+    let mut errors = reactor.subscribe_mutation_errors().await.unwrap();
+
+    let lost = json!([["add-triple", "e1", "todos/missing", "x"]]);
+    let fine = json!([["add-triple", "e2", "todos/title", "two"]]);
+    reactor.enqueue_named_as("m-lost".into(), lost, None, None).await.expect("held");
+    reactor.enqueue_named_as("m-fine".into(), fine, None, None).await.expect("held");
+
+    let error = tokio::time::timeout(Duration::from_secs(5), errors.recv())
+        .await
+        .expect("the write's owner is told")
+        .unwrap();
+    assert_eq!((error.client_event_id.as_str(), error.failure), ("m-lost", Failure::Invalid));
+    assert_eq!(error.server_type.as_deref(), Some("validation-failed"));
+    assert_eq!(error.message, "Could not resolve 'todos/missing' from the attrs returned by init-ok.");
+
+    eventually("the outbox empties", async || stored_steps(&durable).await.is_empty()).await;
+    let went = json!([["add-triple", "e2", attr_id("todos", "title"), "two"]]);
+    assert_eq!(sent(&mock), vec![("m-fine".to_string(), went)]);
+    reactor.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_brought_across_is_sent_again_under_the_servers_ids() {
     let dir = temp_dir("again");
