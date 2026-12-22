@@ -542,7 +542,7 @@ fn what_the_device_holds_is_read_with_no_query_open_and_its_changes_are_named() 
         device_titles(&store.device_read(all.clone()).unwrap()) == pairs(&[("t1", "one"), ("t2", "two")])
     });
     signals.until_true("the listener hears the rows arrive", || heard.0.load(Ordering::SeqCst) > 0);
-    let changed = store.device_changes().unwrap();
+    let changed = store.device_changes(false).unwrap();
     assert!(!changed.all);
     let mut named = changed.ids.clone();
     named.sort();
@@ -651,7 +651,7 @@ fn a_large_swift_stores_rows_are_brought_behind_an_open_store() {
     let rows = wire::decode_device_rows(&store.device_read(all.clone()).unwrap()).expect("device rows");
     assert_eq!(rows.entities.len(), NOTES);
     signals.until_true("the listener hears the rows are in", || heard.0.load(Ordering::SeqCst) > 0);
-    assert!(store.device_changes().unwrap().all, "any entity may have changed");
+    assert!(store.device_changes(false).unwrap().all, "any entity may have changed");
     store.close();
 
     // The next launch has nothing to bring, and the Swift file is as it was.

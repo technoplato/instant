@@ -302,7 +302,7 @@ extension FfiStore {
 
 extension RustEngine {
   /// Calls `changed` each time the device's copy changes, until the store is closed. It runs on one of the client's
-  /// threads and must return at once: note it, and ask `store.deviceChanges()` from a thread of the host's.
+  /// threads and must return at once: note it, and ask `store.deviceChanges(settled:)` from a thread of the host's.
   public func watchDevice(_ changed: @escaping @Sendable () -> Void) throws {
     try store.watchDevice(listener: DeviceListener(changed))
   }

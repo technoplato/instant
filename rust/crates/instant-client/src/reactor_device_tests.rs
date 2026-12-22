@@ -732,7 +732,8 @@ async fn what_waits_is_told_and_shown_once_the_first_session_says_the_attributes
 
 /// A query's rows are shown before the store has written them. A host that
 /// was shown them, and asks what changed on the device next, is told of them
-/// whatever else the store is still at.
+/// whatever else the store is still at. With none on their way it does not
+/// wait for what the store is at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rows_a_host_was_shown_are_among_the_changes_it_waits_for() {
     let (reactor, durable) = with_a_board_in_a_folder().await;
@@ -746,6 +747,9 @@ async fn rows_a_host_was_shown_are_among_the_changes_it_waits_for() {
         let _ = busy.recv();
         Ok(())
     });
+    let at_once = tokio::time::timeout(std::time::Duration::from_secs(5), reactor.settled_device_changes()).await;
+    assert!(at_once.expect("it waited for something else").expect("told").ids.is_empty());
+
     let rows = json!([{"data": {"datalog-result": {"join-rows": [[
         [note(2), "notes/id", note(2), 9], [note(2), "notes/text", "the server's", 9],
     ]]}}}]);

@@ -1849,9 +1849,17 @@ impl FfiStore {
     /// The entities of the device's copy that changed since this was last
     /// asked: by a result of the server's, by a write of this device's made,
     /// taken or refused, or by an older store's rows brought over.
-    pub fn device_changes(&self) -> Result<FfiDeviceChanged, FfiError> {
+    ///
+    /// A query's rows are shown before the store has written them. With
+    /// `settled` this waits until it has written all that was shown so far:
+    /// for a host about to read the device's copy beside what it shows.
+    pub fn device_changes(&self, settled: bool) -> Result<FfiDeviceChanged, FfiError> {
         self.called();
-        let changed = self.block(self.reactor.take_device_changes())?;
+        let changed = if settled {
+            self.block(self.reactor.settled_device_changes())?.map_err(store_error)?
+        } else {
+            self.block(self.reactor.take_device_changes())?
+        };
         Ok(FfiDeviceChanged {
             ids: changed.ids.iter().filter_map(|id| id.to_text()).collect(),
             all: changed.all,

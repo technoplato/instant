@@ -98,6 +98,9 @@ impl Changes {
 #[derive(Default)]
 pub(super) struct DeviceState {
     changes: Arc<Changes>,
+    /// Held once more by each job that is still to note a change a host was
+    /// shown already.
+    to_note: Arc<()>,
     /// Held by whoever is bringing an older store's file records: a second
     /// bringer waits, then finds none left.
     older_files: Arc<tokio::sync::Mutex<()>>,
@@ -146,6 +149,7 @@ pub(super) struct Gathered {
     /// What a write names is not removed, whoever lets go of it.
     waiting: Arc<Waiting>,
     changes: Arc<Changes>,
+    _to_note: Arc<()>,
 }
 
 impl Gathered {
@@ -234,6 +238,7 @@ pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Optio
         removable,
         waiting,
         changes: device.changes.clone(),
+        _to_note: device.to_note.clone(),
     })
 }
 
@@ -377,10 +382,11 @@ pub(super) fn catalog_changed(s: &ReactorState) {
 fn tell_what_is_reached(s: &ReactorState) {
     let Some(durable) = &s.writes.durable else { return };
     let waiting = waiting(s);
-    let changes = s.device.changes.clone();
+    let (changes, to_note) = (s.device.changes.clone(), s.device.to_note.clone());
     // Sent here.
     drop(durable.begin_read(move |tx| {
         changes.note(tx.reached(&waiting)?);
+        drop(to_note);
         Ok(())
     }));
 }
@@ -464,7 +470,18 @@ impl Reactor {
     /// the store is still to write: a host that was shown a query's rows and
     /// reads the device next finds them there.
     pub async fn settled_device_changes(&self) -> Result<DeviceChanged> {
-        Ok(self.take_device_changes().await)
+        let (noted, changes) = {
+            let s = self.state.read().await;
+            // A read comes behind every job sent so far. Nobody waits for one
+            // when no job holds this.
+            let on_its_way = Arc::strong_count(&s.device.to_note) > 1;
+            let durable = s.writes.durable.as_ref().filter(|_| on_its_way);
+            (durable.map(|durable| durable.begin_read(|_| Ok(()))), s.device.changes.clone())
+        };
+        if let Some(noted) = noted {
+            noted.await?;
+        }
+        Ok(changes.take())
     }
 
     /// Bring entities an older store held into the device's copy: each is
