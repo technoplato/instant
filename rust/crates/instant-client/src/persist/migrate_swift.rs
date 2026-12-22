@@ -68,6 +68,13 @@ const SOURCE: &str = "swift-sqlite";
 /// Where the digest of the Swift file's sign-in is kept in `meta`.
 const SIGN_IN: &str = "swift/sign-in-sha256";
 
+/// How many launches in a row stop because the Swift file cannot be read for
+/// now. The next one goes on from the store as it is: a file that stays shut
+/// must not keep an app from opening.
+const STOPS: u32 = 3;
+/// Where those launches are counted in `meta`.
+const STOPPED: &str = "swift/stopped-launches";
+
 /// The key of the Swift file's `instant_sync_metadata` that says the Swift
 /// client is taking back what a store holds beyond the file, and is not done.
 /// Its value names the store: the copy's `migrated_at_ms`, or [`ALL_OF_IT`].
@@ -309,7 +316,7 @@ fn migrate(
         if let Some((app_id, origin)) = owner {
             super::bound_to(&copy.store, app_id, origin)?;
         }
-        match copy.since(swift_db)? {
+        match copy.since_at_a_launch(swift_db, rust_db)? {
             Since::TakenBack => set_aside = Some(copy.set_aside(rust_db, true)?),
             Since::MovedOn => set_aside = Some(copy.set_aside(rust_db, false)?),
             // It keeps what it holds: the file is read into it.
@@ -446,17 +453,36 @@ impl Copy {
             _ if mark.is_none() => return Ok(Since::NeverRead),
             _ => {}
         }
-        let kept = |key: &str| -> Result<Option<String>> {
-            optional(self.store.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)))
-        };
         for (key, value) in &now.counters {
-            if kept(&format!("swift/{key}"))?.as_ref() != Some(value) {
+            if self.kept(&format!("swift/{key}"))?.as_ref() != Some(value) {
                 return Ok(Since::MovedOn);
             }
         }
         // A store an earlier build made says nothing of the sign-in.
-        let as_copied = kept(SIGN_IN)?.is_none_or(|sign_in| sign_in == now.sign_in);
+        let as_copied = self.kept(SIGN_IN)?.is_none_or(|sign_in| sign_in == now.sign_in);
         Ok(if as_copied { Since::AsCopied } else { Since::MovedOn })
+    }
+
+    /// [`Copy::since`] for a launch over the store at `rust_db`. One that
+    /// cannot tell fails, [`STOPS`] times in a row at most.
+    fn since_at_a_launch(&self, swift_db: &Path, rust_db: &Path) -> Result<Since> {
+        let stopped = self.kept(STOPPED)?.and_then(|count| count.parse().ok()).unwrap_or(0);
+        let (count, since) = match self.since(swift_db) {
+            Err(why) if why.may_pass() && stopped < STOPS => (stopped + 1, Err(why)),
+            Err(why) if why.may_pass() => {
+                tracing::warn!("instant-client: the Swift file stays shut, and its copy is gone on from: {why}");
+                (stopped, Ok(Since::AsCopied))
+            }
+            since => (0, since),
+        };
+        if count != stopped {
+            Store::open(rust_db, OpenOptions::default())?.write(|tx| tx.count_stopped_launches(count))?;
+        }
+        since
+    }
+
+    fn kept(&self, key: &str) -> Result<Option<String>> {
+        optional(self.store.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)))
     }
 
     /// Put the store's file aside, under a name that says which copy it was.
@@ -1052,6 +1078,17 @@ impl Tx<'_> {
             None => Ok(None),
             Some(json) => receipt_of(&json).map(Some),
         }
+    }
+
+    fn count_stopped_launches(&mut self, count: u32) -> Result<()> {
+        match count {
+            0 => self.exec("DELETE FROM meta WHERE key = ?1", [STOPPED])?,
+            count => self.exec(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![STOPPED, count.to_string()],
+            )?,
+        };
+        Ok(())
     }
 
     /// A value of the Swift client's sync bookkeeping, as it was stored
