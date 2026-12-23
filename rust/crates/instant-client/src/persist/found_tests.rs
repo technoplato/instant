@@ -400,8 +400,10 @@ async fn a_long_run_is_put_into_the_tables_by_itself_and_never_before_a_job_that
     for table in &FINDING[..3] {
         assert_eq!(number(&format!("SELECT COUNT(*) FROM {table}")), i64::from(notes), "{table}");
     }
-    assert_eq!(durable.metrics().since(&opened).commits, 1 + run.div_ceil(A_PART as u64), "a part a commit");
+    // The file shows a commit before the thread that made it has counted it:
+    // once the thread answers, it has.
     assert_eq!(durable.read(|tx| tx.run_rows()).await.expect("count the run"), 0);
+    assert_eq!(durable.metrics().since(&opened).commits, 1 + run.div_ceil(A_PART as u64), "a part a commit");
     drop((durable, file));
     let _ = std::fs::remove_dir_all(&dir);
 }

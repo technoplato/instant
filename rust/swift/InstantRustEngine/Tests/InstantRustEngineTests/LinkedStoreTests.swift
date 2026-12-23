@@ -97,7 +97,7 @@ import Testing
 
   /// A store asked to answers a query no server has answered from the writes it holds, read by the attributes the
   /// host declared: what a screen that reads its own writes needs before any session.
-  @Test func aStoreAskedToShowsWhatItWroteBeforeAnySession() throws {
+  @Test(.timeLimit(.minutes(1))) func aStoreAskedToShowsWhatItWroteBeforeAnySession() async throws {
     let file = try temporaryStore()
     defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
     let declared = """
@@ -130,8 +130,9 @@ import Testing
       guard written > 0 else { return }
       #expect(try mirror.apply(buffer.prefix(Int(written)), with: LineBuilder()) == .applied)
     }
-    // The first answer, with no row, comes with a signal and is not waited for here: a write's rows are ready
-    // to pull when the write returns.
+    // The question is open once its first answer is in, with no row. From then on a write's rows are ready to pull when
+    // the write returns.
+    while heard.all.isEmpty { try await Task.sleep(for: .milliseconds(1)) }
     func triple(_ attribute: String, _ value: String) -> String {
       #"{"insert":{"_0":{"attributeID":"\#(attribute)","entityID":"\#(lineID(1))","txID":"t","#
         + #""txTime":{"milliseconds":1},"value":{"string":{"_0":"\#(value)"}}}}}"#
