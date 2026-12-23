@@ -83,6 +83,6 @@ pub(super) fn apply(
     sub.last_resubscribe_at = None;
 
     // The same entities on disk, when the client has a store.
-    super::writes::base_changed(state, hash, diff);
+    super::writes::base_changed(state, hash, diff, false);
     true
 }

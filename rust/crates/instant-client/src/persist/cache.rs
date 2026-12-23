@@ -12,6 +12,7 @@ use super::codec::{read_datoms, AttrId};
 use super::{EntityRows, Error, Result, Tx};
 use instant_core::compact::{SVal, Uuid};
 use rusqlite::params;
+use std::collections::HashMap;
 
 /// What the server said about a query's result, beside its entities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,7 +320,7 @@ impl Tx<'_> {
     /// A peer's frame that names the entity is not looked into: until it is
     /// folded into the rows it counts as one that says them all.
     pub(super) fn said_by_results(&self, e: &[u8], triples: &[(&str, &SVal)]) -> Result<Vec<bool>> {
-        if triples.is_empty() || self.a_frame_names(e)? {
+        if triples.is_empty() || self.named_by_frames(&[e])?[0] {
             return Ok(vec![true; triples.len()]);
         }
         let mut said = vec![false; triples.len()];
@@ -349,20 +350,51 @@ impl Tx<'_> {
         Ok(said)
     }
 
-    /// Whether a frame a peer gave, over a stored result, names the entity
-    /// kept under `e`.
-    fn a_frame_names(&self, e: &[u8]) -> Result<bool> {
-        if self.known.peer_segments == 0 {
-            return Ok(false);
+    /// Which of the entities kept under these keys a stored result holds, or
+    /// a peer's frame over one names.
+    pub(super) fn held_by_results(&self, keys: &[&[u8]]) -> Result<Vec<bool>> {
+        // Past this many, all the keys of the results are read once: that
+        // costs less than to search each result for each.
+        const FEW: usize = 32;
+        let mut held = self.named_by_frames(keys)?;
+        if keys.len() <= FEW {
+            let mut find = self.tx.prepare_cached(
+                "SELECT EXISTS (
+                   SELECT 1 FROM queries q CROSS JOIN query_entities h ON h.q_id = q.q_id AND h.e = ?1)",
+            )?;
+            for (e, held) in keys.iter().zip(&mut held) {
+                *held = *held || find.query_row([e], |r| r.get(0))?;
+            }
+            return Ok(held);
+        }
+        let places: HashMap<&[u8], usize> = keys.iter().enumerate().map(|(at, e)| (*e, at)).collect();
+        let mut all = self.tx.prepare_cached("SELECT e FROM query_entities")?;
+        let mut all = all.query(())?;
+        while let Some(row) = all.next()? {
+            if let Some(at) = places.get(blob(row, 0)?) {
+                held[*at] = true;
+            }
+        }
+        Ok(held)
+    }
+
+    /// Which of the entities kept under these keys a frame names that a peer
+    /// gave over a stored result.
+    fn named_by_frames(&self, keys: &[&[u8]]) -> Result<Vec<bool>> {
+        let mut named = vec![false; keys.len()];
+        if self.known.peer_segments == 0 || keys.is_empty() {
+            return Ok(named);
         }
         let mut results = self.tx.prepare_cached("SELECT DISTINCT q_id FROM peer_segments")?;
         let results = results.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
         for q_id in results {
-            if self.peer_segments_of(q_id)?.segments.iter().any(|segment| segment.find(e).is_some()) {
-                return Ok(true);
+            for segment in self.peer_segments_of(q_id)?.segments {
+                for (e, named) in keys.iter().zip(&mut named) {
+                    *named = *named || segment.find(e).is_some();
+                }
             }
         }
-        Ok(false)
+        Ok(named)
     }
 
     /// Note that a stored result was just used, so it is evicted last.

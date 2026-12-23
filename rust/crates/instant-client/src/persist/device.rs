@@ -28,10 +28,11 @@
 //! When an entity goes:
 //!
 //! - this device deleted it, and the server took the write;
-//! - a query that held it stopped holding it, no other open query holds it,
-//!   and the device holds nothing of it that the query did not state. An
-//!   entity this device changed since a query last stated it stays (a row
-//!   moved to another list has left the first list's result, not the device).
+//! - a query that held it stopped holding it, no other result that is kept
+//!   holds it, and the device holds nothing of it that the query did not
+//!   state. An entity this device changed since a query last stated it stays
+//!   (a row moved to another list has left the first list's result, not the
+//!   device).
 //!
 //! A read may carry a page ([`super::page`]): the part of its filter, order
 //! and bound the store answers itself, from an index, so that a host is
@@ -312,7 +313,6 @@ pub(super) fn sort(facts: &mut Vec<Fact>) {
 pub struct Kept {
     /// `namespace/label`.
     pub name: Arc<str>,
-    pub link: bool,
     pub many: bool,
 }
 
@@ -449,7 +449,8 @@ pub struct Brought<'a> {
     /// What changed since the device last took the result, when that is
     /// known: `diff` itself, or a part of it where `diff` says all there is.
     pub change: Option<&'a CompactDiff>,
-    /// Each attribute of the diff, by the number its triples carry.
+    /// Each attribute the result ever stated, by the number its triples
+    /// carry.
     pub kept: &'a [Option<Kept>],
     pub coverage: &'a Coverage,
     /// The entities that left the result which no other open query holds
@@ -457,6 +458,9 @@ pub struct Brought<'a> {
     pub removable: &'a [Eid],
     /// The result holds every transaction of the server's up to this one.
     pub upto: i64,
+    /// This device's writes that the server took as later ones: they stand
+    /// over what the result says.
+    pub(crate) since: &'a Arc<Waiting>,
 }
 
 /// What the device holds of an entity once an answer said `new` of it.
@@ -888,6 +892,11 @@ impl Tx<'_> {
     /// Take one change of a query's result. Returns the entities whose rows
     /// changed.
     pub(crate) fn device_merge(&mut self, brought: &Brought<'_>) -> Result<Vec<Eid>> {
+        // Apart from the kept one, which holds the writes nobody answered.
+        let mut since = Laid::default();
+        if !brought.since.writes.is_empty() {
+            since.follow(self, brought.since)?;
+        }
         let many: HashSet<&str> =
             brought.kept.iter().flatten().filter(|kept| kept.many).map(|kept| &*kept.name).collect();
         let changed_at: HashMap<&Eid, (&CompactDiff, usize)> = brought.change.map_or_else(HashMap::new, |change| {
@@ -931,7 +940,18 @@ impl Tx<'_> {
                 (Some(held), Some((change, at))) => self.unsaid(key, held, &new, change, *at, brought)?,
                 _ => Vec::new(),
             };
-            let entity = merged(held, new, brought.coverage, &many, &unsaid);
+            let mut entity = merged(held, new, brought.coverage, &many, &unsaid);
+            if since.touches(id) {
+                let Some(facts) = since.lay(id, Some(Arc::new(entity.facts)), 0) else {
+                    // This device has deleted it since.
+                    if old.is_some() {
+                        self.device_drop(key, id, old.as_ref(), &mut rows)?;
+                        changed.push(id.clone());
+                    }
+                    continue;
+                };
+                entity = Entity { facts: Arc::unwrap_or_clone(facts), local: true };
+            }
             if held == Some(&entity) {
                 if behind.is_some() {
                     // It comes now, as it is: whoever reads the rows finds
@@ -949,6 +969,7 @@ impl Tx<'_> {
         if !brought.removable.is_empty() {
             let stated: HashSet<&str> = brought.kept.iter().flatten().map(|kept| &*kept.name).collect();
             let keys = SortedKeys::of(brought.removable.iter());
+            let mut going = Vec::new();
             for (at, key) in keys.iter() {
                 let Some(old) = self.device_held(key)? else { continue };
                 // Held beyond what the query stated, or changed here since:
@@ -957,9 +978,15 @@ impl Tx<'_> {
                     .entity
                     .as_ref()
                     .is_none_or(|held| held.local || held.facts.iter().any(|fact| !stated.contains(&*fact.attr)));
-                if stays {
-                    continue;
+                if !stays {
+                    going.push((at, key, old));
                 }
+            }
+            // Nor has one that a query nobody has open now was answered
+            // with: what is kept of that answer is shown when it is asked
+            // again.
+            let kept = self.held_by_results(&going.iter().map(|(_, key, _)| *key).collect::<Vec<_>>())?;
+            for ((at, key, old), _) in going.into_iter().zip(kept).filter(|(_, is_kept)| !is_kept) {
                 let id = &brought.removable[at];
                 self.device_drop(key, id, Some(&old), &mut rows)?;
                 changed.push(id.clone());

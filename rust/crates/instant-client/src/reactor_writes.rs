@@ -645,6 +645,8 @@ impl Reactor {
                     tx_steps: core_steps(&steps).into(),
                     tx_steps_json: steps,
                     tx_id: if confirmed { row.tx_id } else { None },
+                    // It was marked behind the rows it went into.
+                    taken_as: if confirmed { row.tx_id } else { None },
                     confirmed_at: confirmed.then(|| s.clock.now()),
                     created_at_ms: row.created_at_ms,
                     given: if row.offered { Given::Yes } else { Given::No },
@@ -2697,9 +2699,13 @@ fn note_shown(
 /// to hold the base it applies to. Otherwise the whole base is written, once,
 /// and later changes are written as diffs again.
 ///
+/// The device's rows are told what changed too, and all there is when the
+/// server was `asked`: of an answer that is what it was when the query was
+/// last open nothing is news, and a row may say otherwise since.
+///
 /// Called before the writes the server has not passed are put back on the
 /// store: what goes to disk is the server's result and never a local write.
-pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>) {
+pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked: bool) {
     if s.writes.durable.is_none() {
         return;
     }
@@ -2714,12 +2720,16 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
             false
         }
     };
+    // Written as it is, or gone along with all there is.
+    let (patch, change) = if in_step { (diff, None) } else { (None, diff) };
+    let base = s.queries.get(hash).and_then(|sub| sub.server_store.as_ref());
+    let whole = base.filter(|_| asked || patch.is_none()).map(|base| base.whole());
     // The device's one copy of every entity takes the same change, in the
     // same transaction as the query's own rows.
-    let device = super::device_rt::gather(s, hash, &left);
+    let Some(says) = whole.as_ref().or(patch.as_ref()) else { return };
+    let device = super::device_rt::gather(s, hash, says, &left);
     let Some(durable) = &s.writes.durable else { return };
     let Some(sub) = s.queries.get_mut(hash) else { return };
-    let Some(store) = sub.server_store.as_ref() else { return };
     let (version, processed_tx_id) = (sub.version, sub.processed_tx_id);
     let lost = {
         let standing = standing.clone();
@@ -2733,13 +2743,11 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
     };
     let key = hash.to_string();
 
-    // Written as it is, or gone along with all there is.
-    let (patch, change) = if in_step { (diff, None) } else { (None, diff) };
     if let Some(diff) = patch {
-        if diff.is_empty()
+        let is_kept = diff.is_empty()
             && sub.on_disk.sent == Some((version, processed_tx_id))
-            && !sub.beside_is_unsaved()
-        {
+            && !sub.beside_is_unsaved();
+        if is_kept && !asked {
             return;
         }
         sub.on_disk.sent = Some((version, processed_tx_id));
@@ -2748,15 +2756,18 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
         durable.submit_or(
             "keep a query's changed rows",
             move |tx| {
-                let rows = EncodedDiff::of(&diff);
-                tx.patch_query(&key, version, processed_tx_id, rows.removed(), rows.upserted())?;
+                if !is_kept {
+                    let rows = EncodedDiff::of(&diff);
+                    tx.patch_query(&key, version, processed_tx_id, rows.removed(), rows.upserted())?;
+                }
                 if let Some((page_info, aggregate)) = &beside {
                     tx.set_query_beside(&key, page_info.as_deref(), aggregate.as_deref())?;
                 }
                 // Behind all the answer says: what a host is shown is held
                 // to it.
                 if let Some(device) = &device {
-                    device.take(tx, &key, &diff, Some(&diff), &Answered::Changed(&diff))?;
+                    let says = whole.as_ref().unwrap_or(&diff);
+                    device.take(tx, &key, says, Some(&diff), &Answered::Changed(&diff))?;
                 }
                 Ok(())
             },
@@ -2766,7 +2777,7 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
     }
 
     // The disk does not hold this base: write all of it.
-    let whole = store.whole();
+    let Some(whole) = whole else { return };
     let (page_info, aggregate) = sub.beside_text();
     sub.beside_saved();
     let meta = QueryMeta {

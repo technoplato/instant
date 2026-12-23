@@ -561,6 +561,9 @@ struct PendingMutation {
     tx_steps_json: Value,
     /// Server-assigned tx-id, set when TransactOk arrives.
     tx_id: Option<i64>,
+    /// The transaction as of which its values are in the device's rows
+    /// ([`device_rt::took`]).
+    taken_as: Option<i64>,
     /// When the server confirmed this write, by the reactor's clock. `None`
     /// until it does.
     confirmed_at: Option<Instant>,
@@ -2552,6 +2555,7 @@ impl Reactor {
             None => false,
         };
         if remove {
+            device_rt::closes(&s, &hash);
             s.queries.remove(&hash);
             s.requests
                 .retain(|_, r| !matches!(r, Request::AddQuery(h) if h == &hash));
@@ -3602,6 +3606,7 @@ impl Reactor {
                 m.confirmed_at
                     .is_some_and(|at| now.saturating_duration_since(at) > keep)
             });
+            device_rt::left_early(s, &gone);
         }
         gone
     }
@@ -3654,8 +3659,9 @@ impl Reactor {
                 sub.note_isn(processed_isn.as_ref());
                 sub.resubscribe_in_flight = false;
             }
-            writes::base_changed(s, &hash, diff);
+            writes::base_changed(s, &hash, diff, true);
             writes::twice::query_answered(cx, s, &hash);
+            device_rt::restate(s);
 
             // Clean up confirmed mutations.
             let cleaned = Self::cleanup_confirmed_mutations(s);
@@ -3826,7 +3832,7 @@ impl Reactor {
                     updated.push(hash.clone());
                 }
             }
-            writes::base_changed(s, &hash, diff);
+            writes::base_changed(s, &hash, diff, false);
         }
 
         // Instant's `refresh-ok` carries a session-wide `processed-tx-id`

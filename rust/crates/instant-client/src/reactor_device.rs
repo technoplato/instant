@@ -5,6 +5,7 @@
 //! ```text
 //!   a query's base changed ─▶ gather (names, coverage, who else holds) ─▶ job
 //!   the server took writes ─▶ their steps and the catalog ─────────────▶ job
+//!   one speaks over another ▶ restate (what the open answers say) ─────▶ job
 //!   a write came or went ───▶ what it changes and does not name ───────▶ read
 //!   the attributes changed ─▶ what the waiting writes now change ──────▶ read
 //!   a host reads ───────────▶ the unanswered writes and the catalog ───▶ read
@@ -18,6 +19,29 @@
 //! things happen: a read never sees a write as unanswered and taken at once
 //! out of order.
 //!
+//! # What a row says
+//!
+//! Several answers may speak of one entity, and so may this device's own
+//! writes. They arrive in any order, and the device has one row for them
+//! all. The server's transactions are the clock: an answer holds all of them
+//! up to one, a write was taken as one. Of each field the row says what the
+//! newest of them does:
+//!
+//! ```text
+//!   an answer up to 7:   text "a"  ─────────────╮
+//!   this device's write, taken as 8:   text "b" ┼─▶  "b", in whichever order they came
+//!   an answer up to 9:   text "a"  ─────────────╯    and then "a": someone put it back
+//! ```
+//!
+//! Most of that is settled as each is written: the answer goes over the row,
+//! and over it go the writes taken as later transactions than it holds
+//! ([`taken_since`]). What cannot be seen from there is put down as a doubt
+//! ([`Doubts`]): a row that an answer newer than what was just written also
+//! speaks of. The server is silent about an answer that is what it was, and
+//! that silence is news too, when a write or another answer said otherwise
+//! meanwhile. At the end of each step the open answers say the rows in doubt
+//! once more, the oldest first ([`restate`]).
+//!
 //! A read may be for a question, and is then held to the server's last answer
 //! to it ([`crate::persist::answered`]). The store knows the answer; how far
 //! the server has gone on since without changing it is known here, and goes
@@ -25,15 +49,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use instant_core::attrs::AttrsStore;
-use instant_core::compact::{CompactDiff, Eid};
+use instant_core::compact::{CompactDiff, CompactStore, Datom, Eid};
 use instant_core::store::step_changes_attrs;
+use instant_core::utils::object::immutable_deep_merge;
 use instant_core::value::Value as CoreValue;
 use tokio::sync::watch;
 
 use super::writes::AsOf;
-use super::{Attributes, PendingMutation, Reactor, ReactorState, Steps};
+use super::{Attributes, PendingMutation, QuerySub, Reactor, ReactorState, Steps};
 use crate::error::{ClientError, Result};
 use crate::persist::answered::{Answered, Asking, Spoken, Told};
 use crate::persist::device::{Brought, Coverage, Follow, Kept, Rows, Scope};
@@ -135,6 +161,64 @@ pub(super) struct DeviceState {
     waiting: Mutex<Option<Worked>>,
     not_kept: Arc<Mutex<NotKept>>,
     asked: Asked,
+    doubts: Doubts,
+}
+
+/// The rows that may say something older than an open answer does.
+#[derive(Default)]
+struct Doubts {
+    /// Each with a transaction: the answers that have come to it say the row
+    /// again.
+    rows: Arc<Mutex<HashMap<Eid, i64>>>,
+    /// Up to this transaction, each open answer that holds what a write of
+    /// this device's changed says of it what the write does, or the row is
+    /// in doubt.
+    held_to: i64,
+}
+
+impl Doubts {
+    fn note(&self, id: &Eid, from: i64) {
+        note_in(&mut lock(&self.rows), id, from);
+    }
+}
+
+fn note_in(rows: &mut HashMap<Eid, i64>, id: &Eid, from: i64) {
+    match rows.get_mut(id) {
+        Some(held) => *held = from.min(*held),
+        None => {
+            rows.insert(id.clone(), from);
+        }
+    }
+}
+
+impl DeviceState {
+    /// Names and coverage are read by these attributes from here on.
+    fn reads_by(&mut self, attrs: &AttrsStore) {
+        let is_read_by = |held: &Attributes| Arc::ptr_eq(held, &attrs.attrs);
+        if !self.read_by.as_ref().is_some_and(is_read_by) || self.coverage.len() > 512 {
+            self.read_by = Some(attrs.attrs.clone());
+            self.kept.clear();
+            self.coverage.clear();
+        }
+    }
+
+    fn name(&mut self, attrs: &AttrsStore, id: &Arc<str>) -> Option<Kept> {
+        if let Some(kept) = self.kept.get(id) {
+            return kept.clone();
+        }
+        let kept = attrs.get_attr(id).map(|attr| Kept { name: name_of(attr), many: !attr.has_ea() });
+        self.kept.insert(id.clone(), kept.clone());
+        kept
+    }
+
+    fn covers(&mut self, attrs: &AttrsStore, hash: &str, query: &serde_json::Value) -> Arc<Coverage> {
+        if let Some(coverage) = self.coverage.get(hash) {
+            return coverage.clone();
+        }
+        let coverage = Arc::new(Coverage::of(query, attrs));
+        self.coverage.insert(hash.to_string(), coverage.clone());
+        coverage
+    }
 }
 
 /// The questions reads were for, as far as the reactor has to know of them.
@@ -195,16 +279,38 @@ fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// What an answer is to the device's rows, beside what it says.
+struct Speaker {
+    /// Each attribute it ever stated, by the number its triples carry.
+    kept: Vec<Option<Kept>>,
+    coverage: Arc<Coverage>,
+    /// It holds every transaction of the server's up to this one.
+    upto: i64,
+    /// This device's writes that the server took as later ones.
+    since: Arc<Waiting>,
+}
+
+impl Speaker {
+    /// Write what it says into the device's rows ([`Brought`]).
+    fn says(
+        &self,
+        tx: &mut Tx<'_>,
+        diff: &CompactDiff,
+        change: Option<&CompactDiff>,
+        removable: &[Eid],
+    ) -> crate::persist::Result<Vec<Eid>> {
+        let Speaker { kept, coverage, upto, since } = self;
+        tx.device_merge(&Brought { diff, change, kept, coverage, removable, upto: *upto, since })
+    }
+}
+
 /// What one change of a query's base needs beside the change, gathered
 /// under the state lock for the store's thread.
 pub(super) struct Gathered {
-    kept: Vec<Option<Kept>>,
-    coverage: Arc<Coverage>,
+    speaker: Speaker,
     removable: Vec<Eid>,
     /// What a write names is not removed, whoever lets go of it.
     waiting: Arc<Waiting>,
-    /// The base holds every transaction of the server's up to this one.
-    upto: i64,
     /// When a host read the device's rows for this query.
     asked: Option<Judging>,
     changes: Arc<Changes>,
@@ -229,14 +335,7 @@ impl Gathered {
             [] => Vec::new(),
             some => tx.unwritten(some, &self.waiting)?,
         };
-        let mut changed = tx.device_merge(&Brought {
-            diff,
-            change,
-            kept: &self.kept,
-            coverage: &self.coverage,
-            removable: &removable,
-            upto: self.upto,
-        })?;
+        let mut changed = self.speaker.says(tx, diff, change, &removable)?;
         if let Some(asked) = &self.asked {
             let told = tx.answered(key, answered, &self.waiting)?;
             asked.over(tx);
@@ -263,12 +362,16 @@ fn entity_of(step: &[CoreValue]) -> Option<&str> {
     step.get(1).and_then(CoreValue::as_str)
 }
 
-/// Gather what the device's copy needs to take a change of `hash`'s base,
-/// since whose last copy on disk `removed` left the result. One that came
-/// back is not removed.
-pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Option<Gathered> {
+/// Gather what the device's copy needs to take what `hash`'s base `says`
+/// anew, since whose last copy on disk `removed` left the result. One that
+/// came back is not removed.
+///
+/// Called once the base is as the server says, with no write on it.
+pub(super) fn gather(s: &mut ReactorState, hash: &str, says: &CompactDiff, removed: &[Eid]) -> Option<Gathered> {
     let asked = s.device.asked.about(hash);
     let waiting = if removed.is_empty() && asked.is_none() { Waiting::none() } else { waiting(s) };
+    let upto = s.queries.get(hash)?.processed_tx_id.unwrap_or(0);
+    let since = taken_since(s, upto);
     let ReactorState {
         catalogs,
         queries,
@@ -276,57 +379,266 @@ pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Optio
         ..
     } = s;
     let attrs = catalogs.server()?;
-    let is_read_by = |held: &Attributes| Arc::ptr_eq(held, &attrs.attrs);
-    if !device.read_by.as_ref().is_some_and(is_read_by) || device.coverage.len() > 512 {
-        device.read_by = Some(attrs.attrs.clone());
-        device.kept.clear();
-        device.coverage.clear();
-    }
+    device.reads_by(attrs);
     let sub = queries.get(hash)?;
     let store = sub.server_store.as_ref()?;
-    let kept: Vec<Option<Kept>> = (0..store.attr_count())
-        .map(|sym| {
-            let id = store.attr_id(sym as u32);
-            if let Some(kept) = device.kept.get(id) {
-                return kept.clone();
-            }
-            let kept = attrs.get_attr(id).map(|attr| Kept {
-                name: name_of(attr),
-                link: attr.is_ref(),
-                many: !attr.has_ea(),
-            });
-            device.kept.insert(id.clone(), kept.clone());
-            kept
-        })
+    let kept = (0..store.attr_count() as u32)
+        .map(|sym| store.attr_is_stated(sym).then(|| device.name(attrs, store.attr_id(sym))).flatten())
         .collect();
-    let coverage = match device.coverage.get(hash) {
-        Some(coverage) => coverage.clone(),
-        None => {
-            let coverage = Arc::new(Coverage::of(&sub.query, attrs));
-            device.coverage.insert(hash.to_string(), coverage.clone());
-            coverage
+    let coverage = device.covers(attrs, hash, &sub.query);
+    let others = || answers(queries).filter(|(other, ..)| *other != hash);
+    let every: Vec<&CompactStore> = others().map(|(.., store, _)| store).collect();
+    // An answer that has come further than this one is the newer, though
+    // this one came later.
+    let newer: Vec<&CompactStore> = others().filter(|(.., number)| *number > upto).map(|(.., store, _)| store).collect();
+    let is_held = |by: &[&CompactStore], id: &Eid| by.iter().any(|store| store.confirmed(id).is_some());
+    for (id, _) in says.upserted.iter().filter(|(id, _)| is_held(&newer, id)) {
+        device.doubts.note(id, upto + 1);
+    }
+    let mut removable = Vec::new();
+    for id in removed.iter().filter(|id| !store.has_entity(id)) {
+        if is_held(&every, id) {
+            // What this one said of it goes with it.
+            device.doubts.note(id, upto);
+        } else {
+            removable.push(id.clone());
         }
-    };
-    let removable = removed
-        .iter()
-        .filter(|id| {
-            let held_elsewhere = queries.iter().any(|(other, sub)| {
-                other != hash && sub.server_store.as_ref().is_some_and(|store| store.has_entity(id))
-            });
-            !held_elsewhere && !store.has_entity(id)
-        })
-        .cloned()
-        .collect();
+    }
+    device.doubts.held_to = device.doubts.held_to.min(upto);
     Some(Gathered {
-        kept,
-        coverage,
+        speaker: Speaker { kept, coverage, upto, since },
         removable,
         waiting,
-        upto: sub.processed_tx_id.unwrap_or(0),
         asked,
         changes: device.changes.clone(),
         _to_note: device.to_note.clone(),
     })
+}
+
+/// The open questions' answers, each with the transaction it has come to.
+fn answers(queries: &HashMap<String, QuerySub>) -> impl Iterator<Item = (&String, &QuerySub, &CompactStore, i64)> {
+    queries.iter().filter_map(|(hash, sub)| Some((hash, sub, sub.server_store.as_ref()?, sub.processed_tx_id?)))
+}
+
+/// The writes of the line that `picked` picks, as they are laid over rows.
+/// Of the others the server took, only the steps that make attributes go
+/// along: the picked may name those. With none picked there is none.
+fn apart(s: &ReactorState, picked: impl Fn(&PendingMutation) -> bool) -> Arc<Waiting> {
+    if !s.pending_mutations.iter().any(&picked) {
+        return Waiting::none();
+    }
+    let attrs = s.catalogs.all().clone();
+    let laid = |m: &PendingMutation| {
+        let steps = match picked(m) {
+            true => m.steps_by(&attrs),
+            false => (m.tx_id.is_some() && m.changes_attrs()).then(|| m.catalog_steps())?,
+        };
+        Some(Wait { steps, made_at_ms: m.created_at_ms, changes_catalog: m.changes_attrs() })
+    };
+    let writes = s.pending_mutations.iter().filter_map(laid).collect();
+    Arc::new(Waiting { attrs, writes })
+}
+
+/// What the server took of this device's writes as later transactions than
+/// `upto`: an answer that has come to that one does not hold them.
+fn taken_since(s: &ReactorState, upto: i64) -> Arc<Waiting> {
+    apart(s, |m| m.taken_as.is_some_and(|taken| taken > upto))
+}
+
+// ---------------------------------------------------------------------------
+// Rows in doubt
+// ---------------------------------------------------------------------------
+
+/// Hold the writes that were taken as transactions after `from` and up to
+/// `to` against the answers that have come to them. An answer that says
+/// otherwise has it from somebody who wrote later: the row is in doubt.
+///
+/// A step that finds its entity by a value is not looked at.
+fn hold(s: &mut ReactorState, from: i64, to: i64) {
+    let ReactorState {
+        catalogs,
+        queries,
+        device,
+        pending_mutations,
+        ..
+    } = s;
+    let Some(server) = catalogs.server() else { return };
+    let Some(furthest) = answers(queries).map(|(.., number)| number).max() else { return };
+    let attrs = catalogs.all();
+    let is_meant = |taken: &i64| from < *taken && *taken <= to.min(furthest);
+    let meant: Vec<(i64, Steps)> = pending_mutations
+        .iter()
+        .filter_map(|m| Some((m.taken_as.filter(is_meant)?, m.steps_by(attrs))))
+        .collect();
+    // What they say last of each entity.
+    let mut last: HashMap<Eid, Vec<(i64, &[CoreValue])>> = HashMap::new();
+    for (taken, steps) in meant.iter().rev() {
+        for step in steps.iter().rev() {
+            let Some(id) = entity_of(step).map(Eid::of) else { continue };
+            let later = last.entry(id).or_default();
+            if !later.iter().any(|(_, later)| speaks_over(later, step, attrs)) {
+                later.push((*taken, step.as_slice()));
+            }
+        }
+    }
+    if last.is_empty() {
+        return;
+    }
+    device.reads_by(server);
+    for (hash, sub, store, number) in answers(queries) {
+        let coverage = device.covers(server, hash, &sub.query);
+        for (id, steps) in &last {
+            let Some((base, said)) = store.confirmed(id) else { continue };
+            let is_undone = |(taken, step): &&(i64, &[CoreValue])| {
+                *taken <= number && says_otherwise(base, said, &coverage, step, attrs)
+            };
+            if let Some(from) = steps.iter().filter(is_undone).map(|(taken, _)| *taken).min() {
+                device.doubts.note(id, from);
+            }
+        }
+    }
+}
+
+fn kind_of(step: &[CoreValue]) -> &str {
+    step.first().and_then(CoreValue::as_str).unwrap_or_default()
+}
+
+/// Whether nothing is left of what `step` did once a later one of the same
+/// entity's was done. What a delete took stays away though the entity is
+/// made again.
+fn speaks_over(later: &[CoreValue], step: &[CoreValue], attrs: &AttrsStore) -> bool {
+    const DELETE: &str = "delete-entity";
+    if kind_of(later) == DELETE || kind_of(step) == DELETE {
+        return kind_of(later) == DELETE;
+    }
+    let (Some(attr), Some(of)) = (later.get(2), step.get(2)) else { return false };
+    let holds_one = || attr.as_str().and_then(|id| attrs.get_attr(id)).is_some_and(|attr| attr.has_ea());
+    attr == of
+        && match kind_of(later) {
+            "deep-merge-triple" => false,
+            "add-triple" if holds_one() => true,
+            _ => later.get(3) == step.get(3),
+        }
+}
+
+/// Whether an answer says otherwise of an entity it holds, `said`, than a
+/// step did that the server took before.
+fn says_otherwise(
+    base: &CompactStore,
+    said: &[Datom],
+    coverage: &Coverage,
+    step: &[CoreValue],
+    attrs: &AttrsStore,
+) -> bool {
+    if kind_of(step) == "delete-entity" {
+        return true;
+    }
+    let (Some(id), Some(value)) = (step.get(2).and_then(CoreValue::as_str), step.get(3)) else { return false };
+    let Some(attr) = attrs.get_attr(id) else { return false };
+    let said = base.attr_sym(id).map_or(&[][..], |sym| CompactStore::values_of(said, sym));
+    let is_said = said.iter().any(|held| held.v.eq_value(value));
+    match kind_of(step) {
+        // It says another value, or all there are.
+        "add-triple" => !is_said && (attr.has_ea() && !said.is_empty() || coverage.says_all_of(&name_of(attr))),
+        "retract-triple" => is_said,
+        "deep-merge-triple" => said.iter().any(|held| {
+            let held = held.v.to_value();
+            immutable_deep_merge(&held, value) != held
+        }),
+        _ => false,
+    }
+}
+
+/// Let the open answers say the rows in doubt once more, the oldest first.
+/// Called at the end of each step that may have left one.
+///
+/// Of two that have come to the same transaction, the one the server spoke of
+/// last is the newer: what it says otherwise is from a later one, which it
+/// holds already.
+///
+/// A row stays in doubt for as long as a query the server serves holds it
+/// and has not come as far: what that one says of it now may be older than
+/// what the row says.
+pub(super) fn restate(s: &mut ReactorState) {
+    let doubts = std::mem::take(&mut *lock(&s.device.doubts.rows));
+    if doubts.is_empty() {
+        return;
+    }
+    let Some(durable) = s.writes.durable.clone() else { return };
+    let mut open: Vec<(i64, Option<Instant>, String)> =
+        answers(&s.queries).map(|(hash, sub, _, number)| (number, sub.last_refresh_at, hash.clone())).collect();
+    open.sort();
+    let mut again: Vec<(Speaker, CompactDiff)> = Vec::new();
+    for (upto, _, hash) in open {
+        let since = taken_since(s, upto);
+        let ReactorState {
+            catalogs,
+            queries,
+            device,
+            ..
+        } = &mut *s;
+        let Some(attrs) = catalogs.server() else { continue };
+        let Some(sub) = queries.get(&hash) else { continue };
+        let Some(store) = &sub.server_store else { continue };
+        let (due, early): (Vec<_>, Vec<_>) = doubts.iter().partition(|(_, from)| **from <= upto);
+        for (id, from) in early.into_iter().filter(|(id, _)| sub.served && store.confirmed(id).is_some()) {
+            device.doubts.note(id, *from);
+        }
+        let diff = store.restated(due.into_iter().map(|(id, _)| id));
+        if diff.is_empty() {
+            continue;
+        }
+        device.reads_by(attrs);
+        let kept = diff.attr_ids().iter().map(|id| device.name(attrs, id)).collect();
+        let coverage = device.covers(attrs, &hash, &sub.query);
+        again.push((Speaker { kept, coverage, upto, since }, diff));
+    }
+    if again.is_empty() {
+        return;
+    }
+    let (changes, to_note) = (s.device.changes.clone(), s.device.to_note.clone());
+    let rows = s.device.doubts.rows.clone();
+    durable.submit_or(
+        "say rows again",
+        move |tx| {
+            for (speaker, diff) in &again {
+                changes.note(speaker.says(tx, diff, None, &[])?);
+            }
+            drop(to_note);
+            Ok(())
+        },
+        move || {
+            let mut rows = lock(&rows);
+            doubts.iter().for_each(|(id, from)| note_in(&mut rows, id, *from));
+        },
+    );
+}
+
+/// Nobody here asks the query `hash` any more. What it said last of a row
+/// may be newer than what the other open answers say. Once the server has
+/// gone on as far with those and says that they stand, they are the newer.
+pub(super) fn closes(s: &ReactorState, hash: &str) {
+    let Some((.., closing, upto)) = answers(&s.queries).find(|(asked, ..)| *asked == hash) else { return };
+    for (.., store, number) in answers(&s.queries).filter(|(other, sub, ..)| *other != hash && sub.served) {
+        let closing_is_less = closing.entity_count() < store.entity_count();
+        let (less, more) = if closing_is_less { (closing, store) } else { (store, closing) };
+        for (id, _) in less.entities().filter(|(id, _)| more.has_entity(id)) {
+            s.device.doubts.note(id, upto.max(number + 1));
+        }
+    }
+}
+
+/// These writes left the line, and some before every open answer had come to
+/// them. No answer can be held against those any more: what they wrote is in
+/// doubt.
+pub(super) fn left_early(s: &ReactorState, gone: &[PendingMutation]) {
+    let Some(least) = answers(&s.queries).map(|(.., number)| number).min() else { return };
+    for write in gone {
+        let Some(taken) = write.taken_as.filter(|taken| *taken > least) else { continue };
+        for id in named_by(write.tx_steps.iter()) {
+            s.device.doubts.note(&id, taken);
+        }
+    }
 }
 
 /// The writes a read lays over the device's rows, oldest first, and the
@@ -374,29 +686,15 @@ pub(super) fn took(s: &mut ReactorState, members: &[String], tx_id: Option<i64>)
     // answer so far holds.
     let answered = || s.queries.values().filter_map(|sub| sub.processed_tx_id).max().unwrap_or(0);
     let upto = tx_id.unwrap_or_else(|| answered() + 1);
-    let attrs = s.catalogs.all().clone();
     let members: HashSet<&str> = members.iter().map(String::as_str).collect();
-    let mut taken = Vec::new();
-    let mut names = Vec::new();
-    for m in s.pending_mutations.iter() {
-        let steps = if members.contains(m.client_event_id.as_str()) {
-            names.push(m.client_event_id.clone());
-            Some(m.steps_by(&attrs))
-        } else {
-            // One taken before may have made the attributes these set.
-            (m.tx_id.is_some() && m.changes_attrs()).then(|| m.catalog_steps())
-        };
-        taken.extend(steps.map(|steps| Wait {
-            steps,
-            made_at_ms: m.created_at_ms,
-            changes_catalog: m.changes_attrs(),
-        }));
-    }
-    if names.is_empty() {
+    let is_member = |m: &PendingMutation| members.contains(m.client_event_id.as_str());
+    let taken = apart(s, is_member);
+    if taken.writes.is_empty() {
         return;
     }
-    let named = named_by(taken.iter().flat_map(|write| write.steps.iter()));
-    let taken = Arc::new(Waiting { attrs, writes: taken });
+    let its_name = |m: &PendingMutation| is_member(m).then(|| m.client_event_id.clone());
+    let names: Vec<String> = s.pending_mutations.iter().filter_map(its_name).collect();
+    let named = named_by(taken.writes.iter().flat_map(|write| write.steps.iter()));
     let (changes, lost_changes) = (s.device.changes.clone(), s.device.changes.clone());
     let not_kept = s.device.not_kept.clone();
     durable.submit_or(
@@ -414,6 +712,12 @@ pub(super) fn took(s: &mut ReactorState, members: &[String], tx_id: Option<i64>)
             lost_changes.note(named);
         },
     );
+    for write in s.pending_mutations.iter_mut().filter(|m| is_member(m)) {
+        write.taken_as = Some(upto);
+    }
+    // An answer that holds it may have come first.
+    hold(s, upto - 1, upto);
+    restate(s);
 }
 
 /// The entities `steps` name.
@@ -486,11 +790,18 @@ fn tell_what_is_reached(s: &ReactorState) {
 
 /// The server has gone on to transaction `upto`, and says of every query it
 /// serves, but for the `named`, that its answer stands. What a host was shown
-/// beside such an answer, as newer than it, may be older than it now.
+/// beside such an answer, as newer than it, may be older than it now. So may
+/// what this device wrote.
 ///
 /// A frame that leaves nothing to look at, the usual one, sends the store
 /// nothing.
-pub(super) fn went_on(s: &ReactorState, named: &[String], upto: i64) {
+pub(super) fn went_on(s: &mut ReactorState, named: &[String], upto: i64) {
+    let from = s.device.doubts.held_to;
+    if from < upto {
+        hold(s, from, upto);
+        s.device.doubts.held_to = upto;
+    }
+    restate(s);
     let Some(durable) = &s.writes.durable else { return };
     let asked = &s.device.asked;
     // A read that is still to run may show more than is known here.
