@@ -102,7 +102,9 @@
 
 use std::collections::BTreeMap;
 
-use instant_client::{Failure, HostCommand, QueryFailure, QueryPatch, RowsChange};
+use instant_client::{
+    CollectionChange, Failure, HostCommand, QueryData, QueryFailure, QueryPatch, RowsChange,
+};
 use instant_core::compact::{Rows, SVal};
 use instant_core::instatx::{tx, TransactionChunk};
 use instant_core::value::{OrderedFloat, Value};
@@ -371,8 +373,29 @@ impl<'a> RowWriter<'a> {
     }
 }
 
-fn put_page(out: &mut Vec<u8>) {
-    out.push(0);
+/// Where a key's rows start and end, when that is to be said.
+fn put_page(out: &mut Vec<u8>, result: &QueryData, collection: &CollectionChange) {
+    if !collection.page_moved {
+        return out.push(0);
+    }
+    let Some(info) = result.page_info(&collection.key).map(FfiPageInfo::from) else {
+        return out.push(PAGE_ELSEWHERE);
+    };
+    let cursors = [&info.start_cursor, &info.end_cursor];
+    let mut bits = PAGE_ELSEWHERE | PAGE_SAID;
+    for (bit, set) in [
+        (PAGE_HAS_NEXT, info.has_next_page),
+        (PAGE_HAS_PREVIOUS, info.has_previous_page),
+        (PAGE_START, cursors[0].is_some()),
+        (PAGE_END, cursors[1].is_some()),
+    ] {
+        bits |= if set { bit } else { 0 };
+    }
+    out.push(bits);
+    for cursor in cursors.into_iter().flatten() {
+        put_u32(out, cursor.len());
+        out.extend_from_slice(cursor.as_bytes());
+    }
 }
 
 /// Write `patch` into `out` (cleared first). Only the rows the patch names
@@ -413,19 +436,19 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
         let Some(rows) = patch.rows(index) else {
             out.push(0);
             put_u32(out, 0);
-            put_page(out);
+            put_page(out, result, collection);
             continue;
         };
         match &collection.change {
             RowsChange::Unchanged => {
                 out.push(0);
                 put_u32(out, rows.rows.len());
-                put_page(out);
+                put_page(out, result, collection);
             }
             RowsChange::Whole => {
                 out.push(1);
                 put_u32(out, rows.rows.len());
-                put_page(out);
+                put_page(out, result, collection);
                 for at in 0..rows.rows.len() {
                     writer.put_row(out, rows, at);
                 }
@@ -437,7 +460,7 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
             } => {
                 out.push(2);
                 put_u32(out, rows.rows.len());
-                put_page(out);
+                put_page(out, result, collection);
                 put_u32(out, removed.len());
                 put_u32(out, inserted.len());
                 put_u32(out, updated.len());
@@ -1037,7 +1060,7 @@ pub fn decode_host_commands(bytes: &[u8]) -> Read<Vec<HostCommand>> {
 mod tests {
     use super::*;
     use instant_client::persist::device::{Fact, Rows as DeviceRows};
-    use instant_client::{QueryData, ResultInfo};
+    use instant_client::ResultInfo;
     use instant_core::attrs::{AttrsStore, InstantDBAttr};
     use instant_core::compact::{self, CompactStore, Eid, Snapshot};
     use instant_core::value::OrderedFloat;

@@ -29,7 +29,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use instant_core::compact::{Eid, Rows};
+use instant_core::compact::{Eid, Rows, Snapshot};
+use instant_core::value::Value;
 
 use crate::query_data::QueryData;
 
@@ -267,6 +268,9 @@ pub struct CollectionChange {
     /// The key as the query names it (`"todos"`).
     pub key: String,
     pub change: RowsChange,
+    /// The server says otherwise than at the base version where these rows
+    /// start and end ([`QueryData::page_info`]), or every row is restated.
+    pub page_moved: bool,
 }
 
 /// How to get from one version of a query's result to a newer one.
@@ -301,6 +305,7 @@ impl QueryPatch {
                 .map(|key| CollectionChange {
                     key: key.to_owned(),
                     change: RowsChange::Whole,
+                    page_moved: true,
                 })
                 .collect(),
             result,
@@ -323,6 +328,7 @@ impl QueryPatch {
             .map(|((key, was), (_, now))| CollectionChange {
                 key: key.clone(),
                 change: diff_rows(was, now),
+                page_moved: page(old, key) != page(new, key),
             })
             .collect();
         QueryPatch {
@@ -356,6 +362,11 @@ impl QueryPatch {
             .map(|(index, c)| c.change.rows_to_read(self.rows(index).map_or(0, Rows::len)))
             .sum()
     }
+}
+
+/// What the server says of where the rows of `key` start and end.
+fn page<'a>(of: &'a Snapshot, key: &str) -> Option<&'a Value> {
+    of.page_info.as_ref()?.get(key)
 }
 
 fn keys(result: &QueryData) -> impl Iterator<Item = &str> {
