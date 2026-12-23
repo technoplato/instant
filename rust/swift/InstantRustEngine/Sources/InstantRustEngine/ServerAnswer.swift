@@ -14,7 +14,7 @@ public struct ServerAnswer: Sendable {
   }
 }
 
-/// A question asked once throws it when the server gives no answer.
+/// Whoever waits for an answer is thrown it when the server gives none.
 extension QueryFailure: Error {}
 
 extension FfiStore {
@@ -27,9 +27,26 @@ extension FfiStore {
   /// - Parameter query: The question in InstaQL, as JSON text.
   /// - Throws: A ``QueryFailure`` when the server gave no answer, `FfiError.Unavailable` when the store was closed.
   public func answerOnce(_ query: String) async throws -> ServerAnswer {
+    try await answer { try $0.answerOnce(queryJson: query, reader: $1) }
+  }
+
+  /// Waits for the server's word on a subscription's question: what it says over the connection that is open now, or
+  /// over the next one. One that has its answer over this connection is no wait. One that the server failed is asked
+  /// again now.
+  ///
+  /// When it returns the subscription holds the answer, with the writes that wait on this device laid over it: pull it
+  /// then (`pullPatch`). Cancelled, it waits no longer, and the subscription goes on.
+  ///
+  /// - Throws: A ``QueryFailure`` when the server gave no answer, `FfiError.Unavailable` when the store was closed.
+  public func answered(_ subscription: UInt64) async throws {
+    _ = try await answer { try $0.whenAnswered(subscription: subscription, reader: $1) }
+  }
+
+  /// - Parameter ask: Puts the question for the reader, and returns its number.
+  private func answer(_ ask: (FfiStore, any FfiAnswerReader) throws -> UInt64) async throws -> ServerAnswer {
     let reader = AnswerReader(of: self)
     let answer = try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation { reader.ask(query, for: $0) }
+      try await withCheckedThrowingContinuation { reader.wait($0, ask) }
     } onCancel: {
       reader.giveUp()
     }
@@ -66,14 +83,16 @@ private final class AnswerReader: FfiAnswerReader, @unchecked Sendable {
     self.store = store
   }
 
-  func ask(_ query: String, for caller: CheckedContinuation<FfiAnswer, any Error>) {
+  func wait(
+    _ caller: CheckedContinuation<FfiAnswer, any Error>, _ ask: (FfiStore, any FfiAnswerReader) throws -> UInt64
+  ) {
     let isGivenUp = lock.withLock {
       if !isOver { self.caller = caller }
       return isOver
     }
     guard !isGivenUp else { return caller.resume(throwing: CancellationError()) }
     do {
-      let question = try store.answerOnce(queryJson: query, reader: self)
+      let question = try ask(store, self)
       let isOver = lock.withLock {
         self.question = question
         return self.isOver

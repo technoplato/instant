@@ -47,14 +47,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
+use instant_client::persist::device::Facts;
 use instant_client::persist::{
     self, FilePages, FileRecord, HeldAside, HeldWrite, PeerSegment, PeerView, SetAside, SwiftMigration,
 };
 use instant_client::{
     Answered, Cause, ClientOptions, ConnectionConfig, ConnectionEvent, ConnectionStatus, Durability, Durable,
     DurableOptions, Failure, HostCommand, HostSocketDriver, HostSockets, Interruption, MutationError, PageInfo,
-    PageLimit, PatchLog, QueryData, QueryState, QueuedWrite, Reactor, RefusedSummary, Retention, WhenFull,
+    PageLimit, PatchLog, QueryData, QueryState, QueuedWrite, Reactor, RefusedSummary, Retention, ServerAnswer,
+    WhenFull,
 };
+use instant_core::compact::Eid;
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
 
@@ -283,7 +286,8 @@ impl From<PageInfo> for FfiPageInfo {
     }
 }
 
-/// Who hears the answer to a question asked once ([`FfiStore::answer_once`]).
+/// Who hears the answer to a question asked once ([`FfiStore::answer_once`]),
+/// or to a subscription's ([`FfiStore::when_answered`]).
 #[uniffi::export(foreign)]
 pub trait FfiAnswerReader: Send + Sync {
     /// Told one time, unless the question was given up. The call comes from
@@ -292,18 +296,20 @@ pub trait FfiAnswerReader: Send + Sync {
     fn answered(&self, answer: FfiAnswer);
 }
 
-/// What came of a question asked once.
+/// What came of a question whose answer a reader waits for.
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiAnswer {
     /// The server answered.
     Rows {
-        /// Every entity the answer names, as `IDR1` ([`wire`]).
+        /// Every entity the answer names, as `IDR1` ([`wire`]). None of a
+        /// subscription's: it has them itself.
         rows: Vec<u8>,
         /// Where the page starts and ends. `None` for a question that is
         /// neither ordered nor paged.
         page_info: Option<FfiPageInfo>,
     },
-    /// It failed or refused the question. The client does not ask again.
+    /// It failed or refused the question. The client does not ask again for
+    /// this reader.
     Failed { why: FfiFailure, message: String },
     /// The store was closed first.
     Closed,
@@ -334,11 +340,16 @@ impl From<Failure> for FfiFailure {
 }
 
 impl FfiAnswer {
-    /// `key`: the name in the question whose page is told of.
-    fn of(answered: Option<Answered>, key: Option<&str>) -> FfiAnswer {
+    /// `key`: the name in the question whose page is told of. `entities`:
+    /// what of the answer its reader is handed.
+    fn of(
+        answered: Option<Answered>,
+        key: Option<&str>,
+        entities: impl FnOnce(&ServerAnswer) -> Vec<(Eid, Facts)>,
+    ) -> FfiAnswer {
         match answered {
             Some(Ok(answer)) => {
-                let entities = persist::device::Rows { entities: answer.entities(), ..Default::default() };
+                let entities = persist::device::Rows { entities: entities(&answer), ..Default::default() };
                 let mut rows = Vec::new();
                 wire::encode_device_rows(&entities, &mut rows);
                 FfiAnswer::Rows { rows, page_info: key.and_then(|key| answer.page_info(key)).map(Into::into) }
@@ -1085,20 +1096,43 @@ struct Subscription {
     /// the `since` it answers, and its bytes.
     held: Option<(u64, u64, Vec<u8>)>,
     stop: Option<oneshot::Sender<()>>,
-    /// The query's results, once the client has the query: what `transact`
-    /// reads to show a write before it returns.
+    /// The query's results, once the client has the query.
     results: Option<watch::Receiver<QueryState>>,
+    query: serde_json::Value,
     /// The query's first top-level name: whose page the server's page info
     /// is read for ([`FfiStore::page_info`]).
     key: Option<String>,
 }
 
-/// A question asked once that is still to be told of. Whoever takes it out
-/// tells its reader.
+impl Subscription {
+    /// Take what the query shows now. Returns whether that is news.
+    ///
+    /// Whoever wants the newest calls this, under the lock every
+    /// subscription is under: a write before it returns, an answer that is
+    /// waited for, and the subscription's own task at each change. So none
+    /// of them brings a result back that another has moved on from.
+    fn look(&mut self) -> bool {
+        match self.results.as_ref().map(|results| results.borrow().clone()) {
+            None | Some(QueryState::Loading) => false,
+            Some(QueryState::Data(data)) => self.log.advance(data),
+            Some(QueryState::Error(why)) => self.log.advance(QueryData::failed(why)),
+        }
+    }
+}
+
+/// A question whose reader is still to be told what came of it.
 struct Question {
     reader: Arc<dyn FfiAnswerReader>,
     /// Dropped with it, and that gives it up in the client.
     _is_wanted: oneshot::Sender<()>,
+}
+
+/// Tell the reader of a question, unless it has given up or was told.
+fn tell(shared: &Mutex<Shared>, question: u64, answer: impl FnOnce() -> FfiAnswer) {
+    let asked = lock(shared).questions.remove(&question);
+    if let Some(asked) = asked {
+        asked.reader.answered(answer());
+    }
 }
 
 #[derive(Default)]
@@ -1148,6 +1182,15 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn no_subscription(subscription: u64) -> FfiError {
+    FfiError::BadInput { message: format!("no subscription is numbered {subscription}") }
+}
+
+/// Ends when `given_up` hears that nobody waits, or its sender is gone.
+async fn over(given_up: oneshot::Receiver<()>) {
+    let _ = given_up.await;
 }
 
 /// An InstaQL query given as JSON text, and the first of its top-level names
@@ -1201,6 +1244,36 @@ impl FfiStore {
         }
     }
 
+    /// Keep `reader` until it is told, and start `work`, which tells it. It is
+    /// given the question's number, and what ends when nobody waits for the
+    /// answer any more.
+    fn ask<Work>(
+        &self,
+        reader: Arc<dyn FfiAnswerReader>,
+        work: impl FnOnce(u64, oneshot::Receiver<()>) -> Work,
+    ) -> Result<u64, FfiError>
+    where
+        Work: Future<Output = ()> + Send + 'static,
+    {
+        let (is_wanted, given_up) = oneshot::channel();
+        let question = {
+            let mut shared = lock(&self.shared);
+            shared.next_subscription += 1;
+            let question = shared.next_subscription;
+            shared.questions.insert(question, Question { reader, _is_wanted: is_wanted });
+            question
+        };
+        self.spawn(work(question, given_up));
+        // Closed in the meantime: `close` told the reader, or this call fails
+        // and nobody does.
+        if let Err(closed) = self.alive() {
+            if lock(&self.shared).questions.remove(&question).is_some() {
+                return Err(closed);
+            }
+        }
+        Ok(question)
+    }
+
     /// Refuse when the store is closed.
     fn alive(&self) -> Result<(), FfiError> {
         let runtime = self
@@ -1245,13 +1318,7 @@ impl FfiStore {
         let mut shared = lock(&self.shared);
         let mut changed = Vec::new();
         for (subscription, held) in shared.subscriptions.iter_mut() {
-            let shown = held
-                .results
-                .as_ref()
-                .map(|results| results.borrow().clone());
-            if let Some(QueryState::Data(data)) = shown {
-                held.log.advance(data);
-            }
+            held.look();
             if before
                 .get(subscription)
                 .is_some_and(|was| held.log.version() > *was)
@@ -1670,6 +1737,7 @@ impl FfiStore {
                     held: None,
                     stop: Some(stop),
                     results: None,
+                    query: query.clone(),
                     key,
                 },
             );
@@ -1686,17 +1754,11 @@ impl FfiStore {
                 held.results = Some(results.clone());
             }
             loop {
-                let state = results.borrow_and_update().clone();
-                let changed = {
-                    let mut shared = lock(&shared);
-                    let Some(held) = shared.subscriptions.get_mut(&subscription) else {
-                        break;
-                    };
-                    match state {
-                        QueryState::Loading => false,
-                        QueryState::Data(data) => held.log.advance(data),
-                        QueryState::Error(why) => held.log.advance(QueryData::failed(why)),
-                    }
+                // What comes after this is another change.
+                results.mark_unchanged();
+                let changed = match lock(&shared).subscriptions.get_mut(&subscription) {
+                    Some(held) => held.look(),
+                    None => break,
                 };
                 if changed {
                     signals.out().query_changed(subscription);
@@ -1740,33 +1802,54 @@ impl FfiStore {
         self.called();
         self.alive()?;
         let (query, key) = read_query(&query_json)?;
-        let (is_wanted, given_up) = oneshot::channel::<()>();
-        let question = {
-            let mut shared = lock(&self.shared);
-            shared.next_subscription += 1;
-            let question = shared.next_subscription;
-            shared.questions.insert(question, Question { reader, _is_wanted: is_wanted });
-            question
-        };
         let (reactor, shared) = (self.reactor.clone(), self.shared.clone());
-        self.spawn(async move {
-            let given_up = async {
-                let _ = given_up.await;
-            };
-            let answered = reactor.answer_once(&query, given_up).await;
-            let asked = lock(&shared).questions.remove(&question);
-            if let Some(asked) = asked {
-                asked.reader.answered(FfiAnswer::of(answered, key.as_deref()));
+        self.ask(reader, move |question, given_up| async move {
+            let answered = reactor.answer_once(&query, over(given_up)).await;
+            tell(&shared, question, || FfiAnswer::of(answered, key.as_deref(), ServerAnswer::entities));
+        })
+    }
+
+    /// Wait for the server's word on a subscription's question: what it says
+    /// over the connection that is open now, or over the next one. Returns
+    /// the question's number at once; `reader` is told one time, as by
+    /// [`FfiStore::answer_once`].
+    ///
+    /// ```text
+    ///   answered over this connection     ─▶ told at once
+    ///   its answer is on the way          ─▶ told when it comes
+    ///   answered over an earlier one      ─▶ told what this one brings
+    ///   the server failed or refused it   ─▶ it is asked again now, and
+    ///                                        told what comes of that
+    /// ```
+    ///
+    /// The reader is handed no rows. The subscription holds the answer by
+    /// then, with this client's unanswered writes laid over it as ever, for
+    /// the host to pull. A host with less patience gives it up
+    /// ([`FfiStore::give_up_answer`]); the subscription goes on.
+    pub fn when_answered(&self, subscription: u64, reader: Arc<dyn FfiAnswerReader>) -> Result<u64, FfiError> {
+        self.called();
+        self.alive()?;
+        let (query, key) = lock(&self.shared)
+            .subscriptions
+            .get(&subscription)
+            .map(|held| (held.query.clone(), held.key.clone()))
+            .ok_or_else(|| no_subscription(subscription))?;
+        let (reactor, shared, signals) = (self.reactor.clone(), self.shared.clone(), self.signals.clone());
+        self.ask(reader, move |question, given_up| async move {
+            // The subscription's own task may have yet to open the query, and
+            // may end it meanwhile. It is open for as long as this waits.
+            let results = reactor.subscribe(query.clone()).await;
+            let answered = reactor.answer_once(&query, over(given_up)).await;
+            let is_news = lock(&shared).subscriptions.get_mut(&subscription).is_some_and(|held| {
+                held.results.get_or_insert(results);
+                held.look()
+            });
+            if is_news {
+                signals.out().query_changed(subscription);
             }
-        });
-        // Closed in the meantime: `close` told the reader, or this call fails
-        // and nobody does.
-        if let Err(closed) = self.alive() {
-            if lock(&self.shared).questions.remove(&question).is_some() {
-                return Err(closed);
-            }
-        }
-        Ok(question)
+            tell(&shared, question, || FfiAnswer::of(answered, key.as_deref(), |_| Vec::new()));
+            reactor.unsubscribe(&query).await;
+        })
     }
 
     /// Nobody waits for the answer to this question any more: its reader
@@ -2180,9 +2263,7 @@ impl FfiStore {
         let (key, results) = {
             let shared = lock(&self.shared);
             let Some(held) = shared.subscriptions.get(&subscription) else {
-                return Err(FfiError::BadInput {
-                    message: format!("no subscription is numbered {subscription}"),
-                });
+                return Err(no_subscription(subscription));
             };
             (held.key.clone(), held.results.clone())
         };
