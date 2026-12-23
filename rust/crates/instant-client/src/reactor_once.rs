@@ -1,5 +1,25 @@
-//! A question asked once. Its answer goes to whoever asked.
-
+//! A question asked once. Its answer goes to whoever asked, and nowhere
+//! else.
+//!
+//! ```text
+//!   answer_once(q) ─┬─ q is open here and answered ───────▶ what the server said last, at once
+//!                   ├─ q is open, its answer on the way ──▶ that answer
+//!                   └─ nobody has q open ── add-query ────▶ its answer ── remove-query
+//! ```
+//!
+//! The answer is the server's alone: no unanswered write of this client's is
+//! laid over it. And none of it is kept. A question nobody has open is not
+//! among the client's queries, so its rows do not join the device's, no
+//! result is stored for it, and no stored one has to go to make room for it:
+//! a host can read a list of any length through, a page at a time.
+//!
+//! A question has one answer on the way at most, whoever waits for it. Its
+//! readers stay with it when it is opened meanwhile, and when it is closed:
+//! what the server was asked, it is not asked again.
+//!
+//! This is a part of the reactor. It is told of what happens to a question
+//! where that happens, and is a child of the reactor's module to reach the
+//! state of a query.
 
 use std::fmt;
 use std::future::Future;
@@ -65,57 +85,232 @@ impl fmt::Debug for ServerAnswer {
     }
 }
 
+/// Whoever waits for a question's answer, and for nothing after it.
+#[derive(Default)]
+pub(super) struct Readers(Vec<Reader>);
+
+struct Reader {
+    /// It wants an answer that came after this many others.
+    after: u64,
+    told: oneshot::Sender<Answered>,
+}
+
+impl Readers {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn join(&mut self, told: oneshot::Sender<Answered>, after: u64) {
+        self.0.push(Reader { after, told });
+    }
+
+    /// Those who no longer listen go.
+    fn let_go(&mut self) {
+        self.0.retain(|reader| !reader.told.is_closed());
+    }
+
+    fn wait_for(&self, answer: u64) -> bool {
+        self.0.iter().any(|reader| reader.after < answer)
+    }
+
+    fn tell(&mut self, answer: u64, said: &ServerAnswer) {
+        let (told, waiting) = std::mem::take(&mut self.0).into_iter().partition(|reader| reader.after < answer);
+        self.0 = waiting;
+        Self::hear(told, Ok(said.clone()));
+    }
+
+    fn fail(&mut self, why: &Arc<QueryFailure>) {
+        Self::hear(std::mem::take(&mut self.0), Err(why.clone()));
+    }
+
+    fn hear(readers: Vec<Reader>, answered: Answered) {
+        for reader in readers {
+            // One who has left hears nothing.
+            let _ = reader.told.send(answered.clone());
+        }
+    }
+}
+
+/// A question nobody has open, asked for its readers alone.
+pub(super) struct Once {
+    query: Value,
+    readers: Readers,
+}
+
+impl Once {
+    /// Read an answer as an open query's is read, tell the readers, and keep
+    /// nothing. Nobody needs the reactor's state for it.
+    pub(super) fn is_answered(
+        self,
+        attrs: Option<&AttrsStore>,
+        result: ResultSource<'_>,
+        processed_tx_id: Option<i64>,
+    ) {
+        let Some(attrs) = attrs else {
+            let message = "the server has yet to say its attributes".to_owned();
+            return self.has_failed(&Arc::new(QueryFailure { means: Failure::Transient, message }));
+        };
+        let (results, _) = watch::channel(QueryState::Loading);
+        let mut sub = QuerySub::new(self.query, results);
+        sub.readers = self.readers;
+        sub.set_server_result(attrs, result, None, processed_tx_id, false);
+        sub.tell_readers(attrs);
+    }
+
+    pub(super) fn has_failed(mut self, why: &Arc<QueryFailure>) {
+        self.readers.fail(why);
+    }
+}
+
+/// The server need not go on with this question.
+pub(super) fn over(query: &Value) -> Outgoing {
+    Outgoing { id: new_event_id(), msg: ClientMessage::RemoveQuery { q: query.clone() } }
+}
+
+impl QuerySub {
+    /// Tell its readers what the server said last of this query, if that is
+    /// what they wait for. While its rows are out being computed they wait
+    /// for them.
+    pub(super) fn tell_readers(&mut self, attrs: &AttrsStore) {
+        if !self.readers.wait_for(self.refreshes) {
+            return;
+        }
+        let Some(store) = &self.server_store else { return };
+        let said = Said {
+            rows: store.whole(),
+            attrs: attrs.clone(),
+            page_info: self.page_info.clone(),
+            processed_tx_id: self.processed_tx_id,
+        };
+        self.readers.tell(self.refreshes, &ServerAnswer(Arc::new(said)));
+    }
+
+    pub(super) fn fail_readers(&mut self, why: &Arc<QueryFailure>) {
+        self.readers.fail(why);
+    }
+
+    /// Nobody has this query open any more. What is left of it: whoever still
+    /// waits for its answer.
+    pub(super) fn left_to_its_readers(mut self) -> Option<Once> {
+        self.readers.let_go();
+        for reader in &mut self.readers.0 {
+            reader.after = 0;
+        }
+        (!self.readers.is_empty()).then_some(Once { query: self.query, readers: self.readers })
+    }
+}
+
 impl ReactorState {
+    /// The question of this hash, open here or asked for its readers.
+    pub(super) fn question(&self, hash: &str) -> Option<&Value> {
+        let open = self.queries.get(hash).map(|sub| &sub.query);
+        open.or_else(|| self.once.get(hash).map(|once| &once.query))
+    }
+
+    /// The server was sent this question and has yet to reply.
+    pub(super) fn is_asked(&self, hash: &str) -> bool {
+        self.requests.values().any(|request| matches!(request, Request::AddQuery(asked) if asked == hash))
+    }
+
+    /// No reply to this question is on its way any more, or one that is
+    /// nobody's.
+    pub(super) fn is_not_asked(&mut self, hash: &str) {
+        self.requests.retain(|_, request| !matches!(request, Request::AddQuery(asked) if asked == hash));
+    }
+
+    /// The query is opened while its readers wait: one answer serves both.
+    pub(super) fn readers_of(&mut self, hash: &str) -> Readers {
+        self.once.remove(hash).map(|once| once.readers).unwrap_or_default()
+    }
+
+    /// The server holds this question already, and says no more to it for
+    /// now. Whoever still waits for an answer has none on its way: the
+    /// question is to be ended there, and asked anew.
+    pub(super) fn ask_anew(&mut self, hash: &str) -> Option<[Outgoing; 2]> {
+        if self.queries.get(hash).is_some_and(|sub| sub.served) {
+            return None;
+        }
+        Some([over(self.question(hash)?), self.ask_for(hash)?])
+    }
+
     #[cfg(test)]
     pub(super) fn readers(&self, hash: &str) -> usize {
-        self.queries.get(hash).map_or(0, |sub| sub.ref_count)
+        let open = self.queries.get(hash).map(|sub| &sub.readers);
+        open.or_else(|| self.once.get(hash).map(|once| &once.readers)).map_or(0, |readers| readers.0.len())
     }
 }
 
 impl Reactor {
-    /// Ask the server a question once, for this caller alone.
+    /// Ask the server a question once, for this caller alone (the module says
+    /// how, `reactor_once.rs`).
     ///
-    /// It waits for as long as the answer takes. `None` when `given_up` was
-    /// over first, or the client stopped.
+    /// It waits for as long as the answer takes: a session that opens
+    /// meanwhile is asked again. `None` when `given_up` was over first, or
+    /// the client stopped.
     pub async fn answer_once(&self, query: &Value, given_up: impl Future<Output = ()>) -> Option<Answered> {
-        let mut shown = self.subscribe(query.clone()).await;
-        let answered = async {
-            loop {
-                match &*shown.borrow_and_update() {
-                    QueryState::Data(data) if data.failure().is_some() => return data.failure().cloned().map(Err),
-                    QueryState::Data(data) if data.from_server() => return Some(Ok(())),
-                    QueryState::Error(why) => return Some(Err(why.clone())),
-                    QueryState::Loading | QueryState::Data(_) => {}
-                }
-                shown.changed().await.ok()?;
-            }
-        };
-        let answered = tokio::select! {
+        let hash = query_hash(query);
+        let (reader, mut told) = oneshot::channel();
+        self.reader_comes(&hash, query, reader).await;
+        tokio::select! {
             biased;
-            answered = answered => answered,
-            () = given_up => None,
-        };
-        let said = match answered {
-            Some(Ok(())) => self.shows(query).await.map(Ok),
-            Some(Err(why)) => Some(Err(why)),
-            None => None,
-        };
-        self.unsubscribe(query).await;
-        said
+            answered = &mut told => return answered.ok(),
+            () = given_up => {}
+        }
+        drop(told);
+        self.reader_left(&hash).await;
+        None
     }
 
-    /// What a query that is open shows.
-    async fn shows(&self, query: &Value) -> Option<ServerAnswer> {
-        let s = self.state.read().await;
-        let sub = s.queries.get(&query_hash(query))?;
-        let store = sub.server_store.as_ref()?;
-        let mut rows = store.restated([]);
-        rows.upserted = store.entities().map(|(id, datoms): (&Eid, &Datoms)| (id.clone(), datoms.clone())).collect();
-        Some(ServerAnswer(Arc::new(Said {
-            rows,
-            attrs: s.catalogs.server()?.clone(),
-            page_info: sub.page_info.clone(),
-            processed_tx_id: sub.processed_tx_id,
-        })))
+    async fn reader_comes(&self, hash: &str, query: &Value, reader: oneshot::Sender<Answered>) {
+        let is_live = self.connection_status() == ConnectionStatus::Authenticated;
+        let mut s = self.state.write().await;
+        let s = &mut *s;
+        match s.queries.get_mut(hash) {
+            Some(sub) => {
+                // Each refresh since has kept its last answer current, for as
+                // long as the session is open. After it, the next one counts.
+                let is_current = is_live && sub.served;
+                sub.readers.join(reader, sub.refreshes.saturating_sub(u64::from(is_current)));
+                if is_current {
+                    if let Some(attrs) = s.catalogs.server() {
+                        sub.tell_readers(attrs);
+                    }
+                    return;
+                }
+            }
+            None => {
+                let asked = || Once { query: query.clone(), readers: Readers::default() };
+                s.once.entry(hash.to_owned()).or_insert_with(asked).readers.join(reader, 0);
+            }
+        }
+        // An open one that is not on its way is one the server failed, and
+        // lets go of. It is due again some time later; who comes now asks now.
+        if !s.is_asked(hash) {
+            self.ask(s, hash);
+        }
+    }
+
+    async fn reader_left(&self, hash: &str) {
+        let mut s = self.state.write().await;
+        let s = &mut *s;
+        if let Some(sub) = s.queries.get_mut(hash) {
+            sub.readers.let_go();
+            return;
+        }
+        let Some(once) = s.once.get_mut(hash) else { return };
+        once.readers.let_go();
+        if once.readers.is_empty() {
+            let _ = self.outgoing_tx.send(over(&once.query));
+            s.once.remove(hash);
+            s.is_not_asked(hash);
+        }
+    }
+
+    /// Send the server the question with this hash. Queued under the state
+    /// lock (see `run_session`).
+    pub(super) fn ask(&self, s: &mut ReactorState, hash: &str) {
+        if let Some(question) = s.ask_for(hash) {
+            let _ = self.outgoing_tx.send(question);
+        }
     }
 }

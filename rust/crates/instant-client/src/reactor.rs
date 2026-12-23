@@ -331,6 +331,9 @@ struct QuerySub {
     /// A recompute was asked for while the store was out: it is done again
     /// when the store comes back.
     owed: bool,
+    /// Who asked this query once, and waits for its answer
+    /// (`reactor_once.rs`).
+    readers: once::Readers,
 }
 
 /// A query the server has failed or refused since it last answered it.
@@ -403,6 +406,7 @@ impl QuerySub {
             laid_by: None,
             lent: None,
             owed: false,
+            readers: once::Readers::default(),
         }
     }
 
@@ -763,6 +767,9 @@ pub struct ReactorState {
     /// [`ClientOptions::local_answers`].
     local_answers: bool,
     queries: HashMap<String, QuerySub>,
+    /// The questions nobody has open, asked for one answer
+    /// (`reactor_once.rs`), by their hash. None is among `queries`.
+    once: HashMap<String, once::Once>,
     /// Callers waiting for a write's result, by the write's event id.
     pending_txs: HashMap<u64, PendingTx>,
     /// Requests of this connection whose reply needs routing, by the
@@ -880,6 +887,7 @@ impl ReactorState {
             catalogs: Catalogs::default(),
             local_answers: options.local_answers,
             queries: HashMap::new(),
+            once: HashMap::new(),
             pending_txs: HashMap::new(),
             requests: HashMap::new(),
             rooms: HashMap::new(),
@@ -904,9 +912,8 @@ impl ReactorState {
     /// or its refusal, comes back to it. An older one it still waits for is
     /// nobody's from here.
     fn ask_for(&mut self, hash: &str) -> Option<Outgoing> {
-        let q = self.queries.get(hash)?.query.clone();
-        self.requests
-            .retain(|_, r| !matches!(r, Request::AddQuery(asked) if asked == hash));
+        let q = self.question(hash)?.clone();
+        self.is_not_asked(hash);
         let id = new_event_id();
         self.requests.insert(id.clone(), Request::AddQuery(hash.to_owned()));
         Some(Outgoing { id, msg: ClientMessage::AddQuery { q, return_type: None } })
@@ -2100,7 +2107,8 @@ impl Reactor {
                                             queued.push(out);
                                         }
                                         let mut frames: Vec<Outgoing> = Vec::new();
-                                        let hashes: Vec<String> = s.queries.keys().cloned().collect();
+                                        let hashes: Vec<String> =
+                                            s.queries.keys().chain(s.once.keys()).cloned().collect();
                                         for hash in &hashes {
                                             if let Some(sub) = s.queries.get_mut(hash) {
                                                 sub.asked_anew();
@@ -2460,6 +2468,7 @@ impl Reactor {
         {
             let mut s = self.state.write().await;
             s.queries.clear();
+            s.once.clear();
             for (_, pending) in s.pending_txs.drain() {
                 let _ = pending
                     .result_sender
@@ -2531,16 +2540,18 @@ impl Reactor {
         stored: Option<writes::Stored>,
     ) -> watch::Receiver<QueryState> {
         let (tx, rx) = watch::channel(QueryState::Loading);
-        s.queries.insert(hash.clone(), QuerySub::new(query, tx));
+        let mut sub = QuerySub::new(query, tx);
+        sub.readers = s.readers_of(&hash);
+        s.queries.insert(hash.clone(), sub);
         if let Some(stored) = stored {
             writes::show_stored(s, &hash, stored);
         }
         Self::show_local(s, &hash);
 
-        // Tell the server we want results for this query. Queued under the
-        // state lock (see `run_session`).
-        if let Some(question) = s.ask_for(&hash) {
-            let _ = self.outgoing_tx.send(question);
+        // Tell the server we want results for this query, unless its answer
+        // is on the way to someone who asked it once.
+        if !s.is_asked(&hash) {
+            self.ask(s, &hash);
         }
         rx
     }
@@ -2561,10 +2572,19 @@ impl Reactor {
         };
         if remove {
             device_rt::closes(&s, &hash);
-            s.queries.remove(&hash);
-            s.requests
-                .retain(|_, r| !matches!(r, Request::AddQuery(h) if h == &hash));
-            self.enqueue(ClientMessage::RemoveQuery { q: query.clone() });
+            let left = s.queries.remove(&hash).and_then(QuerySub::left_to_its_readers);
+            // An answer that is on the way to a reader is waited for. Any
+            // other is nobody's, and a reader of none asks for itself.
+            if left.is_none() || !s.is_asked(&hash) {
+                s.is_not_asked(&hash);
+                let _ = self.outgoing_tx.send(once::over(query));
+            }
+            if let Some(left) = left {
+                s.once.insert(hash.clone(), left);
+                if !s.is_asked(&hash) {
+                    self.ask(&mut s, &hash);
+                }
+            }
         }
     }
 
@@ -3241,6 +3261,7 @@ impl Reactor {
             // What it computed is a true answer as of the writes it held; a
             // write that came meanwhile is put on next.
             Self::publish_answer(sub, answer);
+            sub.tell_readers(&l.attrs);
             if std::mem::take(&mut sub.owed) {
                 again.push(l.hash);
             }
@@ -3419,6 +3440,7 @@ impl Reactor {
                 .answer
                 .refresh(store, attrs, sub.page_info.as_ref(), &sub.core_query);
             Self::publish_answer(sub, answer);
+            sub.tell_readers(attrs);
         }
         lent
     }
@@ -3647,9 +3669,22 @@ impl Reactor {
                 Request::AddQuery(h) => Some(h),
                 _ => None,
             });
+        // Not one to a request that was dropped since.
+        let is_awaited = requested_hash.is_some() || client_event_id.is_none();
         let hash = requested_hash
-            .filter(|h| s.queries.contains_key(h))
+            .filter(|h| s.question(h).is_some())
             .unwrap_or_else(|| ReactorState::query_hash(q));
+        if is_awaited {
+            s.is_not_asked(&hash);
+            if let Some(once) = s.once.remove(&hash) {
+                // Nobody has it open: its readers are told with the lock
+                // free, and nothing else here is any the wiser.
+                let _ = cx.outgoing_tx.send(once::over(q));
+                let attrs = s.catalogs.server().cloned();
+                drop(guard);
+                return once.is_answered(attrs.as_ref(), result, processed_tx_id);
+            }
+        }
 
         if let Some(attrs_store) = s.catalogs.server() {
             // This query's store, from this query's triples only.
@@ -3937,8 +3972,13 @@ impl Reactor {
     /// as it takes. One refused for good waits for the next connection, whose
     /// user or rules may be others.
     fn query_failed(cx: &SessionCtx<'_>, s: &mut ReactorState, hash: &str, error: &ServerError) {
-        let Some(sub) = s.queries.get_mut(hash) else { return };
         let means = error.of_a_query();
+        let why = Arc::new(QueryFailure { means, message: error.message.clone() });
+        s.is_not_asked(hash);
+        if let Some(once) = s.once.remove(hash) {
+            return once.has_failed(&why);
+        }
+        let Some(sub) = s.queries.get_mut(hash) else { return };
         let times = sub.failing.as_ref().map_or(0, |failing| failing.times).saturating_add(1);
         let pause = failing::pause(cx.options, times, error.retry_at_ms, crate::persist::now_ms());
         tracing::warn!(
@@ -3958,10 +3998,10 @@ impl Reactor {
                 }
             }))
         });
-        let why = Arc::new(QueryFailure { means, message: error.message.clone() });
         sub.served = false;
         sub.resubscribe_in_flight = false;
         sub.failing = Some(Failing { why: why.clone(), times, again });
+        sub.fail_readers(&why);
         sub.publish_failure(why);
         writes::twice::the_rows_came(cx, s);
     }
@@ -4250,9 +4290,20 @@ impl Reactor {
                 }
             }
 
+            // The server holds the question already. Who waits for its answer
+            // has none on the way.
+            ServerMessage::AddQueryExists { client_event_id } => {
+                let mut s = state.write().await;
+                let asked = client_event_id.and_then(|id| s.requests.remove(&id));
+                if let Some(Request::AddQuery(hash)) = asked {
+                    for message in s.ask_anew(&hash).into_iter().flatten() {
+                        let _ = cx.outgoing_tx.send(message);
+                    }
+                }
+            }
+
             // Acknowledgement messages — no action needed.
-            ServerMessage::AddQueryExists { .. }
-            | ServerMessage::RemoveQueryOk { .. }
+            ServerMessage::RemoveQueryOk { .. }
             | ServerMessage::ClientBroadcastOk { .. }
             | ServerMessage::AppStatusChanged { .. }
             | ServerMessage::StartSyncOk { .. }
@@ -4436,7 +4487,7 @@ impl Reactor {
                         .map(ReactorState::query_hash),
                     _ => None,
                 };
-                if let Some(hash) = query_hash.filter(|hash| s.queries.contains_key(hash)) {
+                if let Some(hash) = query_hash.filter(|hash| s.question(hash).is_some()) {
                     if !is_over {
                         Self::query_failed(cx, s, &hash, &error);
                     }

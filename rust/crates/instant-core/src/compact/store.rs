@@ -1115,12 +1115,17 @@ impl CompactStore {
 
     /// The whole confirmed base as a diff from nothing: every entity, new.
     /// What a copy kept elsewhere is first written from, or written again
-    /// from when it can no longer be trusted to be equal.
-    ///
-    /// The pending layer must be off ([`Self::drop_pending`]): a local write
-    /// is not part of the base.
+    /// from when it can no longer be trusted to be equal. Pending writes may
+    /// be on: they are no part of it.
     pub fn whole(&self) -> CompactDiff {
-        debug_assert!(!self.has_pending(), "drop the pending layer before reading the confirmed base");
+        if let Some(base) = &self.base_snapshot {
+            return base.whole();
+        }
+        if self.has_pending() {
+            // One a write deleted is held no longer, and was stated.
+            let gone = self.touched.keys().filter(|id| !self.entities.contains_key(*id));
+            return self.restated(self.entities.keys().chain(gone));
+        }
         let mut diff = self.diff_of_nothing();
         diff.upserted = self.entities().map(|(id, datoms)| (id.clone(), datoms.clone())).collect();
         diff
