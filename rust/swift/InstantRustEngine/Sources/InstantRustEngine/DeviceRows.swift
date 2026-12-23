@@ -237,6 +237,7 @@ public struct DeviceQuestion: Sendable, Hashable {
   fileprivate var json: [String: Any] {
     var object: [String: Any] = ["key": key]
     if let order { object["order"] = order.json }
+    if isReadOnce { object["once"] = true }
     return object
   }
 }

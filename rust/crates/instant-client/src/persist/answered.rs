@@ -40,6 +40,8 @@
 //! of it changes then. So the store remembers what it handed over beside an
 //! answer, and why ([`Beside`]), looks at it again when the answer changes
 //! or its number moves, and tells the host which entities to read again.
+//! What a read made once was handed is remembered for nobody
+//! ([`Scope::once`](super::device::Scope::once)).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -405,7 +407,9 @@ impl Cut {
 pub(super) struct Judge(Option<Box<Judged>>);
 
 struct Judged {
-    key: String,
+    /// What reads for the question are remembered under. `None` when this one
+    /// is not.
+    key: Option<String>,
     question: Question,
     /// `None` while the server has never answered.
     answer: Option<Answer>,
@@ -575,7 +579,10 @@ impl Tx<'_> {
     pub(super) fn judge(&mut self, root: &str, asked: Option<&Asked>, asking: &Asking) -> Result<Judge> {
         let Some(asked) = asked else { return Ok(Judge::default()) };
         self.beside.reads += 1;
-        let mut question = self.beside.take(&asked.key).unwrap_or_else(Question::new);
+        // A read made once is judged by a question of its own.
+        let key = (!asked.once).then(|| asked.key.clone());
+        let known = key.as_ref().and_then(|key| self.beside.take(key));
+        let mut question = known.unwrap_or_else(Question::new);
         question.root = root.to_string();
         question.order = asked.order.clone();
         question.spaces = asking.spaces.clone();
@@ -584,17 +591,19 @@ impl Tx<'_> {
         let answer = match self.answer(&asked.key, &question, asking.upto) {
             Ok(answer) => answer,
             Err(error) => {
-                self.beside.put(&asked.key, question);
+                if let Some(key) = &key {
+                    self.beside.put(key, question);
+                }
                 return Err(error);
             }
         };
-        Ok(Judge(Some(Box::new(Judged { key: asked.key.clone(), question, answer, now: HashSet::new() }))))
+        Ok(Judge(Some(Box::new(Judged { key, question, answer, now: HashSet::new() }))))
     }
 
     /// The read is over. One that failed may have forgotten what is shown.
     pub(super) fn judged(&mut self, judge: Judge, failed: bool) {
         let Some(judged) = judge.0 else { return };
-        let Judged { key, mut question, .. } = *judged;
+        let Judged { key: Some(key), mut question, .. } = *judged else { return };
         question.unsure |= failed;
         self.beside.put(&key, question);
     }
@@ -607,12 +616,13 @@ impl Tx<'_> {
         beside.reads += 1;
         let judge = |(key, upto): &(String, Option<i64>)| {
             let judged = beside.take(key).map(|question| Judged {
-                key: key.clone(),
+                key: Some(key.clone()),
                 question: Question { read: beside.reads, ..question },
                 answer: None,
                 now: HashSet::new(),
             });
-            JudgeById { again: judged.is_none(), judged, upto: *upto, is_read: false, left_out: Vec::new() }
+            let (key, again) = (key.clone(), judged.is_none());
+            JudgeById { key, judged, upto: *upto, is_read: false, left_out: Vec::new(), again }
         };
         JudgesById(asked.iter().map(judge).collect())
     }
@@ -621,8 +631,8 @@ impl Tx<'_> {
     /// in what the read handed over; `None` when only a read of the
     /// question's scopes can tell.
     pub(super) fn judged_by_id(&mut self, judges: JudgesById, failed: bool) -> Vec<Option<Vec<usize>>> {
-        let left_out = |JudgeById { judged, again, left_out, .. }: JudgeById| {
-            if let Some(Judged { key, mut question, .. }) = judged {
+        let left_out = |JudgeById { key, judged, again, left_out, .. }: JudgeById| {
+            if let Some(Judged { mut question, .. }) = judged {
                 question.unsure |= failed;
                 self.beside.put(&key, question);
             }
@@ -710,7 +720,7 @@ impl Tx<'_> {
         }
         let shown = std::mem::take(&mut question.shown);
         let taken = std::mem::replace(question, Question::new());
-        let mut judged = Judged { key: String::new(), question: taken, answer, now: HashSet::new() };
+        let mut judged = Judged { key: None, question: taken, answer, now: HashSet::new() };
         judged.question.least = i64::MAX;
         let told = self.under(waiting, |tx, laid| {
             let mut gone = Vec::new();
@@ -733,6 +743,8 @@ impl Tx<'_> {
 pub(super) struct JudgesById(Vec<JudgeById>);
 
 struct JudgeById {
+    /// What the question is kept under.
+    key: String,
     /// `None` for a question that no scope was read for, as far as is
     /// remembered here.
     judged: Option<Judged>,
@@ -759,7 +771,7 @@ impl JudgesById {
             return Ok(());
         }
         let spaces = spaces_of(facts);
-        for JudgeById { judged, upto, is_read, left_out, again } in &mut self.0 {
+        for JudgeById { key, judged, upto, is_read, left_out, again } in &mut self.0 {
             let Some(judged) = judged else { continue };
             match judged.question.speaks_of(&spaces) {
                 None | Some(Spoken::Not) => continue,
@@ -770,7 +782,7 @@ impl JudgesById {
                 Some(Spoken::Of) => {}
             }
             if !*is_read {
-                judged.answer = tx.answer(&judged.key, &judged.question, *upto)?;
+                judged.answer = tx.answer(key, &judged.question, *upto)?;
                 *is_read = true;
             }
             if !judged.judge_by_id(tx, laid, id, facts, &spaces)? {

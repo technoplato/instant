@@ -961,6 +961,11 @@ impl Read {
             Read::Entities { asked, .. } => asked.clone(),
         }
     }
+
+    /// Nobody follows what it hands over.
+    fn is_made_once(&self) -> bool {
+        matches!(self, Read::Scope(scope) if scope.asked.as_ref().is_some_and(|asked| asked.once))
+    }
 }
 
 impl Reactor {
@@ -998,7 +1003,8 @@ impl Reactor {
                 .ok_or_else(|| ClientError::Persistence("this client keeps no store to read".to_string()))?;
             let waiting = waiting(&s);
             let changes = s.device.changes.clone();
-            if let Read::Scope(scope) = &read {
+            let is_followed = !read.is_made_once();
+            if let (Read::Scope(scope), true) = (&read, is_followed) {
                 s.device.is_led_by(&scope.follow);
             }
             // A page is read by an index, made the first time one is read by
@@ -1032,10 +1038,12 @@ impl Reactor {
             let as_of = |key: &String| s.queries.get(key).map(|sub| sub.on_disk.as_of(sub.processed_tx_id));
             let asked: Vec<(String, Option<AsOf>)> =
                 read.asked().into_iter().map(|key| (key.clone(), as_of(&key))).collect();
-            let judging = (!asked.is_empty()).then(|| s.device.asked.judging());
+            let judging = (!asked.is_empty() && is_followed).then(|| s.device.asked.judging());
             let reach = match &read {
                 Read::Scope(scope) if scope.asked.is_some() => {
-                    lock(&s.device.asked.keys).extend(asked.iter().map(|(key, _)| key.clone()));
+                    if is_followed {
+                        lock(&s.device.asked.keys).extend(asked.iter().map(|(key, _)| key.clone()));
+                    }
                     reach_of(scope, s.catalogs.all())
                 }
                 _ => None,
