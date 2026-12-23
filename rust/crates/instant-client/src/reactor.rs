@@ -1066,6 +1066,8 @@ fn extract_triples_inner(nodes: &[Value], acc: &mut Vec<Vec<Value>>) {
 /// Parse the server's attrs array into an AttrsStore.
 ///
 /// The server sends attrs as `[{ id, forward-identity, value-type, ... }, ...]`.
+/// `None` for a list of none that can be read: a server has attributes of its
+/// own, so an empty list says nothing of them.
 fn parse_attrs(attrs_value: &Value) -> Option<AttrsStore> {
     let arr = attrs_value.as_array()?;
     let mut attrs_map = HashMap::new();
@@ -1074,13 +1076,7 @@ fn parse_attrs(attrs_value: &Value) -> Option<AttrsStore> {
             attrs_map.insert(attr.id.clone(), attr);
         }
     }
-    if attrs_map.is_empty() && arr.is_empty() {
-        return Some(AttrsStore::new(HashMap::new(), None));
-    }
-    if attrs_map.is_empty() {
-        return None;
-    }
-    Some(AttrsStore::new(attrs_map, None))
+    (!attrs_map.is_empty()).then(|| AttrsStore::new(attrs_map, None))
 }
 
 /// Fold auto-schema `add-attr` steps into the local catalog.
@@ -2675,6 +2671,15 @@ impl Reactor {
             s.user = None;
             s.session_id = None;
             s.init_refused = None;
+            // The session that is open is the last user's, and is over. This
+            // one's is not there yet.
+            self.status_tx.send_if_modified(|status| {
+                let open = matches!(status, ConnectionStatus::Opened | ConnectionStatus::Authenticated);
+                if open {
+                    *status = ConnectionStatus::Connecting;
+                }
+                open
+            });
         }
         let _ = self.auth_tx.send(None);
         let _ = self.reconnect_tx.send(());
@@ -4101,8 +4106,8 @@ impl Reactor {
                 s.client_id = client_id;
                 s.user = user;
 
-                // The attributes this session is read by. An app may have
-                // none; one that says nothing of them leaves what was known.
+                // The attributes this session is read by. One that says
+                // nothing of them leaves what was known, or none.
                 let said = attrs.as_ref().and_then(parse_attrs);
                 let said = said.or_else(|| {
                     let none = || AttrsStore::new(HashMap::new(), None);
