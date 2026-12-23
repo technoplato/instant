@@ -709,7 +709,7 @@ fn the_outbox_counts_what_it_wrote() {
         (written.outbox_enqueues, written.outbox_confirms, written.outbox_removals),
         (2, 1, 1)
     );
-    assert_eq!(written.commits, 6, "one for each transaction, whatever it wrote");
+    assert_eq!(written.commits, 4, "one for each transaction that changed something");
 }
 
 #[test]

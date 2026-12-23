@@ -260,7 +260,8 @@ pub struct OpenOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PersistMetrics {
     /// Transactions committed: each is one append to the log, and with
-    /// [`Durability::Full`] one sync of the disk.
+    /// [`Durability::Full`] one sync of the disk. One that found nothing to
+    /// change appends nothing, and is not among them.
     pub commits: u64,
     /// Entities of query results written (new or changed).
     pub entity_upserts: u64,
@@ -577,6 +578,7 @@ impl Store {
         let writes = matches!(how, TransactionBehavior::Immediate);
         let tx = self.conn.transaction_with_behavior(how)?;
         let version = version(&tx)?;
+        let changes = tx.total_changes();
         let stale = self.seen != Some(version);
         let mut tx = Tx {
             tx,
@@ -614,6 +616,7 @@ impl Store {
             behind,
             ..
         } = tx;
+        let has_written = tx.total_changes() != changes;
         let ended = if keep {
             tx.commit()
         } else if stale {
@@ -628,7 +631,7 @@ impl Store {
             if keep {
                 files.committed();
                 self.known = known;
-                counts.commits = u64::from(writes);
+                counts.commits = u64::from(has_written);
                 self.meters.add(&counts);
                 outbox::say_retired(&retired);
                 return Ok(value);

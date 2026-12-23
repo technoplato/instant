@@ -48,7 +48,13 @@ impl Said {
     }
 
     /// Hears what this thread says while it does `work`.
+    ///
+    /// The program has another listener besides. Where a program has one
+    /// alone, `tracing` asks the thread that says a line first whether anybody
+    /// listens, and remembers the answer: a line another test said to nobody
+    /// would be heard by nobody after.
     pub fn hears<T>(&self, work: impl FnOnce() -> T) -> T {
+        Said::by_anyone();
         tracing::subscriber::with_default(self.clone(), work)
     }
 

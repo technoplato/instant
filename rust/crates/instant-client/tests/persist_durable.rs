@@ -116,13 +116,9 @@ async fn jobs_that_wait_together_share_a_commit_and_a_failure_among_them_undoes_
     assert_eq!(held, expected, "every other job stands, in the order it was sent");
     assert!(told.load(Ordering::SeqCst), "whoever sent the failed job was told");
 
-    // The held job, the forty together, and at most one more for the flush
-    // if it arrived after the batch was taken: not forty commits.
-    assert!(
-        (2..=3).contains(&cost.commits),
-        "40 jobs that waited together cost {} commits",
-        cost.commits
-    );
+    // The job that held the thread and the flush change nothing, and what
+    // changes nothing is no commit.
+    assert_eq!(cost.commits, 1, "forty jobs that waited together share one");
     assert_eq!(cost.outbox_enqueues, 39, "the failed job's write is not counted");
 }
 
