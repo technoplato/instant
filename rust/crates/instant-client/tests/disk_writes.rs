@@ -627,7 +627,7 @@ async fn the_answers_a_real_store_kept() {
     let (before, t0) = (disk::written(), Instant::now());
     let durable = Durable::open(
         &path,
-        DurableOptions { durability: Durability::Normal, query_cache_limit: 1_000, ..DurableOptions::default() },
+        DurableOptions { durability: Durability::Normal, ..DurableOptions::default() },
     )
     .expect("open the store");
     let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());

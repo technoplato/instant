@@ -245,6 +245,27 @@ pub enum WhenFull {
     RetireOldest,
 }
 
+/// Which query results stay on the disk: those used last, for as long as
+/// they pass none of these limits. A query that is subscribed keeps its
+/// result whatever they say.
+///
+/// By default they are the TypeScript client's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptResults {
+    /// How many.
+    pub results: usize,
+    /// How many triples they hold together.
+    pub triples: u64,
+    /// For how long one that nobody uses.
+    pub unused_ms: i64,
+}
+
+impl Default for KeptResults {
+    fn default() -> Self {
+        KeptResults { results: 10, triples: 1_000_000, unused_ms: 52 * 7 * 24 * 60 * 60 * 1_000 }
+    }
+}
+
 /// How a store is opened.
 #[derive(Clone, Default)]
 pub struct OpenOptions {

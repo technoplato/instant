@@ -8,14 +8,16 @@
 //! and back into a compact store.
 
 use instant_client::persist::{
-    EncodedDiff, Error, OpenOptions, PersistMetrics, QueryMeta, Store, StreamWriter,
+    EncodedDiff, Error, KeptResults, OpenOptions, PersistMetrics, QueryMeta, Store, StreamWriter,
 };
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, CompactStore};
 use instant_core::delta::TriplesDelta;
 use instant_core::value::Value;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
 fn meta(query: &str, version: Option<i64>) -> QueryMeta {
     QueryMeta {
@@ -293,29 +295,46 @@ fn a_row_with_a_triple_the_catalog_lacks_is_read_without_it_and_counted() {
     );
 }
 
+/// A clock the test sets.
+#[derive(Clone)]
+struct Clock(Arc<AtomicI64>);
+
+impl Clock {
+    fn at(ms: i64) -> Clock {
+        Clock(Arc::new(AtomicI64::new(ms)))
+    }
+
+    fn set(&self, ms: i64) {
+        self.0.store(ms, Ordering::SeqCst);
+    }
+
+    fn options(&self) -> OpenOptions {
+        let clock = self.0.clone();
+        OpenOptions { clock: Some(Arc::new(move || clock.load(Ordering::SeqCst))), ..OpenOptions::default() }
+    }
+}
+
+/// So many results, whatever they hold and however old they are.
+fn at_most(results: usize) -> KeptResults {
+    KeptResults { results, triples: u64::MAX, unused_ms: i64::MAX / 2 }
+}
+
 #[test]
 fn only_the_most_recently_used_results_are_kept_beyond_the_limit() {
-    let now = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_000));
-    let clock = now.clone();
-    let mut store = Store::open_in_memory_with(OpenOptions {
-        clock: Some(std::sync::Arc::new(move || {
-            clock.load(std::sync::atomic::Ordering::SeqCst)
-        })),
-        ..OpenOptions::default()
-    })
-    .unwrap();
+    let now = Clock::at(1_000);
+    let mut store = Store::open_in_memory_with(now.options()).unwrap();
     for (n, hash) in ["oldest", "middle", "newest"].iter().enumerate() {
-        now.store(1_000 + n as i64, std::sync::atomic::Ordering::SeqCst);
+        now.set(1_000 + n as i64);
         save_whole(&mut store, hash, &meta("{}", None), &base(json!([["e1", "a-title", "x", 1]])));
     }
     // The oldest is read again, which makes "middle" the least recently used.
-    now.store(2_000, std::sync::atomic::Ordering::SeqCst);
+    now.set(2_000);
     store.write(|tx| tx.touch_query("oldest")).unwrap();
 
     // Under the limit there is nothing to do.
-    assert_eq!(store.write(|tx| tx.evict_queries(3, &[])).unwrap(), 0);
+    assert_eq!(store.write(|tx| tx.evict_queries(&at_most(3), &[])).unwrap(), 0);
 
-    let evicted = store.write(|tx| tx.evict_queries(2, &[])).unwrap();
+    let evicted = store.write(|tx| tx.evict_queries(&at_most(2), &[])).unwrap();
     assert_eq!(evicted, 1);
     let mut kept = store.read(|tx| tx.query_hashes()).unwrap();
     kept.sort();
@@ -323,7 +342,7 @@ fn only_the_most_recently_used_results_are_kept_beyond_the_limit() {
     assert!(store.read(|tx| tx.load_query("middle")).unwrap().is_none());
 
     // A subscribed query is never evicted, whatever its age.
-    let evicted = store.write(|tx| tx.evict_queries(0, &["newest"])).unwrap();
+    let evicted = store.write(|tx| tx.evict_queries(&at_most(0), &["newest"])).unwrap();
     assert_eq!(evicted, 1);
     assert_eq!(store.read(|tx| tx.query_hashes()).unwrap(), ["newest"]);
 }
@@ -356,12 +375,183 @@ fn the_store_knows_how_many_results_it_holds_across_launches_and_removals() {
     // A new launch counts what the file holds: four, so a limit of four
     // removes nothing and a limit of three removes one.
     let mut store = Store::open(&path, at_one_time()).unwrap();
-    assert_eq!(store.write(|tx| tx.evict_queries(4, &[])).unwrap(), 0);
-    assert_eq!(store.write(|tx| tx.evict_queries(3, &[])).unwrap(), 1);
+    assert_eq!(store.write(|tx| tx.evict_queries(&at_most(4), &[])).unwrap(), 0);
+    assert_eq!(store.write(|tx| tx.evict_queries(&at_most(3), &[])).unwrap(), 1);
     store.write(|tx| tx.remove_query("b")).unwrap();
     assert_eq!(store.read(|tx| tx.query_hashes()).unwrap().len(), 2);
-    assert_eq!(store.write(|tx| tx.evict_queries(2, &[])).unwrap(), 0);
-    assert_eq!(store.write(|tx| tx.evict_queries(1, &[])).unwrap(), 1);
+    assert_eq!(store.write(|tx| tx.evict_queries(&at_most(2), &[])).unwrap(), 0);
+    assert_eq!(store.write(|tx| tx.evict_queries(&at_most(1), &[])).unwrap(), 1);
+}
+
+/// Rows of a result as they are stored, each with so many triples.
+fn rows(sizes: &BTreeMap<u32, u64>) -> EncodedDiff {
+    let title = |n: &u32| json!([format!("e{n}"), "a-title", format!("row {n}"), 1]);
+    let tags = |n: &u32, more: u64| (1..more).map(|tag| json!([format!("e{n}"), "a-tags", format!("tag {tag}"), 1])).collect::<Vec<_>>();
+    let every = sizes.iter().flat_map(|(n, size)| std::iter::once(title(n)).chain(tags(n, *size)));
+    EncodedDiff::of(&base(every.collect()).whole())
+}
+
+#[test]
+fn the_results_used_longest_ago_go_when_they_hold_too_much_together() {
+    let now = Clock::at(1_000);
+    let mut store = Store::open_in_memory_with(now.options()).unwrap();
+    let ten = KeptResults { triples: 10, ..at_most(100) };
+    let save = |store: &mut Store, hash: &str, sizes: &[(u32, u64)]| {
+        let rows = rows(&sizes.iter().copied().collect());
+        store.write(|tx| tx.save_query(hash, &meta("{}", None), rows.upserted())).unwrap();
+    };
+    let kept = |store: &mut Store| store.read(|tx| tx.query_hashes()).unwrap();
+    for (n, hash) in ["a", "b", "c"].into_iter().enumerate() {
+        now.set(1_000 + n as i64);
+        save(&mut store, hash, &[(1, 1), (2, 3)]);
+    }
+    assert_eq!(store.write(|tx| tx.evict_queries(&ten, &[])).unwrap(), 1, "twelve are held");
+    assert_eq!(kept(&mut store), ["c", "b"]);
+
+    // One of them grows while somebody shows it, to eleven triples in all.
+    now.set(2_000);
+    let grown = rows(&BTreeMap::from([(2, 4), (3, 2)]));
+    store.write(|tx| tx.patch_query("b", Some(2), None, [], grown.upserted())).unwrap();
+    assert_eq!(store.write(|tx| tx.evict_queries(&ten, &["b", "c"])).unwrap(), 0, "both are subscribed");
+    assert_eq!(store.write(|tx| tx.evict_queries(&ten, &["b"])).unwrap(), 1);
+    assert_eq!(kept(&mut store), ["b"]);
+
+    // And what a change took away is held no more: seven and three are ten.
+    now.set(3_000);
+    save(&mut store, "d", &[(7, 3)]);
+    assert_eq!(store.write(|tx| tx.evict_queries(&ten, &[])).unwrap(), 0);
+    save(&mut store, "d", &[(7, 3), (8, 1)]);
+    let gone = rows(&BTreeMap::from([(1, 1)]));
+    let gone: Vec<&[u8]> = gone.upserted().map(|(e, _)| e).collect();
+    store.write(|tx| tx.patch_query("b", Some(3), None, gone, [])).unwrap();
+    assert_eq!(store.write(|tx| tx.evict_queries(&ten, &[])).unwrap(), 0, "six and four are ten");
+    save(&mut store, "e", &[(1, 1)]);
+    assert_eq!(store.write(|tx| tx.evict_queries(&ten, &[])).unwrap(), 1);
+    assert_eq!(kept(&mut store).len(), 2);
+}
+
+#[test]
+fn a_result_nobody_used_for_a_year_goes_at_a_launch() {
+    const DAY: i64 = 24 * 60 * 60 * 1_000;
+    let dir = std::env::temp_dir().join(format!("instant-client-persist-year-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("store.sqlite");
+    let now = Clock::at(DAY);
+    let one = || base(json!([["e1", "a-title", "x", 1]]));
+    {
+        let mut store = Store::open(&path, now.options()).unwrap();
+        for hash in ["left", "used", "shown"] {
+            save_whole(&mut store, hash, &meta("{}", None), &one());
+        }
+        now.set(300 * DAY);
+        store.write(|tx| tx.touch_query("used")).unwrap();
+    }
+    now.set(370 * DAY);
+    let mut store = Store::open(&path, now.options()).unwrap();
+    save_whole(&mut store, "new", &meta("{}", None), &one());
+    assert_eq!(store.write(|tx| tx.evict_queries(&KeptResults::default(), &["shown", "new"])).unwrap(), 1);
+    let mut kept = store.read(|tx| tx.query_hashes()).unwrap();
+    kept.sort();
+    assert_eq!(kept, ["new", "shown", "used"]);
+}
+
+/// Any story: results saved, saved again, changed row by row, used and
+/// removed, some of it undone, over several launches. Whatever happened, the
+/// store knows what it holds: it lets go of just what the limits ask for.
+#[test]
+fn whatever_happened_to_the_results_the_store_knows_what_they_hold() {
+    /// What the store should hold of one: when it was used, and its rows
+    /// with how many triples each has.
+    #[derive(Clone, Default)]
+    struct Held {
+        used: i64,
+        rows: BTreeMap<u32, u64>,
+    }
+    let dir = std::env::temp_dir().join(format!("instant-client-persist-story-{}", std::process::id()));
+    for story in 0..12u64 {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let mut state = story.wrapping_mul(0x9E37_79B9_7F4A_7C15) + 1;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let now = Clock::at(1);
+        let mut store = Store::open(&path, now.options()).unwrap();
+        let mut model: BTreeMap<String, Held> = BTreeMap::new();
+        for step in 2..160 {
+            now.set(step);
+            let hash = format!("q{}", below(8));
+            let some: BTreeMap<u32, u64> = (0..below(5)).map(|_| (below(9) as u32, 1 + below(6))).collect();
+            match below(12) {
+                0..=3 => {
+                    let encoded = rows(&some);
+                    store.write(|tx| tx.save_query(&hash, &meta("{}", None), encoded.upserted())).unwrap();
+                    model.insert(hash, Held { used: step, rows: some });
+                }
+                4..=6 => {
+                    let Some(held) = model.get_mut(&hash) else { continue };
+                    let gone: BTreeMap<u32, u64> = held.rows.iter().filter(|(n, _)| **n % 3 == 0).map(|(n, size)| (*n, *size)).collect();
+                    let (gone_rows, encoded) = (rows(&gone), rows(&some));
+                    let names: Vec<&[u8]> = gone_rows.upserted().map(|(e, _)| e).collect();
+                    // Half of them are undone, and leave nothing.
+                    let undone = below(2) == 0;
+                    let changed: Result<(), Error> = store.write(|tx| {
+                        tx.patch_query(&hash, Some(step), None, names.iter().copied(), encoded.upserted())?;
+                        if undone { Err(Error::Invariant("the caller gave up".into())) } else { Ok(()) }
+                    });
+                    assert_eq!(changed.is_err(), undone);
+                    if !undone {
+                        held.used = step;
+                        held.rows.retain(|n, _| !gone.contains_key(n));
+                        held.rows.extend(some);
+                    }
+                }
+                7 => {
+                    store.write(|tx| tx.remove_query(&hash)).unwrap();
+                    model.remove(&hash);
+                }
+                8 => {
+                    drop(store);
+                    store = Store::open(&path, now.options()).unwrap();
+                }
+                _ => {
+                    let limits = KeptResults {
+                        results: 1 + below(8) as usize,
+                        triples: below(90),
+                        unused_ms: i64::MAX / 2,
+                    };
+                    let subscribed: Vec<String> = (0..below(3)).map(|_| format!("q{}", below(8))).collect();
+                    let except: Vec<&str> = subscribed.iter().map(String::as_str).collect();
+                    let size = |held: &Held| held.rows.values().sum::<u64>();
+                    let mut by_use: Vec<(i64, std::cmp::Reverse<String>)> =
+                        model.iter().map(|(hash, held)| (held.used, std::cmp::Reverse(hash.clone()))).collect();
+                    by_use.sort();
+                    let mut goes = 0;
+                    for (_, std::cmp::Reverse(hash)) in by_use {
+                        let together: u64 = model.values().map(size).sum();
+                        if model.len() <= limits.results && together <= limits.triples {
+                            break;
+                        }
+                        if !subscribed.contains(&hash) {
+                            model.remove(&hash);
+                            goes += 1;
+                        }
+                    }
+                    let went = store.write(|tx| tx.evict_queries(&limits, &except)).unwrap();
+                    assert_eq!(went, goes, "story {story}, step {step}: {limits:?}, all but {subscribed:?}");
+                }
+            }
+            let mut kept = store.read(|tx| tx.query_hashes()).unwrap();
+            kept.sort();
+            assert_eq!(kept, model.keys().cloned().collect::<Vec<_>>(), "story {story}, step {step}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

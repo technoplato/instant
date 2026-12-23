@@ -95,6 +95,79 @@ fn whole(n: u32) -> Vec<Value> {
     all
 }
 
+/// My first `n` notes: a list of its own for each number.
+fn my_first(n: u32) -> Value {
+    json!({"notes": {"$": {"where": {"owner": "me"}, "order": {"at": "asc"}, "fields": ["at"], "limit": n}}})
+}
+
+/// Thirty lists were opened and closed. With no network, each of them still
+/// knows where it ends, and shows no row the server left out of it: the one
+/// opened first as well as the last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_list_is_known_however_many_were_opened_since() {
+    const LISTS: u32 = 30;
+    let dir = temp_dir("many-lists");
+    let path = dir.join("store.sqlite");
+    {
+        let device = Device::online(&path).await;
+        // The server never had this one in a list of mine, and what the
+        // device holds of it does not say so.
+        device.knows(&[0], 4).await;
+        for n in 1..=LISTS {
+            let ends = |n: u32| json!([note(n), "notes/at", n, 1]);
+            let page = json!({"start-cursor": ends(1), "end-cursor": ends(n),
+                              "has-next-page?": true, "has-previous-page?": false});
+            device.answered(&my_first(n), answer((1..=n).map(of_mine).collect(), Some(page)), 5).await;
+            device.closes(&my_first(n)).await;
+        }
+        device.settles().await;
+        device.reactor.stop().await;
+    }
+    let device = Device::offline(&path).await;
+    for n in 1..=LISTS {
+        let list = my_first(n);
+        let page = device.reactor.kept_page_info(&list, "notes").await;
+        assert!(page.is_some_and(|page| page.has_next_page), "where the list of {n} ends");
+        let page = Page { order: Some(by_place(false)), keep: Some(n as usize), ..Page::default() };
+        let scope = Scope::of("notes").with("notes/owner", json!("me")).paged(page);
+        let scope = scope.for_question(&query_hash(&list), Some(by_place(false)));
+        assert_eq!(device.read(scope).await, (1..=n).collect::<Vec<_>>(), "the list of {n}");
+    }
+}
+
+/// When a list was last opened decides which one goes first. A list opened
+/// each day without a change is no old one, and to say so takes one write a
+/// day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_is_opened_again_is_not_the_first_to_go() {
+    let dir = temp_dir("opened-again");
+    let path = dir.join("store.sqlite");
+    {
+        let device = Device::online(&path).await;
+        device.answered(&mine(), mine_are(&[1, 2]), 5).await;
+        device.settles().await;
+        device.reactor.stop().await;
+    }
+    // Two days go by.
+    let two_days = 2 * 24 * 60 * 60 * 1_000;
+    let file = rusqlite::Connection::open(&path).expect("the file");
+    let used = || -> i64 { file.query_row("SELECT used_at_ms FROM queries", [], |r| r.get(0)).expect("one list") };
+    let then = used() - two_days;
+    file.execute("UPDATE queries SET used_at_ms = ?1", [then]).expect("earlier");
+
+    let device = Device::offline(&path).await;
+    device.reactor.subscribe(mine()).await;
+    device.settles().await;
+    let noted = used();
+    assert!(noted >= then + two_days, "it was opened today, and the store says {} ms ago", then + two_days - noted);
+    let before = device.durable.metrics().commits;
+    device.closes(&mine()).await;
+    device.settles().await;
+    device.reactor.subscribe(mine()).await;
+    device.settles().await;
+    assert_eq!(device.durable.metrics().commits, before, "opened twice in a day, it is written down once");
+}
+
 /// Another device gave note 2 away. The answer to my list says no more of
 /// that than that the note is not in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

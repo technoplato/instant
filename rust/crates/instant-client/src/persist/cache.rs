@@ -9,7 +9,7 @@
 //! This file knows which rows to write; the codec knows what is in them.
 
 use super::codec::{read_datoms, AttrId};
-use super::{EntityRows, Error, Result, Tx};
+use super::{EntityRows, Error, KeptResults, Result, Tx};
 use instant_core::compact::{SVal, Uuid};
 use rusqlite::params;
 use std::collections::HashMap;
@@ -427,7 +427,8 @@ impl Tx<'_> {
     ///
     /// While no more than `keep` results are stored there is none to remove,
     /// and nothing is read to learn that: the store knows how many it holds.
-    pub fn evict_queries(&mut self, keep: usize, except: &[&str]) -> Result<usize> {
+    pub fn evict_queries(&mut self, keep: &KeptResults, except: &[&str]) -> Result<usize> {
+        let keep = keep.results;
         if self.known.queries <= keep as u64 {
             return Ok(0);
         }
@@ -669,7 +670,8 @@ mod tests {
 
         store.write(|tx| tx.remove_query("a")).unwrap();
         assert_eq!(entity_rows(&mut store), 2);
-        assert_eq!(store.write(|tx| tx.evict_queries(0, &[])).unwrap(), 1);
+        let none = KeptResults { results: 0, ..KeptResults::default() };
+        assert_eq!(store.write(|tx| tx.evict_queries(&none, &[])).unwrap(), 1);
         assert_eq!(entity_rows(&mut store), 0, "no entity is left without its query");
     }
 

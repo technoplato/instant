@@ -2797,7 +2797,7 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
     sub.on_disk.sent = Some((version, processed_tx_id));
     *of(&standing) = Standing::InStep;
     let subscribed: Vec<String> = s.queries.keys().cloned().collect();
-    let keep = durable.query_cache_limit();
+    let keep = durable.results_kept();
     durable.submit_or(
         "keep a query's result",
         move |tx| {
@@ -2807,7 +2807,7 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
                 // Only a query stored for the first time can push the number
                 // of stored results over the limit.
                 let subscribed: Vec<&str> = subscribed.iter().map(String::as_str).collect();
-                tx.evict_queries(keep, &subscribed)?;
+                tx.evict_queries(&keep, &subscribed)?;
             }
             if let Some(device) = &device {
                 let answered = if first { Answered::First(&whole) } else { Answered::Anew };
@@ -2840,7 +2840,7 @@ pub(super) async fn read_stored(state: &Arc<RwLock<ReactorState>>, hash: &str) -
     // When a result was last used decides which is evicted, and nothing is
     // evicted while no more are stored than are kept. So the use is written
     // down only from the moment the next result stored could push one out.
-    if stored.is_some() && held >= durable.query_cache_limit() as u64 {
+    if stored.is_some() && held >= durable.results_kept().results as u64 {
         let key = hash.to_string();
         durable.submit("note that a stored result was used", move |tx| tx.touch_query(&key));
     }

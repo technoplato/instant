@@ -36,7 +36,7 @@
 
 use crate::error::{ClientError, Result};
 pub use crate::persist::{
-    Durability, PageLimit, PersistMetrics, RefusalKind, RefusedCounts, RefusedSummary, Retention,
+    Durability, KeptResults, PageLimit, PersistMetrics, RefusalKind, RefusedCounts, RefusedSummary, Retention,
     Settings, WhenFull,
 };
 use crate::persist::{self, Meters, OpenOptions, Store, Tx};
@@ -59,9 +59,9 @@ pub struct DurableOptions {
     pub durability: Durability,
     /// How many refused writes are kept. Every one by default.
     pub refused: Retention,
-    /// How many query results are kept for queries nobody is subscribed to.
-    /// The TypeScript client's `queryCacheLimit` default.
-    pub query_cache_limit: usize,
+    /// Which query results are kept, for a client that shows them before it
+    /// has heard from the server, or cannot hear from it.
+    pub results: KeptResults,
 }
 
 impl Default for DurableOptions {
@@ -69,7 +69,7 @@ impl Default for DurableOptions {
         DurableOptions {
             durability: Durability::Full,
             refused: Retention::KeepAll,
-            query_cache_limit: 10,
+            results: KeptResults::default(),
         }
     }
 }
@@ -169,7 +169,7 @@ enum Work {
 #[derive(Clone)]
 pub struct Durable {
     jobs: mpsc::Sender<Work>,
-    query_cache_limit: usize,
+    results: KeptResults,
     meters: Arc<Meters>,
 }
 
@@ -195,7 +195,7 @@ impl Durable {
             },
         )
         .map_err(persistence)?;
-        Ok(Self::spawn(store, options.query_cache_limit))
+        Ok(Self::spawn(store, options.results))
     }
 
     /// A store in memory: the same code paths with nothing kept after the
@@ -207,10 +207,10 @@ impl Durable {
             clock: None,
         })
         .map_err(persistence)?;
-        Ok(Self::spawn(store, options.query_cache_limit))
+        Ok(Self::spawn(store, options.results))
     }
 
-    fn spawn(mut store: Store, query_cache_limit: usize) -> Durable {
+    fn spawn(mut store: Store, results: KeptResults) -> Durable {
         let (jobs, inbox) = mpsc::channel::<Work>();
         let meters = store.meters();
         // Its thread is nobody else's: what it says is heard by whoever hears
@@ -282,7 +282,7 @@ impl Durable {
             .expect("start the store's thread");
         Durable {
             jobs,
-            query_cache_limit,
+            results,
             meters,
         }
     }
@@ -468,7 +468,8 @@ impl Durable {
         async move { wait.await.map_err(|_| persistence(CLOSED))? }
     }
 
-    pub(crate) fn query_cache_limit(&self) -> usize {
-        self.query_cache_limit
+    /// Which query results stay ([`DurableOptions::results`]).
+    pub(crate) fn results_kept(&self) -> KeptResults {
+        self.results
     }
 }
