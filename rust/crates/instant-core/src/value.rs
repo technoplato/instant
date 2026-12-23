@@ -149,6 +149,12 @@ impl Value {
         }
     }
 
+    /// Two texts, two numbers or two booleans: values of which one comes
+    /// before the other.
+    pub(crate) fn is_of_one_kind_with(&self, other: &Value) -> bool {
+        self.type_tag() == other.type_tag() && (1..=3).contains(&self.type_tag())
+    }
+
     /// Convert a numeric Value to f64 for cross-type numeric comparison.
     fn as_f64_for_cmp(&self) -> Option<f64> {
         match self {

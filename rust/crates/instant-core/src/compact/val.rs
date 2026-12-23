@@ -509,6 +509,12 @@ impl SVal {
 
     /// `Value`'s order tag: null, boolean, number, string, array, object.
     #[inline]
+    /// Two texts, two numbers or two booleans: values of which one comes
+    /// before the other.
+    pub fn is_of_one_kind_with(&self, other: &SVal) -> bool {
+        self.tag() == other.tag() && (1..=3).contains(&self.tag())
+    }
+
     fn tag(&self) -> u8 {
         match self {
             SVal::Null => 0,

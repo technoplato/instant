@@ -1084,18 +1084,11 @@ fn triples_by_value(
                 }
                 return res;
             }
-            "gt" | "gte" | "lt" | "lte" => {
+            "gt" | "gte" | "lt" | "lte" | "is" | "not" | "in" => {
                 if let Some(cmp_val) = cmp_val {
+                    let is_date = v.get("$is_date").and_then(|v| v.as_bool()).unwrap_or(false);
                     for (candidate, triple) in value_map {
-                        let ord = candidate.partial_cmp(cmp_val);
-                        let pass = match (op_type, ord) {
-                            ("gt", Some(std::cmp::Ordering::Greater)) => true,
-                            ("gte", Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)) => true,
-                            ("lt", Some(std::cmp::Ordering::Less)) => true,
-                            ("lte", Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)) => true,
-                            _ => false,
-                        };
-                        if pass {
+                        if crate::instaql::compares(op_type, candidate, cmp_val, is_date) {
                             res.push(triple.clone());
                         }
                     }

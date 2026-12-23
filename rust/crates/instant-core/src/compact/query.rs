@@ -17,6 +17,7 @@
 //! [`Snapshot::to_value`] gives exactly what `instaql::query` returns for the
 //! same triples and query (`tests/compact_store_parity.rs`).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -366,6 +367,8 @@ enum Clause {
 
 #[derive(Clone, Copy)]
 enum CmpOp {
+    Is,
+    IsNot,
     Gt,
     Gte,
     Lt,
@@ -384,11 +387,16 @@ enum Filter {
         pattern: String,
         case_sensitive: bool,
     },
+    /// Asked of a date, both sides are the moments they name.
     Cmp {
         op: CmpOp,
         val: Option<SVal>,
+        is_date: bool,
     },
-    In(Vec<SVal>),
+    In {
+        values: Vec<SVal>,
+        is_date: bool,
+    },
     All,
 }
 
@@ -417,20 +425,35 @@ impl Filter {
         }
         if v.get("$comparator").is_some() {
             let val = v.get("$val");
+            let is_date = v.get("$is_date").and_then(Value::as_bool).unwrap_or(false);
+            let named = |v: &Value| match SVal::from_value(v) {
+                v if is_date => comparable_date(v),
+                v => v,
+            };
+            let cmp = |op: CmpOp| Filter::Cmp { op, val: val.map(named), is_date };
             return match v.get("$op_type").and_then(Value::as_str).unwrap_or("") {
                 "like" | "ilike" => Filter::Like {
                     pattern: val.and_then(Value::as_str).unwrap_or("").to_string(),
                     case_sensitive: v.get("$case_sensitive").and_then(Value::as_bool).unwrap_or(true),
                 },
-                "gt" => Filter::Cmp { op: CmpOp::Gt, val: val.map(SVal::from_value) },
-                "gte" => Filter::Cmp { op: CmpOp::Gte, val: val.map(SVal::from_value) },
-                "lt" => Filter::Cmp { op: CmpOp::Lt, val: val.map(SVal::from_value) },
-                "lte" => Filter::Cmp { op: CmpOp::Lte, val: val.map(SVal::from_value) },
+                "is" => cmp(CmpOp::Is),
+                "not" => cmp(CmpOp::IsNot),
+                "gt" => cmp(CmpOp::Gt),
+                "gte" => cmp(CmpOp::Gte),
+                "lt" => cmp(CmpOp::Lt),
+                "lte" => cmp(CmpOp::Lte),
+                "in" => Filter::In {
+                    values: val.and_then(Value::as_array).into_iter().flatten().map(named).collect(),
+                    is_date,
+                },
                 _ => Filter::All,
             };
         }
         match v.get("$in").or_else(|| v.get("in")).and_then(Value::as_array) {
-            Some(values) => Filter::In(values.iter().map(SVal::from_value).collect()),
+            Some(values) => Filter::In {
+                values: values.iter().map(SVal::from_value).collect(),
+                is_date: false,
+            },
             None => Filter::All,
         }
     }
@@ -460,19 +483,35 @@ impl Filter {
             Filter::Like { pattern, case_sensitive } => candidate
                 .with_str(|s| sql_like_match(s, pattern, *case_sensitive))
                 .unwrap_or(false),
-            Filter::Cmp { op, val } => {
+            Filter::Cmp { op, val, is_date } => {
                 let Some(val) = val else { return false };
-                let ord = candidate.cmp(val);
+                let held = &*by_moment(candidate, *is_date);
                 match op {
-                    CmpOp::Gt => ord == Ordering::Greater,
-                    CmpOp::Gte => ord != Ordering::Less,
-                    CmpOp::Lt => ord == Ordering::Less,
-                    CmpOp::Lte => ord != Ordering::Greater,
+                    CmpOp::Is => held == val,
+                    CmpOp::IsNot => held != val,
+                    // On neither side (`instaql::compares`).
+                    _ if !held.is_of_one_kind_with(val) => false,
+                    CmpOp::Gt => held > val,
+                    CmpOp::Gte => held >= val,
+                    CmpOp::Lt => held < val,
+                    CmpOp::Lte => held <= val,
                 }
             }
-            Filter::In(values) => values.iter().any(|v| v == candidate),
+            Filter::In { values, is_date } => {
+                let held = &*by_moment(candidate, *is_date);
+                values.iter().any(|v| v == held)
+            }
             Filter::All => true,
         }
+    }
+}
+
+/// What a stored value is compared by: the moment a date names, else itself.
+fn by_moment(v: &SVal, is_date: bool) -> Cow<'_, SVal> {
+    if is_date {
+        Cow::Owned(comparable_date(v.clone()))
+    } else {
+        Cow::Borrowed(v)
     }
 }
 

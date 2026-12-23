@@ -285,18 +285,24 @@ fn like_match_impl(segments: &[LikeSegment], text: &str, case_sensitive: bool) -
 
 /// Convert operator objects ($gt, $gte, $lt, $lte, $like, $ilike) to internal
 /// representation that the store's `triples_by_value` can handle.
+///
+/// A date is the moment it names, and one moment is written in many ways. So
+/// whatever is asked of a date is a comparison, a plain value too.
 fn parse_value(attr: &InstantDBAttr, v: &Value) -> Value {
+    let is_date = attr.checked_data_type.as_deref() == Some("date");
     let obj = match v.as_object() {
         Some(o) => o,
+        None if is_date && !v.is_null() => return make_comparator("is", v, true),
         None => return v.clone(),
     };
 
     // Pass through $in / in
-    if obj.contains_key("$in") || obj.contains_key("in") {
-        return v.clone();
+    if let Some(values) = obj.get("$in").or_else(|| obj.get("in")) {
+        return if is_date { make_comparator("in", values, true) } else { v.clone() };
     }
-
-    let is_date = attr.checked_data_type.as_deref() == Some("date");
+    if let (true, Some(not)) = (is_date, obj.get("$not")) {
+        return make_comparator("not", not, true);
+    }
 
     if let Some(val) = obj.get("$gt") {
         return make_comparator("gt", val, is_date);
@@ -327,6 +333,30 @@ fn make_comparator(op: &str, val: &Value, is_date: bool) -> Value {
     m.insert("$val".to_string(), val.clone());
     m.insert("$is_date".to_string(), Value::Bool(is_date));
     Value::Object(m)
+}
+
+/// Whether `held` stands to `named` as a comparison asks ([`make_comparator`]).
+///
+/// Before and after are said of two values of one kind. Nothing, and a value
+/// of another kind, are on neither side: the server compares by the
+/// attribute's kind too.
+pub(crate) fn compares(op: &str, held: &Value, named: &Value, is_date: bool) -> bool {
+    let of = |v: &Value| if is_date { comparable_date(v) } else { v.clone() };
+    let held = of(held);
+    if op == "in" {
+        return named.as_array().is_some_and(|values| values.iter().any(|named| of(named) == held));
+    }
+    let named = of(named);
+    let ordering = held.is_of_one_kind_with(&named).then(|| held.cmp(&named));
+    match op {
+        "is" => held == named,
+        "not" => held != named,
+        "gt" => ordering == Some(Ordering::Greater),
+        "gte" => matches!(ordering, Some(Ordering::Greater | Ordering::Equal)),
+        "lt" => ordering == Some(Ordering::Less),
+        "lte" => matches!(ordering, Some(Ordering::Less | Ordering::Equal)),
+        _ => false,
+    }
 }
 
 fn make_like_comparator(op: &str, pattern: &Value, case_sensitive: bool) -> Value {
