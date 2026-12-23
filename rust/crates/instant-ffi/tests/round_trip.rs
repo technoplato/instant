@@ -33,11 +33,11 @@ use fake_server::{Ctl, Mock, Opts};
 use futures_util::{SinkExt, StreamExt};
 use instant_client::{Failure, HostCommand, QueryFailure};
 use instant_core::value::Value;
-use instant_ffi::wire::{self, DecodedChange, DecodedPatch, DecodedRow, WriteBuffer};
+use instant_ffi::wire::{self, DecodedChange, DecodedPage, DecodedPatch, DecodedRow, WriteBuffer};
 use instant_ffi::{
     FfiAnswer, FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiFailure,
-    FfiHeldFrame, FfiLogLevel, FfiLogLine, FfiMutationState, FfiOpenOptions, FfiPageOrder, FfiRefusal,
-    FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode,
+    FfiHeldFrame, FfiLogLevel, FfiLogLine, FfiMutationState, FfiOpenOptions, FfiPageInfo, FfiPageOrder,
+    FfiRefusal, FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -359,6 +359,8 @@ struct Mirror {
     epoch: u64,
     version: u64,
     rows: Vec<DecodedRow>,
+    /// Where the server says the rows start and end.
+    page: Option<FfiPageInfo>,
     failure: Option<QueryFailure>,
     patches: Vec<DecodedPatch>,
     buffer: Vec<u8>,
@@ -386,11 +388,19 @@ impl Mirror {
             (self.epoch, self.version) = (patch.epoch, patch.version);
             self.failure = patch.failure.clone();
             match patch.collections.first() {
-                Some(collection) => assert!(
-                    collection.change.apply(&mut self.rows, collection.rows),
-                    "a patch did not fit the rows it was made for: {patch:?}"
-                ),
-                None => self.rows.clear(),
+                Some(collection) => {
+                    assert!(
+                        collection.change.apply(&mut self.rows, collection.rows),
+                        "a patch did not fit the rows it was made for: {patch:?}"
+                    );
+                    if let DecodedPage::Is(page) = &collection.page {
+                        self.page = page.clone();
+                    }
+                }
+                None => {
+                    self.rows.clear();
+                    self.page = None;
+                }
             }
             self.patches.push(patch);
         }
@@ -3702,33 +3712,55 @@ fn a_paged_querys_bounds_are_read_beside_its_rows() {
 
     let id = fake_server::attr_id("todos", "id");
     let title = fake_server::attr_id("todos", "title");
-    mock.send(Ctl::SendRaw(json!({
-        "op": "add-query-ok",
-        "q": q,
-        "result": [{
+    let page_of = |todos: [(&str, &str, i64); 2], has_next_page: bool| {
+        let triples = todos.iter().flat_map(|(todo, said, at)| [json!([todo, id, todo, at]), json!([todo, title, said, at])]);
+        let place = |(todo, _, at): (&str, &str, i64)| json!([todo, id, todo, at]);
+        json!([{
             "data": {
-                "datalog-result": {"join-rows": [[
-                    ["t1", id, "t1", 1001], ["t1", title, "one", 1001],
-                    ["t2", id, "t2", 1002], ["t2", title, "two", 1002],
-                ]]},
+                "datalog-result": {"join-rows": [triples.collect::<Vec<_>>()]},
                 "page-info": {"todos": {
-                    "start-cursor": ["t1", id, "t1", 1001],
-                    "end-cursor": ["t2", id, "t2", 1002],
-                    "has-next-page?": true,
+                    "start-cursor": place(todos[0]),
+                    "end-cursor": place(todos[1]),
+                    "has-next-page?": has_next_page,
                     "has-previous-page?": false,
                 }},
             },
             "child-nodes": [],
-        }],
-        "processed-tx-id": 40,
+        }])
+    };
+    let (one, two, three) = (("t1", "one", 1001), ("t2", "two", 1002), ("t3", "three", 1003));
+    mock.send(Ctl::SendRaw(json!({
+        "op": "add-query-ok", "q": q, "result": page_of([one, two], true), "processed-tx-id": 40,
     })));
 
     let info = signals.until("the page's bounds", |_| store.page_info(subscription).unwrap());
     assert!(info.has_next_page && !info.has_previous_page);
-    let (start, end) = (info.start_cursor.expect("a first row"), info.end_cursor.expect("a last row"));
+    let (start, end) = (info.start_cursor.clone().expect("a first row"), info.end_cursor.clone().expect("a last row"));
     // A cursor is the server's own, to hand back as it came.
     assert_eq!(serde_json::from_str::<serde_json::Value>(&start).unwrap(), json!(["t1", id, "t1", 1001]));
     assert_eq!(serde_json::from_str::<serde_json::Value>(&end).unwrap(), json!(["t2", id, "t2", 1002]));
+
+    // The rows bring them too. What a host goes on from is never of another
+    // answer than the rows it shows.
+    let mut mirror = Mirror::default();
+    let mut shows = |titles: &[(&str, &str)], has_next_page: bool| {
+        signals.until_true("the answer", || {
+            mirror.pull(&store, subscription);
+            mirror.titles() == pairs(titles) && mirror.patches.last().is_some_and(|patch| patch.from_server)
+        });
+        let page = mirror.page.clone().expect("where its rows start and end");
+        let end: serde_json::Value = serde_json::from_str(page.end_cursor.as_deref().expect("a last row")).unwrap();
+        assert_eq!((end[0].as_str(), page.has_next_page), (titles.last().map(|(id, _)| *id), has_next_page));
+        page
+    };
+    assert_eq!(shows(&[("t1", "one"), ("t2", "two")], true), info);
+    mock.send(Ctl::SendRaw(json!({
+        "op": "refresh-ok",
+        "computations": [{"instaql-query": q, "instaql-result": page_of([two, three], false)}],
+        "processed-tx-id": 41,
+    })));
+    let moved = shows(&[("t2", "two"), ("t3", "three")], false);
+    assert_eq!(store.page_info(subscription).unwrap(), Some(moved));
 
     // A query that is neither ordered nor paged has none, and a subscription
     // that never was is an error.

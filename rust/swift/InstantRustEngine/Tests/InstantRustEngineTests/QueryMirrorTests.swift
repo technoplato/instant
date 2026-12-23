@@ -78,6 +78,39 @@ import Testing
     #expect(mirror.count == 3)
   }
 
+  /// Whoever reads the next page goes on from where these rows end, as the server said it of them.
+  @Test func thePageMovesWithTheRowsItIsOf() throws {
+    var mirror = QueryMirror<Line>()
+    #expect(try mirror.apply(try fixture("page-v1.iqp"), with: LineBuilder()) == .applied)
+    let first = try #require(mirror.pageInfo)
+    #expect(first == pageInfo(1...3, hasNextPage: true))
+
+    // A row is edited, and the page ends where it did.
+    #expect(try mirror.apply(try fixture("page-v1-v2.iqp"), with: LineBuilder()) == .applied)
+    #expect(mirror.rows.map(\.text) == ["one", "TWO", "three"])
+    #expect(mirror.pageInfo == first)
+
+    // No row changes, and nothing follows the page any more.
+    #expect(try mirror.apply(try fixture("page-v2-v3.iqp"), with: LineBuilder()) == .applied)
+    #expect(mirror.pageInfo == pageInfo(1...3, hasNextPage: false))
+
+    // A patch that does not fit brings neither.
+    #expect(try mirror.apply(try fixture("page-v1-v2.iqp"), with: LineBuilder()) == .misfit)
+    #expect(mirror.pageInfo == pageInfo(1...3, hasNextPage: false))
+
+    // Its first row goes and another comes behind the rest.
+    #expect(try mirror.apply(try fixture("page-v3-v4.iqp"), with: LineBuilder()) == .applied)
+    #expect(mirror.rows.map(\.id) == [lineID(2), lineID(3), lineID(4)])
+    #expect(mirror.pageInfo == pageInfo(2...4, hasNextPage: true))
+
+    // Another query's rows, of no page, and none at all.
+    #expect(try mirror.apply(try fixture("whole-v1.iqp"), with: LineBuilder()) == .applied)
+    #expect(mirror.pageInfo == nil)
+    _ = try mirror.apply(try fixture("page-v1.iqp"), with: LineBuilder())
+    #expect(try mirror.apply(try fixture("failed-v1.iqp"), with: LineBuilder()) == .applied)
+    #expect(mirror.pageInfo == nil)
+  }
+
   @Test func aQueryThatNeverHadRowsSaysWhyItHasNone() throws {
     var mirror = QueryMirror<Line>()
     #expect(try mirror.apply(try fixture("failed-v1.iqp"), with: LineBuilder()) == .applied)
@@ -143,7 +176,7 @@ import Testing
     // positions: the patch's layout is the reader's test.
     var bytes = Data()
     func header(kind: UInt8, base: UInt64, version: UInt64) {
-      bytes = Data([0x49, 0x51, 0x50, 0x32, kind, 1, 1, 0])
+      bytes = Data([0x49, 0x51, 0x50, 0x33, kind, 1, 1, 0])
       for word in [UInt64(9), base, version] { withUnsafeBytes(of: word.littleEndian) { bytes.append(contentsOf: $0) } }
       bytes.append(contentsOf: [0, 0, 0, 0])
     }
@@ -169,6 +202,7 @@ import Testing
     text16("lines")
     bytes.append(1)
     u32(old.count)
+    bytes.append(1)
     old.forEach(row)
     finish()
     var mirror = QueryMirror<Line>()
@@ -186,6 +220,7 @@ import Testing
     text16("lines")
     bytes.append(2)
     u32(expected.count)
+    bytes.append(0)
     u32(removed.count)
     u32(inserted.count)
     u32(0)

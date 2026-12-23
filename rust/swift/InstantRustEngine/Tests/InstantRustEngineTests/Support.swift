@@ -42,6 +42,14 @@ func lineID(_ n: Int) -> String {
   "9b9f87d9-71cf-4756-9f48-5b86" + String(format: "%08x", n)
 }
 
+/// What the Rust tests have the server say of a page that holds these rows, in the order of `seq`.
+func pageInfo(_ rows: ClosedRange<Int>, hasNextPage: Bool) -> FfiPageInfo {
+  func place(_ n: Int) -> String { #"["\#(lineID(n))","a-seq",\#(n),1700000000000]"# }
+  return FfiPageInfo(
+    startCursor: place(rows.lowerBound), endCursor: place(rows.upperBound), hasNextPage: hasNextPage,
+    hasPreviousPage: false)
+}
+
 extension QueryMirror {
   mutating func apply<Builder: PatchRowBuilder>(_ data: Data, with builder: Builder) throws -> Outcome
   where Builder.Row == Row {

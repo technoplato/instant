@@ -16,10 +16,10 @@
 //!   text16 := u16 length, UTF-8
 //! ```
 //!
-//! **A patch** (`IQP2`): how a query's rows changed since a version.
+//! **A patch** (`IQP3`): how a query's rows changed since a version.
 //!
 //! ```text
-//!   u32 "IQP2"
+//!   u32 "IQP3"
 //!   u8  kind         1 every row, 2 a delta
 //!   u8  flags        bit 0: the server sent these rows in this session
 //!                    bit 1: no server ever answered the query: the rows are
@@ -40,6 +40,15 @@
 //!     text16 key
 //!     u8  change     0 unchanged, 1 every row, 2 a delta
 //!     u32 rows       how many rows the key holds at `version`
+//!     u8  page       where the server says these rows start and end
+//!                    bit 0: elsewhere than at the base version, or every row
+//!                           is restated; without it no other bit is set
+//!                    bit 1: it does say so: the query is ordered or paged
+//!                    bit 2: there are rows after them
+//!                    bit 3: there are rows before them
+//!                    bit 4: the first row's cursor follows, as u32 length,
+//!                           UTF-8: the server's own, as JSON
+//!                    bit 5: the last row's follows, after it
 //!     change 1: each row, in order
 //!     change 2: u32 removed, u32 inserted, u32 updated;
 //!               the removed positions (u32 each, in the base's rows),
@@ -98,7 +107,9 @@ use instant_core::compact::{Rows, SVal};
 use instant_core::instatx::{tx, TransactionChunk};
 use instant_core::value::{OrderedFloat, Value};
 
-pub const PATCH_MAGIC: [u8; 4] = *b"IQP2";
+use crate::FfiPageInfo;
+
+pub const PATCH_MAGIC: [u8; 4] = *b"IQP3";
 pub const WRITE_MAGIC: [u8; 4] = *b"ITX1";
 pub const DEVICE_MAGIC: [u8; 4] = *b"IDR1";
 
@@ -108,6 +119,13 @@ pub const PATCH_DELTA: u8 = 2;
 const FROM_SERVER: u8 = 1;
 const DEVICE_ONLY: u8 = 1 << 1;
 const FAILED: u8 = 1 << 2;
+
+const PAGE_ELSEWHERE: u8 = 1;
+const PAGE_SAID: u8 = 1 << 1;
+const PAGE_HAS_NEXT: u8 = 1 << 2;
+const PAGE_HAS_PREVIOUS: u8 = 1 << 3;
+const PAGE_START: u8 = 1 << 4;
+const PAGE_END: u8 = 1 << 5;
 
 /// What a failure means, each at the place that is its byte less one.
 const FAILURES: [Failure; 4] = [
@@ -353,6 +371,10 @@ impl<'a> RowWriter<'a> {
     }
 }
 
+fn put_page(out: &mut Vec<u8>) {
+    out.push(0);
+}
+
 /// Write `patch` into `out` (cleared first). Only the rows the patch names
 /// are read from its result.
 pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
@@ -391,16 +413,19 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
         let Some(rows) = patch.rows(index) else {
             out.push(0);
             put_u32(out, 0);
+            put_page(out);
             continue;
         };
         match &collection.change {
             RowsChange::Unchanged => {
                 out.push(0);
                 put_u32(out, rows.rows.len());
+                put_page(out);
             }
             RowsChange::Whole => {
                 out.push(1);
                 put_u32(out, rows.rows.len());
+                put_page(out);
                 for at in 0..rows.rows.len() {
                     writer.put_row(out, rows, at);
                 }
@@ -412,6 +437,7 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
             } => {
                 out.push(2);
                 put_u32(out, rows.rows.len());
+                put_page(out);
                 put_u32(out, removed.len());
                 put_u32(out, inserted.len());
                 put_u32(out, updated.len());
@@ -702,7 +728,18 @@ pub struct DecodedCollection {
     pub key: String,
     /// How many rows the key holds at the patch's version.
     pub rows: u32,
+    pub page: DecodedPage,
     pub change: DecodedChange,
+}
+
+/// What a patch says of where a key's rows start and end.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecodedPage {
+    /// As at the base version.
+    Unchanged,
+    /// What the server said of it. `None` for a query that is neither ordered
+    /// nor paged, and until it was answered.
+    Is(Option<FfiPageInfo>),
 }
 
 /// A patch read back: what a host's reader makes of the bytes. Hosts in
@@ -762,10 +799,34 @@ fn read_row(reader: &mut Reader<'_>, names: &[String], depth: u32) -> Read<Decod
     })
 }
 
+fn read_page(reader: &mut Reader<'_>) -> Read<DecodedPage> {
+    let bits = reader.u8()?;
+    let has = |bit: u8| bits & bit != 0;
+    if !has(PAGE_ELSEWHERE) {
+        return Ok(DecodedPage::Unchanged);
+    }
+    if !has(PAGE_SAID) {
+        return Ok(DecodedPage::Is(None));
+    }
+    let mut cursor = |bit: u8| -> Read<Option<String>> {
+        if !has(bit) {
+            return Ok(None);
+        }
+        let len = reader.u32()? as usize;
+        Ok(Some(reader.text(len)?.to_owned()))
+    };
+    Ok(DecodedPage::Is(Some(FfiPageInfo {
+        start_cursor: cursor(PAGE_START)?,
+        end_cursor: cursor(PAGE_END)?,
+        has_next_page: has(PAGE_HAS_NEXT),
+        has_previous_page: has(PAGE_HAS_PREVIOUS),
+    })))
+}
+
 pub fn decode_patch(bytes: &[u8]) -> Read<DecodedPatch> {
     let mut reader = Reader::new(bytes);
     if reader.take(4)? != PATCH_MAGIC {
-        return Err("not a patch: it does not start with IQP2".to_owned());
+        return Err("not a patch: it does not start with IQP3".to_owned());
     }
     let kind = reader.u8()?;
     let flags = reader.u8()?;
@@ -809,6 +870,7 @@ pub fn decode_patch(bytes: &[u8]) -> Read<DecodedPatch> {
         let key = reader.text16()?.to_owned();
         let change = reader.u8()?;
         let rows = reader.u32()?;
+        let page = read_page(&mut reader)?;
         let change = match change {
             0 => DecodedChange::Unchanged,
             1 => {
@@ -844,7 +906,7 @@ pub fn decode_patch(bytes: &[u8]) -> Read<DecodedPatch> {
         };
         patch
             .collections
-            .push(DecodedCollection { key, rows, change });
+            .push(DecodedCollection { key, rows, page, change });
     }
     Ok(patch)
 }
@@ -977,7 +1039,7 @@ mod tests {
     use instant_client::persist::device::{Fact, Rows as DeviceRows};
     use instant_client::{QueryData, ResultInfo};
     use instant_core::attrs::{AttrsStore, InstantDBAttr};
-    use instant_core::compact::{self, CompactStore, Eid};
+    use instant_core::compact::{self, CompactStore, Eid, Snapshot};
     use instant_core::value::OrderedFloat;
     use serde_json::json;
     use std::collections::HashMap;
@@ -1054,6 +1116,30 @@ mod tests {
     /// Where the header ends.
     const HEADER: usize = NAMES_OFFSET_AT + 4;
 
+    /// The place of row `n` in the order of `seq`, as the server states it.
+    fn place(n: u32) -> serde_json::Value {
+        json!([World::id(n), "a-seq", n, 1_700_000_000_000_i64])
+    }
+
+    /// `rows` as a page that the server says starts and ends at these rows.
+    fn paged(rows: &QueryData, (start, end): (u32, u32), has_next_page: bool) -> QueryData {
+        let info = json!({"lines": {
+            "start-cursor": place(start), "end-cursor": place(end),
+            "has-next-page?": has_next_page, "has-previous-page?": false,
+        }});
+        let page_info = Some(Value::from_json(&info));
+        QueryData::from_snapshot(Snapshot { page_info, ..rows.snapshot().unwrap().clone() })
+    }
+
+    fn page_info((start, end): (u32, u32), has_next_page: bool) -> FfiPageInfo {
+        FfiPageInfo {
+            start_cursor: Some(place(start).to_string()),
+            end_cursor: Some(place(end).to_string()),
+            has_next_page,
+            has_previous_page: false,
+        }
+    }
+
     /// `rows`, and why the server has not answered since.
     fn failed(rows: &QueryData, why: &QueryFailure) -> QueryData {
         let info = ResultInfo {
@@ -1129,6 +1215,32 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Where a page's rows start and end crosses with them: whole with every
+    /// row, and after that when the server says otherwise, whether a row
+    /// changed or not.
+    #[test]
+    fn a_patch_says_where_its_rows_start_and_end() {
+        let mut world = World::new();
+        let rows = world.show(&[(1, "one"), (2, "two")]);
+        let edited = world.show(&[(1, "one"), (2, "TWO")]);
+        let moved = world.show(&[(2, "TWO"), (3, "three")]);
+        let crosses = |base: Option<&QueryData>, result: &QueryData| {
+            let mut bytes = Vec::new();
+            encode_patch(&QueryPatch::between(7, base.map(|base| (1, base)), 2, result.clone()), &mut bytes);
+            let collection = decode_patch(&bytes).unwrap().collections.remove(0);
+            (collection.page, collection.change == DecodedChange::Unchanged)
+        };
+        let is = |ends, has_next_page| DecodedPage::Is(Some(page_info(ends, has_next_page)));
+
+        assert_eq!(crosses(None, &rows), (DecodedPage::Is(None), false), "no page, and that is said");
+        let first = paged(&rows, (1, 2), true);
+        assert_eq!(crosses(None, &first), (is((1, 2), true), false));
+        assert_eq!(crosses(Some(&first), &paged(&edited, (1, 2), true)), (DecodedPage::Unchanged, false));
+        assert_eq!(crosses(Some(&first), &paged(&rows, (1, 2), false)), (is((1, 2), false), true), "no row more");
+        assert_eq!(crosses(Some(&first), &paged(&moved, (2, 3), true)), (is((2, 3), true), false));
+        assert_eq!(crosses(Some(&first), &rows), (DecodedPage::Is(None), true), "and no page any more");
     }
 
     #[test]
@@ -1417,6 +1529,14 @@ mod tests {
             encode_patch(&patch, &mut bytes);
             bytes
         };
+        // A page: a row edited in it, then nothing left to follow it, then
+        // its first row gone and another come behind the rest.
+        let mut world = World::new();
+        let page = paged(&world.show(&[(1, "one"), (2, "two"), (3, "three")]), (1, 3), true);
+        let edited = world.show(&[(1, "one"), (2, "TWO"), (3, "three")]);
+        let last = paged(&edited, (1, 3), false);
+        let edited = paged(&edited, (1, 3), true);
+        let moved = paged(&world.show(&[(2, "TWO"), (3, "three"), (4, "four")]), (2, 4), true);
         let passes = QueryFailure {
             means: Failure::Transient,
             message: "the database is restarting".to_owned(),
@@ -1514,6 +1634,10 @@ mod tests {
                 "failed-v1.iqp",
                 patch(QueryPatch::between(8, None, 1, QueryData::failed(Arc::new(refused)))),
             ),
+            ("page-v1.iqp", patch(QueryPatch::between(9, None, 1, page.clone()))),
+            ("page-v1-v2.iqp", patch(QueryPatch::between(9, Some((1, &page)), 2, edited.clone()))),
+            ("page-v2-v3.iqp", patch(QueryPatch::between(9, Some((2, &edited)), 3, last.clone()))),
+            ("page-v3-v4.iqp", patch(QueryPatch::between(9, Some((3, &last)), 4, moved))),
             ("write.itx", write),
             ("host.cmds", host),
             ("device.idr", device),

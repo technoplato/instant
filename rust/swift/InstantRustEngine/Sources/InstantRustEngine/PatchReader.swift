@@ -38,7 +38,7 @@ public struct QueryFailure: Sendable, Hashable {
   }
 }
 
-/// How a query's rows changed since the version the host named (`IQP2`, rust/crates/instant-ffi/src/wire.rs).
+/// How a query's rows changed since the version the host named (`IQP3`, rust/crates/instant-ffi/src/wire.rs).
 public struct QueryPatch<Row> {
   public enum Kind: UInt8, Sendable {
     /// Every row.
@@ -55,11 +55,20 @@ public struct QueryPatch<Row> {
     case delta(removed: [Int], inserted: [(position: Int, row: Row)], updated: [(position: Int, row: Row)])
   }
 
+  /// What the patch says of where a key's rows start and end.
+  public enum Page: Sendable, Hashable {
+    /// It is as it was at the base version.
+    case unchanged
+    /// What the server said of it. Nil for a query that is neither ordered nor paged, and until it was answered.
+    case info(FfiPageInfo?)
+  }
+
   public struct Collection {
     /// The query's top-level key.
     public var key: String
     /// How many rows the key holds at `version`.
     public var rowCount: Int
+    public var page: Page
     public var change: Change
   }
 
@@ -81,7 +90,7 @@ public struct QueryPatch<Row> {
 }
 
 public enum PatchReader {
-  static let magic: UInt32 = 0x3250_5149  // "IQP2", little-endian
+  static let magic: UInt32 = 0x3350_5149  // "IQP3", little-endian
 
   /// Reads one patch from the bytes `pull_patch` wrote.
   public static func read<Builder: PatchRowBuilder>(
@@ -90,7 +99,7 @@ public enum PatchReader {
   ) throws -> QueryPatch<Builder.Row> {
     var reader = ByteReader(bytes)
     guard try reader.u32() == magic else {
-      throw EngineFormatError("not a patch: it does not start with IQP2")
+      throw EngineFormatError("not a patch: it does not start with IQP3")
     }
     let rawKind = try reader.u8()
     guard let kind = QueryPatch<Builder.Row>.Kind(rawValue: rawKind) else {
@@ -130,6 +139,7 @@ public enum PatchReader {
       let key = try rows.reader.text16()
       let rawChange = try rows.reader.u8()
       let rowCount = Int(try rows.reader.u32())
+      let page = try rows.page()
       let change: QueryPatch<Builder.Row>.Change
       switch rawChange {
       case 0:
@@ -149,7 +159,7 @@ public enum PatchReader {
       default:
         throw EngineFormatError("unknown change kind \(rawChange) for \(key)")
       }
-      patch.collections.append(.init(key: key, rowCount: rowCount, change: change))
+      patch.collections.append(.init(key: key, rowCount: rowCount, page: page, change: change))
     }
     patch.rowsBuilt = rows.built
     return patch
@@ -168,6 +178,17 @@ private struct RowReader<Builder: PatchRowBuilder> {
       throw EngineFormatError("a row names field \(index), and the patch has \(names.count) names")
     }
     return names[Int(index)]
+  }
+
+  /// Where the rows of a key start and end.
+  mutating func page() throws -> QueryPatch<Builder.Row>.Page {
+    let bits = try reader.u8()
+    guard bits & 1 != 0 else { return .unchanged }
+    guard bits & 2 != 0 else { return .info(nil) }
+    let start = bits & 16 == 0 ? nil : try reader.text(Int(try reader.u32()))
+    let end = bits & 32 == 0 ? nil : try reader.text(Int(try reader.u32()))
+    return .info(
+      FfiPageInfo(startCursor: start, endCursor: end, hasNextPage: bits & 4 != 0, hasPreviousPage: bits & 8 != 0))
   }
 
   mutating func rows(_ count: Int) throws -> [Builder.Row] {

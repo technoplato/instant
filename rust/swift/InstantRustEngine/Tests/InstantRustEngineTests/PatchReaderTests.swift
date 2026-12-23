@@ -76,6 +76,7 @@ import Testing
   @Test(
     arguments: [
       "whole-v1.iqp", "delta-v1-v2.iqp", "delta-v2-v3.iqp", "whole-v3.iqp", "failed-v4-v5.iqp", "failed-v1.iqp",
+      "page-v1.iqp", "page-v2-v3.iqp", "page-v3-v4.iqp",
     ]
   )
   func everyCutOfAPatchIsRefused(_ name: String) throws {

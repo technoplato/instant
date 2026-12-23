@@ -6,7 +6,7 @@ import Testing
 /// and the patch's layout is the reader's test.
 enum IDPatch {
   private static func header(kind: UInt8, base: UInt64, version: UInt64) -> Data {
-    var bytes = Data([0x49, 0x51, 0x50, 0x32, kind, 1, 1, 0])
+    var bytes = Data([0x49, 0x51, 0x50, 0x33, kind, 1, 1, 0])
     for word in [UInt64(9), base, version] { withUnsafeBytes(of: word.littleEndian) { bytes.append(contentsOf: $0) } }
     bytes.append(contentsOf: [0, 0, 0, 0])
     return bytes
@@ -43,6 +43,7 @@ enum IDPatch {
     text16("lines", &bytes)
     bytes.append(1)
     u32(ids.count, &bytes)
+    bytes.append(1)  // Every row is restated, and the server says nothing of where they start and end.
     for id in ids { row(id, &bytes) }
     finish(&bytes)
     return bytes
@@ -58,6 +59,7 @@ enum IDPatch {
     text16("lines", &bytes)
     bytes.append(2)
     u32(rowCount, &bytes)
+    bytes.append(0)  // They start and end where they did.
     u32(removed.count, &bytes)
     u32(inserted.count, &bytes)
     u32(updated.count, &bytes)

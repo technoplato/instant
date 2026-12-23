@@ -65,6 +65,9 @@ public struct QueryMirror<Row> {
   public private(set) var isFromServer = false
   /// No server ever answered the query: the newest rows are this device's unanswered writes over nothing.
   public private(set) var isDeviceOnly = false
+  /// Where the server says ``rows`` start and end: what it said with them, never what it said of a later answer. Nil
+  /// for a query that is neither ordered nor paged, and until it was answered.
+  public private(set) var pageInfo: FfiPageInfo?
   public private(set) var counters = MirrorCounters()
   private var storage = ContiguousArray<Row>()
   /// The block handed out before `storage` was: the same rows, less `owed`. Empty while the mirror holds one block.
@@ -147,6 +150,11 @@ public struct QueryMirror<Row> {
   private mutating func brought(to patch: QueryPatch<Row>) -> Outcome {
     (epoch, version, failure) = (patch.epoch, patch.version, patch.failure)
     (isFromServer, isDeviceOnly) = (patch.isFromServer, patch.isDeviceOnly)
+    switch patch.collections.first?.page {
+    case .unchanged: break
+    case let .info(info): pageInfo = info
+    case nil: pageInfo = nil
+    }
     return .applied
   }
 
