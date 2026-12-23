@@ -7,10 +7,12 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use super::tests::{attribute, hello, open, with_no_server};
+use super::tests::{attribute, hello, note, open, with_no_server};
 use super::*;
 use crate::durable::Durable;
+use crate::persist::page::Order;
 use crate::protocol::ServerMessage;
+use crate::reactor::query_hash;
 use crate::reactor::tests::deliver;
 
 pub(super) fn board(n: u32) -> String {
@@ -55,6 +57,22 @@ pub(super) fn says(id: &str, facts: Vec<(&str, Value)>) -> Vec<Value> {
     std::iter::once(own).chain(facts).map(|(attr, value)| json!([id, attr, value, 1])).collect()
 }
 
+/// A note of mine, at the place of its number.
+pub(super) fn of_mine(n: u32) -> Vec<Value> {
+    says(&note(n), vec![("notes/owner", json!("me")), ("notes/at", json!(n))])
+}
+
+/// The same with all there is of it.
+pub(super) fn whole(n: u32) -> Vec<Value> {
+    let mut all = of_mine(n);
+    all.push(json!([note(n), "notes/text", format!("note {n}"), 1]));
+    all
+}
+
+pub(super) fn by_place(descending: bool) -> Order {
+    Order { attr: "notes/at".to_string(), descending, one: true }
+}
+
 /// An answer: its rows, and where its page ends when it is cut.
 pub(super) fn answer(rows: Vec<Vec<Value>>, info: Option<Value>) -> Value {
     let mut data = json!({"datalog-result": {"join-rows": [rows.concat()]}});
@@ -67,6 +85,18 @@ pub(super) fn answer(rows: Vec<Vec<Value>>, info: Option<Value>) -> Value {
 pub(super) fn numbers<'a>(ids: impl Iterator<Item = &'a Eid>) -> Vec<u32> {
     let all: BTreeSet<u32> = ids.map(|id| number_of(&id.to_text().expect("an id made here"))).collect();
     all.into_iter().collect()
+}
+
+/// The notes of a read by ids that the question it was for shows. All that
+/// are here, when it was for none.
+fn shown(rows: &Rows) -> Vec<u32> {
+    let left_out: &[usize] = match &rows.left_out[..] {
+        [] => &[],
+        [Some(left_out)] => left_out,
+        other => panic!("it was for one question, and that is known: {other:?}"),
+    };
+    let entities = rows.entities.iter().enumerate();
+    numbers(entities.filter(|(at, _)| !left_out.contains(at)).map(|(_, (id, _))| id))
 }
 
 /// A client whose server is the test, and its store.
@@ -151,6 +181,18 @@ impl Device {
         self.settles().await;
         let changed = self.reactor.take_device_changes().await;
         (!changed.all).then(|| numbers(changed.ids.iter()))
+    }
+
+    pub async fn read(&self, scope: Scope) -> Vec<u32> {
+        let rows = self.reactor.device_read(scope).await.expect("read");
+        numbers(rows.entities.iter().map(|(id, _)| id))
+    }
+
+    /// Of these notes, those that are here, or that a question shows.
+    pub async fn by_id(&self, notes: &[u32], question: Option<&Value>) -> Vec<u32> {
+        let ids: Vec<String> = notes.iter().map(|n| note(*n)).collect();
+        let asked = question.into_iter().map(query_hash).collect();
+        shown(&self.reactor.device_entities(ids, asked).await.expect("read by ids"))
     }
 
     /// What the device holds of a note or a board: each attribute by its

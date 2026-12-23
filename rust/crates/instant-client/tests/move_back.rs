@@ -155,6 +155,19 @@ impl Device {
             .unwrap();
     }
 
+    /// The last answer the Swift client had to a query: one todo.
+    fn swift_answer(&self, query: &str, todo: &str) {
+        let result = "INSERT INTO instant_live_query_results (query_key, triple_count, updated_at_ms, json)
+                      VALUES (?1, 1, 100, '{}')";
+        self.swift.execute(result, [query]).unwrap();
+        self.swift
+            .execute(
+                "INSERT INTO instant_live_query_triples VALUES (?1, ?2, 'todos/id', ?3)",
+                params![self.swift.last_insert_rowid(), todo, text(todo)],
+            )
+            .unwrap();
+    }
+
     /// The Swift client moves a counter with every change it makes.
     fn swift_counter(&self, key: &str, value: &str) {
         self.swift
@@ -625,11 +638,15 @@ async fn there_is_nothing_to_take_back_from_no_store_or_from_one_no_swift_file_w
 
 /// What the Swift client shows at a launch is the last answer to each of the
 /// queries it was asked last: those that came while it was away are given to
-/// it, or it would show the ones it had.
+/// it, or it would show the ones it had. One it kept itself and nobody asked
+/// for since is not: this store knows no more of it than what it held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_last_answer_to_every_query_is_handed_back() {
     let device = Device::new("answers").await;
+    device.swift_answer(r#"{"todos":{}}"#, "t3");
+    device.swift_answer(r#"{"todos":{"$":{"where":{"title":"todo 1"}}}}"#, "t1");
     device.copy();
+    assert_eq!(device.hand_back().expect("it is as it was copied").answers().unwrap(), []);
     let mock = device.home.serve(Opts { hold_transacts: true, ..Opts::default() }).await;
     mock.put("todos", "t1", json!({"id": "t1", "title": "first"}));
     mock.put("todos", "t7", json!({"id": "t7", "title": "the server's own"}));

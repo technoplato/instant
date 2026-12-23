@@ -12,30 +12,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use super::by_hand::{answer, board, catalog, is_board, number_of, numbers, says, Device};
+use super::by_hand::{answer, board, by_place, catalog, is_board, number_of, numbers, of_mine, says, whole, Device};
 use super::tests::{hello, note, temp_dir};
 use super::*;
 use crate::persist::device::{Facts, Follow};
-use crate::persist::page::{Order, Page};
+use crate::persist::page::Page;
 use crate::protocol::ServerMessage;
 use crate::reactor::query_hash;
 use crate::reactor::tests::deliver;
-
-fn by_place(descending: bool) -> Order {
-    Order { attr: "notes/at".to_string(), descending, one: true }
-}
-
-/// The notes of a read by ids that the question it was for shows. All that
-/// are here, when it was for none.
-fn shown(rows: &Rows) -> Vec<u32> {
-    let left_out: &[usize] = match &rows.left_out[..] {
-        [] => &[],
-        [Some(left_out)] => left_out,
-        other => panic!("it was for one question, and that is known: {other:?}"),
-    };
-    let entities = rows.entities.iter().enumerate();
-    numbers(entities.filter(|(at, _)| !left_out.contains(at)).map(|(_, (id, _))| id))
-}
 
 impl Device {
     /// The device holds these notes of mine, and no screen shows them now.
@@ -66,18 +50,6 @@ impl Device {
         at_something_else.await.expect("the store goes on");
         sent
     }
-
-    async fn read(&self, scope: Scope) -> Vec<u32> {
-        let rows = self.reactor.device_read(scope).await.expect("read");
-        numbers(rows.entities.iter().map(|(id, _)| id))
-    }
-
-    /// Of these notes, those that are here, or that a question shows.
-    async fn by_id(&self, notes: &[u32], question: Option<&Value>) -> Vec<u32> {
-        let ids: Vec<String> = notes.iter().map(|n| note(*n)).collect();
-        let asked = question.into_iter().map(query_hash).collect();
-        shown(&self.reactor.device_entities(ids, asked).await.expect("read by ids"))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -95,20 +67,8 @@ fn my_list() -> Scope {
     Scope::of("notes").with("notes/owner", json!("me")).for_question(&query_hash(&mine()), Some(by_place(false)))
 }
 
-/// Mine, and at the place of its number: what the answer to [`mine`] says.
-fn of_mine(n: u32) -> Vec<Value> {
-    says(&note(n), vec![("notes/owner", json!("me")), ("notes/at", json!(n))])
-}
-
 fn mine_are(notes: &[u32]) -> Value {
     answer(notes.iter().map(|n| of_mine(*n)).collect(), None)
-}
-
-/// The same with a field that [`mine`] does not ask for.
-fn whole(n: u32) -> Vec<Value> {
-    let mut all = of_mine(n);
-    all.push(json!([note(n), "notes/text", format!("note {n}"), 1]));
-    all
 }
 
 /// My first `n` notes: a list of its own for each number.

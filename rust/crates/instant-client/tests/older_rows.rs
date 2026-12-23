@@ -762,18 +762,19 @@ fn a_write_that_timed_out_waits_and_one_given_up_on_leaves_the_rows() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn what_the_swift_client_showed_at_a_launch_is_brought_before_the_rest() {
+fn what_the_swift_clients_lists_held_is_brought_before_the_rest() {
     let dir = temp_dir("first");
     let (swift, writer) = swift_store_of(&dir, 40);
     // Three results: the newest loaded, an older one loaded, one let go of.
     for (query, at_ms, unloaded, notes) in
         [(1, 200, None, [31, 33]), (2, 100, None, [35, 31]), (3, 300, Some(300), [20, 21])]
     {
+        let question = format!(r#"{{"notes":{{"$":{{"limit":{query}}}}}}}"#);
         writer
             .execute(
                 "INSERT INTO instant_live_query_results (query_id, query_key, triple_count, updated_at_ms, json, unloaded_at_ms)
-                 VALUES (?1, 'q' || ?1, 2, ?2, '{}', ?3)",
-                params![query, at_ms, unloaded],
+                 VALUES (?1, ?2, 2, ?3, '{}', ?4)",
+                params![query, question, at_ms, unloaded],
             )
             .unwrap();
         for n in notes {
@@ -793,11 +794,15 @@ fn what_the_swift_client_showed_at_a_launch_is_brought_before_the_rest() {
     let mut store = Store::open(&rust, OpenOptions::default()).unwrap();
     assert_eq!(shown(&mut store), ["note 31", "note 33"]);
 
-    // The first turn brings the other loaded result, the next begins the rest.
+    // Then the other loaded result's, and after them those of the one that
+    // was let go of, though it is the newest.
     assert!(bring_older_rows(&mut store, 6).unwrap().waiting);
-    assert_eq!(shown(&mut store), ["note 31", "note 33", "note 35"]);
+    assert_eq!(shown(&mut store), ["note 20", "note 31", "note 33", "note 35"]);
     assert!(bring_older_rows(&mut store, 6).unwrap().waiting);
-    assert_eq!(shown(&mut store)[..2], ["note 1", "note 31"]);
+    assert_eq!(shown(&mut store), ["note 20", "note 21", "note 31", "note 33", "note 35"]);
+    // Then all there is, by the order of the ids.
+    assert!(bring_older_rows(&mut store, 6).unwrap().waiting);
+    assert_eq!(shown(&mut store)[..2], ["note 1", "note 20"]);
     while bring_older_rows(&mut store, 30).unwrap().waiting {}
     assert_eq!(shown(&mut store).len(), 40);
 }

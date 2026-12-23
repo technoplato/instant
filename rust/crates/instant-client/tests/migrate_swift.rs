@@ -1270,6 +1270,137 @@ fn a_write_in_the_older_tables_too_is_read_once_and_from_there() {
 }
 
 // ---------------------------------------------------------------------------
+// What it kept of its lists
+// ---------------------------------------------------------------------------
+
+/// An answer as the store keeps it: the question, how new the answer is
+/// beside the others, when it was last asked for, what it said of its page,
+/// and how many entities it is known to have held.
+type Answer = (String, i64, i64, Option<String>, i64);
+
+fn answers(rust: &Path) -> Vec<Answer> {
+    let store = Connection::open(rust).unwrap();
+    let mut read = store
+        .prepare(
+            "SELECT query, processed_tx_id, used_at_ms, page_info,
+                    (SELECT COUNT(*) FROM query_entities e WHERE e.q_id = q.q_id)
+               FROM queries q ORDER BY processed_tx_id DESC, used_at_ms DESC",
+        )
+        .unwrap();
+    let rows = read.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
+    rows.map(|row| row.unwrap()).collect()
+}
+
+/// The newest is before all that the server will say, and the ones before it
+/// before that. Two of one moment are as new as each other.
+#[test]
+fn the_answers_it_kept_come_across_by_the_names_of_what_they_held() {
+    let dir = temp_dir("answers");
+    let swift = swift_store(&dir);
+    swift
+        .writer
+        .execute_batch(
+            r#"
+            INSERT INTO instant_live_query_results
+              (query_id, query_key, triple_count, updated_at_ms, json, page_info_json, unloaded_at_ms)
+            VALUES
+              (1, '{"todos":{}}', 3, 3000, '{}', NULL, NULL),
+              (2, '{"notes":{"$":{"limit":1}}}', 1, 2000, '{}',
+               '{"hasNextPage":true,"hasPreviousPage":false,"startCursor":{"entityID":"e1","inclusive":false,"liveTuple":["e1","notes/n",1,5],"sortValue":{"number":{"_0":1}}},"endCursor":{"entityID":"e1","inclusive":false,"sortValue":{"number":{"_0":1}}}}',
+               2500),
+              (3, '{"notes":{}}', 1, 2000, '{}', NULL, NULL),
+              (4, 'released-result:1:{"todos":{}}', 1, 4000, '{}', NULL, NULL),
+              (5, '{"todos":{"$":{"where":{"title":"x"}}}}', 0, 1000, '{}', NULL, NULL);
+            INSERT INTO instant_live_query_triples VALUES
+              (1, 'e1', 'todos/tags', '{"string":{"_0":"a"}}'), (1, 'e1', 'todos/tags', '{"string":{"_0":"b"}}'),
+              (1, 'e2', 'todos/title', '{"string":{"_0":"t"}}'),
+              (2, 'e1', 'notes/n', '{"number":{"_0":1}}'),
+              (3, 'e1', 'notes/n', '{"number":{"_0":1}}'),
+              (4, 'e9', 'todos/title', '{"string":{"_0":"nobody asks for it"}}');
+            "#,
+        )
+        .unwrap();
+    let rust = dir.join("rust.sqlite");
+    let receipt = migrate_from_swift_sqlite(&swift.path, &rust).unwrap();
+    assert_eq!(receipt.left_in_source, Vec::<String>::new());
+
+    // The page's end has no cursor of the server's, and is left out.
+    let page = r#"{"notes":{"has-next-page?":true,"has-previous-page?":false,"start-cursor":["e1","notes/n",1,5]}}"#;
+    let expected = [
+        (r#"{"todos":{}}"#, -1, 3000, None, 2),
+        (r#"{"notes":{"$":{"limit":1}}}"#, -2, 2500, Some(page.to_string()), 1),
+        (r#"{"notes":{}}"#, -2, 2000, None, 1),
+        (r#"{"todos":{"$":{"where":{"title":"x"}}}}"#, -3, 1000, None, 0),
+    ];
+    assert_eq!(answers(&rust), expected.map(|(query, new, used, page, held)| (query.to_string(), new, used, page, held)));
+    let stored: String = Connection::open(&rust)
+        .unwrap()
+        .query_row("SELECT value FROM meta WHERE key = 'migrated/swift-sqlite'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stored).unwrap()["answers"], 4);
+}
+
+/// An older version of that client did not say what a page's ends were, nor
+/// which answers it had let go of. One older still kept the question's whole
+/// text beside each fact: of those nothing comes, and the server is asked.
+#[test]
+fn a_file_that_says_less_of_its_answers_is_read_for_what_it_says() {
+    let shapes = [
+        (
+            "query_id INTEGER PRIMARY KEY, query_key TEXT NOT NULL, triple_count INTEGER, updated_at_ms INTEGER, json TEXT",
+            "query_id INTEGER",
+            r#"1, '{"notes":{}}', 1, 2000, '{}'"#,
+            "1",
+            vec![(r#"{"notes":{}}"#.to_string(), -1, 2000, None, 1)],
+        ),
+        (
+            "query_key TEXT PRIMARY KEY NOT NULL, triple_count INTEGER, updated_at_ms INTEGER, json TEXT",
+            "query_key TEXT",
+            r#"'{"notes":{}}', 1, 2000, '{}'"#,
+            r#"'{"notes":{}}'"#,
+            vec![],
+        ),
+    ];
+    for (at, (results, of_a_fact, result, its_name, expected)) in shapes.into_iter().enumerate() {
+        let dir = temp_dir(&format!("says-less-{at}"));
+        let swift = swift_store(&dir);
+        swift
+            .writer
+            .execute_batch(&format!(
+                r#"
+                DROP TABLE instant_live_query_triples;
+                DROP TABLE instant_live_query_results;
+                CREATE TABLE instant_live_query_results ({results});
+                CREATE TABLE instant_live_query_triples
+                  ({of_a_fact}, entity_id TEXT, attribute_id TEXT, value_json TEXT);
+                INSERT INTO instant_live_query_results VALUES ({result});
+                INSERT INTO instant_live_query_triples VALUES ({its_name}, 'e1', 'notes/n', '{{"number":{{"_0":1}}}}');
+                "#
+            ))
+            .unwrap();
+        let rust = dir.join("rust.sqlite");
+        migrate_from_swift_sqlite(&swift.path, &rust).unwrap();
+        assert_eq!(answers(&rust), expected);
+    }
+}
+
+/// Where the pages at the top of a long list start is noted for the list's
+/// next opening. A host finds its notes by their names, and in each the time
+/// it was made before the text.
+#[test]
+fn what_a_paged_list_noted_for_its_next_opening_comes_across() {
+    let dir = temp_dir("top-pages");
+    let swift = swift_store(&dir);
+    let name = "infinite-query-top-pages:0a1b";
+    let note = "INSERT INTO instant_sync_metadata VALUES (?1, '{\"starts\":[]}', 77)";
+    swift.writer.execute(note, [name]).unwrap();
+    let rust = dir.join("rust.sqlite");
+    migrate_from_swift_sqlite(&swift.path, &rust).unwrap();
+    let kept = open(&rust).read(|tx| tx.host_notes("infinite-query-top-pages:")).unwrap();
+    assert_eq!(kept, [(name.to_string(), r#"77 {"starts":[]}"#.to_string())].into());
+}
+
+// ---------------------------------------------------------------------------
 // A real store
 // ---------------------------------------------------------------------------
 
