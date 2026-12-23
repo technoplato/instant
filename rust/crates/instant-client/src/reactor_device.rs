@@ -938,3 +938,11 @@ mod answered_tests;
 #[cfg(test)]
 #[path = "reactor_device_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "reactor_by_hand.rs"]
+mod by_hand;
+
+#[cfg(test)]
+#[path = "reactor_said_tests.rs"]
+mod said_tests;
