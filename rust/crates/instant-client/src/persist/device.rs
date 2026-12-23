@@ -1327,6 +1327,50 @@ mod tests {
         assert_eq!(ids(&up), [REC, SEG_A]);
     }
 
+    /// A task may stand under itself, and one entity be of two kinds with a
+    /// link from the one to the other: what the link says is then the id of
+    /// the entity that holds it.
+    #[test]
+    fn a_link_to_the_entity_that_holds_it_is_found_from_its_other_end() {
+        let mut store = seeded();
+        // A recording that is its own segment, and one of its two.
+        let both = vec![
+            fact("recordings/id", serde_json::json!(OTHER)),
+            fact("segments/id", serde_json::json!(OTHER)),
+            fact("segments/recording", serde_json::json!(OTHER)),
+            fact("segments/after", serde_json::json!(SEG_A)),
+        ];
+        store.write(|tx| tx.device_import(vec![(eid(OTHER), both)])).expect("import");
+
+        // What lies past it is read across it.
+        let past = Follow::reverse("segments/recording").then(Follow::forward("segments/after"));
+        let scope = Scope::of("recordings").with("recordings/id", serde_json::json!(OTHER)).following(past);
+        let rows = store.read(|tx| tx.device_read(&scope, &Waiting::none())).unwrap();
+        assert_eq!(ids(&rows), [SEG_A, SEG_B, OTHER]);
+
+        // The recording goes, and the segment stays and links to nothing.
+        let step = ["delete-entity", OTHER, "recordings"].map(|part| Value::from_json(&serde_json::json!(part)));
+        let waiting = Waiting::of(&catalog(false), &[vec![step.to_vec()]]);
+        let rows = store.read(|tx| tx.device_read(&Scope::of("segments"), &waiting)).unwrap();
+        assert_eq!(ids(&rows), [SEG_A, SEG_B, OTHER]);
+        assert_eq!(links(&rows, OTHER), Vec::<serde_json::Value>::new());
+    }
+
+    /// As one this device changed a field of and never read.
+    #[test]
+    fn an_entity_is_found_by_its_id_though_no_fact_of_it_says_it() {
+        let mut store = Store::open_in_memory().expect("open");
+        let changed = vec![fact("segments/text", serde_json::json!("changed here"))];
+        store.write(|tx| tx.device_import(vec![(eid(SEG_A), changed)])).expect("import");
+        for (id, found) in [(SEG_A, vec![SEG_A]), (SEG_B, vec![])] {
+            let one = Scope::of("segments").with("segments/id", serde_json::json!(id));
+            for scope in [one.clone(), one.paged(Page::default())] {
+                let rows = store.read(|tx| tx.device_read(&scope, &Waiting::none())).unwrap();
+                assert_eq!(ids(&rows), found);
+            }
+        }
+    }
+
     /// The catalog of the seeded rows: a segment links to its recording, and
     /// with `cascade` goes when the recording does.
     fn catalog(cascade: bool) -> AttrsStore {

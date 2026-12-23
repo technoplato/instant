@@ -437,13 +437,19 @@ fn reaches(shown: &Shown, scope: &Scope) -> BTreeSet<String> {
             across(shown, &next, &follow.follow, into);
         }
     }
-    let of_it = |facts: &[Fact]| {
+    let of_it = |id: &str, facts: &[Fact]| {
         facts.iter().any(|fact| namespace_of(&fact.attr) == scope.ns)
             && scope.filter.as_ref().is_none_or(|(attr, value)| {
-                facts.iter().any(|fact| *fact.attr == **attr && fact.value == SVal::from_value(value))
+                let value = SVal::from_value(value);
+                let mut held = facts.iter().filter(|fact| *fact.attr == **attr).peekable();
+                match held.peek() {
+                    // An entity is its own id, when no fact says so.
+                    None => attr.ends_with("/id") && value.to_eid().to_text().as_deref() == Some(id),
+                    Some(_) => held.any(|fact| fact.value == value),
+                }
             })
     };
-    let roots: Vec<String> = shown.iter().filter(|(_, facts)| of_it(facts)).map(|(id, _)| id.clone()).collect();
+    let roots: Vec<String> = shown.iter().filter(|(id, facts)| of_it(id, facts)).map(|(id, _)| id.clone()).collect();
     let mut all: BTreeSet<String> = roots.iter().cloned().collect();
     across(shown, &roots, &scope.follow, &mut all);
     all
