@@ -1256,7 +1256,7 @@ impl Withdrawn {
         };
         let gone = s.pending_mutations.remove(index);
         count_unanswered(s);
-        super::device_rt::wrote(s, &gone);
+        super::device_rt::unwrote(s, &gone);
         s.writes.line.forget(&gone.client_event_id, &s.pending_mutations);
         let touched = gone.touches(s.catalogs.all());
         Reactor::recompute_queries_touched(s, &touched, &[]);
@@ -1331,7 +1331,7 @@ impl Reactor {
             count_unanswered(s);
             let mut touched = super::touch::Touched::default();
             for write in &gone {
-                super::device_rt::wrote(s, write);
+                super::device_rt::unwrote(s, write);
                 touched.extend(&write.touches(s.catalogs.all()));
                 s.writes.held.remove(&write.client_event_id);
                 s.writes.line.suspect.retain(|id| id != &write.client_event_id);
@@ -2241,7 +2241,7 @@ fn refuse(
     let waits = |m: &PendingMutation| m.client_event_id == id && m.tx_id.is_none();
     let Some(index) = s.pending_mutations.iter().position(waits) else { return };
     let removed = s.pending_mutations.remove(index);
-    super::device_rt::wrote(s, &removed);
+    super::device_rt::unwrote(s, &removed);
     count_unanswered(s);
     s.writes.line.suspect.retain(|suspect| suspect != id);
     if let (Some(durable), true) = (&s.writes.durable, s.writes.held.remove(id)) {

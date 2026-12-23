@@ -461,6 +461,32 @@ pub struct Brought<'a> {
     /// This device's writes that the server took as later ones: they stand
     /// over what the result says.
     pub(crate) since: &'a Arc<Waiting>,
+    pub leads: &'a Leads,
+}
+
+/// The links, by name, that hosts read across from the entity that holds
+/// them. An entity that a row comes to link to by one of these is one a host
+/// may not have read yet.
+pub type Leads = HashSet<Arc<str>>;
+
+/// The entities that `new` links to by one of `leads`, and `old` does not.
+/// Both are in the order of [`sort`].
+fn led_to(old: &[Fact], new: &[Fact], leads: &Leads) -> Vec<Eid> {
+    let mut found = Vec::new();
+    if leads.is_empty() {
+        return found;
+    }
+    for links in new.chunk_by(|x, y| x.attr == y.attr).filter(|links| leads.contains(&links[0].attr)) {
+        let attr = &links[0].attr;
+        let mut held = old[old.partition_point(|fact| fact.attr < *attr)..].iter().peekable();
+        for link in links {
+            while held.next_if(|fact| fact.attr == *attr && fact.value < link.value).is_some() {}
+            if held.peek().is_none_or(|fact| fact.attr != *attr || fact.value != link.value) {
+                found.push(link.value.to_eid());
+            }
+        }
+    }
+    found
 }
 
 /// What the device holds of an entity once an answer said `new` of it.
@@ -890,7 +916,7 @@ impl Tx<'_> {
     // -----------------------------------------------------------------------
 
     /// Take one change of a query's result. Returns the entities whose rows
-    /// changed.
+    /// changed, and those these link to from now on.
     pub(crate) fn device_merge(&mut self, brought: &Brought<'_>) -> Result<Vec<Eid>> {
         // Apart from the kept one, which holds the writes nobody answered.
         let mut since = Laid::default();
@@ -902,7 +928,7 @@ impl Tx<'_> {
         let changed_at: HashMap<&Eid, (&CompactDiff, usize)> = brought.change.map_or_else(HashMap::new, |change| {
             change.upserted.iter().enumerate().map(|(at, (id, _))| (id, (change, at))).collect()
         });
-        let mut changed = Vec::new();
+        let (mut changed, mut linked) = (Vec::new(), Vec::new());
         let mut covered = false;
         let mut rows = found::Rows::default();
         // In the order the rows lie in, not the order a hash map gave: an
@@ -958,10 +984,13 @@ impl Tx<'_> {
                     // what the server just stated.
                     let n = self.write_entity(None, Tx::next_older, key, id, &entity, None)?;
                     rows.put_all(n, self.finds(id, &entity)?);
+                    linked.extend(led_to(&[], &entity.facts, brought.leads));
                     changed.push(id.clone());
                 }
                 continue;
             }
+            let in_the_rows = old.as_ref().and_then(|old| old.entity.as_ref());
+            linked.extend(led_to(in_the_rows.map_or(&[], |old| &old.facts), &entity.facts, brought.leads));
             self.device_put(key, id, old.as_ref(), &entity, brought.upto, &mut rows)?;
             self.device_back(key)?;
             changed.push(id.clone());
@@ -996,6 +1025,10 @@ impl Tx<'_> {
         if covered {
             self.covered_by_the_server()?;
         }
+        // Nearly every one came with what links to it.
+        let named: HashSet<&Eid> = changed.iter().collect();
+        linked.retain(|id| !named.contains(id));
+        changed.extend(linked);
         Ok(changed)
     }
 
@@ -1036,6 +1069,18 @@ impl Tx<'_> {
             .collect();
         sort(&mut unsaid);
         Ok(unsaid)
+    }
+
+    /// What the entities `ids` link to by one of `leads`, as the device holds
+    /// them under the writes of `waiting`.
+    pub(crate) fn device_led_to(&mut self, ids: &[Eid], leads: &Leads, waiting: &Arc<Waiting>) -> Result<Vec<Eid>> {
+        self.under(waiting, |tx, laid| {
+            let mut found = Vec::new();
+            for id in ids {
+                found.extend(laid.state(tx, id)?.iter().flat_map(|facts| led_to(&[], facts, leads)));
+            }
+            Ok(found)
+        })
     }
 
     /// Take writes the server accepted as its transaction `upto`. Returns

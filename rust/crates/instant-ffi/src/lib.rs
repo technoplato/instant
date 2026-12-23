@@ -1992,10 +1992,14 @@ impl FfiStore {
     /// asked: by a result of the server's, by a write of this device's made,
     /// taken or refused, or by an older store's rows brought over. An entity
     /// a scope was read for is named too when a question no longer shows it,
-    /// or shows it only now, though nothing of it changed.
+    /// or shows it only now, though nothing of it changed. So is one that a
+    /// changed entity links to from now on, by a link some scope was read
+    /// across.
     ///
-    /// One that lay here as it was, and that a changed entity links to from
-    /// now on, is not named for that alone. The server's answer names it.
+    /// What this device writes may put a row in a question's scope that the
+    /// server's answer to it does not hold. That row is named, and what
+    /// already lay across its links is not: it comes with the server's next
+    /// answer.
     ///
     /// A query's rows are shown before the store has written them. With
     /// `settled` this waits until it has written all that was shown so far:

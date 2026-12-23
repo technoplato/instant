@@ -42,6 +42,14 @@
 //! meanwhile. At the end of each step the open answers say the rows in doubt
 //! once more, the oldest first ([`restate`]).
 //!
+//! # What a host is told
+//!
+//! It reads by their ids the entities it is told of, so whatever it would
+//! find now by reading everything again has to be named: a row that says
+//! something else, a row that a question shows from now on or no longer, and
+//! what a row links to from now on, which may lie here as it always did
+//! ([`Leads`]).
+//!
 //! A read may be for a question, and is then held to the server's last answer
 //! to it ([`crate::persist::answered`]). The store knows the answer; how far
 //! the server has gone on since without changing it is known here, and goes
@@ -62,7 +70,7 @@ use super::writes::AsOf;
 use super::{Attributes, PendingMutation, QuerySub, Reactor, ReactorState, Steps};
 use crate::error::{ClientError, Result};
 use crate::persist::answered::{Answered, Asking, Spoken, Told};
-use crate::persist::device::{Brought, Coverage, Follow, Kept, Rows, Scope};
+use crate::persist::device::{Brought, Coverage, Follow, Kept, Leads, Rows, Scope};
 use crate::persist::laid::{Wait, Waiting};
 use crate::persist::Tx;
 
@@ -162,6 +170,8 @@ pub(super) struct DeviceState {
     not_kept: Arc<Mutex<NotKept>>,
     asked: Asked,
     doubts: Doubts,
+    /// Of the scopes read so far.
+    leads: Mutex<Arc<Leads>>,
 }
 
 /// The rows that may say something older than an open answer does.
@@ -209,6 +219,23 @@ impl DeviceState {
         let kept = attrs.get_attr(id).map(|attr| Kept { name: name_of(attr), many: !attr.has_ea() });
         self.kept.insert(id.clone(), kept.clone());
         kept
+    }
+
+    fn leads(&self) -> Arc<Leads> {
+        lock(&self.leads).clone()
+    }
+
+    /// A host reads across these links.
+    fn is_led_by(&self, follows: &[Follow]) {
+        for follow in follows {
+            if !follow.reverse {
+                let mut leads = lock(&self.leads);
+                if !leads.contains(&*follow.attr) {
+                    Arc::make_mut(&mut leads).insert(Arc::from(&*follow.attr));
+                }
+            }
+            self.is_led_by(&follow.follow);
+        }
     }
 
     fn covers(&mut self, attrs: &AttrsStore, hash: &str, query: &serde_json::Value) -> Arc<Coverage> {
@@ -288,10 +315,12 @@ struct Speaker {
     upto: i64,
     /// This device's writes that the server took as later ones.
     since: Arc<Waiting>,
+    leads: Arc<Leads>,
 }
 
 impl Speaker {
-    /// Write what it says into the device's rows ([`Brought`]).
+    /// Write what it says into the device's rows ([`Brought`]), and return
+    /// what a host has to read again.
     fn says(
         &self,
         tx: &mut Tx<'_>,
@@ -299,8 +328,8 @@ impl Speaker {
         change: Option<&CompactDiff>,
         removable: &[Eid],
     ) -> crate::persist::Result<Vec<Eid>> {
-        let Speaker { kept, coverage, upto, since } = self;
-        tx.device_merge(&Brought { diff, change, kept, coverage, removable, upto: *upto, since })
+        let Speaker { kept, coverage, upto, since, leads } = self;
+        tx.device_merge(&Brought { diff, change, kept, coverage, removable, upto: *upto, since, leads })
     }
 }
 
@@ -406,7 +435,7 @@ pub(super) fn gather(s: &mut ReactorState, hash: &str, says: &CompactDiff, remov
     }
     device.doubts.held_to = device.doubts.held_to.min(upto);
     Some(Gathered {
-        speaker: Speaker { kept, coverage, upto, since },
+        speaker: Speaker { kept, coverage, upto, since, leads: device.leads() },
         removable,
         waiting,
         asked,
@@ -591,7 +620,7 @@ pub(super) fn restate(s: &mut ReactorState) {
         device.reads_by(attrs);
         let kept = diff.attr_ids().iter().map(|id| device.name(attrs, id)).collect();
         let coverage = device.covers(attrs, &hash, &sub.query);
-        again.push((Speaker { kept, coverage, upto, since }, diff));
+        again.push((Speaker { kept, coverage, upto, since, leads: device.leads() }, diff));
     }
     if again.is_empty() {
         return;
@@ -726,8 +755,21 @@ fn named_by<'s>(steps: impl Iterator<Item = &'s Vec<CoreValue>>) -> Vec<Eid> {
     steps.filter_map(|step| entity_of(step)).filter(|id| seen.insert(id)).map(Eid::of).collect()
 }
 
-/// A write entered the line, or left it with no answer that the device's
-/// rows took (refused, taken back). Called once the line is as it is now.
+/// What the links in `steps` lead to, of those a host reads across.
+fn linked_by<'s>(s: &ReactorState, steps: impl Iterator<Item = &'s Vec<CoreValue>>) -> Vec<Eid> {
+    let leads = s.device.leads();
+    if leads.is_empty() {
+        return Vec::new();
+    }
+    let attrs = s.catalogs.all();
+    let is_led = |step: &&Vec<CoreValue>| {
+        let attr = step.get(2).and_then(CoreValue::as_str).and_then(|id| attrs.get_attr(id));
+        attr.is_some_and(|attr| attr.is_ref() && leads.contains(&name_of(attr)))
+    };
+    steps.filter(is_led).filter_map(|step| step.get(3).and_then(CoreValue::as_str)).map(Eid::of).collect()
+}
+
+/// A write entered the line. Called once the line is as it is now.
 ///
 /// What it names reads differently from here on, and the host is told at
 /// once. A delete changes more than it names: the holders of links to what
@@ -737,6 +779,7 @@ fn named_by<'s>(steps: impl Iterator<Item = &'s Vec<CoreValue>>) -> Vec<Eid> {
 pub(super) fn wrote(s: &ReactorState, write: &PendingMutation) {
     let steps = write.steps_by(s.catalogs.all());
     s.device.changes.note(named_by(steps.iter()));
+    s.device.changes.note(linked_by(s, steps.iter()));
     let reaches = |step: &Vec<CoreValue>| {
         step.first().and_then(CoreValue::as_str) == Some("delete-entity")
             || step.get(1).is_some_and(CoreValue::is_array)
@@ -745,6 +788,39 @@ pub(super) fn wrote(s: &ReactorState, write: &PendingMutation) {
     if steps.iter().any(reaches) {
         tell_what_is_reached(s);
     }
+}
+
+/// A write left the line with no answer that the device's rows took: it was
+/// refused, or taken back. Called once the line is as it is now.
+///
+/// The host is told as when it came ([`wrote`]), and of what the write hid
+/// beside: what a deleted entity links to, or a link that another had taken
+/// the place of. Only the rows know that.
+pub(super) fn unwrote(s: &ReactorState, write: &PendingMutation) {
+    wrote(s, write);
+    let leads = s.device.leads();
+    let Some(durable) = s.writes.durable.as_ref().filter(|_| !leads.is_empty()) else { return };
+    let steps = write.steps_by(s.catalogs.all());
+    let hid_a_link = |step: &&Vec<CoreValue>| match kind_of(step) {
+        "delete-entity" => true,
+        "add-triple" => {
+            let attr = step.get(2).and_then(CoreValue::as_str).and_then(|id| s.catalogs.all().get_attr(id));
+            attr.is_some_and(|attr| attr.is_ref() && attr.has_ea() && leads.contains(&name_of(attr)))
+        }
+        _ => false,
+    };
+    let holders = named_by(steps.iter().filter(hid_a_link));
+    if holders.is_empty() {
+        return;
+    }
+    let waiting = waiting(s);
+    let (changes, to_note) = (s.device.changes.clone(), s.device.to_note.clone());
+    // Sent here.
+    drop(durable.begin_read(move |tx| {
+        changes.note(tx.device_led_to(&holders, &leads, &waiting)?);
+        drop(to_note);
+        Ok(())
+    }));
 }
 
 /// The attributes known are others now, and a write that waits may do
@@ -767,7 +843,9 @@ pub(super) fn catalog_changed(s: &ReactorState) {
             named.extend([before, now]);
         }
     }
-    s.device.changes.note(named_by(named.iter().flat_map(|steps| steps.iter())));
+    let steps = || named.iter().flat_map(|steps| steps.iter());
+    s.device.changes.note(named_by(steps()));
+    s.device.changes.note(linked_by(s, steps()));
     let was_read = lock(&s.device.waiting).is_some();
     if was_read && !s.pending_mutations.is_empty() {
         tell_what_is_reached(s);
@@ -912,6 +990,9 @@ impl Reactor {
                 .ok_or_else(|| ClientError::Persistence("this client keeps no store to read".to_string()))?;
             let waiting = waiting(&s);
             let changes = s.device.changes.clone();
+            if let Read::Scope(scope) = &read {
+                s.device.is_led_by(&scope.follow);
+            }
             // A page is read by an index, made the first time one is read by
             // it: the making is sent here, before the read, so the read
             // finds it.
