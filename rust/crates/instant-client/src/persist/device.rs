@@ -46,8 +46,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use instant_core::attrs::AttrsStore;
-use instant_core::compact::{CompactDiff, Eid, SVal};
+use instant_core::attrs::{AttrsStore, InstantDBAttr};
+use instant_core::compact::{CompactDiff, Datom, Eid, SVal};
 use instant_core::value::Value;
 use rusqlite::params;
 
@@ -312,7 +312,12 @@ pub fn namespace_of(name: &str) -> &str {
     name.split_once('/').map_or(name, |(ns, _)| ns)
 }
 
-pub(super) fn sort(facts: &mut Vec<Fact>) {
+/// What a host calls an attribute: `namespace/label`.
+pub(crate) fn name_of(attr: &InstantDBAttr) -> String {
+    format!("{}/{}", attr.fwd_etype(), attr.fwd_label())
+}
+
+pub(crate) fn sort(facts: &mut Vec<Fact>) {
     facts.sort_by(|x, y| x.attr.cmp(&y.attr).then_with(|| x.value.cmp(&y.value)));
     facts.dedup_by(|later, earlier| later.attr == earlier.attr && later.value == earlier.value);
 }
@@ -328,6 +333,22 @@ pub struct Kept {
     /// `namespace/label`.
     pub name: Arc<str>,
     pub many: bool,
+}
+
+impl Kept {
+    pub(crate) fn of(attr: &InstantDBAttr) -> Kept {
+        Kept { name: name_of(attr).into(), many: !attr.has_ea() }
+    }
+}
+
+/// What these triples say, by the names of their attributes. `kept` has each
+/// attribute at its number; one it does not know says nothing.
+pub(crate) fn facts_of(datoms: &[Datom], kept: &[Option<Kept>]) -> Vec<Fact> {
+    let fact = |datom: &Datom| {
+        let kept = kept.get(datom.a as usize)?.as_ref()?;
+        Some(Fact { attr: kept.name.clone(), value: datom.v.clone(), time: datom.time().unwrap_or(0) })
+    };
+    datoms.iter().filter_map(fact).collect()
 }
 
 /// What an answer to a query says of the entities in it beyond their facts:
@@ -951,17 +972,7 @@ impl Tx<'_> {
         let keys = SortedKeys::of(upserted.iter().map(|(id, _)| id));
         for (at, key) in keys.iter() {
             let (id, datoms) = &upserted[at];
-            let new: Vec<Fact> = datoms
-                .iter()
-                .filter_map(|datom| {
-                    let kept = brought.kept.get(datom.a as usize)?.as_ref()?;
-                    Some(Fact {
-                        attr: kept.name.clone(),
-                        value: datom.v.clone(),
-                        time: datom.time().unwrap_or(0),
-                    })
-                })
-                .collect();
+            let new = facts_of(datoms, brought.kept);
             if new.is_empty() {
                 continue;
             }

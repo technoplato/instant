@@ -463,6 +463,9 @@ fn the_confirmed_triples_are_read_under_any_writes() {
             let mut copy = Mirror::default();
             copy.take(&store.restated(&ids));
             assert_eq!(copy.triples(), sorted(said.clone()), "{when}: said again");
+            let mut copy = Mirror::default();
+            copy.take(&store.whole());
+            assert_eq!(copy.triples(), sorted(said.clone()), "{when}: all of it");
             let one_by_one = ids.iter().filter_map(|id| store.confirmed(id).map(|(base, datoms)| (id, base, datoms)));
             let triples = one_by_one.flat_map(|(id, base, datoms)| datoms.iter().map(|d| base.triple(id, d)));
             assert_eq!(sorted(triples.collect()), sorted(said.clone()), "{when}: one by one");

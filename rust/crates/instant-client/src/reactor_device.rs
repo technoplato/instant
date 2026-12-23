@@ -70,7 +70,7 @@ use super::writes::AsOf;
 use super::{Attributes, PendingMutation, QuerySub, Reactor, ReactorState, Steps};
 use crate::error::{ClientError, Result};
 use crate::persist::answered::{Answered, Asking, Link, Spoken, Told};
-use crate::persist::device::{Brought, Coverage, Follow, Kept, Leads, Rows, Scope};
+use crate::persist::device::{name_of, Brought, Coverage, Follow, Kept, Leads, Rows, Scope};
 use crate::persist::laid::{Wait, Waiting};
 use crate::persist::Tx;
 
@@ -216,7 +216,7 @@ impl DeviceState {
         if let Some(kept) = self.kept.get(id) {
             return kept.clone();
         }
-        let kept = attrs.get_attr(id).map(|attr| Kept { name: name_of(attr), many: !attr.has_ea() });
+        let kept = attrs.get_attr(id).map(Kept::of);
         self.kept.insert(id.clone(), kept.clone());
         kept
     }
@@ -380,10 +380,6 @@ impl Gathered {
         self.changes.note(changed);
         Ok(())
     }
-}
-
-fn name_of(attr: &instant_core::attrs::InstantDBAttr) -> Arc<str> {
-    Arc::from(format!("{}/{}", attr.fwd_etype(), attr.fwd_label()))
 }
 
 /// The entity a step names, when it names one by its id.
@@ -764,7 +760,7 @@ fn linked_by<'s>(s: &ReactorState, steps: impl Iterator<Item = &'s Vec<CoreValue
     let attrs = s.catalogs.all();
     let is_led = |step: &&Vec<CoreValue>| {
         let attr = step.get(2).and_then(CoreValue::as_str).and_then(|id| attrs.get_attr(id));
-        attr.is_some_and(|attr| attr.is_ref() && leads.contains(&name_of(attr)))
+        attr.is_some_and(|attr| attr.is_ref() && leads.contains(name_of(attr).as_str()))
     };
     steps.filter(is_led).filter_map(|step| step.get(3).and_then(CoreValue::as_str)).map(Eid::of).collect()
 }
@@ -805,7 +801,7 @@ pub(super) fn unwrote(s: &ReactorState, write: &PendingMutation) {
         "delete-entity" => true,
         "add-triple" => {
             let attr = step.get(2).and_then(CoreValue::as_str).and_then(|id| s.catalogs.all().get_attr(id));
-            attr.is_some_and(|attr| attr.is_ref() && attr.has_ea() && leads.contains(&name_of(attr)))
+            attr.is_some_and(|attr| attr.is_ref() && attr.has_ea() && leads.contains(name_of(attr).as_str()))
         }
         _ => false,
     };
@@ -1354,6 +1350,10 @@ mod by_hand;
 #[cfg(test)]
 #[path = "reactor_newest_tests.rs"]
 mod newest_tests;
+
+#[cfg(test)]
+#[path = "reactor_once_tests.rs"]
+mod once_tests;
 
 #[cfg(test)]
 #[path = "reactor_said_tests.rs"]

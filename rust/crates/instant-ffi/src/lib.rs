@@ -51,10 +51,11 @@ use instant_client::persist::{
     self, FilePages, FileRecord, HeldAside, HeldWrite, PeerSegment, PeerView, SetAside, SwiftMigration,
 };
 use instant_client::{
-    Cause, ClientOptions, ConnectionConfig, ConnectionEvent, ConnectionStatus, Durability, Durable,
-    DurableOptions, HostCommand, HostSocketDriver, HostSockets, Interruption, MutationError, PageLimit,
-    PatchLog, QueryData, QueryState, QueuedWrite, Reactor, RefusedSummary, Retention, WhenFull,
+    Answered, Cause, ClientOptions, ConnectionConfig, ConnectionEvent, ConnectionStatus, Durability, Durable,
+    DurableOptions, Failure, HostCommand, HostSocketDriver, HostSockets, Interruption, MutationError, PageInfo,
+    PageLimit, PatchLog, QueryData, QueryState, QueuedWrite, Reactor, RefusedSummary, Retention, WhenFull,
 };
+use instant_core::attrs::AttrsStore;
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
 
@@ -276,6 +277,93 @@ pub struct FfiPageInfo {
     pub end_cursor: Option<FfiCursor>,
     pub has_next_page: bool,
     pub has_previous_page: bool,
+}
+
+impl FfiPageInfo {
+    /// Each end with the name `attrs` have for the attribute it orders by.
+    fn of(info: PageInfo, attrs: Option<&AttrsStore>) -> FfiPageInfo {
+        let cursor = |cursor: Option<instant_core::paging::Cursor>| {
+            cursor.map(|cursor| FfiCursor {
+                attribute: attrs
+                    .and_then(|attrs| attrs.get_attr(cursor.attr_id()))
+                    .map(|attr| format!("{}/{}", attr.fwd_etype(), attr.fwd_label())),
+                tuple: cursor.to_text(),
+            })
+        };
+        FfiPageInfo {
+            start_cursor: cursor(info.start_cursor),
+            end_cursor: cursor(info.end_cursor),
+            has_next_page: info.has_next_page,
+            has_previous_page: info.has_previous_page,
+        }
+    }
+}
+
+/// Who hears the answer to a question asked once ([`FfiStore::answer_once`]).
+#[uniffi::export(foreign)]
+pub trait FfiAnswerReader: Send + Sync {
+    /// Told one time, unless the question was given up. The call comes from
+    /// one of the client's threads, or from the one that closes the store,
+    /// and must return at once.
+    fn answered(&self, answer: FfiAnswer);
+}
+
+/// What came of a question asked once.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiAnswer {
+    /// The server answered.
+    Rows {
+        /// Every entity the answer names, as `IDR1` ([`wire`]).
+        rows: Vec<u8>,
+        /// Where the page starts and ends. `None` for a question that is
+        /// neither ordered nor paged.
+        page_info: Option<FfiPageInfo>,
+    },
+    /// It failed or refused the question. The client does not ask again.
+    Failed { why: FfiFailure, message: String },
+    /// The store was closed first.
+    Closed,
+}
+
+/// What the server's word on a question it did not answer means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiFailure {
+    /// A permission rule refused it.
+    PermissionDenied,
+    /// It is not one the app's schema can answer.
+    Invalid,
+    /// It was refused for another reason.
+    Refused,
+    /// The server could not answer it now. It may the next time.
+    Transient,
+}
+
+impl From<Failure> for FfiFailure {
+    fn from(means: Failure) -> FfiFailure {
+        match means {
+            Failure::PermissionDenied => FfiFailure::PermissionDenied,
+            Failure::Invalid => FfiFailure::Invalid,
+            Failure::Refused => FfiFailure::Refused,
+            Failure::Transient => FfiFailure::Transient,
+        }
+    }
+}
+
+impl FfiAnswer {
+    /// `key`: the name in the question whose page is told of.
+    fn of(answered: Option<Answered>, key: Option<&str>) -> FfiAnswer {
+        match answered {
+            Some(Ok(answer)) => {
+                let entities = persist::device::Rows { entities: answer.entities(), ..Default::default() };
+                let mut rows = Vec::new();
+                wire::encode_device_rows(&entities, &mut rows);
+                let info = key.and_then(|key| answer.page_info(key));
+                FfiAnswer::Rows { rows, page_info: info.map(|info| FfiPageInfo::of(info, Some(answer.attrs()))) }
+            }
+            Some(Err(why)) => FfiAnswer::Failed { why: why.means.into(), message: why.message.clone() },
+            None => FfiAnswer::Closed,
+        }
+    }
 }
 
 /// The record of one stored file. The store keeps the record and nothing of
@@ -1022,10 +1110,20 @@ struct Subscription {
     key: Option<String>,
 }
 
+/// A question asked once that is still to be told of. Whoever takes it out
+/// tells its reader.
+struct Question {
+    reader: Arc<dyn FfiAnswerReader>,
+    /// Dropped with it, and that gives it up in the client.
+    _is_wanted: oneshot::Sender<()>,
+}
+
 #[derive(Default)]
 struct Shared {
     subscriptions: HashMap<u64, Subscription>,
+    /// Counts the questions asked once too.
     next_subscription: u64,
+    questions: HashMap<u64, Question>,
     /// Host commands taken from the client and not yet handed to the host.
     host_commands: VecDeque<HostCommand>,
     scratch: Vec<u8>,
@@ -1089,23 +1187,9 @@ impl FfiStore {
 
     /// Where a page starts and ends, each end with the name of the attribute
     /// it orders by.
-    fn stated(&self, info: instant_core::paging::PageInfo) -> Result<FfiPageInfo, FfiError> {
+    fn stated(&self, info: PageInfo) -> Result<FfiPageInfo, FfiError> {
         let attrs = self.block(self.reactor.attrs_store())?;
-        let cursor = |cursor: Option<instant_core::paging::Cursor>| {
-            cursor.map(|cursor| FfiCursor {
-                attribute: attrs
-                    .as_ref()
-                    .and_then(|attrs| attrs.get_attr(cursor.attr_id()))
-                    .map(|attr| format!("{}/{}", attr.fwd_etype(), attr.fwd_label())),
-                tuple: cursor.to_text(),
-            })
-        };
-        Ok(FfiPageInfo {
-            start_cursor: cursor(info.start_cursor),
-            end_cursor: cursor(info.end_cursor),
-            has_next_page: info.has_next_page,
-            has_previous_page: info.has_previous_page,
-        })
+        Ok(FfiPageInfo::of(info, attrs.as_ref()))
     }
 
     /// Run `work` on the client's runtime and wait for it. Refused from one
@@ -1481,6 +1565,11 @@ impl FfiStore {
         let mut shared = lock(&self.shared);
         shared.subscriptions.clear();
         shared.host_commands.clear();
+        let unanswered = std::mem::take(&mut shared.questions);
+        drop(shared);
+        for question in unanswered.into_values() {
+            question.reader.answered(FfiAnswer::Closed);
+        }
     }
 
     // -- the connection ------------------------------------------------------
@@ -1657,6 +1746,59 @@ impl FfiStore {
         if let Some(stop) = gone.and_then(|mut gone| gone.stop.take()) {
             let _ = stop.send(());
         }
+    }
+
+    /// Ask the server a question once, in InstaQL as JSON text. Returns the
+    /// question's number at once; `reader` is told what came of it, one time.
+    ///
+    /// The answer is the server's alone: no write that waits here is laid
+    /// over it. And nothing of it is kept: its rows do not join the device's
+    /// copy, no result is stored for it, and no stored one goes to make room
+    /// for it. Whoever asks the same at once shares the answer, and so does a
+    /// subscription to it.
+    ///
+    /// It waits for as long as the answer takes, without a connection for
+    /// the next one. A host with less patience gives it up
+    /// ([`FfiStore::give_up_answer`]).
+    pub fn answer_once(&self, query_json: String, reader: Arc<dyn FfiAnswerReader>) -> Result<u64, FfiError> {
+        self.called();
+        self.alive()?;
+        let (query, key) = read_query(&query_json)?;
+        let (is_wanted, given_up) = oneshot::channel::<()>();
+        let question = {
+            let mut shared = lock(&self.shared);
+            shared.next_subscription += 1;
+            let question = shared.next_subscription;
+            shared.questions.insert(question, Question { reader, _is_wanted: is_wanted });
+            question
+        };
+        let (reactor, shared) = (self.reactor.clone(), self.shared.clone());
+        self.spawn(async move {
+            let given_up = async {
+                let _ = given_up.await;
+            };
+            let answered = reactor.answer_once(&query, given_up).await;
+            let asked = lock(&shared).questions.remove(&question);
+            if let Some(asked) = asked {
+                asked.reader.answered(FfiAnswer::of(answered, key.as_deref()));
+            }
+        });
+        // Closed in the meantime: `close` told the reader, or this call fails
+        // and nobody does.
+        if let Err(closed) = self.alive() {
+            if lock(&self.shared).questions.remove(&question).is_some() {
+                return Err(closed);
+            }
+        }
+        Ok(question)
+    }
+
+    /// Nobody waits for the answer to this question any more: its reader
+    /// hears nothing. Nothing happens when it was told already.
+    pub fn give_up_answer(&self, question: u64) {
+        self.called();
+        let given_up = lock(&self.shared).questions.remove(&question);
+        drop(given_up);
     }
 
     // -- writes --------------------------------------------------------------

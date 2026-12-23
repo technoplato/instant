@@ -126,6 +126,11 @@ mod writes;
 #[path = "reactor_device.rs"]
 mod device_rt;
 pub use device_rt::DeviceChanged;
+
+/// A question asked for one answer. In its own file.
+#[path = "reactor_once.rs"]
+mod once;
+pub use once::{Answered, ServerAnswer};
 pub(crate) use writes::core_steps;
 pub use writes::{Answer, QueuedWrite, TakenBack, Waiting};
 
@@ -6550,7 +6555,7 @@ mod tests {
     }
 
     /// The same over a session of the test's own, in answer to `asked`.
-    async fn deliver_over(cx: &SessionCtx<'_>, asked: Option<&str>, message: ServerMessage) {
+    pub(super) async fn deliver_over(cx: &SessionCtx<'_>, asked: Option<&str>, message: ServerMessage) {
         let transport = NativeTransport::never_connected();
         let frame = ServerFrame {
             client_event_id: asked.map(str::to_owned),
@@ -6560,7 +6565,7 @@ mod tests {
     }
 
     /// A session opened now.
-    fn session_of(reactor: &Reactor) -> SessionCtx<'_> {
+    pub(super) fn session_of(reactor: &Reactor) -> SessionCtx<'_> {
         SessionCtx {
             state: &reactor.state,
             status_tx: &reactor.status_tx,

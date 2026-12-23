@@ -39,12 +39,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use instant_core::attrs::{AttrsStore, InstantDBAttr};
+use instant_core::attrs::AttrsStore;
 use instant_core::compact::{apply_catalog_step, CompactStore, Eid, MadeAt, SVal};
 use instant_core::store::step_changes_attrs;
 use instant_core::value::Value;
 
-use super::device::{namespace_of, sort, Fact, Facts, Met};
+use super::device::{name_of, namespace_of, sort, Fact, Facts, Met};
 use super::{Result, Tx};
 
 // ---------------------------------------------------------------------------
@@ -210,10 +210,6 @@ impl Links {
             None => !self.all.is_empty(),
         }
     }
-}
-
-fn name_of(attr: &InstantDBAttr) -> String {
-    format!("{}/{}", attr.fwd_etype(), attr.fwd_label())
 }
 
 /// Where the reader has an attribute of the rows.

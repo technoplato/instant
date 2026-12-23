@@ -35,9 +35,9 @@ use instant_client::{Failure, HostCommand, QueryFailure};
 use instant_core::value::Value;
 use instant_ffi::wire::{self, DecodedChange, DecodedPatch, DecodedRow, WriteBuffer};
 use instant_ffi::{
-    FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiHeldFrame,
-    FfiLogLevel, FfiLogLine, FfiMutationState, FfiOpenOptions, FfiPageOrder, FfiRefusal, FfiSignals,
-    FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode,
+    FfiAnswer, FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiFailure,
+    FfiHeldFrame, FfiLogLevel, FfiLogLine, FfiMutationState, FfiOpenOptions, FfiPageOrder, FfiRefusal,
+    FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -3736,6 +3736,109 @@ fn a_paged_querys_bounds_are_read_beside_its_rows() {
     // that never was is an error.
     assert!(matches!(store.page_info(subscription + 100), Err(FfiError::BadInput { .. })));
     store.close();
+}
+
+/// Whoever asked a question once.
+struct Asker(std::sync::mpsc::Sender<FfiAnswer>);
+
+impl instant_ffi::FfiAnswerReader for Asker {
+    fn answered(&self, answer: FfiAnswer) {
+        let _ = self.0.send(answer);
+    }
+}
+
+/// A question asked once: its reader hears the server's rows with the marks
+/// of their page, one time, and nothing of them is kept. One that is refused
+/// hears why, one that is given up hears nothing, and one that still waits
+/// when the store closes hears that.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_question_asked_once_is_answered_to_its_reader_and_nothing_of_it_is_kept() {
+    let rt = runtime();
+    // The server answers no query by itself: the test sends each answer.
+    let mock = rt.block_on(Mock::start(Opts { drop_add_query_ok: true, ..Opts::default() }));
+    let path = temp_store("answer-once");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+
+    let page = |first: u32| json!({"todos": {"$": {"first": first, "order": {"serverCreatedAt": "asc"}}}});
+    let (tell, told) = std::sync::mpsc::channel();
+    let asks = |q: serde_json::Value| store.answer_once(q.to_string(), Arc::new(Asker(tell.clone())));
+    let hears = || told.recv_timeout(Duration::from_secs(60)).expect("the reader is told");
+    // The `n`th question the server was asked, and the `n`th it was told to
+    // go on with no longer, once it was.
+    let frame = |op: &'static str, n: usize| {
+        signals.until(op, |_| mock.frames_with_op(op).get(n).map(|(_, frame)| frame.clone()))
+    };
+
+    asks(page(2)).unwrap();
+    let id = fake_server::attr_id("todos", "id");
+    let title = fake_server::attr_id("todos", "title");
+    mock.send(Ctl::SendRaw(json!({
+        "op": "add-query-ok",
+        "client-event-id": frame("add-query", 0)["client-event-id"],
+        "q": page(2),
+        "result": [{
+            "data": {
+                "datalog-result": {"join-rows": [[
+                    ["t1", id, "t1", 1001], ["t1", title, "one", 1001],
+                    ["t2", id, "t2", 1002], ["t2", title, "two", 1002],
+                ]]},
+                "page-info": {"todos": {
+                    "start-cursor": ["t1", id, "t1", 1001],
+                    "end-cursor": ["t2", id, "t2", 1002],
+                    "has-next-page?": true,
+                    "has-previous-page?": false,
+                }},
+            },
+            "child-nodes": [],
+        }],
+        "processed-tx-id": 40,
+    })));
+    let answer = hears();
+    let FfiAnswer::Rows { rows, page_info } = answer else { panic!("the server answered: {answer:?}") };
+    assert_eq!(device_titles(&rows), pairs(&[("t1", "one"), ("t2", "two")]));
+    let info = page_info.expect("the page's bounds");
+    assert!(info.has_next_page && !info.has_previous_page);
+    let end = info.end_cursor.expect("a last row");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&end.tuple).unwrap(), json!(["t2", id, "t2", 1002]));
+    assert_eq!(end.attribute.as_deref(), Some("todos/id"));
+
+    assert_eq!(frame("remove-query", 0)["q"], page(2), "the server need not go on with it");
+    store.flush().unwrap();
+    assert!(store.kept_page_info(page(2).to_string()).unwrap().is_none(), "no answer is kept");
+    let held = store.device_read(json!({"ns": "todos"}).to_string()).unwrap();
+    assert!(device_titles(&held).is_empty(), "and no row");
+
+    asks(page(3)).unwrap();
+    mock.send(Ctl::SendRaw(json!({
+        "op": "error",
+        "client-event-id": frame("add-query", 1)["client-event-id"],
+        "original-event": {"op": "add-query", "q": page(3)},
+        "status": 403,
+        "type": "permission-denied",
+        "message": "not yours",
+    })));
+    match hears() {
+        FfiAnswer::Failed { why: FfiFailure::PermissionDenied, message } => assert_eq!(message, "not yours"),
+        other => panic!("the server refused it: {other:?}"),
+    }
+
+    let given_up = asks(page(4)).unwrap();
+    frame("add-query", 2);
+    store.give_up_answer(given_up);
+    signals.until_true("the server need not go on with it", || {
+        mock.frames_with_op("remove-query").iter().any(|(_, frame)| frame["q"] == page(4))
+    });
+
+    asks(page(5)).unwrap();
+    frame("add-query", 3);
+    store.close();
+    assert!(matches!(hears(), FfiAnswer::Closed));
+    assert!(told.try_recv().is_err(), "each is told once, and the one given up nothing");
+    assert!(matches!(asks(page(6)), Err(FfiError::Unavailable { .. })));
+    assert!(told.try_recv().is_err(), "a call that failed asked nothing");
 }
 
 #[derive(Default)]

@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::OnceLock;
 
+use instant_core::attrs::InstantDBAttr;
 use instant_core::compact::Datom;
 use serde_json::{json, Value as Json};
 

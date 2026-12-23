@@ -101,6 +101,11 @@ impl Device {
     /// holds everything up to `upto`.
     pub async fn answered(&self, question: &Value, result: Value, upto: i64) {
         self.reactor.subscribe(question.clone()).await;
+        self.answers(question, result, upto).await;
+    }
+
+    /// The server answers a question it was asked.
+    pub async fn answers(&self, question: &Value, result: Value, upto: i64) {
         let (q, processed_tx_id) = (question.clone(), Some(upto));
         let message = ServerMessage::AddQueryOk { q, result, processed_tx_id, version: None, processed_isn: None };
         deliver(&self.reactor, message).await;
