@@ -513,8 +513,8 @@ impl Tx<'_> {
     }
 
     /// Every write held, in the order of the line: by when each says it was
-    /// made, and by id those made in one millisecond. A write whose body
-    /// does not read has no steps here.
+    /// made, and those made in one millisecond as they came. A write whose
+    /// body does not read has no steps here.
     pub fn load_outbox(&self) -> Result<Vec<OutboxRow>> {
         let mut select = self.tx.prepare_cached(
             "SELECT seq, event_id, body, state, tx_id, created_at_ms, confirmed_at_ms,
@@ -541,7 +541,7 @@ impl Tx<'_> {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.sort_by(|a, b| (a.created_at_ms, &a.event_id).cmp(&(b.created_at_ms, &b.event_id)));
+        rows.sort_by_key(|row| (row.created_at_ms, row.seq));
         Ok(rows)
     }
 

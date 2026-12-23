@@ -138,6 +138,9 @@ fn count_unanswered(s: &ReactorState) {
 //     given   given   10:01   10:04            and one made at 10:02
 //     given   given   10:01   10:02   10:04
 //
+// Of two made at one moment the one that came into the line last is the
+// later: their ids, which a host makes by chance, say nothing of it.
+//
 // Never in front of one a server may have been given, which is there before
 // it whatever we say here, nor of one that declares an attribute, which it
 // may name.
@@ -151,14 +154,11 @@ fn count_unanswered(s: &ReactorState) {
 //     10:02 t1 {id, title "b", done}      whoever waits for the first is
 //                                         told what comes of the second
 
-/// Where a write made at `at` goes in the line.
-fn place_in(line: &[PendingMutation], at: i64, id: &str) -> usize {
+/// Where a write made at `at`, the last to come, goes in the line.
+fn place_in(line: &[PendingMutation], at: i64) -> usize {
     line.iter()
         .rposition(|m| {
-            m.given == Given::Yes
-                || m.confirmed_at.is_some()
-                || m.changes_attrs()
-                || (m.created_at_ms, m.client_event_id.as_str()) <= (at, id)
+            m.given == Given::Yes || m.confirmed_at.is_some() || m.changes_attrs() || m.created_at_ms <= at
         })
         .map_or(0, |before| before + 1)
 }
@@ -194,10 +194,10 @@ fn row_set<'a>(steps: &'a Value, attrs: &'a AttrsStore) -> Option<(&'a str, &'a 
 
 /// The write whose place one made now takes, by its event id and its own.
 /// Asked before the new write takes its turn.
-fn takes_place_of(s: &ReactorState, steps: &Value, at: i64, id: &str) -> Option<(u64, String)> {
+fn takes_place_of(s: &ReactorState, steps: &Value, at: i64) -> Option<(u64, String)> {
     let last = s.pending_mutations.last()?;
     let waits_unsent = last.given != Given::Yes && last.tx_id.is_none() && last.confirmed_at.is_none();
-    let in_order = (last.created_at_ms, last.client_event_id.as_str()) < (at, id);
+    let in_order = last.created_at_ms <= at;
     // One on its way into the line would come between the two.
     if !waits_unsent || !in_order || !s.writes.turns.none_is_out() {
         return None;
@@ -794,7 +794,7 @@ impl Reactor {
             }
             let tx_steps = steps(s)?;
             let created_at_ms = s.writes.made_at(made_at_ms);
-            let over = takes_place_of(s, &tx_steps, created_at_ms, &client_event_id);
+            let over = takes_place_of(s, &tx_steps, created_at_ms);
             let turn = s.writes.turns.take(over.as_ref().map(|(event_id, _)| *event_id), &s.writes.line);
             let on_disk = s.writes.durable.as_ref().map(|durable| {
                 let slots = slots_of(&tx_steps, s.catalogs.all());
@@ -996,7 +996,7 @@ impl Reactor {
             write.replaced.push(gone.event_id);
         }
         let touched = write.touches(s.catalogs.all());
-        let place = place_in(&s.pending_mutations, write.created_at_ms, &client_event_id);
+        let place = place_in(&s.pending_mutations, write.created_at_ms);
         s.pending_mutations.insert(place, write);
         super::device_rt::wrote(s, &s.pending_mutations[place]);
         s.pending_txs.insert(

@@ -618,8 +618,9 @@ INSERT INTO counters (name, value) VALUES ('device_settled', 0);
 ///
 /// - `outbox.seq`: when the write came into the line. A later one has a
 ///   higher number, and none is used twice.
-/// - `outbox.created_at_ms`, `event_id`: the write's place in the line. A
-///   write whose host says when it was made goes where that puts it.
+/// - `outbox.created_at_ms`, `seq`: the write's place in the line. A write
+///   whose host says when it was made goes where that puts it, and behind
+///   those that say the same.
 ///
 /// The writes an older version held keep their order: each says it was made
 /// after the one before it.
@@ -991,7 +992,7 @@ mod tests {
         let all = |sql: &str| -> String { one(&conn, &format!("SELECT group_concat(said, ' ') FROM ({sql})")) };
         assert_eq!(
             all("SELECT event_id || ':' || seq || ':' || state || ':' || created_at_ms || ':' || offered AS said
-                   FROM outbox ORDER BY created_at_ms, event_id"),
+                   FROM outbox ORDER BY created_at_ms, seq"),
             "w1:1:confirmed:10:1 w2:2:pending:11:0 w3:3:pending:12:1",
             "each was made after the one before it"
         );

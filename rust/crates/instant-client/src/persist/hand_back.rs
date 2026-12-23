@@ -386,7 +386,7 @@ impl Tx<'_> {
     fn waiting_heads(&self) -> Result<Vec<HandedWrite>> {
         let mut read = self.tx.prepare(
             "SELECT event_id, created_at_ms, offered OR seq <= (SELECT value FROM counters WHERE name = 'offered')
-               FROM main.outbox WHERE state = 'pending' ORDER BY created_at_ms, event_id",
+               FROM main.outbox WHERE state = 'pending' ORDER BY created_at_ms, seq",
         )?;
         let heads = read
             .query_map((), |r| {
