@@ -379,6 +379,61 @@ async fn a_row_linked_to_since_the_answer_is_shown_until_the_answer_has_passed_t
     }
 }
 
+/// What is pinned here to a board is shown on a screen that is open, and
+/// reads the two by their ids, as on one that opens now: though the note is
+/// an old one, and the answer says it is not among the pins it is about.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_linked_here_is_shown_on_a_screen_that_is_open() {
+    let (device, question) = (Device::new().await, Question::MyPins);
+    let asks = question.asks();
+    device.knows(&[1], 5).await;
+    device.answered(&asks, answer(vec![a_board(9, &[])], None), 5).await;
+    assert_eq!(device.read(question.scope()).await, [9]);
+    device.told().await;
+
+    let pins = json!([["add-triple", board(9), "boards/pins", note(1)]]);
+    let write = device.writes(pins.clone()).await;
+    assert_eq!(device.told().await, Some(vec![1, 9]));
+    assert_eq!(device.by_id(&[1], Some(&asks)).await, [1], "while it waits");
+    assert_eq!(device.read(question.scope()).await, [1, 9]);
+
+    device.reactor.discard_waiting(&[write]).await.expect("taken back");
+    assert!(device.told().await.expect("so few are named").contains(&1));
+    assert_eq!(device.by_id(&[1], Some(&asks)).await, Vec::<u32>::new(), "taken back");
+
+    device.writes(pins).await;
+    device.told().await;
+    device.takes(Some(8)).await;
+    device.told().await;
+    assert_eq!(device.by_id(&[1], Some(&asks)).await, [1], "once the server has it");
+
+    // Another device took it off since. The board is there by its name, and
+    // what it says of its pins is what it said before.
+    device.goes_on(vec![(&asks, answer(vec![a_board(9, &[]), a_board(8, &[])], None))], 9).await;
+    assert!(device.told().await.expect("so few are named").contains(&1));
+    assert_eq!(device.by_id(&[1], Some(&asks)).await, Vec::<u32>::new(), "once the answer has passed it");
+    assert_eq!(device.read(question.scope()).await, [8, 9]);
+}
+
+/// Note 2 is another's by now, and all this device has to go by is that the
+/// answer about my pins leaves it out. A change made here to the board it is
+/// pinned to does not bring it back. Pinning it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_board_that_changes_brings_back_no_note_that_its_answer_left_out() {
+    let (device, question) = (Device::new().await, Question::MyPins);
+    device.knows(&[1, 2], 5).await;
+    let both = answer(vec![a_board(9, &[1, 2]), of_mine(1), of_mine(2)], None);
+    device.answered(&pinned(), both, 5).await;
+    device.closes(&pinned()).await;
+    device.answered(&question.asks(), answer(vec![a_board(9, &[1]), of_mine(1)], None), 7).await;
+    assert_eq!(device.read(question.scope()).await, [1, 9]);
+
+    device.writes(json!([["add-triple", board(9), "boards/name", 3]])).await;
+    assert_eq!(device.read(question.scope()).await, [1, 9], "the board has another name");
+    device.writes(json!([["add-triple", board(9), "boards/pins", note(2)]])).await;
+    assert_eq!(device.read(question.scope()).await, [1, 2, 9], "the note is pinned to it here");
+}
+
 /// The first answer to a question says what is pinned to a board that lay
 /// here with its notes, and nothing said yet that these are linked. The rows
 /// of the notes change in nothing: the host is told of them all the same.
@@ -908,14 +963,32 @@ impl Question {
         }
     }
 
-    /// Which of the rows it asks for by itself a line of its screen hangs on,
-    /// when the line is there because of a link.
-    fn hangs_on<'l>(&self, line: &'l str) -> Option<&'l str> {
-        match self {
-            Question::On(_) => line.split(" at ").next(),
-            Question::WithMine => Some(line),
-            _ => line.split_once(": note ").map(|(board, _)| board),
+    /// The rows that a line of its screen hangs on, each as its own line
+    /// begins, when the line is there because of links.
+    fn hangs_on(&self, line: &str) -> Vec<String> {
+        match (self, line.split_once(": note ")) {
+            (Question::On(_), _) => line.split(" at ").next().into_iter().map(str::to_string).collect(),
+            (Question::WithMine, _) => vec![line.to_string()],
+            (_, None) => Vec::new(),
+            (_, Some((board, _))) => {
+                let note = line.split_once(" is on ").map(|(note, _)| note);
+                std::iter::once(board).chain(note).map(str::to_string).collect()
+            }
         }
+    }
+
+    /// Whether `line` may stand on its screen beside all that is `right`.
+    ///
+    /// An answer that reads a link through a filter says which linked rows
+    /// pass, and nothing of the others. A link that another device took away
+    /// is among those: the board's row keeps it, as an earlier answer or a
+    /// write of this device's said it, until an answer says all of the
+    /// board's links. The note across it is shown only where the answer holds
+    /// that note for another board's sake.
+    fn may_keep(&self, line: &str, right: &[String]) -> bool {
+        let Some((board, note)) = line.split_once(": ").filter(|_| *self == Question::MyPins) else { return false };
+        let elsewhere = |right: &String| right.split_once(": ").is_some_and(|(_, there)| there == note);
+        right.iter().any(|right| right == board) && right.iter().any(elsewhere)
     }
 
     /// The server's answer to it.
@@ -1414,21 +1487,43 @@ impl Story {
         }
     }
 
+    /// Whether a line of the question's screen is right in any state of the
+    /// server's since its last answer, with this device's writes over it.
+    fn is_so(&self, question: Question, line: &str) -> bool {
+        let Some(answer) = self.had.get(&question) else { return true };
+        self.server.worlds[*answer..].iter().any(|world| {
+            let mut world = world.clone();
+            for (_, change, _) in &self.line {
+                change.done(&mut world);
+            }
+            question.shows(&world).iter().any(|right| right == line)
+        })
+    }
+
     /// A screen that followed what it was told holds what one that opens now
-    /// would read.
+    /// would read. But for two things.
     ///
-    /// But for what lies across the links of a row that the server's answer
-    /// does not hold, and that this device made one of the question's: the
-    /// row alone is named, and the rest comes with the server's next answer.
+    /// A row that the server's answer does not hold, and that this device
+    /// made one of the question's, comes alone: what lies across its links
+    /// comes with the server's next answer.
+    ///
+    /// And one that opens now may show, across the links of a row that has
+    /// changed since the answer, what the answer left out: the change may
+    /// have been that link. One that is open was told which links came.
     async fn the_screens_missed_nothing(&mut self) {
         for screen in &self.screens {
             let question = screen.question;
             let fresh = Screen::opens(question, &self.device).await;
             let (now, held) = (fresh.shows(), screen.shows());
             let said = self.had.get(&question).map(|state| question.shows(&self.server.worlds[*state]));
-            let answered: BTreeSet<&str> =
-                said.iter().flatten().map(|line| question.hangs_on(line).unwrap_or(line)).collect();
-            let named = |line: &&String| question.hangs_on(line).is_none_or(|row| answered.contains(row));
+            let is_said = |row: &String| {
+                let begins = format!("{row} at ");
+                said.iter().flatten().any(|line| line == row || line.starts_with(&begins))
+            };
+            let named = |line: &&String| {
+                let rows = question.hangs_on(line);
+                rows.iter().all(is_said) && (rows.is_empty() || self.is_so(question, line))
+            };
             let lacks: Vec<&String> = now.iter().filter(|line| !held.contains(line)).filter(named).collect();
             let has: Vec<&String> = held.iter().filter(|line| !now.contains(line)).collect();
             assert!(
@@ -1456,8 +1551,8 @@ impl Story {
     }
 
     /// The server answers every write and says all it has to say. Each screen
-    /// then shows what the server's own answer holds: nothing more, nothing
-    /// less, nothing older.
+    /// then shows what the server's own answer holds: nothing more (but for
+    /// [`Question::may_keep`]), nothing less, nothing older.
     async fn everything_is_said(&mut self) {
         while self.line.iter().any(|(_, _, taken)| !taken) {
             self.the_server_answers_a_write().await;
@@ -1470,7 +1565,9 @@ impl Story {
         for screen in &self.screens {
             let question = screen.question;
             let right = question.shows(&self.server.worlds[self.server.now()]);
-            assert_eq!(screen.shows(), right, "{}", self.says(&format!("{question:?}: what is shown, and what is so")));
+            let mut shown = screen.shows();
+            shown.retain(|line| right.contains(line) || !question.may_keep(line, &right));
+            assert_eq!(shown, right, "{}", self.says(&format!("{question:?}: what is shown, and what is so")));
         }
         self.the_rows_are_right().await;
     }

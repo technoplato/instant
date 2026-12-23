@@ -558,6 +558,8 @@ struct Question {
     /// What the client knows of how far the server went on since.
     went_on: Option<i64>,
     touched: HashSet<String>,
+    /// Which row a write that waits gives which value.
+    given: HashSet<(String, String)>,
     numbers: HashMap<String, i64>,
 }
 
@@ -599,10 +601,10 @@ impl Question {
 
     fn lets_across(&self, row: &Row, parent: &Row, holds_the_link: bool) -> bool {
         let Some(answer) = &self.answer else { return true };
+        let linked_here = || self.given.contains(&(parent.id.clone(), row.id.clone()));
         self.stands(&row.id)
             || !answer.ids.contains(&parent.id)
-            || (holds_the_link
-                && (self.touched.contains(&parent.id) || self.numbers[&parent.id] > self.upto()))
+            || (holds_the_link && (linked_here() || self.numbers[&parent.id] > self.upto()))
     }
 }
 
@@ -626,6 +628,7 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
     if let Some(question) = question {
         question.numbers = numbers(store);
         question.touched = touched(store, waiting, &all);
+        question.given = given(waiting);
         // A row there is only under the writes has none.
         for row in &all {
             question.numbers.entry(row.id.clone()).or_insert(0);
@@ -698,6 +701,15 @@ fn touched(store: &mut Store, waiting: &Arc<Waiting>, under: &[Row]) -> HashSet<
     touched
 }
 
+/// The rows the writes give a value, each with the value. Whether it stands
+/// is for the rows to say.
+fn given(waiting: &Arc<Waiting>) -> HashSet<(String, String)> {
+    let steps = waiting.writes.iter().flat_map(|write| write.steps.iter());
+    let gives = steps.filter(|step| step.first().and_then(Value::as_str) == Some("add-triple"));
+    let text = |step: &[Value], at: usize| step.get(at).and_then(Value::as_str).map(str::to_string);
+    gives.filter_map(|step| Some((text(step, 1)?, text(step, 3)?))).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Pages at random
 // ---------------------------------------------------------------------------
@@ -734,7 +746,8 @@ fn a_question(rng: &mut Rng, store: &mut Store, items: u32) -> Question {
     let rows = keys.iter().map(|key| (key.as_slice(), &b"some facts"[..]));
     store.write(|tx| tx.save_query(KEY, &meta, rows)).expect("an answer");
     let went_on = (!rng.one_in(3)).then(|| rng.below(NUMBERS) as i64);
-    Question { order, answer: Some(answer), went_on, touched: HashSet::new(), numbers: HashMap::new() }
+    let (touched, given) = Default::default();
+    Question { order, answer: Some(answer), went_on, touched, given, numbers: HashMap::new() }
 }
 
 /// The server's transactions the rows and the answers of a world are of.
@@ -925,6 +938,7 @@ fn read_at_random(mut rng: Rng, for_a_question: bool) {
             answer: None,
             went_on: None,
             touched: HashSet::new(),
+            given: HashSet::new(),
             numbers: HashMap::new(),
         });
         for turn in 0..5 {
