@@ -17,9 +17,11 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::sync::OnceLock;
 use tracing::dispatcher::DefaultGuard;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
+use tracing::subscriber::NoSubscriber;
 use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 
 /// How much a line of the client's log matters.
@@ -52,6 +54,13 @@ pub struct FfiLogLine {
 
 /// Hands each line of the client's to `told`, on the thread that said it.
 pub(crate) fn listening(told: impl Fn(FfiLogLine) + Send + Sync + 'static) -> Dispatch {
+    // `tracing` remembers of each line whether anybody listens to it. Where a
+    // process has one listener alone, it asks the thread that says the line
+    // first and no other: were that one of the host's, which hears nobody, the
+    // line would be silent from then on. Where it has two it asks them all.
+    // This one hears nothing, and stays.
+    static ANOTHER: OnceLock<Dispatch> = OnceLock::new();
+    ANOTHER.get_or_init(|| Dispatch::new(NoSubscriber::default()));
     Dispatch::new(HostLog(told))
 }
 
