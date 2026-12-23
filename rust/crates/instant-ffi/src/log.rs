@@ -186,4 +186,21 @@ mod tests {
         );
         assert!(lines.iter().all(|line| line.file.as_deref().is_some_and(|file| file.ends_with("log.rs")) && line.line.is_some()));
     }
+
+    /// A thread of the host's hears nobody. What is said there is lost, and
+    /// that alone: wherever the line is said after, it is heard.
+    #[test]
+    fn a_line_said_first_where_nobody_listens_is_heard_after() {
+        fn say() {
+            tracing::warn!("said twice");
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let log = listening({
+            let lines = lines.clone();
+            move |line| lines.lock().unwrap().push(line)
+        });
+        std::thread::spawn(say).join().expect("it was said");
+        tracing::dispatcher::with_default(&log, say);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+    }
 }
