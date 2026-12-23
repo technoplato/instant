@@ -116,6 +116,14 @@ fn says_what_was(diff: &CompactDiff, copy: &Mirror, when: &str) {
         assert_eq!(went, gone, "{when}: what {id:?} has no more");
     }
     assert_eq!(entered.next(), None, "{when}: nothing else is new");
+    let mut left = 0;
+    for (id, datoms) in diff.left() {
+        let triples = |d| vec![id.to_value(), Value::from(diff.attr_id(d)), d.v.to_value(), diff.time_of(d).to_value()];
+        let was: Vec<Vec<Value>> = datoms.iter().map(triples).collect();
+        assert_eq!(Some(&was), copy.entities.get(&id.to_value()), "{when}: what {id:?} was that left");
+        left += 1;
+    }
+    assert_eq!(left, diff.removed.len(), "{when}: each that left is said with what it was");
 }
 
 #[test]

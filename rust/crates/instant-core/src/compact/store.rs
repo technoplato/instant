@@ -282,6 +282,8 @@ impl Changes {
 pub struct CompactDiff {
     /// Entities the base no longer holds.
     pub removed: Vec<Eid>,
+    /// What the base held of each of those until now, at the same places.
+    gone: Vec<Datoms>,
     /// Entities that are new or changed, each with all its triples.
     pub upserted: Vec<(Eid, Datoms)>,
     /// What the base held of each of those until now, at the same places:
@@ -305,6 +307,11 @@ impl CompactDiff {
     /// How many entities it names.
     pub fn len(&self) -> usize {
         self.removed.len() + self.upserted.len()
+    }
+
+    /// The removed ones, each with all the base held of it until now.
+    pub fn left(&self) -> impl Iterator<Item = (&Eid, &Datoms)> {
+        self.removed.iter().zip(&self.gone)
     }
 
     /// The new ones among the upserted: the base did not hold them. Of a
@@ -389,6 +396,9 @@ pub struct CompactStore {
     layers: Vec<Layer>,
     /// How many pending writes hold a record of each entity.
     touched: HashMap<Eid, u32>,
+    /// The entities something was laid beneath ([`CompactStore::lay_beneath`]),
+    /// each with the write it lies beneath.
+    beneath: HashMap<Eid, u64>,
     /// The confirmed base, whole: kept only when a pending write rebuilt the
     /// store (it deleted or changed an attribute), after which the layers'
     /// own records can no longer take the writes off one by one.
@@ -434,6 +444,7 @@ impl Clone for CompactStore {
             datoms: self.datoms,
             layers: self.layers.clone(),
             touched: self.touched.clone(),
+            beneath: self.beneath.clone(),
             base_snapshot: self.base_snapshot.clone(),
             recording: None,
             // A copy is not the store a kept answer follows.
@@ -501,6 +512,7 @@ impl CompactStore {
             datoms: 0,
             layers: Vec::new(),
             touched: HashMap::new(),
+            beneath: HashMap::new(),
             base_snapshot: None,
             recording: None,
             changes: None,
@@ -743,13 +755,17 @@ impl CompactStore {
     /// record of what the entity was. Returns what the entity held before.
     fn set_entity(&mut self, id: &Eid, new: Option<Datoms>, seen: u32) -> Option<Datoms> {
         let old = self.put_entity(id, new, seen);
-        if let Some(layer) = self.layers.last_mut() {
-            if !layer.entities.contains_key(id) {
-                layer.entities.insert(id.clone(), old.clone());
-                *self.touched.entry(id.clone()).or_insert(0) += 1;
-            }
-        }
+        self.record(id, &old);
         old
+    }
+
+    /// Have the newest pending write know what an entity was before it.
+    fn record(&mut self, id: &Eid, was: &Option<Datoms>) {
+        let Some(layer) = self.layers.last_mut() else { return };
+        if !layer.entities.contains_key(id) {
+            layer.entities.insert(id.clone(), was.clone());
+            *self.touched.entry(id.clone()).or_insert(0) += 1;
+        }
     }
 
     /// [`Self::set_entity`] without the pending record: for putting back
@@ -1090,7 +1106,10 @@ impl CompactStore {
         diff.before.reserve(touched.len());
         for (id, before) in touched {
             match (before, self.entity(&id)) {
-                (Some(_), None) => diff.removed.push(id),
+                (Some(before), None) => {
+                    diff.removed.push(id);
+                    diff.gone.push(before);
+                }
                 (None, None) => {}
                 (Some(before), Some(now)) if Arc::ptr_eq(&before, now) => {}
                 (before, Some(now)) => {
@@ -1105,6 +1124,7 @@ impl CompactStore {
     fn diff_of_nothing(&self) -> CompactDiff {
         CompactDiff {
             removed: Vec::new(),
+            gone: Vec::new(),
             upserted: Vec::new(),
             before: Vec::new(),
             attr_ids: self.attr_ids.clone(),
@@ -1469,6 +1489,49 @@ impl CompactStore {
         !self.layers.is_empty()
     }
 
+    /// Lay facts of an entity beneath the write that was begun last, before
+    /// any of its steps is applied: what is known of it from elsewhere, when
+    /// the confirmed base holds nothing of it.
+    ///
+    /// ```text
+    ///   the base             1       3
+    ///   beneath the write        2        all that is known of it
+    ///   the write                2.owner  lands on that, as it does on a held one
+    /// ```
+    ///
+    /// They are no part of the base ([`Self::confirmed`]), and come off with
+    /// the write. With no facts it is said that none are known, so that this
+    /// is not asked of a later write again ([`Self::is_laid_beneath`]).
+    pub fn lay_beneath<'a>(&mut self, id: &Eid, facts: impl IntoIterator<Item = (&'a InstantDBAttr, SVal, i64)>) {
+        debug_assert!(self.has_pending(), "facts lie beneath a write");
+        let Some(key) = self.layers.last().map(|layer| layer.key) else { return };
+        let was = self.entity(id).cloned();
+        self.record(id, &was);
+        self.beneath.insert(id.clone(), key);
+        let mut adds = Vec::new();
+        for (attr, v, time) in facts {
+            adds.push(Add {
+                a: self.intern_attr(&attr.id, attr.is_ref()),
+                only: attr.has_ea(),
+                v,
+                time: Some((time, 0)),
+                made: None,
+            });
+        }
+        self.add_to(id, adds);
+    }
+
+    /// Whether a pending write was put on over facts of the entity
+    /// ([`Self::lay_beneath`]), or over the word that none are known.
+    pub fn is_laid_beneath(&self, id: &Eid) -> bool {
+        self.beneath.contains_key(id)
+    }
+
+    /// How many pending writes changed the entity, or had it laid beneath.
+    pub fn pending_on(&self, id: &Eid) -> usize {
+        self.touched.get(id).map_or(0, |writes| *writes as usize)
+    }
+
     /// How many entities the pending writes have changed.
     pub fn pending_entities(&self) -> usize {
         self.touched.len()
@@ -1551,6 +1614,9 @@ impl CompactStore {
     fn put_back(&mut self, layer: Layer) {
         let pass = self.pass;
         for (id, datoms) in layer.entities {
+            if self.beneath.get(&id) == Some(&layer.key) {
+                self.beneath.remove(&id);
+            }
             self.put_entity(&id, datoms, pass);
             if let Some(count) = self.touched.get_mut(&id) {
                 *count -= 1;
@@ -1792,6 +1858,7 @@ impl CompactStore {
         fresh.apply_result(attrs, &triples);
         fresh.pass = self.pass;
         fresh.layers = names;
+        fresh.beneath = std::mem::take(&mut self.beneath);
         fresh.base_snapshot = base_snapshot;
         // Every entity was built again, and attributes renumbered.
         fresh.changes = self.changes.take().map(|_| Changes::lost());
