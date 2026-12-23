@@ -9,6 +9,9 @@
 //!   10:02 t1 {id, title "b"}
 //! ```
 //!
+//! Of two that were made at one moment, as their host says, the one it made
+//! last is the later.
+//!
 //! What is shown is in this order, and so is what a server is sent, in this
 //! process and the next.
 
@@ -138,6 +141,32 @@ async fn a_launch_finds_the_line_in_the_same_order() {
     reactor.stop().await;
 }
 
+/// Their ids say nothing of which was made last: a host's are random.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_writes_dated_alike_the_one_made_last_is_the_last() {
+    let home = Home::used("dated-alike").await;
+    let (reactor, durable) = home.started().await;
+    let mut rows = todos(&reactor).await;
+    let before = ["m", "z", "a"];
+    // Neighbors set other fields, so that none takes the place of another.
+    made(&reactor, before[0], titled("t1", "said first"), minutes(1)).await;
+    made(&reactor, before[1], titled_and_done("t1", "said next"), minutes(1)).await;
+    made(&reactor, before[2], titled("t1", "said last"), minutes(1)).await;
+    assert_eq!(waiting(&reactor).await, before);
+    shows(&mut rows, &[("t1", "said last")]).await;
+    durable.flush().await.expect("flush");
+    reactor.stop().await;
+    drop((rows, reactor, durable));
+
+    let mock = home.serve(Opts::default()).await;
+    let (reactor, _durable) = home.opened().await;
+    assert_eq!(waiting(&reactor).await, before, "at the next launch");
+    reactor.start().await.expect("start");
+    wait_until(5_000, || sent(&mock).len() == 3).await.expect("all are sent");
+    assert_eq!(sent(&mock), before);
+    reactor.stop().await;
+}
+
 // ---------------------------------------------------------------------------
 // A write in the place of another
 // ---------------------------------------------------------------------------
@@ -233,6 +262,9 @@ async fn only_the_last_write_is_replaced_and_only_by_one_made_after_it() {
     // Made after it.
     made(&reactor, "c", titled("t1", "c"), minutes(4)).await;
     assert_eq!(waiting(&reactor).await, ["a", "between", "late to say", "c"]);
+    // Made after it as well, in the moment its host gave the last.
+    made(&reactor, "again", titled("t1", "again"), minutes(4)).await;
+    assert_eq!(waiting(&reactor).await, ["a", "between", "late to say", "again"]);
     reactor.stop().await;
 }
 
