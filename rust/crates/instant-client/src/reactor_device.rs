@@ -1344,6 +1344,10 @@ impl Reactor {
 mod answered_tests;
 
 #[cfg(test)]
+#[path = "reactor_beneath_tests.rs"]
+mod beneath_tests;
+
+#[cfg(test)]
 #[path = "reactor_brought_tests.rs"]
 mod brought_tests;
 

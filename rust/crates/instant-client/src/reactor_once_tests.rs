@@ -265,7 +265,7 @@ async fn a_read_that_is_given_up_ends_its_question() {
         version: None,
         processed_isn: None,
     };
-    let session = session_of(&device.reactor);
+    let session = session_of(&device.reactor).await;
     deliver_over(&session, Some(late.as_str()), answer_of("late", 5)).await;
     device.holds_nothing_of(&page(), &[1]).await;
 
@@ -431,7 +431,7 @@ async fn a_read_asks_again_what_the_server_failed_to_an_open_question() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_question_the_server_holds_already_is_asked_anew() {
     let device = Device::live().await;
-    let session = session_of(&device.reactor);
+    let session = session_of(&device.reactor).await;
     let read = device.reads(&page()).await;
     let shown = device.reactor.subscribe(every()).await;
     let asked = device.sent().await;

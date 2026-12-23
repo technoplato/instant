@@ -6607,7 +6607,7 @@ mod tests {
     /// runtime it runs on the test's own thread, so the thread's counters in
     /// `instant_core::probe` see what it does.
     pub(super) async fn deliver(reactor: &Reactor, message: ServerMessage) {
-        deliver_over(&session_of(reactor), None, message).await;
+        deliver_over(&session_of(reactor).await, None, message).await;
     }
 
     /// The same over a session of the test's own, in answer to `asked`.
@@ -6621,7 +6621,7 @@ mod tests {
     }
 
     /// A session opened now.
-    pub(super) fn session_of(reactor: &Reactor) -> SessionCtx<'_> {
+    pub(super) async fn session_of(reactor: &Reactor) -> SessionCtx<'_> {
         SessionCtx {
             state: &reactor.state,
             status_tx: &reactor.status_tx,
@@ -6630,7 +6630,7 @@ mod tests {
             outgoing_tx: &reactor.outgoing_tx,
             options: &reactor.options,
             link: &reactor.link,
-            opened_as: reactor.state.try_read().expect("nobody writes").users,
+            opened_as: reactor.state.read().await.users,
         }
     }
 
@@ -6682,7 +6682,7 @@ mod tests {
         reactor.discard_waiting(&[id]).await.expect("no server was given it");
         assert_eq!(read(&taken_back), [0], "its host took it back");
 
-        let session = session_of(&reactor);
+        let session = session_of(&reactor).await;
         deliver_over(&session, None, hello).await;
         let (_told, one, _) = waits_for(&reactor, "n1").await;
         let (_told_too, two, _) = waits_for(&reactor, "n2").await;
@@ -6726,7 +6726,7 @@ mod tests {
             attrs: Some(serde_json::json!([text])),
         };
         let reactor = dummy_reactor();
-        let session = session_of(&reactor);
+        let session = session_of(&reactor).await;
         deliver_over(&session, None, hello).await;
 
         refused(&reactor, &session, "nobody listens").await;
@@ -6766,7 +6766,7 @@ mod tests {
         let q = serde_json::json!({"notes": {}});
         let reactor = dummy_reactor();
 
-        let last = session_of(&reactor);
+        let last = session_of(&reactor).await;
         deliver_over(&last, None, hello("the last user")).await;
         let mut notes = reactor.subscribe(q.clone()).await;
         let mut said = reactor.hear_room("chat", "1").await;
@@ -6822,7 +6822,7 @@ mod tests {
         deliver_over(&last, None, refused("this app", "init")).await;
         assert_eq!(reactor.state.read().await.init_refused, None, "it turned the last user away");
 
-        let next = session_of(&reactor);
+        let next = session_of(&reactor).await;
         deliver_over(&next, None, hello("the new user")).await;
         let mut s = reactor.state.write().await;
         writes::connection_ready(&mut s);
@@ -7045,7 +7045,7 @@ mod tests {
         let Incoming::Results(frame) = frames.remove(0) else {
             panic!("a refresh-ok with computations is a frame of results");
         };
-        Reactor::handle_result_frame(&session_of(&reactor), *frame).await;
+        Reactor::handle_result_frame(&session_of(&reactor).await, *frame).await;
         let s = reactor.state.read().await;
         assert_eq!(published_joe(&s, &hash)["handle"], "joe-by-frame");
         assert_eq!(s.queries[&hash].version, Some(3));
@@ -7088,7 +7088,7 @@ mod tests {
         let Incoming::Results(frame) = frames.remove(0) else {
             panic!("a refresh-ok with computations is a frame of results");
         };
-        Reactor::handle_result_frame(&session_of(&reactor), *frame).await;
+        Reactor::handle_result_frame(&session_of(&reactor).await, *frame).await;
 
         let s = reactor.state.read().await;
         assert_eq!(published_joe(&s, &hash)["handle"], before);

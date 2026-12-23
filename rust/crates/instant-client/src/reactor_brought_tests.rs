@@ -366,6 +366,33 @@ async fn a_kept_answer_is_shown_by_nothing_but_the_devices_rows() {
     assert!(matches!(&*shown.borrow(), QueryState::Data(_)));
 }
 
+/// Note 2 is somebody else's, and no answer had it: its row is the last to
+/// come. An edit gives it to me, and my list, which is open, has it at once
+/// with all it says. That its row comes later changes nothing there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_brings_in_a_note_that_is_still_to_come() {
+    let texts = |shown: &watch::Receiver<QueryState>| -> Vec<Value> {
+        let notes = shown.borrow().query_data().and_then(|data| data.json().get("notes")?.as_array().cloned());
+        notes.unwrap_or_default().iter().map(|note| note["text"].clone()).collect()
+    };
+    for size in SIZES {
+        let older = Older::new(&format!("given-{size:?}"));
+        let theirs = vec![("notes/owner", json!("you")), ("notes/at", json!(2)), ("notes/text", json!("note 2"))];
+        older.holds(vec![says(&note(2), theirs)]);
+        older.kept(&mine(), 100, vec![whole(1), whole(3)], None);
+        let device = older.opens(size).await;
+        device.connects().await;
+        let shown = device.reactor.subscribe(mine()).await;
+        device.answers(&mine(), mine_are(&[1, 3]), 50).await;
+        assert_eq!(texts(&shown), ["note 1", "note 3"], "{size:?}");
+
+        device.writes(json!([["add-triple", note(2), "notes/owner", "me"]])).await;
+        assert_eq!(texts(&shown), ["note 1", "note 2", "note 3"], "{size:?}");
+        device.brings().await;
+        assert_eq!(texts(&shown), ["note 1", "note 2", "note 3"], "{size:?}, once it has come");
+    }
+}
+
 /// The pins of a board that are mine are one question, and a board with all
 /// its pins another. The first says a pin no more: it may have been taken
 /// off the board, or be mine no longer. That client's answer to the second
