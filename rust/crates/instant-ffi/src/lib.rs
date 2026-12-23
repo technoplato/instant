@@ -1956,6 +1956,11 @@ impl FfiStore {
     /// changed after that answer, and what lies past the page the answer is.
     /// Links the question reads only to filter by say `"filter": true`: the
     /// answer has no word of the rows across them, and all are handed over.
+    ///
+    /// The host then follows what it was handed by [`FfiStore::device_changes`].
+    /// One that reads a scope once and holds nothing of it says `"once": true`
+    /// in `"asked"`: the store then remembers nothing of that read, and takes
+    /// no row it handed over for one that an open screen holds.
     pub fn device_read(&self, scope_json: String) -> Result<Vec<u8>, FfiError> {
         self.called();
         let scope = serde_json::from_str::<serde_json::Value>(&scope_json)

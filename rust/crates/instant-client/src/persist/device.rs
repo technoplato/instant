@@ -141,6 +141,8 @@ pub struct Asked {
     /// on which side of a page's end an entity lies. The read's own page may
     /// state none, for a host that reads a page to its end.
     pub order: Option<Order>,
+    /// Nobody goes on from what the read hands over ([`Scope::once`]).
+    pub once: bool,
 }
 
 /// A link to read across, from the entities one level up.
@@ -193,7 +195,17 @@ impl Scope {
 
     /// Read for the question kept under `key`, which orders by `order`.
     pub fn for_question(mut self, key: &str, order: Option<Order>) -> Scope {
-        self.asked = Some(Asked { key: key.to_string(), order });
+        self.asked = Some(Asked { key: key.to_string(), order, once: false });
+        self
+    }
+
+    /// The host reads this once, and does not follow what becomes of it. A
+    /// screen that has the same question open holds what it was handed
+    /// itself, and is told of what this read alone was handed.
+    pub fn once(mut self) -> Scope {
+        if let Some(asked) = &mut self.asked {
+            asked.once = true;
+        }
         self
     }
 
@@ -219,7 +231,8 @@ impl Scope {
     /// ([`Page::from_json`]); with `"only": "ids"` the read hands over
     /// which entities, and no fact of them. `"asked": {"key": .., "order":
     /// ..}` is the question it is for, with the order the question states,
-    /// if any; a link read only to filter by says `"filter": true`.
+    /// if any; a read made once says `"once": true` there ([`Scope::once`]).
+    /// A link read only to filter by says `"filter": true`.
     pub fn from_json(json: &serde_json::Value) -> Option<Scope> {
         let filter = match json.get("where") {
             None | Some(serde_json::Value::Null) => None,
@@ -238,6 +251,7 @@ impl Scope {
                 Some(Asked {
                     key: asked.get("key")?.as_str()?.to_string(),
                     order: asked.get("order").and_then(Order::from_json),
+                    once: asked.get("once").and_then(|once| once.as_bool()).unwrap_or(false),
                 })
             }),
         })

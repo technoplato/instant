@@ -224,10 +224,14 @@ public struct DeviceQuestion: Sendable, Hashable {
   /// The order the question states, when it is by one attribute: it says which rows lie past the page the answer is.
   /// With none stated, a row that may lie there is handed over.
   public var order: DevicePage.Order?
+  /// The rows are read once, and nobody follows what becomes of them. A screen that has the question open is told of
+  /// what this read alone was handed.
+  public var isReadOnce: Bool
 
-  public init(key: String, order: DevicePage.Order? = nil) {
+  public init(key: String, order: DevicePage.Order? = nil, isReadOnce: Bool = false) {
     self.key = key
     self.order = order
+    self.isReadOnce = isReadOnce
   }
 
   fileprivate var json: [String: Any] {

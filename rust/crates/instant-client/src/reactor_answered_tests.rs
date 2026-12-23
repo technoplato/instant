@@ -51,6 +51,22 @@ impl Device {
         self.told().await;
     }
 
+    /// The server says more ([`Device::goes_on`]). Returns whether the store
+    /// is sent anything to do for it: it is kept from doing it meanwhile, so
+    /// that what it was sent is still there to be seen.
+    async fn sends(&self, others: Vec<(&Value, Value)>, upto: i64) -> bool {
+        let (let_go, busy) = std::sync::mpsc::channel::<()>();
+        let at_something_else = self.durable.begin_read(move |_| {
+            let _ = busy.recv();
+            Ok(())
+        });
+        self.goes_on(others, upto).await;
+        let sent = Arc::strong_count(&self.reactor.state.read().await.device.to_note) > 1;
+        let_go.send(()).expect("the store waits for it");
+        at_something_else.await.expect("the store goes on");
+        sent
+    }
+
     async fn read(&self, scope: Scope) -> Vec<u32> {
         let rows = self.reactor.device_read(scope).await.expect("read");
         numbers(rows.entities.iter().map(|(id, _)| id))
@@ -543,31 +559,60 @@ async fn a_frame_that_leaves_every_row_shown_asks_the_store_nothing() {
     assert_eq!(device.read(my_list()).await, [1, 2, 3]);
     device.told().await;
 
-    // Whether the store is sent anything by a frame: it is kept from doing
-    // it, so that what it was sent is still there to be seen.
-    let sends = async |others: Vec<(&Value, Value)>, upto: i64| {
-        let (let_go, busy) = std::sync::mpsc::channel::<()>();
-        let at_something_else = device.durable.begin_read(move |_| {
-            let _ = busy.recv();
-            Ok(())
-        });
-        device.goes_on(others, upto).await;
-        let sent = Arc::strong_count(&device.reactor.state.read().await.device.to_note) > 1;
-        let_go.send(()).expect("the store waits for it");
-        at_something_else.await.expect("the store goes on");
-        sent
-    };
-    assert!(!sends(vec![], 7).await, "note 3 may be shown until 9");
-    assert!(sends(vec![], 9).await);
+    assert!(!device.sends(vec![], 7).await, "note 3 may be shown until 9");
+    assert!(device.sends(vec![], 9).await);
     assert_eq!(device.told().await, Some(vec![3]));
-    assert!(!sends(vec![], 10).await, "nothing is shown beside the answer now");
+    assert!(!device.sends(vec![], 10).await, "nothing is shown beside the answer now");
 
     // Row 2 left the answer, then row 1 changes: each is told as it does.
-    assert!(sends(vec![(&mine, mine_are(&[1]))], 11).await);
+    assert!(device.sends(vec![(&mine, mine_are(&[1]))], 11).await);
     assert_eq!(device.told().await, Some(vec![2]));
     let moved = says(&note(1), vec![("notes/owner", json!("me")), ("notes/at", json!(7))]);
-    assert!(sends(vec![(&mine, answer(vec![moved], None))], 12).await);
+    assert!(device.sends(vec![(&mine, answer(vec![moved], None))], 12).await);
     assert_eq!(device.told().await, Some(vec![1]));
+}
+
+/// Something is worked out from my list once, and then nobody looks at it.
+/// It is shown note 3, which is newer than the answer, and the frame that
+/// passes the note has nothing to take back from anybody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_made_once_is_followed_by_nobody() {
+    let (every, mine) = (json!({"notes": {}}), mine());
+    let device = Device::new().await;
+    device.answered(&mine, mine_are(&[1, 2]), 5).await;
+    device.answered(&every, answer(vec![whole(1), whole(2), whole(3)], None), 9).await;
+    assert_eq!(device.read(my_list().once()).await, [1, 2, 3]);
+    device.told().await;
+    assert!(!device.sends(vec![], 9).await, "nobody holds note 3 for the list");
+    // It is left out of what is worked out next.
+    assert_eq!(device.read(my_list().once()).await, [1, 2]);
+}
+
+/// A screen is open on the boards of one name, and the server has not
+/// answered yet. A board is given that name here: the board is named, and
+/// what was pinned to it all along is the server's to bring. Then something
+/// is worked out from the same question once, and is handed the note as
+/// well. The screen was not: the first answer names the note for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_read_once_is_not_taken_for_what_a_screen_holds() {
+    let device = Device::new().await;
+    device.answered(&pinned(), pins_are(&[1]), 5).await;
+    device.closes(&pinned()).await;
+    let question = json!({"boards": {"$": {"where": {"name": 3}}, "pins": {"$": {"fields": ["at"]}}}});
+    let called = Scope::of("boards").with("boards/name", json!(3)).following(Follow::forward("boards/pins"));
+    let scope = called.for_question(&query_hash(&question), None);
+    assert_eq!(device.read(scope.clone()).await, Vec::<u32>::new());
+    device.told().await;
+
+    device.writes(json!([["add-triple", board(9), "boards/name", 3]])).await;
+    device.takes(Some(6)).await;
+    assert_eq!(device.told().await, Some(vec![9]));
+    assert_eq!(device.read(scope.once()).await, [1, 9]);
+
+    let its_board = says(&board(9), vec![("boards/name", json!(3)), ("boards/pins", json!(note(1)))]);
+    let its_pin = says(&note(1), vec![("notes/at", json!(1))]);
+    device.answered(&question, answer(vec![its_board, its_pin], None), 7).await;
+    assert!(device.told().await.expect("so few are named").contains(&1));
 }
 
 /// The disk may refuse an answer. The device's copy of it is then an older
@@ -1211,6 +1256,12 @@ impl Screen {
         Screen { question, held: by_text(rows) }
     }
 
+    /// What a screen that opened now would hold, for a look at it: none does.
+    async fn as_of_now(question: Question, device: &Device) -> Screen {
+        let rows = device.reactor.device_read(question.scope().once()).await.expect("read");
+        Screen { question, held: by_text(rows) }
+    }
+
     async fn hears(&mut self, changed: &DeviceChanged, device: &Device) {
         if changed.all {
             *self = Screen::opens(self.question, device).await;
@@ -1586,7 +1637,7 @@ impl Story {
     async fn the_screens_missed_nothing(&mut self) {
         for screen in &self.screens {
             let question = screen.question;
-            let fresh = Screen::opens(question, &self.device).await;
+            let fresh = Screen::as_of_now(question, &self.device).await;
             let (now, held) = (fresh.shows(), screen.shows());
             let said = self.had.get(&question).map(|state| question.shows(&self.server.worlds[*state]));
             let is_said = |row: &String| {
