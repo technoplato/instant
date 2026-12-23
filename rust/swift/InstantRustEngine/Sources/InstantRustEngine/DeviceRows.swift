@@ -189,6 +189,8 @@ public struct DevicePage: Sendable, Hashable {
       self.descending = descending
       self.one = one
     }
+
+    fileprivate var json: [String: Any] { ["attr": attribute, "desc": descending, "one": one] }
   }
 
   /// Which entities pass. Nil: all of them.
@@ -207,9 +209,30 @@ public struct DevicePage: Sendable, Hashable {
     var object: [String: Any] = [:]
     if let predicate { object["pred"] = predicate.json }
     if let order {
-      object["order"] = ["attr": order.attribute, "desc": order.descending, "one": order.one]
+      object["order"] = order.json
       if let keep { object["keep"] = max(0, keep) }
     }
+    return object
+  }
+}
+
+/// The question a device read is for, so that what it hands over holds no row the server's last answer to that question
+/// leaves out: a row may look like one of the question's by its facts, and be another device's since.
+public struct DeviceQuestion: Sendable, Hashable {
+  /// What the engine keeps the question's answer under: `questionKey(queryJson:)`.
+  public var key: String
+  /// The order the question states, when it is by one attribute: it says which rows lie past the page the answer is.
+  /// With none stated, a row that may lie there is handed over.
+  public var order: DevicePage.Order?
+
+  public init(key: String, order: DevicePage.Order? = nil) {
+    self.key = key
+    self.order = order
+  }
+
+  fileprivate var json: [String: Any] {
+    var object: [String: Any] = ["key": key]
+    if let order { object["order"] = order.json }
     return object
   }
 }
@@ -226,22 +249,29 @@ public struct DeviceScope: Sendable, Hashable {
     public var follow: [Follow]
     /// Which of the entities across the link to hand over for each entity one level up, when not all.
     public var page: DevicePage?
+    /// The question reads the link only to filter by it: its answer has no word of the rows across, so all of them are
+    /// handed over.
+    public var forFilter: Bool
 
-    public init(attribute: String, reverse: Bool, follow: [Follow] = [], page: DevicePage? = nil) {
+    public init(
+      attribute: String, reverse: Bool, follow: [Follow] = [], page: DevicePage? = nil, forFilter: Bool = false
+    ) {
       self.attribute = attribute
       self.reverse = reverse
       self.follow = follow
       self.page = page
+      self.forFilter = forFilter
     }
 
     /// The link with no page, here or below: every entity across it.
     public var whole: Follow {
-      Follow(attribute: attribute, reverse: reverse, follow: follow.map(\.whole))
+      Follow(attribute: attribute, reverse: reverse, follow: follow.map(\.whole), forFilter: forFilter)
     }
 
     fileprivate var json: [String: Any] {
       var object: [String: Any] = ["attr": attribute, "reverse": reverse, "follow": follow.map(\.json)]
       if let page { object["page"] = page.json }
+      if forFilter { object["filter"] = true }
       return object
     }
   }
@@ -255,16 +285,20 @@ public struct DeviceScope: Sendable, Hashable {
   /// Hand over which entities the read reaches, and no fact of them: for a host that holds the rows and asks which
   /// are in the scope now.
   public var onlyIDs: Bool
+  /// The question the entities are read for: none that its last answer leaves out is handed over. Nil: everything the
+  /// device holds of the scope.
+  public var asked: DeviceQuestion?
 
   public init(
     namespace: String, filter: (attribute: String, value: String)? = nil, follow: [Follow] = [],
-    page: DevicePage? = nil, onlyIDs: Bool = false
+    page: DevicePage? = nil, onlyIDs: Bool = false, asked: DeviceQuestion? = nil
   ) {
     self.namespace = namespace
     self.filter = filter
     self.follow = follow
     self.page = page
     self.onlyIDs = onlyIDs
+    self.asked = asked
   }
 
   /// Whether a page is carried, here or on a link.
@@ -273,7 +307,7 @@ public struct DeviceScope: Sendable, Hashable {
   public static func == (lhs: DeviceScope, rhs: DeviceScope) -> Bool {
     lhs.namespace == rhs.namespace && lhs.filter?.attribute == rhs.filter?.attribute
       && lhs.filter?.value == rhs.filter?.value && lhs.follow == rhs.follow && lhs.page == rhs.page
-      && lhs.onlyIDs == rhs.onlyIDs
+      && lhs.onlyIDs == rhs.onlyIDs && lhs.asked == rhs.asked
   }
 
   public func hash(into hasher: inout Hasher) {
@@ -283,6 +317,7 @@ public struct DeviceScope: Sendable, Hashable {
     hasher.combine(follow)
     hasher.combine(page)
     hasher.combine(onlyIDs)
+    hasher.combine(asked)
   }
 
   /// The scope as `FfiStore.deviceRead` takes it.
@@ -291,6 +326,7 @@ public struct DeviceScope: Sendable, Hashable {
     if let filter { object["where"] = [filter.attribute, filter.value] }
     if let page { object["page"] = page.json }
     if onlyIDs { object["only"] = "ids" }
+    if let asked { object["asked"] = asked.json }
     let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
     return String(decoding: data, as: UTF8.self)
   }
