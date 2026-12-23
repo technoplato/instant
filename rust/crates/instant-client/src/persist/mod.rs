@@ -47,6 +47,7 @@
 //! - [`PersistMetrics`] counts the commits and the rows written, so a
 //!   benchmark can hold these to a number.
 
+pub(crate) mod answered;
 mod body;
 mod cache;
 pub mod codec;
@@ -399,6 +400,8 @@ pub struct Store {
     names: device::Names,
     /// The unanswered writes, laid over those rows as they were last read.
     laid: laid::Laid,
+    /// What reads of those rows handed over beside the server's answers.
+    beside: answered::Beside,
     /// The older store whose rows are being brought, for an entity of it
     /// that has not come ([`older_rows`]).
     behind: older_rows::Behind,
@@ -511,6 +514,7 @@ impl Store {
             durability: options.durability,
             names: device::Names::default(),
             laid: laid::Laid::default(),
+            beside: answered::Beside::default(),
             behind: older_rows::Behind::default(),
             run_is_long_at: found::LONG_AT_FIRST,
         };
@@ -588,6 +592,7 @@ impl Store {
             ),
             names: &mut self.names,
             laid: &mut self.laid,
+            beside: &mut self.beside,
             behind: &mut self.behind,
         };
         if stale {
@@ -605,6 +610,7 @@ impl Store {
             files,
             names,
             laid,
+            beside,
             behind,
             ..
         } = tx;
@@ -634,6 +640,7 @@ impl Store {
         if writes {
             names.forget();
             laid.forget();
+            beside.undone();
             behind.undone();
         }
         match ended {
@@ -712,6 +719,7 @@ pub struct Tx<'a> {
     /// The names the device's rows use, kept between transactions.
     pub(crate) names: &'a mut device::Names,
     pub(crate) laid: &'a mut laid::Laid,
+    pub(crate) beside: &'a mut answered::Beside,
     pub(crate) behind: &'a mut older_rows::Behind,
 }
 
@@ -864,6 +872,7 @@ impl Tx<'_> {
                 // A name the step added is undone with it.
                 self.names.forget();
                 self.laid.forget();
+                self.beside.undone();
                 self.behind.undone();
                 self.exec("ROLLBACK TO step", ())?;
                 self.exec("RELEASE step", ())?;

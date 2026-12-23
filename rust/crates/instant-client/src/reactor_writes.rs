@@ -43,6 +43,7 @@ use crate::protocol::ClientMessage;
 use crate::reactor::{Clock, ConnectionStatus, Later};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, CompactStore, Eid};
+use crate::persist::answered::Answered;
 use crate::persist::{now_ms, EncodedDiff, EntityRows, Made, NewWrite, QueryMeta, Refusal, Slot, WriteState};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2040,7 +2041,7 @@ pub(super) fn transact_ok(
     let members = twice::said_again(s, members);
     // What the server took goes into the device's one copy of every entity,
     // read from the line while the writes are still in it.
-    super::device_rt::took(s, &members);
+    super::device_rt::took(s, &members, tx_id);
     accept(s, &members, tx_id);
     twice::a_later_write_ended(cx.state, cx.mutation_error_tx, s);
 }
@@ -2589,6 +2590,27 @@ impl OnDisk {
     pub(super) fn wants_changes(&self) -> bool {
         !matches!(*of(&self.standing), Standing::Unknown)
     }
+
+    /// For a read sent now: that the server's answer holds everything up to
+    /// `processed_tx_id`.
+    pub(super) fn as_of(&self, processed_tx_id: Option<i64>) -> AsOf {
+        AsOf { standing: self.standing.clone(), upto: processed_tx_id }
+    }
+}
+
+/// How far the server had got with a query when a read was sent.
+pub(super) struct AsOf {
+    standing: Arc<Mutex<Standing>>,
+    upto: Option<i64>,
+}
+
+impl AsOf {
+    /// Asked on the store's thread, behind every job sent before the read.
+    /// `None` when one of those could not be written: the rows on disk are
+    /// an earlier answer's, and so is the number beside them.
+    pub(super) fn now(&self) -> Option<i64> {
+        self.upto.filter(|_| matches!(*of(&self.standing), Standing::InStep))
+    }
 }
 
 fn of(standing: &Mutex<Standing>) -> MutexGuard<'_, Standing> {
@@ -2726,15 +2748,15 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
             move |tx| {
                 let rows = EncodedDiff::of(&diff);
                 tx.patch_query(&key, version, processed_tx_id, rows.removed(), rows.upserted())?;
+                if let Some((page_info, aggregate)) = &beside {
+                    tx.set_query_beside(&key, page_info.as_deref(), aggregate.as_deref())?;
+                }
+                // Behind all the answer says: what a host is shown is held
+                // to it.
                 if let Some(device) = &device {
-                    device.take(tx, &diff)?;
+                    device.take(tx, &key, &diff, &Answered::Changed(&diff))?;
                 }
-                match &beside {
-                    Some((page_info, aggregate)) => {
-                        tx.set_query_beside(&key, page_info.as_deref(), aggregate.as_deref())
-                    }
-                    None => Ok(()),
-                }
+                Ok(())
             },
             lost,
         );
@@ -2760,14 +2782,16 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
         "keep a query's result",
         move |tx| {
             let rows = EncodedDiff::of(&whole);
-            // Only a query stored for the first time can push the number of
-            // stored results over the limit.
-            if tx.save_query(&key, &meta, rows.upserted())? {
+            let first = tx.save_query(&key, &meta, rows.upserted())?;
+            if first {
+                // Only a query stored for the first time can push the number
+                // of stored results over the limit.
                 let subscribed: Vec<&str> = subscribed.iter().map(String::as_str).collect();
                 tx.evict_queries(keep, &subscribed)?;
             }
             if let Some(device) = &device {
-                device.take(tx, &whole)?;
+                let answered = if first { Answered::First(&whole) } else { Answered::Anew };
+                device.take(tx, &key, &whole, &answered)?;
             }
             Ok(())
         },

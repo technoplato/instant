@@ -3849,6 +3849,7 @@ impl Reactor {
             }
         }
         if let Some(ptx) = processed_tx_id {
+            let named = updated.len();
             // The confirmed writes this transaction passes. A quiet query is
             // recomputed only when its store holds one of them on top: one
             // that never read what they wrote holds none of them, and its
@@ -3871,6 +3872,7 @@ impl Reactor {
                     }
                 }
             }
+            device_rt::went_on(s, &updated[..named], ptx);
         }
 
         for (hash, q) in resubscribe {

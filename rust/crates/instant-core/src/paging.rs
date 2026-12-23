@@ -58,6 +58,12 @@ impl Cursor {
         &self.attr_id
     }
 
+    /// The row's value of that attribute: where the row stands in the
+    /// query's order.
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
     /// When the cursor's triple was created, by the server's clock, in
     /// milliseconds. For the order `serverCreatedAt` this is what the rows
     /// are ordered by.

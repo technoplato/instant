@@ -36,6 +36,11 @@
 //! A read may carry a page ([`super::page`]): the part of its filter, order
 //! and bound the store answers itself, from an index, so that a host is
 //! handed a page of a namespace and not the namespace.
+//!
+//! It may say which question it is for, and is then held to what the server
+//! last answered that question ([`super::answered`]). For that a row has a
+//! number beside its facts: the server's transaction that last changed it,
+//! as far as this device was told.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -48,6 +53,7 @@ use rusqlite::params;
 use super::codec::{
     decode_eid, encode_eid, put_sval, put_varint, read_sval, unzigzag, zigzag, Reader, SortedKeys,
 };
+use super::answered::{Asking, Judge};
 use super::found;
 use super::laid::{Laid, Waiting};
 use super::page::{held, Order, Page};
@@ -389,6 +395,8 @@ pub struct Brought<'a> {
     /// The entities that left the result which no other open query holds
     /// and no unanswered write touches.
     pub removable: &'a [Eid],
+    /// The result holds every transaction of the server's up to this one.
+    pub upto: i64,
 }
 
 fn merged(old: Option<&Entity>, mut new: Vec<Fact>, brought: &Brought<'_>, many_links: &HashSet<&str>) -> Entity {
@@ -535,11 +543,23 @@ impl Tx<'_> {
     pub(crate) fn device_held(&mut self, key: &[u8]) -> Result<Option<Held>> {
         self.load_names()?;
         let found = self.row(
-            "SELECT n, local, data FROM device_entities WHERE n = (SELECT n FROM found_ids WHERE e = ?1)",
+            "SELECT n, local, tx, data FROM device_entities WHERE n = (SELECT n FROM found_ids WHERE e = ?1)",
             params![key],
-            |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)),
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get(2)?, r.get::<_, Vec<u8>>(3)?)),
         )?;
-        Ok(found.map(|(n, local, data)| Held { n, entity: decode(&data, local, self.names) }))
+        Ok(found.map(|(n, local, upto, data)| Held { n, upto, entity: decode(&data, local, self.names) }))
+    }
+
+    /// The server's transaction that last changed the entity's row, as far
+    /// as this device was told. 0 for a row as an older store held it, and
+    /// for an entity with none.
+    pub(super) fn device_number(&mut self, id: &Eid) -> Result<i64> {
+        let number = self.row(
+            "SELECT tx FROM device_entities WHERE n = (SELECT n FROM found_ids WHERE e = ?1)",
+            params![key_of(id)],
+            |r| r.get(0),
+        )?;
+        Ok(number.unwrap_or(0))
     }
 
     /// What the device holds of `id`, wherever it is: in its rows, or still
@@ -576,9 +596,9 @@ impl Tx<'_> {
     }
 
     /// Write an entity's row: over the one numbered `held`, or a new one
-    /// under the number `new` gives. `since` is [`SINCE_THE_COPY`], or 0 for
-    /// a row an older store held. Returns its number. What finds it is not
-    /// written.
+    /// under the number `new` gives. `upto` is the server's transaction it
+    /// is changed by; `None` for a row as an older store held it. Returns
+    /// its number. What finds it is not written.
     fn write_entity(
         &mut self,
         held: Option<i64>,
@@ -586,7 +606,7 @@ impl Tx<'_> {
         key: &[u8],
         id: &Eid,
         entity: &Entity,
-        since: i64,
+        upto: Option<i64>,
     ) -> Result<i64> {
         self.laid.row_changed(id, &entity.facts);
         let mut data = Vec::with_capacity(8 + entity.facts.len() * 24);
@@ -598,20 +618,22 @@ impl Tx<'_> {
             put_sval(&mut data, &fact.value);
             put_varint(&mut data, zigzag(fact.time));
         }
+        let since = if upto.is_some() { SINCE_THE_COPY } else { 0 };
         let local = since | if entity.local { CHANGED_HERE } else { 0 };
+        let upto = upto.unwrap_or(0);
         match held {
             Some(n) => {
                 // A row that keeps its marks is written without them: an
                 // index finds an older row by its marks, and would be
                 // written with them.
                 let marks_kept = self.exec(
-                    "UPDATE device_entities SET data = ?3 WHERE n = ?1 AND local = ?2",
-                    params![n, local, data],
+                    "UPDATE device_entities SET tx = ?3, data = ?4 WHERE n = ?1 AND local = ?2",
+                    params![n, local, upto, data],
                 )?;
                 if marks_kept == 0 {
                     self.exec(
-                        "UPDATE device_entities SET local = ?2, data = ?3 WHERE n = ?1",
-                        params![n, local, data],
+                        "UPDATE device_entities SET local = ?2, tx = ?3, data = ?4 WHERE n = ?1",
+                        params![n, local, upto, data],
                     )?;
                 }
                 Ok(n)
@@ -619,8 +641,8 @@ impl Tx<'_> {
             None => {
                 let n = new(self)?;
                 self.exec(
-                    "INSERT INTO device_entities (n, e, local, data) VALUES (?1, ?2, ?3, ?4)",
-                    params![n, key, local, data],
+                    "INSERT INTO device_entities (n, e, local, tx, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![n, key, local, upto, data],
                 )?;
                 Ok(n)
             }
@@ -628,16 +650,22 @@ impl Tx<'_> {
     }
 
     /// Write `new` under `key`, in place of `old` (what the device held, as
-    /// just read), and leave in `rows` how what it is found by changed.
+    /// just read), as the server's transaction `upto` left it, and leave in
+    /// `rows` how what it is found by changed.
+    ///
+    /// The row's number never goes back: an answer worked out before a write
+    /// of this device's was taken may come after it.
     fn device_put(
         &mut self,
         key: &[u8],
         id: &Eid,
         old: Option<&Held>,
         new: &Entity,
+        upto: i64,
         rows: &mut found::Rows,
     ) -> Result<()> {
-        let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, id, new, SINCE_THE_COPY)?;
+        let upto = old.map_or(upto, |old| old.upto.max(upto));
+        let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, id, new, Some(upto))?;
         let was = match old.and_then(|old| old.entity.as_ref()) {
             Some(old) => self.finds(id, old)?,
             None => Default::default(),
@@ -656,7 +684,7 @@ impl Tx<'_> {
         let mut rows = found::Rows::default();
         match facts.is_empty() {
             true => self.device_drop(&key, id, old.as_ref(), &mut rows)?,
-            false => self.device_put(&key, id, old.as_ref(), &Entity { facts, local: false }, &mut rows)?,
+            false => self.device_put(&key, id, old.as_ref(), &Entity { facts, local: false }, 0, &mut rows)?,
         }
         self.write_rows(&mut rows)
     }
@@ -684,7 +712,7 @@ impl Tx<'_> {
     /// still, and is told should it be used again ([`super::hand_back`]).
     fn device_drop(&mut self, key: &[u8], id: &Eid, old: Option<&Held>, rows: &mut found::Rows) -> Result<()> {
         self.laid.row_changed(id, &[]);
-        if let Some(Held { n, entity }) = old {
+        if let Some(Held { n, entity, .. }) = old {
             self.exec("DELETE FROM device_entities WHERE n = ?1", params![n])?;
             let was = self.finds(id, entity.as_ref().unwrap_or(&Entity::default()))?;
             rows.moved(*n, was, Default::default());
@@ -848,13 +876,13 @@ impl Tx<'_> {
                 if behind.is_some() {
                     // It comes now, as it is: whoever reads the rows finds
                     // what the server just stated.
-                    let n = self.write_entity(None, Tx::next_older, key, id, &entity, 0)?;
+                    let n = self.write_entity(None, Tx::next_older, key, id, &entity, None)?;
                     rows.put_all(n, self.finds(id, &entity)?);
                     changed.push(id.clone());
                 }
                 continue;
             }
-            self.device_put(key, id, old.as_ref(), &entity, &mut rows)?;
+            self.device_put(key, id, old.as_ref(), &entity, brought.upto, &mut rows)?;
             self.device_back(key)?;
             changed.push(id.clone());
         }
@@ -884,9 +912,9 @@ impl Tx<'_> {
         Ok(changed)
     }
 
-    /// Take writes the server accepted. Returns the entities whose rows
-    /// changed.
-    pub(crate) fn device_apply(&mut self, taken: &Arc<Waiting>) -> Result<Vec<Eid>> {
+    /// Take writes the server accepted as its transaction `upto`. Returns
+    /// the entities they touched.
+    pub(crate) fn device_apply(&mut self, taken: &Arc<Waiting>, upto: i64) -> Result<Vec<Eid>> {
         // Apart from the kept one, which these writes have not left yet.
         let mut laid = Laid::default();
         laid.follow(self, taken)?;
@@ -904,10 +932,17 @@ impl Tx<'_> {
             match laid.lay(id, held.map(Arc::new), 0) {
                 Some(facts) => {
                     let entity = Entity { facts: Arc::unwrap_or_clone(facts), local: true };
-                    if old.as_ref().and_then(|old| old.entity.as_ref()) != Some(&entity) {
-                        self.device_put(key, id, old.as_ref(), &entity, &mut rows)?;
-                        changed.push(id.clone());
+                    match &old {
+                        // It says what the row said. Its number is newer all
+                        // the same: until now the write alone showed it to a
+                        // question whose answer leaves it out.
+                        Some(old) if old.entity.as_ref() == Some(&entity) => {
+                            let newer = "UPDATE device_entities SET tx = ?2 WHERE n = ?1 AND tx < ?2";
+                            self.exec(newer, params![old.n, upto])?;
+                        }
+                        old => self.device_put(key, id, old.as_ref(), &entity, upto, &mut rows)?,
                     }
+                    changed.push(id.clone());
                     self.device_back(key)?;
                 }
                 None => {
@@ -936,7 +971,7 @@ impl Tx<'_> {
             if self.device_held(&key)?.is_some() {
                 continue;
             }
-            if let Some(Held { n, entity: Some(entity) }) = self.import(None, &key, &id, facts)? {
+            if let Some(Held { n, entity: Some(entity), .. }) = self.import(None, &key, &id, facts)? {
                 rows.put_all(n, self.finds(&id, &entity)?);
                 written += 1;
             }
@@ -972,7 +1007,7 @@ impl Tx<'_> {
                     brought
                 }
             };
-            if let Some(Held { n, entity: Some(entity) }) = held {
+            if let Some(Held { n, entity: Some(entity), .. }) = held {
                 let mut places = self.finds(&id, &entity)?;
                 places.retain(|(table, ..)| *table != found::Table::Id);
                 self.put_in_run(n, &places)?;
@@ -990,8 +1025,8 @@ impl Tx<'_> {
         }
         sort(&mut facts);
         let entity = Entity { facts, local: false };
-        let n = self.write_entity(unread, Tx::next_older, key, id, &entity, 0)?;
-        Ok(Some(Held { n, entity: Some(entity) }))
+        let n = self.write_entity(unread, Tx::next_older, key, id, &entity, None)?;
+        Ok(Some(Held { n, upto: 0, entity: Some(entity) }))
     }
 
     // -----------------------------------------------------------------------
@@ -1048,30 +1083,58 @@ impl Tx<'_> {
 
     /// The entities `ids` name, as the device holds them under the writes of
     /// `waiting`.
+    #[cfg(test)]
     pub(crate) fn device_entities(&mut self, ids: &[Eid], waiting: &Arc<Waiting>) -> Result<Rows> {
-        self.under(waiting, |tx, laid| {
+        self.device_entities_for(ids, &[], waiting)
+    }
+
+    /// The entities `ids` name, as the device holds them under the writes of
+    /// `waiting`, and which of them each of the questions `asked` leaves out.
+    /// A question is named by what it is kept under, with the transaction
+    /// its answer is known to hold everything up to.
+    pub(crate) fn device_entities_for(
+        &mut self,
+        ids: &[Eid],
+        asked: &[(String, Option<i64>)],
+        waiting: &Arc<Waiting>,
+    ) -> Result<Rows> {
+        let mut judges = self.judges_by_id(asked);
+        let read = self.under(waiting, |tx, laid| {
             let mut rows = Rows::default();
             let mut seen: HashSet<&Eid> = HashSet::new();
-            for id in ids {
-                if !seen.insert(id) {
-                    continue;
-                }
+            for id in ids.iter().filter(|id| seen.insert(*id)) {
                 match laid.state(tx, id)? {
-                    Some(facts) => rows.entities.push((id.clone(), facts)),
+                    Some(facts) => {
+                        judges.look(tx, laid, rows.entities.len(), id, &facts)?;
+                        rows.entities.push((id.clone(), facts));
+                    }
                     None => rows.gone.push(id.clone()),
                 }
             }
             Ok(rows)
-        })
+        });
+        let left_out = self.judged_by_id(judges, read.is_err());
+        read.map(|rows| Rows { left_out, ..rows })
     }
 
     /// The entities of `scope`, and those its links lead to, as the device
     /// holds them under the writes of `waiting`.
+    #[cfg(test)]
     pub(crate) fn device_read(&mut self, scope: &Scope, waiting: &Arc<Waiting>) -> Result<Rows> {
-        let mut rows = self.under(waiting, |tx, laid| match scope.is_paged() {
-            true => tx.device_read_paged(scope, laid),
-            false => tx.device_read_whole(scope, laid),
-        })?;
+        self.device_read_for(scope, &Asking::default(), waiting)
+    }
+
+    /// The entities of `scope`, and those its links lead to, as the device
+    /// holds them under the writes of `waiting`. `asking` is what the client
+    /// knows of the question the scope is for.
+    pub(crate) fn device_read_for(&mut self, scope: &Scope, asking: &Asking, waiting: &Arc<Waiting>) -> Result<Rows> {
+        let mut judge = self.judge(&scope.ns, scope.asked.as_ref(), asking)?;
+        let read = self.under(waiting, |tx, laid| match scope.is_paged() {
+            true => tx.device_read_paged(scope, laid, &mut judge),
+            false => tx.device_read_whole(scope, laid, &mut judge),
+        });
+        self.judged(judge, read.is_err());
+        let mut rows = read?;
         if scope.only_ids {
             let nothing = Facts::default();
             for (_, facts) in &mut rows.entities {
@@ -1082,7 +1145,7 @@ impl Tx<'_> {
     }
 
     /// [`Tx::device_read`] of a scope with no page: every entity of it.
-    fn device_read_whole(&mut self, scope: &Scope, laid: &mut Laid) -> Result<Rows> {
+    fn device_read_whole(&mut self, scope: &Scope, laid: &mut Laid, judge: &mut Judge) -> Result<Rows> {
         let mut reading = Reading::default();
         // What the rows say is in the scope, by the shortest way to it, and
         // what a write may have put in it.
@@ -1111,16 +1174,30 @@ impl Tx<'_> {
             if !scope.names(&id, &facts) {
                 continue;
             }
+            if !judge.lets_in(self, laid, &id, &facts)? {
+                continue;
+            }
             roots.push(reading.take(id, facts));
         }
-        self.follow(&roots, &scope.follow, laid, &mut reading)?;
+        self.follow(&roots, &scope.follow, laid, judge, &mut reading)?;
         Ok(Rows { entities: reading.entities, ..Rows::default() })
     }
 
-    fn follow(&mut self, parents: &[usize], follows: &[Follow], laid: &mut Laid, reading: &mut Reading) -> Result<()> {
+    fn follow(
+        &mut self,
+        parents: &[usize],
+        follows: &[Follow],
+        laid: &mut Laid,
+        judge: &mut Judge,
+        reading: &mut Reading,
+    ) -> Result<()> {
         for follow in follows {
-            let children = self.across(parents, follow, laid, reading)?;
-            self.follow(&children, &follow.follow, laid, reading)?;
+            // What is read to filter by is in no answer, nor is what lies
+            // across it.
+            let mut unasked = Judge::default();
+            let judge = if follow.for_filter { &mut unasked } else { &mut *judge };
+            let children = self.across(parents, follow, laid, judge, reading)?;
+            self.follow(&children, &follow.follow, laid, judge, reading)?;
         }
         Ok(())
     }
@@ -1132,18 +1209,27 @@ impl Tx<'_> {
         parents: &[usize],
         follow: &Follow,
         laid: &mut Laid,
+        judge: &mut Judge,
         reading: &mut Reading,
     ) -> Result<Vec<usize>> {
         let mut next: Vec<Met> = Vec::new();
         let mut parent_ids: HashSet<Eid> = HashSet::new();
+        // Which of the parents link to an entity, for who asks: a link that
+        // lies at the other end is in the entity's own facts.
+        let mut linked_by: HashMap<Eid, Vec<usize>> = HashMap::new();
         for parent in parents {
             let (id, facts) = &reading.entities[*parent];
             if follow.reverse {
                 next.extend(self.linking(&follow.attr, id, laid)?);
                 parent_ids.insert(id.clone());
             } else {
-                let links = facts.iter().filter(|fact| *fact.attr == *follow.attr);
-                next.extend(links.map(|fact| Met::Id(fact.value.to_eid())));
+                for fact in facts.iter().filter(|fact| *fact.attr == *follow.attr) {
+                    let id = fact.value.to_eid();
+                    if judge.judges() {
+                        linked_by.entry(id.clone()).or_default().push(*parent);
+                    }
+                    next.push(Met::Id(id));
+                }
             }
         }
         // Under the writes, what linked here may do so no longer.
@@ -1170,7 +1256,27 @@ impl Tx<'_> {
                     }
                     match reading.at.get(&id) {
                         Some(at) => *at,
-                        None if links(&facts) => reading.take(id, facts),
+                        None if links(&facts) => {
+                            let from = || match follow.reverse {
+                                true => facts
+                                    .iter()
+                                    .filter(|fact| *fact.attr == *follow.attr)
+                                    .map(|fact| fact.value.to_eid())
+                                    .filter(|parent| parent_ids.contains(parent))
+                                    .map(|parent| (parent, false))
+                                    .collect(),
+                                false => linked_by
+                                    .get(&id)
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|parent| (reading.entities[*parent].0.clone(), true))
+                                    .collect(),
+                            };
+                            if !judge.lets_across(self, laid, &id, from)? {
+                                continue;
+                            }
+                            reading.take(id, facts)
+                        }
                         None => continue,
                     }
                 }
@@ -1199,6 +1305,8 @@ impl Tx<'_> {
 /// An entity as the device holds it, and the number of its row.
 pub(crate) struct Held {
     pub(super) n: i64,
+    /// The server's transaction that last changed it ([`Tx::device_number`]).
+    upto: i64,
     /// `None` when this build cannot read the row.
     pub(super) entity: Option<Entity>,
 }
@@ -1265,7 +1373,7 @@ impl super::Store {
         if !wanted.is_empty() && !self.read(|tx| tx.device_unindexed(&wanted))?.is_empty() {
             self.write(|tx| tx.device_index(&wanted))?;
         }
-        self.read(|tx| tx.device_read(scope, waiting))
+        self.read(|tx| tx.device_read_for(scope, &Asking::default(), waiting))
     }
 }
 
@@ -1490,7 +1598,7 @@ mod tests {
 
         // The server took the delete: the device's rows lose both, and say so.
         let mut changed: Vec<String> = store
-            .write(|tx| tx.device_apply(&waiting))
+            .write(|tx| tx.device_apply(&waiting, 0))
             .unwrap()
             .iter()
             .filter_map(|id| id.to_text())

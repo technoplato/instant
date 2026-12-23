@@ -841,7 +841,7 @@ impl Tx<'_> {
         if steps.is_empty() {
             return Ok(Vec::new());
         }
-        self.device_apply(&Arc::new(Waiting { attrs: attrs.clone(), writes: vec![Wait::of(steps, self.now)] }))
+        self.device_apply(&Arc::new(Waiting { attrs: attrs.clone(), writes: vec![Wait::of(steps, self.now)] }), 0)
     }
 
     /// Every row the older store's unanswered writes changed is in.

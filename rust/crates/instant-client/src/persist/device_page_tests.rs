@@ -366,7 +366,7 @@ fn a_page_follows_the_rows_as_they_change() {
         json!(["delete-entity", item(1), "items"]),
     ]);
     store
-        .write(|tx| tx.device_apply(&Waiting::of(&catalog(), &taken)))
+        .write(|tx| tx.device_apply(&Waiting::of(&catalog(), &taken), 0))
         .expect("apply");
     assert_eq!(read(&mut store, oldest.clone()), items(&[73, 2, 3]));
     assert_eq!(

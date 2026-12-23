@@ -9,17 +9,19 @@
 //! those make of a row is held to a plain reading of its own
 //! (`laid_tests.rs`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use instant_core::attrs::AttrsStore;
 use instant_core::value::Value;
 use serde_json::{json, Value as Json};
 
 use super::*;
-use crate::persist::device::eid;
+use crate::persist::answered::{Asking, Spoken};
+use crate::persist::codec::decode_eid;
+use crate::persist::device::{eid, key_of};
 use crate::persist::found::tests::{in_step, opened_again};
 use crate::persist::laid::{Wait, Waiting};
-use crate::persist::Store;
+use crate::persist::{QueryMeta, Store};
 
 // ---------------------------------------------------------------------------
 // The page's parts
@@ -326,6 +328,7 @@ fn writes(steps: &[Json]) -> Vec<Vec<Vec<Value>>> {
 // What a page must hand over, from a plain reading
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct Row {
     id: String,
     /// As the reading has them, in its order: attribute, value, time.
@@ -501,20 +504,24 @@ fn expected<'a>(rows: &[&'a Row], page: &Json) -> Vec<&'a Row> {
     out
 }
 
-/// The ids a scope of the items, and its links, must hand over of `all`.
-fn reached(all: &[Row], scope: &Json) -> BTreeSet<String> {
-    fn across(all: &[Row], from: &[&Row], scope: &Json, into: &mut BTreeSet<String>) {
+/// The ids a scope of the items, and its links, must hand over of `all`,
+/// when it is read for a question: of the rows that question lets through.
+fn reached(all: &[Row], scope: &Json, question: Option<&Question>) -> BTreeSet<String> {
+    fn across(all: &[Row], from: &[&Row], scope: &Json, question: Option<&Question>, into: &mut BTreeSet<String>) {
         into.extend(from.iter().map(|row| row.id.clone()));
         for follow in scope["follow"].as_array().into_iter().flatten() {
+            let question = question.filter(|_| follow["filter"] != json!(true));
             let link = follow["attr"].as_str().expect("a link");
             let points = |row: &Row, to: &Row| values_of(row, link, false).contains(&json!(to.id));
+            let reverse = follow["reverse"] == json!(true);
             // The page is of each one's own.
             for row in from {
-                let next: Vec<&Row> = match follow["reverse"] == json!(true) {
+                let mut next: Vec<&Row> = match reverse {
                     true => all.iter().filter(|other| points(other, row)).collect(),
                     false => all.iter().filter(|other| points(row, other)).collect(),
                 };
-                across(all, &expected(&next, &follow["page"]), follow, into);
+                next.retain(|other| question.is_none_or(|question| question.lets_across(other, row, !reverse)));
+                across(all, &expected(&next, &follow["page"]), follow, question, into);
             }
         }
     }
@@ -522,10 +529,81 @@ fn reached(all: &[Row], scope: &Json) -> BTreeSet<String> {
         Some(pair) => values_of(row, pair[0].as_str().expect("a name"), false).contains(&pair[1]),
         None => true,
     };
-    let roots: Vec<&Row> = all.iter().filter(of_it).collect();
+    let let_in = |row: &&Row| question.is_none_or(|question| question.lets_in(row));
+    let roots: Vec<&Row> = all.iter().filter(of_it).filter(let_in).collect();
     let mut into = BTreeSet::new();
-    across(all, &expected(&roots, &scope["page"]), scope, &mut into);
+    across(all, &expected(&roots, &scope["page"]), scope, question, &mut into);
     into
+}
+
+/// What the reads of the questions below are kept under.
+const KEY: &str = "a question";
+
+/// The server's answer to the question the reads are for.
+struct Answer {
+    ids: HashSet<String>,
+    upto: i64,
+    /// As the server states it: whether more rows lie on either side, and
+    /// the values the first and the last row stand at.
+    before: Option<Json>,
+    after: Option<Json>,
+}
+
+/// A question, with what the rules about it go by.
+struct Question {
+    /// The order it states.
+    order: Option<Json>,
+    /// `None`: the server never answered it.
+    answer: Option<Answer>,
+    /// What the client knows of how far the server went on since.
+    went_on: Option<i64>,
+    touched: HashSet<String>,
+    numbers: HashMap<String, i64>,
+}
+
+impl Question {
+    fn upto(&self) -> i64 {
+        self.answer.as_ref().map_or(0, |answer| answer.upto).max(self.went_on.unwrap_or(0))
+    }
+
+    /// The answer holds it, or cannot: it is newer, or this device's own.
+    fn stands(&self, id: &str) -> bool {
+        let answer = self.answer.as_ref().expect("an answer");
+        answer.ids.contains(id) || self.touched.contains(id) || self.numbers[id] > self.upto()
+    }
+
+    fn lets_in(&self, row: &Row) -> bool {
+        let Some(answer) = &self.answer else { return true };
+        if self.stands(&row.id) {
+            return true;
+        }
+        let place = |value: &Json| {
+            let one = |attr: &str| self.order.as_ref().is_some_and(|order| order["attr"] == json!(attr));
+            let attr = if one("items/at") { "items/at" } else { "items/flag" };
+            let held = Row { id: String::new(), facts: vec![(attr.to_string(), value.clone(), 1)] };
+            place_of(&held, attr, true)
+        };
+        let Some(order) = &self.order else { return answer.before.is_some() || answer.after.is_some() };
+        let one = order["one"] == json!(true);
+        let stands = place_of(row, order["attr"].as_str().expect("a name"), one);
+        let descending = order["desc"] == json!(true);
+        let past = |edge: &Option<Json>, beyond: std::cmp::Ordering| {
+            let Some(edge) = edge else { return false };
+            // Whoever cannot say on which side it lies hands it over.
+            let (Some(stands), Some(edge)) = (stands, place(edge)) else { return true };
+            let side = stands.partial_cmp(&edge).expect("no number is not one");
+            side.is_eq() || side == if descending { beyond.reverse() } else { beyond }
+        };
+        past(&answer.before, std::cmp::Ordering::Less) || past(&answer.after, std::cmp::Ordering::Greater)
+    }
+
+    fn lets_across(&self, row: &Row, parent: &Row, holds_the_link: bool) -> bool {
+        let Some(answer) = &self.answer else { return true };
+        self.stands(&row.id)
+            || !answer.ids.contains(&parent.id)
+            || (holds_the_link
+                && (self.touched.contains(&parent.id) || self.numbers[&parent.id] > self.upto()))
+    }
 }
 
 /// Read `scope`, and hold what comes to what the whole namespace says it
@@ -536,14 +614,55 @@ fn check(store: &mut Store, scope: &Json, when: &str) {
 
 /// [`check`], with the writes of `waiting` over the rows.
 fn check_under(store: &mut Store, scope: &Json, waiting: &Arc<Waiting>, when: &str) {
+    check_for(store, scope, None, waiting, when);
+}
+
+/// [`check_under`], for a question when one is asked.
+fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, waiting: &Arc<Waiting>, when: &str) {
     let whole = store.device_read_under(&Scope::of("items"), waiting).expect("read");
-    let want = reached(&rows_of(&whole), scope);
+    let all = rows_of(&whole);
+    let (mut asking, mut asked) = (Asking::default(), None);
+    let mut scope = scope.clone();
+    if let Some(question) = question {
+        question.numbers = numbers(store);
+        question.touched = touched(store, waiting, &all);
+        // A row there is only under the writes has none.
+        for row in &all {
+            question.numbers.entry(row.id.clone()).or_insert(0);
+        }
+        asking.upto = question.went_on;
+        // The items are linked to one another: read to filter by, the
+        // answer has no word of any.
+        let filters = scope["follow"].as_array().is_some_and(|links| links.iter().any(|link| link["filter"] == json!(true)));
+        let spoken = if filters { Spoken::Perhaps } else { Spoken::Of };
+        asking.spaces = Some(HashMap::from([("items".into(), spoken)]));
+        scope["asked"] = json!({"key": KEY, "order": question.order});
+        asked = Some(&*question);
+    }
+    let scope = &scope;
+    let want = reached(&all, scope, asked);
 
     let paged = Scope::from_json(scope).expect("a scope");
     assert!(paged.page.is_some(), "{scope}");
-    let got = store.device_read_under(&paged, waiting).expect("read");
+    let got = store.read(|tx| tx.device_read_for(&paged, &asking, waiting)).expect("read");
     let have: BTreeSet<String> = got.entities.iter().filter_map(|(id, _)| id.to_text()).collect();
-    assert_eq!(have, want, "{when}: {scope}");
+    if asked.is_some() {
+        // What a read of the question handed over, one by its ids does too,
+        // if it can tell. Of no entity it can.
+        let can_tell = asking.spaces.as_ref().is_some_and(|spaces| spaces["items"] == Spoken::Of);
+        let leaves_out = (can_tell || got.entities.is_empty()).then(Vec::new);
+        let ids: Vec<Eid> = got.entities.iter().map(|(id, _)| id.clone()).collect();
+        let asked = [(KEY.to_string(), asking.upto)];
+        let again = store.read(|tx| tx.device_entities_for(&ids, &asked, waiting)).expect("read by ids");
+        assert_eq!((again.gone, again.left_out), (Vec::new(), vec![leaves_out]), "{when}: {scope}");
+        assert_eq!(again.entities, got.entities, "{when}: {scope}");
+    }
+    if have != want {
+        let in_one = |row: &&Row| have.contains(&row.id) != want.contains(&row.id);
+        let odd: Vec<&Row> = all.iter().filter(in_one).collect();
+        let every: Vec<String> = all.iter().map(|row| format!("{row:?}")).collect();
+        panic!("{when}: {scope}\nin one alone: {odd:?}\nhanded over: {have:?}\nof all:\n{}", every.join("\n"));
+    }
     assert_eq!(have.len(), got.entities.len(), "{when}, each once: {scope}");
     // Each entity as the plain reading has it.
     let held: HashMap<&Eid, &Facts> = whole
@@ -556,9 +675,70 @@ fn check_under(store: &mut Store, scope: &Json, waiting: &Arc<Waiting>, when: &s
     }
 }
 
+/// The number of each row of the device's.
+fn numbers(store: &mut Store) -> HashMap<String, i64> {
+    let read = |tx: &mut Tx<'_>| {
+        let mut rows = tx.tx.prepare("SELECT e, tx FROM device_entities")?;
+        let rows = rows.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    };
+    let id = |e: Vec<u8>| decode_eid(&e).expect("an id").to_text().expect("a text");
+    store.read(read).expect("their numbers").into_iter().map(|(e, number)| (id(e), number)).collect()
+}
+
+/// The rows the writes name, and those they change without naming them.
+fn touched(store: &mut Store, waiting: &Arc<Waiting>, under: &[Row]) -> HashSet<String> {
+    let bare = store.device_read_under(&Scope::of("items"), &Waiting::none()).expect("read");
+    let bare: HashMap<String, Vec<(String, Json, i64)>> =
+        rows_of(&bare).into_iter().map(|row| (row.id, row.facts)).collect();
+    let steps = waiting.writes.iter().flat_map(|write| write.steps.iter());
+    let mut touched: HashSet<String> =
+        steps.filter_map(|step| step.get(1).and_then(Value::as_str)).map(str::to_string).collect();
+    touched.extend(under.iter().filter(|row| bare.get(&row.id) != Some(&row.facts)).map(|row| row.id.clone()));
+    touched
+}
+
 // ---------------------------------------------------------------------------
 // Pages at random
 // ---------------------------------------------------------------------------
+
+/// A question about the items, and an answer the server gave it some time,
+/// in place of the one before.
+fn a_question(rng: &mut Rng, store: &mut Store, items: u32) -> Question {
+    let order = (!rng.one_in(4)).then(|| {
+        let attr = rng.pick(&["items/at", "items/at", "items/flag"]);
+        json!({"attr": attr, "desc": rng.one_in(2), "one": !rng.one_in(5)})
+    });
+    let edge = |rng: &mut Rng, chance: u64| {
+        rng.one_in(chance).then(|| if rng.one_in(8) { json!("soon") } else { a_number(rng) })
+    };
+    let answer = Answer {
+        ids: (0..items).filter(|_| rng.one_in(3)).map(item).collect(),
+        upto: rng.below(NUMBERS) as i64,
+        before: edge(rng, 4),
+        after: edge(rng, 2),
+    };
+    let ends = |edge: &Option<Json>| edge.as_ref().map(|value| json!([item(0), "a-at", value, 1]));
+    let info = json!({"items": {
+        "start-cursor": ends(&answer.before), "end-cursor": ends(&answer.after),
+        "has-previous-page?": answer.before.is_some(), "has-next-page?": answer.after.is_some(),
+    }});
+    let meta = QueryMeta {
+        query: "{}".to_string(),
+        version: None,
+        processed_tx_id: Some(answer.upto),
+        page_info: Some(info.to_string()),
+        aggregate: None,
+    };
+    let keys: Vec<Vec<u8>> = answer.ids.iter().map(|id| key_of(&eid(id))).collect();
+    let rows = keys.iter().map(|key| (key.as_slice(), &b"some facts"[..]));
+    store.write(|tx| tx.save_query(KEY, &meta, rows)).expect("an answer");
+    let went_on = (!rng.one_in(3)).then(|| rng.below(NUMBERS) as i64);
+    Question { order, answer: Some(answer), went_on, touched: HashSet::new(), numbers: HashMap::new() }
+}
+
+/// The server's transactions the rows and the answers of a world are of.
+const NUMBERS: u64 = 12;
 
 fn a_leaf(rng: &mut Rng, items: u32) -> Json {
     let one = !rng.one_in(4);
@@ -660,7 +840,8 @@ fn arrive(rng: &mut Rng, store: &mut Store, attrs: &AttrsStore, fresh: Vec<(Eid,
                 json!(["add-triple", id, format!("a-{label}"), fact.value.to_json()])
             })
             .collect();
-        store.write(|tx| tx.device_apply(&Waiting::of(attrs, &writes(&steps)))).expect("made here");
+        let upto = rng.below(NUMBERS) as i64;
+        store.write(|tx| tx.device_apply(&Waiting::of(attrs, &writes(&steps)), upto)).expect("made here");
     }
 }
 
@@ -693,8 +874,9 @@ fn change(rng: &mut Rng, store: &mut Store, attrs: &AttrsStore, items: &mut u32,
     arrive(rng, store, attrs, fresh, ends);
     let steps = a_few_steps(rng, *items);
     if !steps.is_empty() {
+        let upto = rng.below(NUMBERS) as i64;
         store
-            .write(|tx| tx.device_apply(&Waiting::of(attrs, &writes(&steps))))
+            .write(|tx| tx.device_apply(&Waiting::of(attrs, &writes(&steps)), upto))
             .expect("apply");
     }
     if rng.one_in(2) {
@@ -708,7 +890,18 @@ fn change(rng: &mut Rng, store: &mut Store, attrs: &AttrsStore, items: &mut u32,
 
 #[test]
 fn every_page_is_what_a_plain_reading_of_the_namespace_says_it_must_be() {
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    read_at_random(Rng(0x9E37_79B9_7F4A_7C15), false);
+}
+
+/// The same reads, each for a question: of the rows its answer leaves out,
+/// only what is newer, or may lie past the end of a page, is handed over,
+/// and takes a place in the read's own page.
+#[test]
+fn every_page_read_for_a_question_is_of_the_rows_the_servers_answer_leaves_standing() {
+    read_at_random(Rng(0xD1B5_4A32_D192_ED03), true);
+}
+
+fn read_at_random(mut rng: Rng, for_a_question: bool) {
     for world in 0..160 {
         // Most worlds are small; some are past what a narrow way in finds.
         let (first, most) = if world % 20 == 19 {
@@ -726,9 +919,24 @@ fn every_page_is_what_a_plain_reading_of_the_namespace_says_it_must_be() {
         // between the reads, and the rows change under them.
         let waits = world % 4 > 1;
         let mut line: Vec<Wait> = Vec::new();
+        // No answer has come in the first turn.
+        let mut question = for_a_question.then(|| Question {
+            order: Some(json!({"attr": "items/at", "desc": false, "one": true})),
+            answer: None,
+            went_on: None,
+            touched: HashSet::new(),
+            numbers: HashMap::new(),
+        });
         for turn in 0..5 {
             for read in 0..5 {
-                let scope = a_scope(&mut rng, items, most);
+                let mut scope = a_scope(&mut rng, items, most);
+                if let Some(follow) = scope.get_mut("follow").filter(|_| for_a_question) {
+                    // One that a first parent lets in is there for a second,
+                    // and takes a place in its page too: how long each page
+                    // is goes by the order the parents are come to.
+                    follow[0]["page"].as_object_mut().expect("a page").remove("keep");
+                    follow[0]["filter"] = json!(rng.one_in(4));
+                }
                 if waits && line.len() < 6 && !rng.one_in(3) {
                     let steps = writes(&a_few_steps(&mut rng, items)).remove(0);
                     line.push(Wait::of(steps, i64::from(world) * 100 + turn * 10 + read));
@@ -736,9 +944,10 @@ fn every_page_is_what_a_plain_reading_of_the_namespace_says_it_must_be() {
                     line.remove(rng.below(line.len() as u64) as usize);
                 }
                 let waiting = Arc::new(Waiting { attrs: attrs.clone(), writes: line.clone() });
-                check_under(
+                check_for(
                     &mut store,
                     &scope,
+                    question.as_mut(),
                     &waiting,
                     &format!("world {world}, turn {turn}, read {read}, {} writes wait", line.len()),
                 );
@@ -746,6 +955,9 @@ fn every_page_is_what_a_plain_reading_of_the_namespace_says_it_must_be() {
             // The indexes the reads made are kept in step from here on.
             change(&mut rng, &mut store, &attrs, &mut items, ends);
             in_step(&mut store, &format!("world {world}, turn {turn}"));
+            if for_a_question {
+                question = Some(a_question(&mut rng, &mut store, items));
+            }
         }
     }
 }
@@ -869,7 +1081,7 @@ fn an_index_is_made_when_a_page_first_reads_by_it_and_not_before() {
     assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_index"), 62);
     let goes = writes(&[json!(["delete-entity", item(99), "items"])]);
     store
-        .write(|tx| tx.device_apply(&Waiting::of(&catalog(), &goes)))
+        .write(|tx| tx.device_apply(&Waiting::of(&catalog(), &goes), 0))
         .expect("apply");
     assert_eq!(count(&mut store, "SELECT COUNT(*) FROM device_index"), 60);
     assert_eq!(read(&mut store, json!({"ns": "items"})), 30);

@@ -284,6 +284,9 @@ pub struct CompactDiff {
     pub removed: Vec<Eid>,
     /// Entities that are new or changed, each with all its triples.
     pub upserted: Vec<(Eid, Datoms)>,
+    /// Of those, the new ones: the base did not hold them. Of a whole base
+    /// ([`CompactStore::whole`]) every one is, and none is named here.
+    pub entered: Vec<Eid>,
     /// The attribute each triple's number stands for in the store this came
     /// from (shared with it, not copied).
     attr_ids: Arc<Vec<Arc<str>>>,
@@ -1024,8 +1027,11 @@ impl CompactStore {
                 (Some(_), None) => diff.removed.push(id),
                 (None, None) => {}
                 (Some(before), Some(now)) if Arc::ptr_eq(&before, now) => {}
-                (_, Some(now)) => {
+                (before, Some(now)) => {
                     let now = now.clone();
+                    if before.is_none() {
+                        diff.entered.push(id.clone());
+                    }
                     diff.upserted.push((id, now));
                 }
             }
@@ -1037,6 +1043,7 @@ impl CompactStore {
         CompactDiff {
             removed: Vec::new(),
             upserted: Vec::new(),
+            entered: Vec::new(),
             attr_ids: self.attr_ids.clone(),
             // Empty unless a triple arrived with a time that is no integer.
             odd_times: self.odd_times.clone(),

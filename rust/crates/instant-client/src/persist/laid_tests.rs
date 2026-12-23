@@ -667,7 +667,7 @@ impl World {
         for write in &taken.writes {
             plain.lay(write);
         }
-        let changed = self.store.write(|tx| tx.device_apply(&taken)).expect("apply");
+        let changed = self.store.write(|tx| tx.device_apply(&taken, 0)).expect("apply");
         self.tell(changed);
         let rows = self.store.read(|tx| tx.device_bare(&ids)).expect("the rows");
         self.same("what the server took", &shown_of(&rows), &plain.shown());

@@ -69,6 +69,7 @@ use std::sync::Arc;
 use instant_core::compact::{Eid, SVal};
 use rusqlite::params;
 
+use super::answered::Judge;
 use super::device::{namespace_of, Fact, Facts, Follow, Met, Reading, Rows, Scope, Seen};
 use super::laid::Laid;
 use super::{found, Result, Tx};
@@ -599,14 +600,14 @@ fn passes(pred: &Pred, id: &Eid, facts: &[Fact]) -> Passes {
 /// Where an entity stands in an order, when the store can say: nothing
 /// first, then booleans, then numbers.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-enum Place {
+pub(super) enum Place {
     Nothing,
     Bool(bool),
     Number(f64),
 }
 
 impl Place {
-    fn cmp(&self, other: &Place) -> std::cmp::Ordering {
+    pub(super) fn cmp(&self, other: &Place) -> std::cmp::Ordering {
         self.partial_cmp(other).unwrap_or(std::cmp::Ordering::Equal)
     }
 
@@ -620,18 +621,23 @@ impl Place {
 }
 
 /// Where the entity stands in `order`; `None` when only the host can say.
-fn place(order: &Order, id: &Eid, facts: &[Fact]) -> Option<Place> {
+pub(super) fn place(order: &Order, id: &Eid, facts: &[Fact]) -> Option<Place> {
     let values = held(id, facts, &order.attr, order.one);
     match values.as_slice() {
         [] => Some(Place::Nothing),
-        [value] => match &**value {
-            SVal::Null => Some(Place::Nothing),
-            SVal::Bool(b) => Some(Place::Bool(*b)),
-            SVal::Int(_) | SVal::Float(_) => number(value)
-                .filter(|n| !n.is_nan())
-                .map(|n| Place::Number(n + 0.0)),
-            _ => None,
-        },
+        [value] => place_of(value),
+        _ => None,
+    }
+}
+
+/// Where an entity stands whose value of the order's attribute is this one.
+pub(super) fn place_of(value: &SVal) -> Option<Place> {
+    match value {
+        SVal::Null => Some(Place::Nothing),
+        SVal::Bool(b) => Some(Place::Bool(*b)),
+        SVal::Int(_) | SVal::Float(_) => number(value)
+            .filter(|n| !n.is_nan())
+            .map(|n| Place::Number(n + 0.0)),
         _ => None,
     }
 }
@@ -1049,7 +1055,8 @@ enum Also<'a> {
         attr: &'a str,
         parent: &'a Eid,
     },
-    Nothing,
+    /// This parent links to it, as was read already.
+    Forward { parent: &'a Eid },
 }
 
 impl Also<'_> {
@@ -1059,7 +1066,16 @@ impl Also<'_> {
             Also::Reverse { attr, parent } => facts
                 .iter()
                 .any(|fact| &*fact.attr == *attr && fact.value.to_eid() == **parent),
-            Also::Nothing => true,
+            Also::Forward { .. } => true,
+        }
+    }
+
+    /// Whether the read hands over a candidate of whom all this holds.
+    fn lets_in(&self, judge: &mut Judge, tx: &mut Tx<'_>, laid: &Laid, id: &Eid, facts: &[Fact]) -> Result<bool> {
+        match self {
+            Also::Root(_) => judge.lets_in(tx, laid, id, facts),
+            Also::Reverse { parent, .. } => judge.lets_across(tx, laid, id, || vec![((*parent).clone(), false)]),
+            Also::Forward { parent } => judge.lets_across(tx, laid, id, || vec![((*parent).clone(), true)]),
         }
     }
 }
@@ -1067,7 +1083,7 @@ impl Also<'_> {
 impl Tx<'_> {
     /// [`Tx::device_read`] for a scope that carries a page, at its root or
     /// on a link.
-    pub(super) fn device_read_paged(&mut self, scope: &Scope, laid: &mut Laid) -> Result<Rows> {
+    pub(super) fn device_read_paged(&mut self, scope: &Scope, laid: &mut Laid, judge: &mut Judge) -> Result<Rows> {
         let mut reading = Reading::default();
         let all = Page::default();
         let page = scope.page.as_ref().unwrap_or(&all);
@@ -1102,7 +1118,7 @@ impl Tx<'_> {
         let narrow = best.as_ref().is_some_and(|(_, found)| *found <= NARROW);
         let mut kept: Option<Vec<(Eid, Facts)>> = None;
         if !narrow {
-            kept = self.walk(page, &also, laid)?;
+            kept = self.walk(page, &also, laid, judge)?;
         }
         let kept = match kept {
             Some(kept) => kept,
@@ -1115,7 +1131,7 @@ impl Tx<'_> {
                         found
                     }
                 };
-                self.keep(candidates, page, &also, laid)?
+                self.keep(candidates, page, &also, laid, judge)?
             }
         };
         let mut roots = Vec::with_capacity(kept.len());
@@ -1125,7 +1141,7 @@ impl Tx<'_> {
                 None => roots.push(reading.take(id, facts)),
             }
         }
-        self.follow_paged(&roots, &scope.follow, laid, &mut reading)?;
+        self.follow_paged(&roots, &scope.follow, laid, judge, &mut reading)?;
         Ok(Rows { entities: reading.entities, ..Rows::default() })
     }
 
@@ -1136,6 +1152,7 @@ impl Tx<'_> {
         page: &Page,
         also: &Also<'_>,
         laid: &mut Laid,
+        judge: &mut Judge,
     ) -> Result<Vec<(Eid, Facts)>> {
         let bound = match (&page.order, page.keep) {
             (Some(order), Some(keep)) => Some((order, keep)),
@@ -1159,15 +1176,16 @@ impl Tx<'_> {
             if passed == Passes::No {
                 continue;
             }
-            let Some((order, _)) = bound else {
+            if let (Some((order, _)), Passes::Yes) = (bound, passed) {
+                if let Some(place) = place(order, &id, &facts) {
+                    placed.push((place, met));
+                    continue;
+                }
+            }
+            // With no bound, all. With one, what only the host can decide
+            // or place is kept whatever the bound.
+            if also.lets_in(judge, self, laid, &id, &facts)? {
                 kept.push((id, facts));
-                continue;
-            };
-            // What only the host can decide or place is kept whatever the
-            // bound.
-            match place(order, &id, &facts) {
-                Some(place) if passed == Passes::Yes => placed.push((place, met)),
-                _ => kept.push((id, facts)),
             }
         }
         if let Some((order, keep)) = bound {
@@ -1179,13 +1197,20 @@ impl Tx<'_> {
                 }
             });
             let mut last: Option<Place> = None;
-            for (at, (place, met)) in placed.into_iter().enumerate() {
+            let mut counted = 0;
+            for (place, met) in placed {
                 // Past the bound, only what ties with the last one kept.
-                if at >= keep && last != Some(place) {
+                if counted >= keep && last != Some(place) {
                     break;
                 }
+                let Some((id, facts)) = laid.met(self, &met)? else { continue };
+                // One not handed over takes no place: the next one does.
+                if !also.lets_in(judge, self, laid, &id, &facts)? {
+                    continue;
+                }
+                counted += 1;
                 last = Some(place);
-                kept.extend(laid.met(self, &met)?);
+                kept.push((id, facts));
             }
         }
         Ok(kept)
@@ -1200,6 +1225,7 @@ impl Tx<'_> {
         page: &Page,
         also: &Also<'_>,
         laid: &mut Laid,
+        judge: &mut Judge,
     ) -> Result<Option<Vec<(Eid, Facts)>>> {
         let (Some(order), Some(keep)) = (&page.order, page.keep) else {
             return Ok(None);
@@ -1264,11 +1290,12 @@ impl Tx<'_> {
             order: page.order.clone(),
             keep: Some(0),
         };
-        let mut kept = self.keep(aside, &uncounted, also, laid)?;
+        let mut kept = self.keep(aside, &uncounted, also, laid, judge)?;
         let mut taken: HashSet<Eid> = kept.iter().map(|(id, _)| id.clone()).collect();
 
         // An entity a write gives or takes a fact of the namespace stands
-        // where the write puts it, not where its row does.
+        // where the write puts it, not where its row does. The server's last
+        // answer has no say in it: the write is newer.
         let ns = namespace_of(&order.attr);
         let written: Vec<Eid> = laid.within(ns).filter(|id| !taken.contains(*id)).cloned().collect();
         let mut placed: Vec<(Vec<u8>, Eid, Facts)> = Vec::new();
@@ -1352,10 +1379,12 @@ impl Tx<'_> {
                 if !also.holds(&id, &facts) {
                     continue;
                 }
-                match page.passes(&id, &facts) {
-                    Passes::No => continue,
-                    Passes::Yes => full.count(k.clone()),
-                    Passes::Maybe => {}
+                let passed = page.passes(&id, &facts);
+                if passed == Passes::No || !also.lets_in(judge, self, laid, &id, &facts)? {
+                    continue;
+                }
+                if passed == Passes::Yes {
+                    full.count(k.clone());
                 }
                 taken.insert(id.clone());
                 kept.push((id, facts));
@@ -1380,13 +1409,16 @@ impl Tx<'_> {
         parents: &[usize],
         follows: &[Follow],
         laid: &mut Laid,
+        judge: &mut Judge,
         reading: &mut Reading,
     ) -> Result<()> {
         for follow in follows {
+            let mut unasked = Judge::default();
+            let judge = if follow.for_filter { &mut unasked } else { &mut *judge };
             let Some(page) = &follow.page else {
                 // Every entity across the link, as before.
-                let children = self.across(parents, follow, laid, reading)?;
-                self.follow_paged(&children, &follow.follow, laid, reading)?;
+                let children = self.across(parents, follow, laid, judge, reading)?;
+                self.follow_paged(&children, &follow.follow, laid, judge, reading)?;
                 continue;
             };
             let mut children: Vec<usize> = Vec::new();
@@ -1405,9 +1437,9 @@ impl Tx<'_> {
                         parent: &parent_id,
                     }
                 } else {
-                    Also::Nothing
+                    Also::Forward { parent: &parent_id }
                 };
-                for (id, facts) in self.keep(candidates, page, &also, laid)? {
+                for (id, facts) in self.keep(candidates, page, &also, laid, judge)? {
                     let at = match reading.at.get(&id) {
                         Some(at) => *at,
                         None => reading.take(id, facts),
@@ -1417,7 +1449,7 @@ impl Tx<'_> {
                     }
                 }
             }
-            self.follow_paged(&children, &follow.follow, laid, reading)?;
+            self.follow_paged(&children, &follow.follow, laid, judge, reading)?;
         }
         Ok(())
     }

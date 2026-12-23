@@ -107,7 +107,7 @@ fn take(tx: &mut Tx<'_>, steps: Vec<Json>) -> crate::persist::Result<()> {
             .expect("a catalog");
     let attrs = AttrsStore::new(attrs.into_iter().map(|attr| (attr.id.clone(), attr)).collect(), None);
     let steps = steps.iter().map(|step| step.as_array().expect("a step").iter().map(Value::from_json).collect());
-    tx.device_apply(&Waiting::of(&attrs, &[steps.collect()])).map(|_| ())
+    tx.device_apply(&Waiting::of(&attrs, &[steps.collect()]), 0).map(|_| ())
 }
 
 fn taken(store: &mut Store, steps: Vec<Json>) {
@@ -239,7 +239,7 @@ fn an_entity_that_changes_or_goes_while_its_rows_are_in_the_run_leaves_nothing_t
             let mut rows = Rows::default();
             for n in [2, 5] {
                 let (id, _) = note(n);
-                let Held { n, entity } = tx.device_held(&key_of(&id))?.expect("held");
+                let Held { n, entity, .. } = tx.device_held(&key_of(&id))?.expect("held");
                 tx.exec("DELETE FROM device_entities WHERE n = ?1", params![n])?;
                 let was = tx.finds(&id, &entity.expect("a row this build can read"))?;
                 rows.moved(n, was, BTreeSet::new());

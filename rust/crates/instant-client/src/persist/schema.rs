@@ -523,6 +523,13 @@ INSERT INTO counters (name, value) VALUES ('offered', 0);
 ///   to here is in its table. What finds a later one may have been in the
 ///   memory of a process that ended ([`super::found`]).
 ///
+/// And a row says since when it is so: `device_entities.tx` is the server's
+/// transaction that last changed the entity, as far as this device was told.
+/// It is what tells an entity that a question's last answer leaves out from
+/// one that is newer than the answer ([`super::answered`]). It lies before
+/// the facts, so that it is read without them. 0 for the rows an older
+/// version held.
+///
 /// The rows an older version held are numbered in the order of their ids,
 /// which is the order they lay in.
 ///
@@ -543,6 +550,7 @@ CREATE TABLE device_entities (
   n     INTEGER PRIMARY KEY,
   e     BLOB NOT NULL,
   local INTEGER NOT NULL,
+  tx    INTEGER NOT NULL DEFAULT 0,
   data  BLOB NOT NULL
 ) STRICT;
 

@@ -8,6 +8,7 @@
 //!   a write came or went ───▶ what it changes and does not name ───────▶ read
 //!   the attributes changed ─▶ what the waiting writes now change ──────▶ read
 //!   a host reads ───────────▶ the unanswered writes and the catalog ───▶ read
+//!   the server goes on ─────▶ the answers that stand, as of when ──────▶ read
 //!                                                                         │
 //!   the host ◀── which entities changed ◀─────────────────────────────────┘
 //! ```
@@ -16,6 +17,11 @@
 //! lock is held, so the order they run in is the order the reactor saw
 //! things happen: a read never sees a write as unanswered and taken at once
 //! out of order.
+//!
+//! A read may be for a question, and is then held to the server's last answer
+//! to it ([`crate::persist::answered`]). The store knows the answer; how far
+//! the server has gone on since without changing it is known here, and goes
+//! along with each read by its value.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -26,9 +32,11 @@ use instant_core::store::step_changes_attrs;
 use instant_core::value::Value as CoreValue;
 use tokio::sync::watch;
 
+use super::writes::AsOf;
 use super::{Attributes, PendingMutation, Reactor, ReactorState, Steps};
 use crate::error::{ClientError, Result};
-use crate::persist::device::{Brought, Coverage, Kept, Rows, Scope};
+use crate::persist::answered::{Answered, Asking, Spoken, Told};
+use crate::persist::device::{Brought, Coverage, Follow, Kept, Rows, Scope};
 use crate::persist::laid::{Wait, Waiting};
 use crate::persist::Tx;
 
@@ -89,6 +97,13 @@ impl Changes {
         self.turn.send_modify(|turn| *turn += 1);
     }
 
+    fn tell(&self, told: Told) {
+        match told {
+            Told::These(ids) => self.note(ids),
+            Told::Any => self.note_any(),
+        }
+    }
+
     fn take(&self) -> DeviceChanged {
         std::mem::take(&mut *self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
@@ -119,6 +134,46 @@ pub(super) struct DeviceState {
     /// What [`waiting`] last worked out, and what it was worked out from.
     waiting: Mutex<Option<Worked>>,
     not_kept: Arc<Mutex<NotKept>>,
+    asked: Asked,
+}
+
+/// The questions reads were for, as far as the reactor has to know of them.
+#[derive(Default)]
+struct Asked {
+    /// What each is kept under. The next answer to one of them is looked at
+    /// for what a host has to let go of.
+    keys: Mutex<HashSet<String>>,
+    /// Held once more by each read for a question, and by each answer to
+    /// one, that the store's thread is still to run.
+    on_their_way: Arc<()>,
+    /// Of each question something was shown beside the answer to: the lowest
+    /// number at which that may have to go. The store's thread leaves it
+    /// here after each read and each answer.
+    due: Arc<Mutex<HashMap<String, i64>>>,
+}
+
+impl Asked {
+    /// For what the store's thread is to do for the question `key`, when any
+    /// read was for it.
+    fn about(&self, key: &str) -> Option<Judging> {
+        lock(&self.keys).contains(key).then(|| self.judging())
+    }
+
+    fn judging(&self) -> Judging {
+        Judging { due: self.due.clone(), _on_its_way: self.on_their_way.clone() }
+    }
+}
+
+/// Goes along with what the store's thread does for a question.
+struct Judging {
+    due: Arc<Mutex<HashMap<String, i64>>>,
+    _on_its_way: Arc<()>,
+}
+
+impl Judging {
+    fn over(&self, tx: &Tx<'_>) {
+        *lock(&self.due) = tx.beside.due();
+    }
 }
 
 /// The writes the server took and the store could not keep, by their event
@@ -148,23 +203,49 @@ pub(super) struct Gathered {
     removable: Vec<Eid>,
     /// What a write names is not removed, whoever lets go of it.
     waiting: Arc<Waiting>,
+    /// The base holds every transaction of the server's up to this one.
+    upto: i64,
+    /// When a host read the device's rows for this query.
+    asked: Option<Judging>,
     changes: Arc<Changes>,
     _to_note: Arc<()>,
 }
 
 impl Gathered {
-    /// Write the change into the device's copy, and say what changed.
-    pub(super) fn take(&self, tx: &mut Tx<'_>, diff: &CompactDiff) -> crate::persist::Result<()> {
+    /// Write the change into the device's copy, and say what changed, and
+    /// what else a host that read for the query has to read again. Called
+    /// once the store's copy of the answer, which is kept under `key`, is as
+    /// `answered` says.
+    pub(super) fn take(
+        &self,
+        tx: &mut Tx<'_>,
+        key: &str,
+        diff: &CompactDiff,
+        answered: &Answered<'_>,
+    ) -> crate::persist::Result<()> {
         let removable = match self.removable.as_slice() {
             [] => Vec::new(),
             some => tx.unwritten(some, &self.waiting)?,
         };
-        let changed = tx.device_merge(&Brought {
+        let mut changed = tx.device_merge(&Brought {
             diff,
             kept: &self.kept,
             coverage: &self.coverage,
             removable: &removable,
+            upto: self.upto,
         })?;
+        if let Some(asked) = &self.asked {
+            let told = tx.answered(key, answered, &self.waiting)?;
+            asked.over(tx);
+            match told {
+                Told::Any => return Ok(self.changes.note_any()),
+                Told::These(mut told) => {
+                    let named: HashSet<&Eid> = changed.iter().collect();
+                    told.retain(|id| !named.contains(id));
+                    changed.extend(told);
+                }
+            }
+        }
         self.changes.note(changed);
         Ok(())
     }
@@ -183,7 +264,8 @@ fn entity_of(step: &[CoreValue]) -> Option<&str> {
 /// since whose last copy on disk `removed` left the result. One that came
 /// back is not removed.
 pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Option<Gathered> {
-    let waiting = if removed.is_empty() { Waiting::none() } else { waiting(s) };
+    let asked = s.device.asked.about(hash);
+    let waiting = if removed.is_empty() && asked.is_none() { Waiting::none() } else { waiting(s) };
     let ReactorState {
         catalogs,
         queries,
@@ -237,6 +319,8 @@ pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Optio
         coverage,
         removable,
         waiting,
+        upto: sub.processed_tx_id.unwrap_or(0),
+        asked,
         changes: device.changes.clone(),
         _to_note: device.to_note.clone(),
     })
@@ -278,10 +362,15 @@ fn waiting(s: &ReactorState) -> Arc<Waiting> {
     waiting
 }
 
-/// The server took the writes `members` names: they go into the device's
-/// copy. Called while they are still in the line, unanswered.
-pub(super) fn took(s: &mut ReactorState, members: &[String]) {
+/// The server took the writes `members` names, as its transaction `tx_id`:
+/// they go into the device's copy. Called while they are still in the line,
+/// unanswered.
+pub(super) fn took(s: &mut ReactorState, members: &[String], tx_id: Option<i64>) {
     let Some(durable) = s.writes.durable.clone() else { return };
+    // The server always says which it was. Should it not, it is one that no
+    // answer so far holds.
+    let answered = || s.queries.values().filter_map(|sub| sub.processed_tx_id).max().unwrap_or(0);
+    let upto = tx_id.unwrap_or_else(|| answered() + 1);
     let attrs = s.catalogs.all().clone();
     let members: HashSet<&str> = members.iter().map(String::as_str).collect();
     let mut taken = Vec::new();
@@ -310,7 +399,7 @@ pub(super) fn took(s: &mut ReactorState, members: &[String]) {
     durable.submit_or(
         "keep what the server took",
         move |tx| {
-            changes.note(tx.device_apply(&taken)?);
+            changes.note(tx.device_apply(&taken, upto)?);
             Ok(())
         },
         move || {
@@ -392,13 +481,99 @@ fn tell_what_is_reached(s: &ReactorState) {
     }));
 }
 
+/// The server has gone on to transaction `upto`, and says of every query it
+/// serves, but for the `named`, that its answer stands. What a host was shown
+/// beside such an answer, as newer than it, may be older than it now.
+///
+/// A frame that leaves nothing to look at, the usual one, sends the store
+/// nothing.
+pub(super) fn went_on(s: &ReactorState, named: &[String], upto: i64) {
+    let Some(durable) = &s.writes.durable else { return };
+    let asked = &s.device.asked;
+    // A read that is still to run may show more than is known here.
+    let on_their_way = Arc::strong_count(&asked.on_their_way) > 1;
+    let moved: Vec<(String, AsOf)> = {
+        let due = lock(&asked.due);
+        if due.is_empty() && !on_their_way {
+            return;
+        }
+        let keys = lock(&asked.keys);
+        let is_due = |key: &String| match on_their_way {
+            true => keys.contains(key),
+            false => due.get(key).is_some_and(|least| *least <= upto),
+        };
+        let served = s.queries.iter().filter(|(key, sub)| sub.served && is_due(key) && !named.contains(key));
+        served.map(|(key, sub)| (key.clone(), sub.on_disk.as_of(sub.processed_tx_id))).collect()
+    };
+    if moved.is_empty() {
+        return;
+    }
+    let (waiting, judging) = (waiting(s), asked.judging());
+    let (changes, to_note) = (s.device.changes.clone(), s.device.to_note.clone());
+    // Sent here.
+    drop(durable.begin_read(move |tx| {
+        let moved: Vec<(String, i64)> =
+            moved.into_iter().filter_map(|(key, as_of)| Some((key, as_of.now()?))).collect();
+        let told = tx.went_on(&moved, &waiting);
+        judging.over(tx);
+        changes.tell(told?);
+        drop(to_note);
+        Ok(())
+    }));
+}
+
+/// The namespaces a scope reaches, each with whether the answer to its
+/// question speaks of the rows there. `None` when a link leads to a
+/// namespace nobody here knows.
+fn spaces_of(scope: &Scope, attrs: &AttrsStore) -> Option<HashMap<Arc<str>, Spoken>> {
+    fn reach(
+        follows: &[Follow],
+        spoken: Spoken,
+        attrs: &AttrsStore,
+        spaces: &mut HashMap<Arc<str>, Spoken>,
+    ) -> Option<()> {
+        for follow in follows {
+            let (space, label) = follow.attr.split_once('/')?;
+            let there = if follow.reverse { space } else { attrs.fwd_ident(space, label)?.rev_etype()? };
+            let spoken = if follow.for_filter { Spoken::Not } else { spoken };
+            spaces.entry(Arc::from(there)).and_modify(|held| *held = held.and(spoken)).or_insert(spoken);
+            reach(&follow.follow, spoken, attrs, spaces)?;
+        }
+        Some(())
+    }
+    let mut spaces = HashMap::from([(Arc::from(scope.ns.as_str()), Spoken::Of)]);
+    reach(&scope.follow, Spoken::Of, attrs, &mut spaces)?;
+    Some(spaces)
+}
+
+/// What a host reads of the device's copy.
+enum Read {
+    Scope(Scope),
+    /// Entities by their ids, for the questions kept under `asked`.
+    Entities { ids: Vec<Eid>, asked: Vec<String> },
+}
+
+impl Read {
+    /// What the questions it is for are kept under.
+    fn asked(&self) -> Vec<String> {
+        match self {
+            Read::Scope(scope) => scope.asked.iter().map(|asked| asked.key.clone()).collect(),
+            Read::Entities { asked, .. } => asked.clone(),
+        }
+    }
+}
+
 impl Reactor {
     /// The entities of `scope`, and those its links lead to, as this device
     /// holds them: what any query brought and what the server took of this
     /// device's writes, with the writes it has not answered laid on top.
     /// Nothing is asked of the server.
+    ///
+    /// A scope that says which question it is for ([`Scope::for_question`])
+    /// leaves out what only looks like one of the question's rows, and is in
+    /// the scope by facts the server's last answer has no word of.
     pub async fn device_read(&self, scope: Scope) -> Result<Rows> {
-        self.read_device(None, Some(scope)).await
+        self.read_device(Read::Scope(scope)).await
     }
 
     /// The entities `ids` name, as this device holds them
@@ -409,11 +584,11 @@ impl Reactor {
     /// over, and `left_out` says for each question which of them it does not
     /// show, though by their facts they may look like its rows.
     pub async fn device_entities(&self, ids: Vec<String>, asked: Vec<String>) -> Result<Rows> {
-        let rows = self.read_device(Some(ids), None).await?;
-        Ok(Rows { left_out: vec![Some(Vec::new()); asked.len()], ..rows })
+        let ids = ids.iter().map(|id| Eid::of(id)).collect();
+        self.read_device(Read::Entities { ids, asked }).await
     }
 
-    async fn read_device(&self, ids: Option<Vec<String>>, scope: Option<Scope>) -> Result<Rows> {
+    async fn read_device(&self, read: Read) -> Result<Rows> {
         let wait = {
             let s = self.state.read().await;
             let durable = s
@@ -423,11 +598,13 @@ impl Reactor {
                 .ok_or_else(|| ClientError::Persistence("this client keeps no store to read".to_string()))?;
             let waiting = waiting(&s);
             let changes = s.device.changes.clone();
-            let ids: Option<Vec<Eid>> = ids.as_ref().map(|ids| ids.iter().map(|id| Eid::of(id)).collect());
             // A page is read by an index, made the first time one is read by
             // it: the making is sent here, before the read, so the read
             // finds it.
-            let wanted = scope.as_ref().map(Scope::indexes).unwrap_or_default();
+            let wanted = match &read {
+                Read::Scope(scope) => scope.indexes(),
+                Read::Entities { .. } => Default::default(),
+            };
             if !wanted.is_empty() {
                 let known = s.device.indexed.clone();
                 let missing: Vec<String> = {
@@ -448,12 +625,32 @@ impl Reactor {
                     );
                 }
             }
+            // How far the server had got with each question as this is sent.
+            let as_of = |key: &String| s.queries.get(key).map(|sub| sub.on_disk.as_of(sub.processed_tx_id));
+            let asked: Vec<(String, Option<AsOf>)> =
+                read.asked().into_iter().map(|key| (key.clone(), as_of(&key))).collect();
+            let judging = (!asked.is_empty()).then(|| s.device.asked.judging());
+            let spaces = match &read {
+                Read::Scope(scope) if scope.asked.is_some() => {
+                    lock(&s.device.asked.keys).extend(asked.iter().map(|(key, _)| key.clone()));
+                    spaces_of(scope, s.catalogs.all())
+                }
+                _ => None,
+            };
             durable.begin_read(move |tx| {
-                let rows = match (&ids, &scope) {
-                    (Some(ids), _) => tx.device_entities(ids, &waiting)?,
-                    (None, Some(scope)) => tx.device_read(scope, &waiting)?,
-                    (None, None) => Rows::default(),
+                let asked: Vec<(String, Option<i64>)> =
+                    asked.into_iter().map(|(key, as_of)| (key, as_of.and_then(|as_of| as_of.now()))).collect();
+                let rows = match &read {
+                    Read::Entities { ids, .. } => tx.device_entities_for(ids, &asked, &waiting),
+                    Read::Scope(scope) => {
+                        let upto = asked.first().and_then(|(_, upto)| *upto);
+                        tx.device_read_for(scope, &Asking { upto, spaces }, &waiting)
+                    }
                 };
+                if let Some(judging) = &judging {
+                    judging.over(tx);
+                }
+                let rows = rows?;
                 // Rows that came since the write did may be ones it changes.
                 changes.note(tx.laid.reached());
                 Ok(rows)
