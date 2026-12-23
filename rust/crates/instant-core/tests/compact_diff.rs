@@ -8,7 +8,7 @@
 //! entity changed names one entity.
 
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
-use instant_core::compact::{CompactDiff, CompactStore, Eid};
+use instant_core::compact::{CompactDiff, CompactStore, Eid, SVal};
 use instant_core::delta::TriplesDelta;
 use instant_core::value::Value;
 use serde_json::json;
@@ -89,6 +89,33 @@ impl Mirror {
     fn triples(&self) -> Vec<Vec<Value>> {
         sorted(self.entities.values().flatten().cloned().collect())
     }
+}
+
+/// The attributes and values among triples.
+fn facts(triples: &[Vec<Value>]) -> Vec<(Value, Value)> {
+    let mut facts: Vec<(Value, Value)> = triples.iter().map(|t| (t[1].clone(), t[2].clone())).collect();
+    facts.sort();
+    facts
+}
+
+/// What a diff says was there until now, held to a copy that has not taken
+/// it yet.
+fn says_what_was(diff: &CompactDiff, copy: &Mirror, when: &str) {
+    let mut entered = diff.entered();
+    for (at, (id, datoms)) in diff.upserted.iter().enumerate() {
+        let now: Vec<(&str, Value)> = datoms.iter().map(|d| (diff.attr_id(d), d.v.to_value())).collect();
+        let was = copy.entities.get(&id.to_value());
+        if was.is_none() {
+            assert_eq!(entered.next(), Some(id), "{when}: {id:?} is new");
+        }
+        let mut gone = facts(was.map_or(&[], |was| was));
+        gone.retain(|(attr, value)| !now.iter().any(|(a, v)| Some(*a) == attr.as_str() && v == value));
+        let mut went: Vec<(Value, Value)> =
+            diff.went(at).map(|d| (Value::from(diff.attr_id(d)), d.v.to_value())).collect();
+        went.sort();
+        assert_eq!(went, gone, "{when}: what {id:?} has no more");
+    }
+    assert_eq!(entered.next(), None, "{when}: nothing else is new");
 }
 
 #[test]
@@ -321,6 +348,7 @@ fn a_copy_kept_by_diffs_alone_stays_equal_through_any_results_and_deltas() {
             };
             store.apply_delta_with_diff(&attrs, &delta).1
         };
+        says_what_was(&diff, &copy, &format!("round {round}"));
         copy.take(&diff);
         assert_eq!(copy.triples(), sorted(store.all_triples()), "round {round}");
         assert_eq!(copy.triples(), sorted(next.clone()), "round {round}: the store holds the result");
@@ -418,4 +446,87 @@ fn a_store_and_the_diffs_made_from_it_share_its_attribute_names() {
     assert_eq!(before.attr_id(&before.upserted[0].1[0]), "a-title");
     let names: Vec<&str> = after.upserted[0].1.iter().map(|d| after.attr_id(d)).collect();
     assert_eq!(names, vec!["a-title", "a-status"]);
+}
+
+/// What the server said of an entity is read whatever this device's writes
+/// have made of it since, and however many lie over each other. One that
+/// changes the attributes themselves has the whole store built again.
+#[test]
+fn the_confirmed_triples_are_read_under_any_writes() {
+    for changes_attributes in [false, true] {
+        let mut attrs = attrs();
+        let said = todos(3);
+        let mut store = CompactStore::from_triples(&attrs, &said, None, None);
+        let [first, second, third] = [0, 4, 8].map(|at| said[at][0].as_str().expect("an id").to_string());
+        let ids: Vec<Eid> = [&*first, &*second, &*third, "mine"].map(Eid::of).into();
+        let is_as_said = |store: &CompactStore, when: &str| {
+            let mut copy = Mirror::default();
+            copy.take(&store.restated(&ids));
+            assert_eq!(copy.triples(), sorted(said.clone()), "{when}: said again");
+            let one_by_one = ids.iter().filter_map(|id| store.confirmed(id).map(|(base, datoms)| (id, base, datoms)));
+            let triples = one_by_one.flat_map(|(id, base, datoms)| datoms.iter().map(|d| base.triple(id, d)));
+            assert_eq!(sorted(triples.collect()), sorted(said.clone()), "{when}: one by one");
+        };
+        is_as_said(&store, "with nothing over it");
+        let mut writes = vec![
+            json!([
+                ["add-triple", first, "a-title", "mine"],
+                ["delete-entity", second, "todos"],
+                ["add-triple", "mine", "a-title", "a new one"]
+            ]),
+            json!([
+                ["retract-triple", first, "a-tags", "red"],
+                ["add-triple", second, "a-title", "made again"],
+                ["delete-entity", "mine", "todos"]
+            ]),
+            json!([["delete-entity", third, "todos"], ["add-triple", first, "a-title", "the last word"]]),
+        ];
+        if changes_attributes {
+            writes.push(json!([["delete-attr", "a-status"], ["add-triple", third, "a-title", "with no status"]]));
+        }
+        for (key, write) in (1..).zip(writes) {
+            store.begin_write(key);
+            store.transact_in_place(&mut attrs, &triples(write));
+            is_as_said(&store, &format!("under {key} writes"));
+        }
+        // They leave in any order.
+        for key in [2, 1, 3, 4] {
+            store.remove_write(key);
+            is_as_said(&store, &format!("once write {key} has left"));
+        }
+    }
+}
+
+/// An attribute has a number from the first triple of it on, a write's or
+/// the server's. Whose it was can be asked.
+#[test]
+fn an_attribute_that_only_a_write_named_is_not_a_stated_one() {
+    let mut attrs = attrs();
+    let titles: Vec<Vec<Value>> = todos(2).into_iter().filter(|t| t[1].as_str() == Some("a-title")).collect();
+    let mut store = CompactStore::from_triples(&attrs, &titles, None, None);
+    let is_stated = |store: &CompactStore, id: &str| store.attr_is_stated(store.attr_sym(id).expect("it has a number"));
+    store.begin_write(1);
+    let write = json!([["add-triple", titles[0][0].as_str(), "a-status", "mine"], ["add-triple", "mine", "a-tags", "red"]]);
+    store.transact_in_place(&mut attrs, &triples(write));
+    assert!(is_stated(&store, "a-title"));
+    assert!(!is_stated(&store, "a-status") && !is_stated(&store, "a-tags"));
+    store.drop_pending();
+    assert!(!is_stated(&store, "a-status"), "nor is it once the write has gone");
+
+    // A result says one, a delta the other.
+    let mut next = titles.clone();
+    next.push(vec![titles[0][0].clone(), Value::from("a-status"), Value::from("open"), Value::Int(5)]);
+    store.apply_result(&attrs, &next);
+    assert!(is_stated(&store, "a-status") && !is_stated(&store, "a-tags"));
+    let added = triples(json!([[titles[0][0].as_str(), "a-tags", "blue", 6]]));
+    store.apply_delta(&attrs, &TriplesDelta { base_version: 1, added, ..Default::default() });
+    assert!(is_stated(&store, "a-tags"));
+
+    // And so is one that was read from a copy of a base.
+    let mut read = CompactStore::new();
+    let mut loader = read.load_entities(&attrs);
+    let status = loader.attr("a-status").expect("a known one");
+    loader.triple(status, SVal::from_value(&Value::from("open")), SVal::Int(5));
+    loader.entity(Eid::of("e1"));
+    assert!(is_stated(&read, "a-status"));
 }

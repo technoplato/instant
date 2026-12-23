@@ -569,7 +569,7 @@ impl Tx<'_> {
             // knows better, whatever its row says, and one the answer names
             // anew is, though its row may be as it was.
             told.extend(diff.removed.iter().cloned());
-            told.extend(diff.entered.iter().cloned());
+            told.extend(diff.entered().cloned());
         }
         let Some(mut question) = self.beside.take(key) else { return Ok(Told::These(told)) };
         if let Answered::First(whole) = answered {

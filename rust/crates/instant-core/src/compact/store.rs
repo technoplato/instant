@@ -284,9 +284,10 @@ pub struct CompactDiff {
     pub removed: Vec<Eid>,
     /// Entities that are new or changed, each with all its triples.
     pub upserted: Vec<(Eid, Datoms)>,
-    /// Of those, the new ones: the base did not hold them. Of a whole base
-    /// ([`CompactStore::whole`]) every one is, and none is named here.
-    pub entered: Vec<Eid>,
+    /// What the base held of each of those until now, at the same places:
+    /// `None` of a new one. Empty when that is not known, as of a whole base
+    /// ([`CompactStore::whole`]).
+    before: Vec<Option<Datoms>>,
     /// The attribute each triple's number stands for in the store this came
     /// from (shared with it, not copied).
     attr_ids: Arc<Vec<Arc<str>>>,
@@ -306,10 +307,36 @@ impl CompactDiff {
         self.removed.len() + self.upserted.len()
     }
 
+    /// The new ones among the upserted: the base did not hold them. Of a
+    /// whole base none is named, though every one is.
+    pub fn entered(&self) -> impl Iterator<Item = &Eid> {
+        let known = self.upserted.iter().zip(&self.before);
+        known.filter(|(_, before)| before.is_none()).map(|((id, _), _)| id)
+    }
+
+    /// The triples that the upserted entity at this place had until now and
+    /// has no more.
+    pub fn went(&self, at: usize) -> impl Iterator<Item = &Datom> {
+        let now = self.upserted.get(at).map_or(&[][..], |(_, now)| now);
+        let before = self.before.get(at).and_then(Option::as_ref).map_or(&[][..], |before| before);
+        let (mut before, mut now) = (before.iter(), now.iter().peekable());
+        std::iter::from_fn(move || {
+            before.find(|held| {
+                while now.next_if(|new| order(new, held) == Ordering::Less).is_some() {}
+                now.peek().is_none_or(|new| order(new, held) != Ordering::Equal)
+            })
+        })
+    }
+
     /// The id of the attribute a triple is of.
     #[inline]
     pub fn attr_id(&self, datom: &Datom) -> &str {
         &self.attr_ids[datom.a as usize]
+    }
+
+    /// The ids of the attributes the triples are of, each at its number.
+    pub fn attr_ids(&self) -> &[Arc<str>] {
+        &self.attr_ids
     }
 
     /// A triple's creation time as a value.
@@ -352,6 +379,9 @@ pub struct CompactStore {
     attr_syms: HashMap<Arc<str>, AttrSym>,
     /// Whether the attribute was a link when this store first met it.
     attr_is_ref: Vec<bool>,
+    /// Whether the confirmed base ever held a triple of the attribute. One
+    /// that only pending writes named has a number too.
+    attr_is_stated: Vec<bool>,
     odd_times: Vec<Value>,
     pass: u32,
     datoms: usize,
@@ -398,6 +428,7 @@ impl Clone for CompactStore {
             attr_ids: self.attr_ids.clone(),
             attr_syms: self.attr_syms.clone(),
             attr_is_ref: self.attr_is_ref.clone(),
+            attr_is_stated: self.attr_is_stated.clone(),
             odd_times: self.odd_times.clone(),
             pass: self.pass,
             datoms: self.datoms,
@@ -464,6 +495,7 @@ impl CompactStore {
             attr_ids: Arc::new(Vec::new()),
             attr_syms: HashMap::new(),
             attr_is_ref: Vec::new(),
+            attr_is_stated: Vec::new(),
             odd_times: Vec::new(),
             pass: 0,
             datoms: 0,
@@ -596,9 +628,32 @@ impl CompactStore {
         self.attr_is_ref[sym as usize]
     }
 
+    /// Whether the confirmed base holds triples of the attribute, or once
+    /// did. Of one that only pending writes named it says nothing.
+    #[inline]
+    pub fn attr_is_stated(&self, sym: AttrSym) -> bool {
+        self.attr_is_stated[sym as usize]
+    }
+
     /// The entities that link to `target`: (attribute, entity).
     pub fn links_to(&self, target: &Eid) -> &[(AttrSym, Eid)] {
         self.links.get(target).map(|holders| holders.list.as_slice()).unwrap_or(&[])
+    }
+
+    /// An entity's triples in the confirmed base, whatever pending writes are
+    /// on top of it, and the store whose numbers they carry: this one, but
+    /// for the copy that is kept when a pending write has rebuilt it.
+    pub fn confirmed(&self, id: &Eid) -> Option<(&CompactStore, &Datoms)> {
+        if let Some(base) = &self.base_snapshot {
+            return base.confirmed(id);
+        }
+        // The oldest write that changed it has a record of what it was.
+        let before = self.touched.get(id).and_then(|_| self.layers.iter().find_map(|layer| layer.entities.get(id)));
+        let datoms = match before {
+            Some(before) => before.as_ref(),
+            None => self.entity(id),
+        };
+        datoms.map(|datoms| (self, datoms))
     }
 
     /// An entity's triples of one attribute.
@@ -665,7 +720,16 @@ impl CompactStore {
         let id: Arc<str> = Arc::from(id);
         Arc::make_mut(&mut self.attr_ids).push(id.clone());
         self.attr_is_ref.push(is_ref);
+        self.attr_is_stated.push(false);
         self.attr_syms.insert(id, sym);
+        sym
+    }
+
+    /// [`Self::intern_attr`] of an attribute the server's own words hold a
+    /// triple of.
+    fn stated_attr(&mut self, id: &str, is_ref: bool) -> AttrSym {
+        let sym = self.intern_attr(id, is_ref);
+        self.attr_is_stated[sym as usize] = true;
         sym
     }
 
@@ -915,6 +979,7 @@ impl CompactStore {
                     let slot = &mut known[sym as usize];
                     if slot.is_none() {
                         *slot = Some(attrs.get_attr(triple.a).is_some());
+                        self.attr_is_stated[sym as usize] |= *slot == Some(true);
                     }
                     if *slot != Some(true) {
                         return;
@@ -923,7 +988,7 @@ impl CompactStore {
                 }
                 None => {
                     let Some(attr) = attrs.get_attr(triple.a) else { return };
-                    let sym = self.intern_attr(triple.a, attr.is_ref());
+                    let sym = self.stated_attr(triple.a, attr.is_ref());
                     known.push(Some(true));
                     sym
                 }
@@ -1022,17 +1087,15 @@ impl CompactStore {
         let mut diff = self.diff_of_nothing();
         // Nearly every touched entity is one that changed.
         diff.upserted.reserve(touched.len());
+        diff.before.reserve(touched.len());
         for (id, before) in touched {
             match (before, self.entity(&id)) {
                 (Some(_), None) => diff.removed.push(id),
                 (None, None) => {}
                 (Some(before), Some(now)) if Arc::ptr_eq(&before, now) => {}
                 (before, Some(now)) => {
-                    let now = now.clone();
-                    if before.is_none() {
-                        diff.entered.push(id.clone());
-                    }
-                    diff.upserted.push((id, now));
+                    diff.upserted.push((id, now.clone()));
+                    diff.before.push(before);
                 }
             }
         }
@@ -1043,7 +1106,7 @@ impl CompactStore {
         CompactDiff {
             removed: Vec::new(),
             upserted: Vec::new(),
-            entered: Vec::new(),
+            before: Vec::new(),
             attr_ids: self.attr_ids.clone(),
             // Empty unless a triple arrived with a time that is no integer.
             odd_times: self.odd_times.clone(),
@@ -1060,6 +1123,18 @@ impl CompactStore {
         debug_assert!(!self.has_pending(), "drop the pending layer before reading the confirmed base");
         let mut diff = self.diff_of_nothing();
         diff.upserted = self.entities().map(|(id, datoms)| (id.clone(), datoms.clone())).collect();
+        diff
+    }
+
+    /// Those of these entities that the confirmed base holds, as a diff that
+    /// says them all again. Pending writes may be on: they are no part of it.
+    pub fn restated<'a>(&self, ids: impl IntoIterator<Item = &'a Eid>) -> CompactDiff {
+        if let Some(base) = &self.base_snapshot {
+            return base.restated(ids);
+        }
+        let mut diff = self.diff_of_nothing();
+        let held = |id: &Eid| self.confirmed(id).map(|(_, datoms)| (id.clone(), datoms.clone()));
+        diff.upserted = ids.into_iter().filter_map(held).collect();
         diff
     }
 
@@ -1295,7 +1370,7 @@ impl CompactStore {
                 stats.triples += 1;
                 stats.values_built += 1;
                 adds.push(Add {
-                    a: self.intern_attr(&attr.id, attr.is_ref()),
+                    a: self.stated_attr(&attr.id, attr.is_ref()),
                     only: attr.has_ea(),
                     v: SVal::from_value(&triple[2]),
                     time: triple.get(3).map(|t| self.encode_time(RawT::Value(t))),
@@ -1853,7 +1928,7 @@ impl EntityLoader<'_> {
     /// from a server result.
     pub fn attr(&mut self, id: &str) -> Option<AttrSym> {
         let attr = self.attrs.get_attr(id)?;
-        Some(self.store.intern_attr(id, attr.is_ref()))
+        Some(self.store.stated_attr(id, attr.is_ref()))
     }
 
     /// One triple of the entity being read.
