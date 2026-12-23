@@ -57,6 +57,7 @@
 //! queries and holds their answers equal.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use hashbrown::HashMap;
@@ -1420,6 +1421,70 @@ impl CompactStore {
             }
         }
         stats
+    }
+
+    // -----------------------------------------------------------------------
+    // Rows of another answer
+    // -----------------------------------------------------------------------
+
+    /// Have the base hold some entities as another answer states them.
+    ///
+    /// ```text
+    ///   the base    1  2  3        `rows` 2 and 4, `leaving` 3
+    ///   `said`         2'    4  5
+    ///   after       1  2'    4
+    /// ```
+    ///
+    /// Each of `rows` takes the place of what is held of it, whole; one that
+    /// `said` is silent about is no longer held. Every other entity stays as
+    /// it is, whatever `said` states of it.
+    ///
+    /// Returns what that changed. A row held as it is stated, times and all,
+    /// is not named: to join what is held already changes nothing.
+    ///
+    /// `said` is a diff of a store that holds the other answer, with all it
+    /// states of an entity ([`Self::whole`]). The pending layer must be off
+    /// ([`Self::drop_pending`]).
+    pub fn join(
+        &mut self,
+        attrs: &AttrsStore,
+        said: &CompactDiff,
+        rows: &HashSet<Eid>,
+        leaving: &HashSet<Eid>,
+    ) -> CompactDiff {
+        debug_assert!(!self.has_pending(), "drop the pending layer before joining another answer's rows");
+        self.recording = Some(HashMap::new());
+        let pass = self.pass;
+        let mut silent: HashSet<&Eid> = rows.iter().collect();
+        for (id, facts) in said.upserted.iter().filter(|(id, _)| rows.contains(id)) {
+            silent.remove(id);
+            let held = self.entity(id).cloned();
+            let held = held.as_deref().unwrap_or(&[]);
+            let mut now: Vec<Datom> = Vec::with_capacity(facts.len());
+            for fact in facts.iter() {
+                let Some(attr) = attrs.get_attr(said.attr_id(fact)) else { continue };
+                let mut fact = Datom { a: self.stated_attr(&attr.id, attr.is_ref()), ..fact.clone() };
+                if let Some(odd) = fact.time().is_none().then(|| &said.odd_times[fact.t as usize]) {
+                    // Its time stands in the other store's list: the place in
+                    // this one's, if it is held.
+                    let same = held.iter().find(|held| order(held, &fact).is_eq());
+                    (fact.t, fact.flags) = match same {
+                        Some(held) if self.time_is(held, RawT::Value(odd)) => (held.t, held.flags),
+                        _ => self.encode_time(RawT::Value(odd)),
+                    };
+                }
+                now.push(fact);
+            }
+            count_triples_read(held.len() + now.len());
+            put_in_order(&mut now);
+            if !is_as_held(&now, held) {
+                self.set_entity(id, Some(Arc::from(now)), pass);
+            }
+        }
+        for id in silent.into_iter().chain(leaving.difference(rows)) {
+            self.set_entity(id, None, pass);
+        }
+        self.take_diff()
     }
 
     // -----------------------------------------------------------------------
