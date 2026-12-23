@@ -69,6 +69,7 @@
 //!       sum             u64   XXH64, seed 0, of everything before it
 //! ```
 
+use super::cache::Grown;
 use super::{Error, Result, Tx};
 use rusqlite::params;
 use std::collections::HashSet;
@@ -1070,28 +1071,16 @@ impl Tx<'_> {
     pub(crate) fn fold_peer_segments_of(&mut self, q_id: i64) -> Result<(u64, Option<Lost>)> {
         let Pieces { segments, lost } = self.peer_segments_of(q_id)?;
         let mut changed = 0u64;
-        {
-            let mut put = self.tx.prepare_cached(
-                "INSERT INTO query_entities (q_id, e, data) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (q_id, e) DO UPDATE SET data = excluded.data",
-            )?;
-            let mut delete = self
-                .tx
-                .prepare_cached("DELETE FROM query_entities WHERE q_id = ?1 AND e = ?2")?;
-            for segment in &segments {
-                for i in 0..segment.len() {
-                    let (e, data) = (segment.id(i), segment.data(i));
-                    if data.is_empty() {
-                        self.counts.entity_deletes += delete.execute(params![q_id, e])? as u64;
-                    } else {
-                        put.execute(params![q_id, e, data])?;
-                        self.counts.entity_upserts += 1;
-                        self.counts.blob_bytes_written += (e.len() + data.len()) as u64;
-                    }
-                    changed += 1;
-                }
+        let mut grown = Grown::default();
+        for segment in &segments {
+            for i in 0..segment.len() {
+                let (e, data) = (segment.id(i), segment.data(i));
+                grown += if data.is_empty() { self.take_entity(q_id, e)? } else { self.put_entity(q_id, e, data)? };
+                changed += 1;
             }
         }
+        // Its rows were counted with each frame that was kept.
+        self.has_grown(q_id, Grown { rows: 0, ..grown })?;
         self.drop_peer_segments_of(q_id)?;
         Ok((changed, lost))
     }

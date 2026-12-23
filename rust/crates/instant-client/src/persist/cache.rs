@@ -8,7 +8,7 @@
 //! triples, as [`super::codec`] writes them, in the order of their keys.
 //! This file knows which rows to write; the codec knows what is in them.
 
-use super::codec::{read_datoms, AttrId};
+use super::codec::{read_datoms, triples_in, AttrId};
 use super::{EntityRows, Error, KeptResults, Result, Tx};
 use instant_core::compact::{SVal, Uuid};
 use rusqlite::params;
@@ -38,6 +38,21 @@ pub struct StreamWriter {
     pub stream_id: Option<String>,
     pub done: bool,
     pub abort_reason: Option<String>,
+}
+
+/// How much more a stored result holds after a change of its rows than
+/// before it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Grown {
+    pub rows: i64,
+    pub triples: i64,
+}
+
+impl std::ops::AddAssign for Grown {
+    fn add_assign(&mut self, more: Grown) {
+        self.rows += more.rows;
+        self.triples += more.triples;
+    }
 }
 
 /// The key of the host's own note `name`: beside the store's keys, and never
@@ -95,12 +110,12 @@ impl Tx<'_> {
         meta: &QueryMeta,
         entities: impl IntoIterator<Item = (&'r [u8], &'r [u8])>,
     ) -> Result<bool> {
-        let held: Option<i64> = self.row(
+        let held: Option<(i64, i64)> = self.row(
             "UPDATE queries
                 SET query = ?2, version = ?3, processed_tx_id = ?4, page_info = ?5,
                     aggregate = ?6, updated_at_ms = ?7, used_at_ms = ?7
               WHERE hash = ?1
-              RETURNING q_id",
+              RETURNING q_id, triples",
             params![
                 hash,
                 meta.query,
@@ -110,15 +125,15 @@ impl Tx<'_> {
                 meta.aggregate,
                 self.now
             ],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let (q_id, new) = match held {
-            Some(q_id) => {
+        let (q_id, new, had) = match held {
+            Some((q_id, had)) => {
                 let gone = self.exec("DELETE FROM query_entities WHERE q_id = ?1", [q_id])?;
                 self.counts.entity_deletes += gone as u64;
                 // A peer's frames lay over the rows that just went.
                 self.drop_peer_segments_of(q_id)?;
-                (q_id, false)
+                (q_id, false, had)
             }
             None => {
                 self.exec(
@@ -137,41 +152,99 @@ impl Tx<'_> {
                     ],
                 )?;
                 self.known.queries += 1;
-                (self.tx.last_insert_rowid(), true)
+                (self.tx.last_insert_rowid(), true, 0)
             }
         };
-        // How many entities the result holds: known here, where every one
-        // of them is written, and kept so that nobody has to count them.
-        let rows = self.put_entities(q_id, entities)?;
+        // How much the result holds: known here, where all of it is written,
+        // and kept so that nobody has to count it.
+        let (mut rows, mut triples) = (0i64, 0i64);
+        {
+            let mut put = self
+                .tx
+                .prepare_cached("INSERT OR REPLACE INTO query_entities (q_id, e, data) VALUES (?1, ?2, ?3)")?;
+            for (e, data) in entities {
+                put.execute(params![q_id, e, data])?;
+                self.counts.entity_upserts += 1;
+                self.counts.blob_bytes_written += (e.len() + data.len()) as u64;
+                rows += 1;
+                triples += triples_in(data) as i64;
+            }
+        }
         self.exec(
-            "UPDATE queries SET entity_count = ?2 WHERE q_id = ?1",
-            params![q_id, rows as i64],
+            "UPDATE queries SET entity_count = ?2, triples = ?3 WHERE q_id = ?1",
+            params![q_id, rows, triples],
         )?;
+        self.hold_more(triples - had);
         Ok(new)
     }
 
-    /// Returns how many entities were given.
-    fn put_entities<'r>(
-        &mut self,
-        q_id: i64,
-        entities: impl IntoIterator<Item = (&'r [u8], &'r [u8])>,
-    ) -> Result<u64> {
-        // An entity already held is rewritten where it lies: it keeps its
-        // place among the rows (they lie in the order of their keys, which
-        // is the order they are read back in) and the key's index is not
-        // touched. Replacing it would move it to the end of the table.
-        let mut put = self.tx.prepare_cached(
-            "INSERT INTO query_entities (q_id, e, data) VALUES (?1, ?2, ?3)
-             ON CONFLICT (q_id, e) DO UPDATE SET data = excluded.data",
+    /// Write one entity of a stored result as it is now.
+    ///
+    /// One already held is rewritten where it lies: it keeps its place among
+    /// the rows (they lie in the order of their keys, which is the order they
+    /// are read back in) and the key's index is not touched. Replacing it
+    /// would move it to the end of the table.
+    pub(super) fn put_entity(&mut self, q_id: i64, e: &[u8], data: &[u8]) -> Result<Grown> {
+        let held = self.row(
+            "SELECT rowid, data FROM query_entities WHERE q_id = ?1 AND e = ?2",
+            params![q_id, e],
+            |r| Ok((r.get::<_, i64>(0)?, triples_in(blob(r, 1)?) as i64)),
         )?;
-        let mut rows = 0u64;
-        for (e, data) in entities {
-            put.execute(params![q_id, e, data])?;
-            self.counts.entity_upserts += 1;
-            self.counts.blob_bytes_written += (e.len() + data.len()) as u64;
-            rows += 1;
+        self.counts.entity_upserts += 1;
+        self.counts.blob_bytes_written += (e.len() + data.len()) as u64;
+        let holds = triples_in(data) as i64;
+        Ok(match held {
+            Some((rowid, held)) => {
+                self.exec("UPDATE query_entities SET data = ?2 WHERE rowid = ?1", params![rowid, data])?;
+                Grown { rows: 0, triples: holds - held }
+            }
+            None => {
+                self.exec("INSERT INTO query_entities (q_id, e, data) VALUES (?1, ?2, ?3)", params![q_id, e, data])?;
+                Grown { rows: 1, triples: holds }
+            }
+        })
+    }
+
+    /// Take one entity out of a stored result.
+    pub(super) fn take_entity(&mut self, q_id: i64, e: &[u8]) -> Result<Grown> {
+        let held = self.row(
+            "DELETE FROM query_entities WHERE q_id = ?1 AND e = ?2 RETURNING data",
+            params![q_id, e],
+            |r| Ok(triples_in(blob(r, 0)?) as i64),
+        )?;
+        let Some(held) = held else { return Ok(Grown::default()) };
+        self.counts.entity_deletes += 1;
+        Ok(Grown { rows: -1, triples: -held })
+    }
+
+    /// Keep with a stored result how much more it holds now.
+    pub(super) fn has_grown(&mut self, q_id: i64, by: Grown) -> Result<()> {
+        if by != Grown::default() {
+            self.exec(
+                "UPDATE queries SET entity_count = entity_count + ?2, triples = triples + ?3 WHERE q_id = ?1",
+                params![q_id, by.rows, by.triples],
+            )?;
+            self.hold_more(by.triples);
         }
-        Ok(rows)
+        Ok(())
+    }
+
+    fn hold_more(&mut self, triples: i64) {
+        if let Some(held) = &mut self.known.triples {
+            *held = held.saturating_add_signed(triples);
+        }
+    }
+
+    /// How many triples the stored results hold together. They are added up
+    /// the first time somebody asks, and known from there on.
+    fn stored_triples(&mut self) -> Result<u64> {
+        if let Some(held) = self.known.triples {
+            return Ok(held);
+        }
+        let held: i64 = self.row("SELECT COALESCE(SUM(triples), 0) FROM queries", (), |r| r.get(0))?.unwrap_or(0);
+        let held = held.max(0) as u64;
+        self.known.triples = Some(held);
+        Ok(held)
     }
 
     /// Change a stored result where the result changed: the entities in
@@ -189,12 +262,9 @@ impl Tx<'_> {
         removed: impl IntoIterator<Item = &'r [u8]>,
         upserted: impl IntoIterator<Item = (&'r [u8], &'r [u8])>,
     ) -> Result<()> {
-        // An entity written here may be new or may replace one: the count
-        // is no longer known, and is counted when someone asks.
         let held: Option<i64> = self.row(
             "UPDATE queries
-                SET version = ?2, processed_tx_id = ?3, updated_at_ms = ?4, used_at_ms = ?4,
-                    entity_count = NULL
+                SET version = ?2, processed_tx_id = ?3, updated_at_ms = ?4, used_at_ms = ?4
               WHERE hash = ?1
               RETURNING q_id",
             params![hash, version, processed_tx_id, self.now],
@@ -212,15 +282,14 @@ impl Tx<'_> {
         if self.known.peer_segments > 0 {
             self.fold_peer_segments_of(q_id)?;
         }
-        {
-            let mut delete = self
-                .tx
-                .prepare_cached("DELETE FROM query_entities WHERE q_id = ?1 AND e = ?2")?;
-            for e in removed {
-                self.counts.entity_deletes += delete.execute(params![q_id, e])? as u64;
-            }
+        let mut grown = Grown::default();
+        for e in removed {
+            grown += self.take_entity(q_id, e)?;
         }
-        self.put_entities(q_id, upserted).map(|_| ())
+        for (e, data) in upserted {
+            grown += self.put_entity(q_id, e, data)?;
+        }
+        self.has_grown(q_id, grown)
     }
 
     /// Replace what is kept beside a stored result's rows: its page info and
@@ -352,12 +421,16 @@ impl Tx<'_> {
 
     /// Which of the entities kept under these keys a stored result holds, or
     /// a peer's frame over one names.
-    pub(super) fn held_by_results(&self, keys: &[&[u8]]) -> Result<Vec<bool>> {
-        // Past this many, all the keys of the results are read once: that
-        // costs less than to search each result for each.
-        const FEW: usize = 32;
+    pub(super) fn held_by_results(&mut self, keys: &[&[u8]]) -> Result<Vec<bool>> {
+        // To search one result for one key takes about as long as to read the
+        // keys of the rows that so many triples are in. So a few are searched
+        // for, and for many the keys of all results are read once.
+        const A_SEARCH: u64 = 128;
         let mut held = self.named_by_frames(keys)?;
-        if keys.len() <= FEW {
+        if keys.is_empty() {
+            return Ok(held);
+        }
+        if keys.len() as u64 * self.known.queries * A_SEARCH <= self.stored_triples()? {
             let mut find = self.tx.prepare_cached(
                 "SELECT EXISTS (
                    SELECT 1 FROM queries q CROSS JOIN query_entities h ON h.q_id = q.q_id AND h.e = ?1)",
@@ -397,6 +470,14 @@ impl Tx<'_> {
         Ok(named)
     }
 
+    /// Whether a stored result was used within the last day, as far as that
+    /// was noted.
+    pub(crate) fn was_used_today(&self, hash: &str) -> Result<bool> {
+        const DAY: i64 = 24 * 60 * 60 * 1_000;
+        let used: Option<i64> = self.row("SELECT used_at_ms FROM queries WHERE hash = ?1", [hash], |r| r.get(0))?;
+        Ok(used.is_some_and(|used| used > self.now - DAY))
+    }
+
     /// Note that a stored result was just used, so it is evicted last.
     pub fn touch_query(&mut self, hash: &str) -> Result<()> {
         self.exec(
@@ -416,34 +497,47 @@ impl Tx<'_> {
                 self.drop_peer_segments_of(q_id)?;
             }
         }
-        let gone = self.exec("DELETE FROM queries WHERE hash = ?1", [hash])?;
-        self.known.queries = self.known.queries.saturating_sub(gone as u64);
+        let held = self.row("DELETE FROM queries WHERE hash = ?1 RETURNING triples", [hash], |r| r.get::<_, i64>(0))?;
+        if let Some(held) = held {
+            self.known.queries = self.known.queries.saturating_sub(1);
+            self.hold_more(-held);
+        }
         Ok(())
     }
 
-    /// Keep the `keep` most recently used results and every one named in
-    /// `except` (the queries subscribed right now); remove the rest. Returns
-    /// how many went.
+    /// Let go of stored results, the one used longest ago first, until they
+    /// pass none of the limits of `keep`. Those named in `except` (the queries
+    /// subscribed right now) stay, and count. Returns how many went.
     ///
-    /// While no more than `keep` results are stored there is none to remove,
-    /// and nothing is read to learn that: the store knows how many it holds.
+    /// The first call after a launch reads what is said of each result: it
+    /// adds up what they hold, and finds the ones nobody used for long. From
+    /// there on nothing is read while they are within the limits.
     pub fn evict_queries(&mut self, keep: &KeptResults, except: &[&str]) -> Result<usize> {
-        let keep = keep.results;
-        if self.known.queries <= keep as u64 {
+        let is_first = self.known.triples.is_none();
+        let mut triples = self.stored_triples()?;
+        if !is_first && self.known.queries <= keep.results as u64 && triples <= keep.triples {
             return Ok(0);
         }
-        let hashes = self.query_hashes()?;
-        let mut kept = 0usize;
+        let results = {
+            let mut select = self
+                .tx
+                .prepare_cached("SELECT hash, used_at_ms, triples FROM queries ORDER BY used_at_ms, hash DESC")?;
+            let rows = select.query_map((), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<Vec<(String, i64, i64)>>>()?
+        };
+        let too_long_ago = self.now.saturating_sub(keep.unused_ms);
+        let mut left = results.len();
         let mut evicted = 0usize;
-        for hash in hashes {
+        for (hash, used, holds) in results {
+            if used >= too_long_ago && left <= keep.results && triples <= keep.triples {
+                break;
+            }
             if except.contains(&hash.as_str()) {
                 continue;
             }
-            if kept < keep {
-                kept += 1;
-                continue;
-            }
             self.remove_query(&hash)?;
+            left -= 1;
+            triples = triples.saturating_sub(holds as u64);
             evicted += 1;
         }
         Ok(evicted)

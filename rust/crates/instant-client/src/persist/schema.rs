@@ -4,9 +4,11 @@
 //! states a row may be in are `CHECK`ed, so a bug in a caller fails its
 //! transaction instead of storing a row no reader expects.
 
+use super::codec::triples_in;
 use super::{Error, Result};
 use rusqlite::types::Value;
 use rusqlite::{Connection, TransactionBehavior};
+use std::collections::BTreeMap;
 
 /// The newest schema this build writes.
 const VERSION: i64 = 13;
@@ -308,9 +310,8 @@ CREATE TABLE migrated_writes (
 ///
 /// `queries.entity_count` is how many entities a result holds with its
 /// frames applied: set when the result is saved whole, moved by what each
-/// frame says it adds and removes, and empty (to be counted when asked)
-/// for a result from an older file or one the server has since changed row
-/// by row.
+/// frame says it adds and removes and by each row the server changes, and
+/// empty (to be counted when asked) for a result from an older file.
 const V5: &str = r#"
 ALTER TABLE queries ADD COLUMN entity_count INTEGER;
 
@@ -635,7 +636,13 @@ INSERT INTO counters (name, value) VALUES ('device_settled', 0);
 ///   are in no index.
 /// - `files.since`: 1 for a record that store does not hold as it is here. A
 ///   file from before this version does not say, so there each has it.
+///
+/// And `queries.triples` is how many triples a result holds: a store that keeps
+/// many results lets go of some when they hold too much together, and has to
+/// know that without reading them.
 const V13: &str = r#"
+ALTER TABLE queries ADD COLUMN triples INTEGER NOT NULL DEFAULT 0;
+
 ALTER TABLE outbox RENAME TO outbox_v12;
 
 CREATE INDEX device_changed ON device_entities (n) WHERE local >= 2 AND n < 1073741824;
@@ -723,6 +730,23 @@ fn one_row_a_write(tx: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Say of each result a file of an older version holds how many triples are
+/// in it.
+fn count_triples(tx: &Connection) -> Result<()> {
+    let mut held: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut rows = tx.prepare("SELECT q_id, data FROM query_entities")?;
+    let mut rows = rows.query(())?;
+    while let Some(row) = rows.next()? {
+        let data = row.get_ref(1)?.as_blob().unwrap_or_default();
+        *held.entry(row.get(0)?).or_default() += triples_in(data) as i64;
+    }
+    let mut say = tx.prepare("UPDATE queries SET triples = ?2 WHERE q_id = ?1")?;
+    for (q_id, triples) in held {
+        say.execute([q_id, triples])?;
+    }
+    Ok(())
+}
+
 /// The version of the file's schema. One of a newer build is refused: this
 /// one does not know what its rows mean.
 pub(super) fn version(conn: &Connection) -> Result<i64> {
@@ -786,6 +810,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     }
     if found < 13 {
         one_row_a_write(&tx)?;
+        count_triples(&tx)?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;

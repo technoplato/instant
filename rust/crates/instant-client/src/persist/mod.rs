@@ -262,7 +262,7 @@ pub struct KeptResults {
 
 impl Default for KeptResults {
     fn default() -> Self {
-        KeptResults { results: 10, triples: 1_000_000, unused_ms: 52 * 7 * 24 * 60 * 60 * 1_000 }
+        KeptResults { results: 1_000, triples: 1_000_000, unused_ms: 52 * 7 * 24 * 60 * 60 * 1_000 }
     }
 }
 
@@ -368,9 +368,11 @@ pub(crate) struct Known {
     /// those already superseded. While it is 0, accepting a write has
     /// nothing to mark.
     pub(crate) open_refusals: u64,
-    /// Queries a result is stored for. While it is no more than the limit,
-    /// there is nothing to evict.
+    /// Queries a result is stored for.
     pub(crate) queries: u64,
+    /// Triples those results hold together, once somebody has asked
+    /// ([`Tx::stored_triples`]).
+    pub(crate) triples: Option<u64>,
     /// Frames from a trusted peer held over results, or more: a result
     /// removed takes its frames with it uncounted. While it is 0 no result
     /// has one, and nothing is read to learn that.
@@ -800,6 +802,7 @@ impl Tx<'_> {
         known.queries = self
             .row("SELECT COUNT(*) FROM queries", (), |r| r.get::<_, i64>(0))?
             .unwrap_or(0) as u64;
+        known.triples = None;
         known.peer_segments = self
             .row("SELECT COUNT(*) FROM peer_segments", (), |r| r.get::<_, i64>(0))?
             .unwrap_or(0) as u64;
@@ -866,12 +869,6 @@ impl Tx<'_> {
     /// has bound yet; an error for one bound to another app or server.
     pub fn is_bound_to(&self, app_id: &str, origin: &str) -> Result<bool> {
         bound_to(&self.tx, app_id, origin)
-    }
-
-    /// How many queries a result is stored for, as this transaction leaves
-    /// it. Known without a read.
-    pub fn stored_queries(&self) -> u64 {
-        self.known.queries
     }
 
     /// Run `f` as a step that can fail by itself: its error undoes what `f`

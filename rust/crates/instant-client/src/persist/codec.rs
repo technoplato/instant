@@ -301,6 +301,14 @@ pub(super) enum AttrId<'a> {
     Text(&'a str),
 }
 
+/// How many triples an entity's row says it holds. None, for bytes this codec
+/// did not write.
+pub(super) fn triples_in(data: &[u8]) -> u64 {
+    let mut r = Reader { rest: data };
+    let counted = (r.byte() == Some(FORMAT)).then(|| r.count()).flatten();
+    counted.unwrap_or(0) as u64
+}
+
 /// Read an entity's triples, handing each to `each`. `None` for bytes this
 /// codec did not write; `each` may have been called for the triples before
 /// the fault.

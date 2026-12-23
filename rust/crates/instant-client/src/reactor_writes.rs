@@ -2833,14 +2833,14 @@ pub(super) async fn read_stored(state: &Arc<RwLock<ReactorState>>, hash: &str) -
     let durable = state.read().await.writes.durable.clone()?;
     let key = hash.to_string();
     // Read, and nothing else: showing what the disk holds writes nothing.
-    let (stored, held) = durable
-        .read(move |tx| Ok((tx.load_query(&key)?, tx.stored_queries())))
+    let (stored, was_used_today) = durable
+        .read(move |tx| Ok((tx.load_query(&key)?, tx.was_used_today(&key)?)))
         .await
         .ok()?;
-    // When a result was last used decides which is evicted, and nothing is
-    // evicted while no more are stored than are kept. So the use is written
-    // down only from the moment the next result stored could push one out.
-    if stored.is_some() && held >= durable.results_kept().results as u64 {
+    // When a result was last used decides which goes first when there are too
+    // many. The day is close enough for that, so a query that is opened again
+    // and again is written down once a day.
+    if stored.is_some() && !was_used_today {
         let key = hash.to_string();
         durable.submit("note that a stored result was used", move |tx| tx.touch_query(&key));
     }
