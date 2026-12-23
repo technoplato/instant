@@ -288,7 +288,10 @@ impl Tx<'_> {
                 places.insert((Table::Scope, self.name_id(ns)?, Vec::new()));
             }
             if let SVal::Uuid(uuid) = &fact.value {
-                if own != Some(uuid.0) {
+                // Whoever looks for an `id` asks for the entity itself. Any
+                // other value may be the entity's own id too, as that of a
+                // link whose two ends are one entity.
+                if own != Some(uuid.0) || !fact.attr.ends_with("/id") {
                     places.insert((Table::Value, self.name_id(&fact.attr)?, uuid.0.to_vec()));
                 }
             }

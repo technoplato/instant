@@ -50,7 +50,7 @@ use super::codec::{
 };
 use super::found;
 use super::laid::{Laid, Waiting};
-use super::page::Page;
+use super::page::{held, Page};
 use super::{Result, Tx};
 
 /// The first byte of an entity's stored facts.
@@ -143,6 +143,15 @@ impl Scope {
     pub fn following(mut self, follow: Follow) -> Scope {
         self.follow.push(follow);
         self
+    }
+
+    /// Whether the entity `id`, which holds `facts`, is one of those it
+    /// names, whatever its page keeps of them.
+    pub(super) fn names(&self, id: &Eid, facts: &[Fact]) -> bool {
+        facts.iter().any(|fact| namespace_of(&fact.attr) == self.ns)
+            && self.filter.as_ref().is_none_or(|(attr, value)| {
+                held(id, facts, attr, false).iter().any(|held| held.eq_value(value))
+            })
     }
 
     /// Hand over only what `page` keeps of them.
@@ -965,8 +974,8 @@ impl Tx<'_> {
                     .rows_met("SELECT n FROM found_values WHERE attr = ?1 AND v = ?2", params![attr, &uuid.0[..]])?,
                 None => Vec::new(),
             };
-            // An entity's own id is not kept among the values that find it:
-            // the entity of that id is asked for itself.
+            // An entity's `id` is not kept among the values that find it: the
+            // entity of that id is asked for itself.
             found.push(Met::Id(Eid::Uuid(*uuid)));
             return Ok(found);
         }
@@ -1054,13 +1063,8 @@ impl Tx<'_> {
             if reading.at.contains_key(&id) {
                 continue;
             }
-            if !facts.iter().any(|fact| namespace_of(&fact.attr) == scope.ns) {
+            if !scope.names(&id, &facts) {
                 continue;
-            }
-            if let Some((attr, value)) = &scope.filter {
-                if !facts.iter().any(|fact| &*fact.attr == attr && fact.value.eq_value(value)) {
-                    continue;
-                }
             }
             roots.push(reading.take(id, facts));
         }

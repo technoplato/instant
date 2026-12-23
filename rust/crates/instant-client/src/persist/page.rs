@@ -431,7 +431,7 @@ enum Passes {
 
 /// The values an entity holds of `attr`. An entity is its own `id`, when
 /// no fact says so.
-fn held<'a>(id: &Eid, facts: &'a [Fact], attr: &str, one: bool) -> Vec<Cow<'a, SVal>> {
+pub(super) fn held<'a>(id: &Eid, facts: &'a [Fact], attr: &str, one: bool) -> Vec<Cow<'a, SVal>> {
     let mut found: Vec<&Fact> = facts.iter().filter(|fact| &*fact.attr == attr).collect();
     if one && found.len() > 1 {
         // The newest; of equally new ones, the last.
@@ -695,10 +695,6 @@ pub(super) fn keys_of(facts: &[Fact], attr: &str) -> BTreeSet<Vec<u8>> {
         }
     }
     keys
-}
-
-fn in_namespace(facts: &[Fact], ns: &str) -> bool {
-    facts.iter().any(|fact| namespace_of(&fact.attr) == ns)
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,11 +1037,8 @@ impl Full {
 
 /// What must hold of a candidate beside the page's filter.
 enum Also<'a> {
-    /// It is of the namespace, and holds the value the scope names.
-    Root {
-        ns: &'a str,
-        filter: Option<&'a (String, instant_core::value::Value)>,
-    },
+    /// It is one the scope names.
+    Root(&'a Scope),
     /// It still links to this parent, under the writes.
     Reverse {
         attr: &'a str,
@@ -1055,16 +1048,9 @@ enum Also<'a> {
 }
 
 impl Also<'_> {
-    fn holds(&self, facts: &[Fact]) -> bool {
+    fn holds(&self, id: &Eid, facts: &[Fact]) -> bool {
         match self {
-            Also::Root { ns, filter } => {
-                in_namespace(facts, ns)
-                    && filter.is_none_or(|(attr, value)| {
-                        facts
-                            .iter()
-                            .any(|fact| &*fact.attr == attr && fact.value.eq_value(value))
-                    })
-            }
+            Also::Root(scope) => scope.names(id, facts),
             Also::Reverse { attr, parent } => facts
                 .iter()
                 .any(|fact| &*fact.attr == *attr && fact.value.to_eid() == **parent),
@@ -1080,10 +1066,7 @@ impl Tx<'_> {
         let mut reading = Reading::default();
         let all = Page::default();
         let page = scope.page.as_ref().unwrap_or(&all);
-        let also = Also::Root {
-            ns: &scope.ns,
-            filter: scope.filter.as_ref(),
-        };
+        let also = Also::Root(scope);
 
         // The scope's own value is a way in, as it was before there were pages.
         let by_scope = match &scope.filter {
@@ -1167,7 +1150,7 @@ impl Tx<'_> {
             let Some((id, facts)) = laid.met(self, &met)? else {
                 continue;
             };
-            if !seen.read(&met, &id) || !also.holds(&facts) {
+            if !seen.read(&met, &id) || !also.holds(&id, &facts) {
                 continue;
             }
             let passed = page.passes(&id, &facts);
@@ -1288,7 +1271,7 @@ impl Tx<'_> {
         let written: Vec<Eid> = laid.within(ns).filter(|id| !taken.contains(*id)).cloned().collect();
         let mut placed: Vec<(Vec<u8>, Eid, Facts)> = Vec::new();
         for id in written {
-            let Some(facts) = laid.state(self, &id)?.filter(|facts| also.holds(facts)) else { continue };
+            let Some(facts) = laid.state(self, &id)?.filter(|facts| also.holds(&id, facts)) else { continue };
             match (page.passes(&id, &facts), place(order, &id, &facts)) {
                 (Passes::No, _) => {}
                 (Passes::Yes, Some(place)) => placed.push((place.key(), id, facts)),
@@ -1364,7 +1347,7 @@ impl Tx<'_> {
                 if place(order, &id, &facts).map(|place| place.key()).as_ref() != Some(k) {
                     continue;
                 }
-                if !also.holds(&facts) {
+                if !also.holds(&id, &facts) {
                     continue;
                 }
                 match page.passes(&id, &facts) {
