@@ -943,6 +943,10 @@ mod answered_tests;
 mod by_hand;
 
 #[cfg(test)]
+#[path = "reactor_newest_tests.rs"]
+mod newest_tests;
+
+#[cfg(test)]
 #[path = "reactor_said_tests.rs"]
 mod said_tests;
 

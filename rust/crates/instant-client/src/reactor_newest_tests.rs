@@ -1,0 +1,375 @@
+//! What the device's one row of a note says, when several answers and this
+//! device's own writes speak of it.
+//!
+//! The server numbers its transactions. An answer that holds everything up to
+//! one of them, and a write that was taken as one, are the newer the higher
+//! that number is, in whichever order they arrive here. The newest that says
+//! something of a field stands. And a row is here for as long as an answer
+//! that is kept holds it.
+
+use instant_core::compact::SVal;
+use serde_json::{json, Value};
+
+use super::by_hand::{answer, board, says, Device};
+use super::tests::{note, temp_dir};
+use super::*;
+use crate::persist::device::Fact;
+
+/// Every note, and all it says.
+fn every() -> Value {
+    json!({"notes": {}})
+}
+
+fn one(n: u32) -> Value {
+    json!({"notes": {"$": {"where": {"id": note(n)}}}})
+}
+
+/// Notes with their places, and nothing else of them.
+fn places() -> Value {
+    json!({"notes": {"$": {"fields": ["at"]}}})
+}
+
+/// My notes with their places: each says whose it is, for it is found by that.
+fn mine() -> Value {
+    json!({"notes": {"$": {"where": {"owner": "me"}, "fields": ["at"]}}})
+}
+
+/// Boards with the notes pinned to them.
+fn pinned() -> Value {
+    json!({"boards": {"pins": {}}})
+}
+
+/// All that a note of mine says.
+fn whole(n: u32, at: u32, text: &str) -> Vec<Value> {
+    says(&note(n), vec![("notes/owner", json!("me")), ("notes/at", json!(at)), ("notes/text", json!(text))])
+}
+
+fn is(n: u32, at: u32, text: &str) -> Value {
+    answer(vec![whole(n, at, text)], None)
+}
+
+fn places_are(places: &[(u32, u32)]) -> Value {
+    answer(places.iter().map(|(n, at)| says(&note(*n), vec![("notes/at", json!(at))])).collect(), None)
+}
+
+fn mine_are(notes: &[(u32, u32)]) -> Value {
+    let of_mine = |(n, at): &(u32, u32)| says(&note(*n), vec![("notes/owner", json!("me")), ("notes/at", json!(at))]);
+    answer(notes.iter().map(of_mine).collect(), None)
+}
+
+/// Board 1, with these notes pinned to it.
+fn pins_are(pins: &[u32]) -> Value {
+    let mut of_board = vec![("boards/name", json!("a board"))];
+    of_board.extend(pins.iter().map(|n| ("boards/pins", json!(note(*n)))));
+    let mut rows = vec![says(&board(1), of_board)];
+    rows.extend(pins.iter().map(|n| whole(*n, *n, "pinned")));
+    answer(rows, None)
+}
+
+fn text(n: u32, text: &str) -> Value {
+    json!([["add-triple", note(n), "notes/text", text]])
+}
+
+impl Device {
+    /// The one value a note says of a field. `None`: it says none.
+    async fn says(&self, n: u32, label: &str) -> Option<Value> {
+        let mut values = self.row(&note(n)).await.remove(label)?;
+        assert_eq!(values.len(), 1, "{label} holds one value: {values:?}");
+        values.pop()
+    }
+
+    async fn text_of(&self, n: u32) -> Option<String> {
+        self.says(n, "text").await.map(|text| text.as_str().expect("a text").to_string())
+    }
+
+    async fn place_of(&self, n: u32) -> Option<Value> {
+        self.says(n, "at").await
+    }
+
+    /// Whether these notes, and no others, are pinned to board 1.
+    async fn has_pinned(&self, notes: &[u32]) -> bool {
+        let mut pins = self.row(&board(1)).await.remove("pins").unwrap_or_default();
+        pins.sort_by_key(Value::to_string);
+        pins == notes.iter().map(|n| json!(note(*n))).collect::<Vec<_>>()
+    }
+
+    /// Something this device writes, and the server takes as `upto`.
+    async fn saves(&self, steps: Value, upto: i64) {
+        self.writes(steps).await;
+        self.takes(Some(upto)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which rows are here
+// ---------------------------------------------------------------------------
+
+/// A screen that is closed left its answer here, for when it opens again. A
+/// row of that is not another question's to take away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_stays_while_an_answer_that_is_kept_holds_it() {
+    let device = Device::new().await;
+    device.answered(&places(), places_are(&[(1, 1), (2, 2)]), 5).await;
+    device.closes(&places()).await;
+    device.answered(&mine(), mine_are(&[(1, 1), (2, 2)]), 6).await;
+    // Note 2 is given away. The answer lets go of all it ever said of it,
+    // and it is all that is held of the note.
+    device.goes_on(vec![(&mine(), mine_are(&[(1, 1)]))], 7).await;
+    assert_eq!(device.place_of(2).await, Some(json!(2)), "the places that are kept have note 2");
+}
+
+/// A question's own store counts the attributes this device's writes name
+/// with those the server spoke of. What the server never said of a row is no
+/// reason to take the row away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_waiting_write_names_is_not_taken_for_said_by_an_answer() {
+    let device = Device::new().await;
+    let fact = |attr: &str, value: Value| Fact {
+        attr: Arc::from(attr),
+        value: SVal::from_value(&CoreValue::from_json(&value)),
+        time: 1,
+    };
+    // From an older store, and in no answer that is kept.
+    let two = vec![
+        fact("notes/at", json!(2)),
+        fact("notes/id", json!(note(2))),
+        fact("notes/owner", json!("me")),
+        fact("notes/text", json!("the second")),
+    ];
+    device.reactor.device_import(vec![(Eid::of(&note(2)), two)]).await.expect("imported");
+    device.answered(&mine(), mine_are(&[(1, 1), (2, 2)]), 5).await;
+    device.writes(text(1, "the first")).await;
+    device.goes_on(vec![(&mine(), mine_are(&[(1, 1)]))], 6).await;
+    assert_eq!(device.text_of(2).await.as_deref(), Some("the second"));
+}
+
+// ---------------------------------------------------------------------------
+// Which of two answers is the newer
+// ---------------------------------------------------------------------------
+
+/// What is kept of a question's answer is what the server says again, so
+/// nothing in the answer is news. What the row says since is, all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_asked_again_puts_right_what_changed_while_it_was_closed() {
+    let device = Device::new().await;
+    device.answered(&one(1), is(1, 1, "a"), 5).await;
+    device.closes(&one(1)).await;
+    device.answered(&every(), is(1, 1, "b"), 6).await;
+    device.closes(&every()).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+    // Another device puts it back, and nobody here asks.
+    device.answered(&one(1), is(1, 1, "a"), 7).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+
+    // The same when it was this device that said the other thing.
+    device.closes(&one(1)).await;
+    device.saves(text(1, "c"), 8).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("c"));
+    device.answered(&one(1), is(1, 1, "a"), 9).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+}
+
+/// The server looks at each question at a moment of its own, and names those
+/// whose answers are others than it last sent. One that saw nothing of a
+/// change that came and went is not named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_question_said_does_not_outlast_its_letting_go() {
+    let device = Device::new().await;
+    device.answered(&places(), places_are(&[(1, 1), (2, 2)]), 5).await;
+    device.answered(&mine(), mine_are(&[(1, 1), (2, 2)]), 5).await;
+    // Note 2 moves. My list is looked at after that, the places were before.
+    device.goes_on(vec![(&mine(), mine_are(&[(1, 1), (2, 9)]))], 6).await;
+    assert_eq!(device.place_of(2).await, Some(json!(9)));
+    // It moves back, and is given away.
+    device.goes_on(vec![(&mine(), mine_are(&[(1, 1)]))], 8).await;
+    assert_eq!(device.place_of(2).await, Some(json!(2)), "the places hold note 2, and have the last word on it");
+}
+
+/// As after a new connection, to a server that has not come as far as the
+/// last one had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_older_than_another_says_nothing_over_it() {
+    let device = Device::new().await;
+    device.answered(&every(), is(1, 1, "b"), 10).await;
+    device.answered(&one(1), is(1, 1, "a"), 9).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+    device.goes_on(vec![(&one(1), is(1, 1, "b"))], 10).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+}
+
+/// What a screen was told before it closed stands while no other answer has
+/// come as far. The silence of one that has is the news.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_closed_question_said_stands_until_another_has_come_as_far() {
+    let device = Device::new().await;
+    device.answered(&every(), is(1, 1, "a"), 5).await;
+    device.answered(&one(1), is(1, 1, "b"), 7).await;
+    device.closes(&one(1)).await;
+    device.goes_on(vec![], 6).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+    device.goes_on(vec![], 8).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+}
+
+// ---------------------------------------------------------------------------
+// Which of an answer and a write is the newer
+// ---------------------------------------------------------------------------
+
+/// Another device put back what this one had just changed. The answer is what
+/// it was before, so the server has nothing to say: its silence is the news.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_that_another_device_undid_is_undone_here() {
+    let device = Device::new().await;
+    device.answered(&every(), is(1, 1, "a"), 5).await;
+    device.saves(text(1, "b"), 6).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+    device.goes_on(vec![], 7).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+
+    // The same when the server's word on the write comes after that.
+    device.writes(text(1, "c")).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("c"));
+    device.goes_on(vec![], 9).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("c"), "nobody answered the write yet");
+    device.takes(Some(8)).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+
+    // A note this device deleted, and another made again as it was.
+    device.saves(json!([["delete-entity", note(1), "notes"]]), 10).await;
+    assert_eq!(device.text_of(1).await, None);
+    device.goes_on(vec![], 11).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+}
+
+/// The same of links, of which an entity holds many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_that_another_device_undid_is_undone_here() {
+    let device = Device::new().await;
+    let pin = |op: &str, n: u32| json!([[op, board(1), "boards/pins", note(n)]]);
+    device.answered(&pinned(), pins_are(&[1, 2]), 5).await;
+    device.saves(pin("add-triple", 3), 6).await;
+    assert!(device.has_pinned(&[1, 2, 3]).await);
+    device.goes_on(vec![], 7).await;
+    assert!(device.has_pinned(&[1, 2]).await, "another device took the pin away");
+    device.saves(pin("retract-triple", 1), 8).await;
+    assert!(device.has_pinned(&[2]).await);
+    device.goes_on(vec![], 9).await;
+    assert!(device.has_pinned(&[1, 2]).await, "another device pinned it again");
+}
+
+/// The answer that comes behind a save may still be one from before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_from_before_a_save_puts_nothing_old_back() {
+    let device = Device::new().await;
+    device.answered(&every(), is(1, 1, "a"), 5).await;
+    device.saves(text(1, "b"), 8).await;
+    // Another device moved the note before that.
+    device.goes_on(vec![(&every(), is(1, 4, "a"))], 7).await;
+    assert_eq!(device.place_of(1).await, Some(json!(4)));
+    assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+    // Nor does the first answer to another question.
+    device.answered(&one(1), is(1, 4, "a"), 7).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+    // The next has passed the save, and says no more than the last did: the
+    // old text was put back since.
+    device.goes_on(vec![], 9).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+}
+
+/// The same when what was saved is that the note is no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_from_before_a_delete_brings_nothing_back() {
+    let device = Device::new().await;
+    device.answered(&every(), is(1, 1, "a"), 5).await;
+    device.saves(json!([["delete-entity", note(1), "notes"]]), 8).await;
+    device.goes_on(vec![(&every(), is(1, 4, "a"))], 7).await;
+    assert!(device.row(&note(1)).await.is_empty());
+    device.answered(&one(1), is(1, 4, "a"), 7).await;
+    assert!(device.row(&note(1)).await.is_empty());
+    let nothing = || answer(Vec::new(), None);
+    device.goes_on(vec![(&every(), nothing()), (&one(1), nothing())], 8).await;
+    assert!(device.row(&note(1)).await.is_empty());
+}
+
+/// What was saved before a launch is held to the answers after it as what is
+/// saved in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_stands_over_an_older_answer_at_the_next_launch_too() {
+    let dir = temp_dir("newest-at-a-launch");
+    let path = dir.join("store.sqlite");
+    let device = Device::online(&path).await;
+    device.answered(&every(), is(1, 1, "a"), 5).await;
+    device.saves(text(1, "b"), 8).await;
+    device.durable.close().await;
+
+    let device = Device::online(&path).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+    device.answered(&every(), is(1, 1, "a"), 6).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+    device.goes_on(vec![], 9).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+    device.durable.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write that was taken a while ago leaves the line, whether every answer
+/// has come to it or not. One that does later has its say all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_that_left_the_line_early_is_undone_too() {
+    let device = Device::new().await;
+    {
+        let mut s = device.reactor.state.write().await;
+        (s.confirmed_write_keep, s.confirmed_write_threshold) = (std::time::Duration::ZERO, 0);
+    }
+    device.answered(&every(), is(1, 1, "a"), 5).await;
+    device.saves(text(1, "b"), 8).await;
+    device.goes_on(vec![], 6).await;
+    assert!(device.reactor.state.read().await.pending_mutations.is_empty(), "it has left the line");
+    assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+    device.goes_on(vec![], 9).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+}
+
+/// This device deletes a note and makes it again in one write. Another gives
+/// the new one a place. The server's word on the write comes after its
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_note_made_again_got_from_another_device_stays() {
+    let device = Device::new().await;
+    device.answered(&every(), is(1, 1, "a"), 5).await;
+    let made_again = json!([
+        ["delete-entity", note(1), "notes"],
+        ["add-triple", note(1), "notes/id", note(1)],
+        ["add-triple", note(1), "notes/text", "b"],
+    ]);
+    device.writes(made_again).await;
+    let placed = says(&note(1), vec![("notes/at", json!(4)), ("notes/text", json!("b"))]);
+    device.goes_on(vec![(&every(), answer(vec![placed], None))], 9).await;
+    device.takes(Some(8)).await;
+    assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+    assert_eq!(device.place_of(1).await, Some(json!(4)));
+    assert_eq!(device.says(1, "owner").await, None);
+}
+
+/// Two answers have come to the same transaction, and one of them holds a
+/// later one too: the server looked at its question last. That one stands,
+/// whichever of the two questions it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_answers_that_have_come_as_far_the_later_one_stands() {
+    let ids = json!({"boards": {}});
+    let with = |field: &str| json!({"boards": {"pins": {"$": {"fields": [field]}}}});
+    let pins = |of: &[u32]| {
+        let board = says(&board(1), of.iter().map(|n| ("boards/pins", json!(note(*n)))).collect());
+        answer(std::iter::once(board).chain(of.iter().map(|n| says(&note(*n), Vec::new()))).collect(), None)
+    };
+    for (first, last) in [(with("text"), with("at")), (with("at"), with("text"))] {
+        let device = Device::new().await;
+        device.answered(&ids, pins(&[]), 5).await;
+        device.answered(&first, pins(&[1]), 5).await;
+        device.answered(&last, pins(&[1, 2]), 5).await;
+        // The two say the board again: one that held it too is closed.
+        device.closes(&ids).await;
+        device.goes_on(Vec::new(), 6).await;
+        assert!(device.has_pinned(&[1, 2]).await, "{last} was answered last");
+    }
+}

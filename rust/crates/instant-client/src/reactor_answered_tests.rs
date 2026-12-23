@@ -655,6 +655,19 @@ impl Change {
     }
 }
 
+/// What is said of each note and board: attributes, each with a value.
+type Said = BTreeMap<String, BTreeSet<(String, String)>>;
+
+/// What an answer says.
+fn all_said(answer: &Value) -> Said {
+    let mut said = Said::new();
+    for triple in answer[0]["data"]["datalog-result"]["join-rows"][0].as_array().expect("its rows") {
+        let text = |at: usize| triple[at].as_str().expect("a text").to_string();
+        said.entry(text(0)).or_default().insert((text(1), triple[2].to_string()));
+    }
+    said
+}
+
 /// What a screen asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Question {
@@ -731,6 +744,20 @@ impl Question {
 
     fn is_bounded(&self) -> bool {
         matches!(self, Question::Page { .. })
+    }
+
+    /// The attributes of which its answer says all there is.
+    fn says_all_of(&self) -> &'static [&'static str] {
+        match self {
+            Question::Mine | Question::Page { .. } => &["notes/at"],
+            Question::Every | Question::One(_) | Question::On(_) => {
+                &["notes/owner", "notes/at", "notes/text", "notes/board"]
+            }
+            Question::Pinned => &["boards/name", "boards/pins", "notes/at"],
+            Question::OnBoards | Question::MyPins => &["boards/name", "notes/at"],
+            Question::WithMine => &["boards/name"],
+            Question::Round(_) => &["boards/name", "notes/at", "notes/board"],
+        }
     }
 
     /// The notes it is about, in its order, and whether more follow.
@@ -1028,7 +1055,8 @@ struct Story {
     /// Every note and board there ever was, by whoever made it.
     notes: Vec<u32>,
     boards: Vec<u32>,
-    places: u32,
+    /// What this device ever deleted, or tried to.
+    deleted: BTreeSet<String>,
     log: Vec<String>,
 }
 
@@ -1049,7 +1077,7 @@ impl Story {
             line: VecDeque::new(),
             notes: Vec::new(),
             boards: Vec::new(),
-            places: 0,
+            deleted: BTreeSet::new(),
             log: vec![format!("story {seed}")],
         };
         // Other devices were here before.
@@ -1063,9 +1091,10 @@ impl Story {
         format!("{what}\n{}", self.log.join("\n"))
     }
 
-    fn a_place(&mut self) -> u32 {
-        self.places += 1;
-        self.rng.below(900) as u32 * 1_000 + self.places
+    /// No two notes have the same. One has few, so that it is often moved
+    /// back to where it was.
+    fn a_place(&mut self, n: u32) -> u32 {
+        self.rng.below(4) as u32 * 1_000 + n
     }
 
     fn a_change(&mut self) -> Change {
@@ -1074,8 +1103,8 @@ impl Story {
         let (chance, mine) = (self.rng.below(20), self.rng.one_in(2));
         match (chance, n, board) {
             (0..=2, Some(n), _) => Change::Give { n, mine },
-            (3..=4, Some(n), _) => Change::Move { n, at: self.a_place() },
-            (5..=6, Some(n), _) => Change::Say { n, text: self.rng.below(1_000) as u32 + 1 },
+            (3..=4, Some(n), _) => Change::Move { n, at: self.a_place(n) },
+            (5..=6, Some(n), _) => Change::Say { n, text: self.rng.below(3) as u32 },
             (7..=8, Some(n), Some(on)) => Change::Put { n, on },
             (9..=10, Some(n), _) => Change::Delete { n },
             (11, _, Some(board)) if self.rng.one_in(2) => Change::Clear { board },
@@ -1089,7 +1118,7 @@ impl Story {
             _ => {
                 let n = new(&self.notes);
                 self.notes.push(n);
-                Change::Make { n, mine: !self.rng.one_in(3), at: self.a_place(), on: board.filter(|_| mine) }
+                Change::Make { n, mine: !self.rng.one_in(3), at: self.a_place(n), on: board.filter(|_| mine) }
             }
         }
     }
@@ -1108,6 +1137,11 @@ impl Story {
     async fn this_device_changes_something(&mut self) {
         let change = self.a_change();
         self.log.push(format!("this device: {change:?}"));
+        match change {
+            Change::Delete { n } => self.deleted.insert(note(n)),
+            Change::Clear { board: n } => self.deleted.insert(board(n)),
+            _ => false,
+        };
         let id = self.device.writes(change.steps()).await;
         self.line.push_back((id, change, false));
     }
@@ -1362,6 +1396,42 @@ impl Story {
             let question = screen.question;
             let right = question.shows(&self.server.worlds[self.server.now()]);
             assert_eq!(screen.shows(), right, "{}", self.says(&format!("{question:?}: what is shown, and what is so")));
+        }
+        self.the_rows_are_right().await;
+    }
+
+    /// The device's one row of a note or a board says what each open answer
+    /// that holds it does: they say the same once the server has said all.
+    /// And a row is here for as long as any answer that is kept holds it.
+    async fn the_rows_are_right(&self) {
+        let every: Vec<String> =
+            self.notes.iter().map(|n| note(*n)).chain(self.boards.iter().map(|n| board(*n))).collect();
+        let held = self.device.reactor.device_entities(every, Vec::new()).await.expect("read by ids");
+        let fact = |fact: &crate::persist::device::Fact| (fact.attr.to_string(), fact.value.to_json().to_string());
+        let held: Said = by_text(held).iter().map(|(id, facts)| (id.clone(), facts.iter().map(fact).collect())).collect();
+        let nothing = BTreeSet::new();
+        for question in &self.asked {
+            for (id, said) in all_said(&question.answer(&self.server.worlds[self.server.now()])) {
+                let row = held.get(&id).unwrap_or(&nothing);
+                let wrong = |what: &str| self.says(&format!("{question:?} says {said:?} of {id}, {what} {row:?}"));
+                assert!(said.is_subset(row), "{}", wrong("and its row"));
+                for all_of in question.says_all_of() {
+                    let of_it = |facts: &BTreeSet<(String, String)>| {
+                        facts.iter().filter(|(attr, _)| attr == all_of).cloned().collect::<Vec<_>>()
+                    };
+                    assert_eq!(of_it(row), of_it(&said), "{}", wrong(&format!("and all there is of {all_of}, not")));
+                }
+            }
+        }
+        // So few answers are all kept.
+        if self.had.len() > 10 {
+            return;
+        }
+        for (question, state) in &self.had {
+            for id in all_said(&question.answer(&self.server.worlds[*state])).into_keys() {
+                let is_here = held.contains_key(&id) || self.deleted.contains(&id);
+                assert!(is_here, "{}", self.says(&format!("what is kept of {question:?} has {id}, and the device has not")));
+            }
         }
     }
 
