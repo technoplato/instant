@@ -2581,6 +2581,10 @@ enum Standing {
     /// store's thread says so). The next one is written whole, and with it
     /// that these left the result since.
     Behind(Vec<Eid>),
+    /// They are the names of what an older client's answer held, and no more
+    /// ([`crate::persist`]'s `older_answers`). The next result is written
+    /// whole, and those of them it does not hold have left.
+    ByName(HashSet<Eid>),
 }
 
 /// What the store on disk holds of one query's result, as the reactor knows.
@@ -2597,7 +2601,7 @@ impl OnDisk {
     /// base is worth gathering: as the entities it touched, or, when the
     /// rows are of an earlier base, for what left it.
     pub(super) fn wants_changes(&self) -> bool {
-        !matches!(*of(&self.standing), Standing::Unknown)
+        matches!(*of(&self.standing), Standing::InStep | Standing::Behind(_))
     }
 
     /// For a read sent now: that the server's answer holds everything up to
@@ -2726,6 +2730,10 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
             left.extend(before.iter().cloned());
             false
         }
+        Standing::ByName(held) => {
+            left.extend(held.iter().cloned());
+            false
+        }
     };
     // Written as it is, or gone along with all there is.
     let (patch, change) = if in_step { (diff, None) } else { (None, diff) };
@@ -2802,6 +2810,8 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
         "keep a query's result",
         move |tx| {
             let rows = EncodedDiff::of(&whole);
+            // Asked before the whole takes their place.
+            let held_by_name = tx.names_held(&key)?;
             let first = tx.save_query(&key, &meta, rows.upserted())?;
             if first {
                 // Only a query stored for the first time can push the number
@@ -2810,7 +2820,11 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
                 tx.evict_queries(&keep, &subscribed)?;
             }
             if let Some(device) = &device {
-                let answered = if first { Answered::First(&whole) } else { Answered::Anew };
+                let answered = match &held_by_name {
+                    Some(held) => Answered::Over(held, &whole),
+                    None if first => Answered::First(&whole),
+                    None => Answered::Anew,
+                };
                 device.take(tx, &key, &whole, change.as_ref(), &answered)?;
             }
             Ok(())
@@ -2819,9 +2833,14 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
     );
 }
 
-/// What the store holds for one query: what the server said about its
-/// result, and the result's entities as stored.
-pub(super) type Stored = (QueryMeta, EntityRows);
+/// What the store holds for one query.
+pub(super) enum Stored {
+    /// What the server said about its result, and the result's entities as
+    /// stored.
+    Whole(QueryMeta, EntityRows),
+    /// The entities that an older client's answer held.
+    ByName(HashSet<Eid>),
+}
 
 /// The result the store holds for a query, if it holds one.
 ///
@@ -2834,7 +2853,13 @@ pub(super) async fn read_stored(state: &Arc<RwLock<ReactorState>>, hash: &str) -
     let key = hash.to_string();
     // Read, and nothing else: showing what the disk holds writes nothing.
     let (stored, was_used_today) = durable
-        .read(move |tx| Ok((tx.load_query(&key)?, tx.was_used_today(&key)?)))
+        .read(move |tx| {
+            let stored = match tx.load_query(&key)? {
+                Some((meta, rows)) => Some(Stored::Whole(meta, rows)),
+                None => tx.names_held(&key)?.map(Stored::ByName),
+            };
+            Ok((stored, tx.was_used_today(&key)?))
+        })
         .await
         .ok()?;
     // When a result was last used decides which goes first when there are too
@@ -2850,16 +2875,23 @@ pub(super) async fn read_stored(state: &Arc<RwLock<ReactorState>>, hash: &str) -
 /// Make what the store held for a query that query's confirmed base, and
 /// show it, until the server's own result arrives.
 ///
-/// The entities carry no version, so no delta is applied to them.
+/// The entities carry no version, so no delta is applied to them. Of an
+/// answer that is held by name there is nothing to show: what it held is
+/// remembered, for the server's result to be held against.
 pub(super) fn show_stored(s: &mut ReactorState, hash: &str, stored: Stored) {
-    let (meta, rows) = stored;
-    let (Some(attrs), Some(sub)) = (s.catalogs.server(), s.queries.get_mut(hash)) else {
-        return;
-    };
+    let Some(sub) = s.queries.get_mut(hash) else { return };
     // A store out being computed (#3468) is a base already.
     if sub.server_store.is_some() || sub.lent.is_some() {
         return;
     }
+    let (meta, rows) = match stored {
+        Stored::Whole(meta, rows) => (meta, rows),
+        Stored::ByName(held) => {
+            *of(&sub.on_disk.standing) = Standing::ByName(held);
+            return;
+        }
+    };
+    let Some(attrs) = s.catalogs.server() else { return };
     // Straight from the stored bytes into the store's own values.
     let mut store = CompactStore::new();
     let loaded = rows.load_into(&mut store, attrs);

@@ -494,6 +494,25 @@ impl Tx<'_> {
         self.body_at(place)?.slots().map_err(|why| unreadable(place, why))
     }
 
+    /// What the writes that the server took name, each with the transaction
+    /// it took the write as. One whose body does not read names nothing.
+    pub(crate) fn taken_touched(&self) -> Result<Vec<(String, i64)>> {
+        let taken = self
+            .tx
+            .prepare_cached("SELECT place, tx_id FROM main.outbox WHERE state = 'confirmed' AND tx_id IS NOT NULL")?
+            .query_map((), |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
+        let mut touched = Vec::new();
+        for (place, upto) in taken {
+            match self.slots_at(place) {
+                Ok(slots) => touched.extend(slots.into_iter().map(|slot| (slot.entity, upto))),
+                Err(Error::Invariant(_)) => {}
+                Err(why) => return Err(why),
+            }
+        }
+        Ok(touched)
+    }
+
     /// Give a write that is still waiting other steps, and the slots they
     /// set: for a write whose steps named attributes by what they are called
     /// and now name them by the server's ids. Its id, its place in the line,

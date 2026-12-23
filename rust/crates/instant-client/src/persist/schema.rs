@@ -641,6 +641,9 @@ INSERT INTO counters (name, value) VALUES ('device_settled', 0);
 /// And `queries.triples` is how many triples a result holds: a store that keeps
 /// many results lets go of some when they hold too much together, and has to
 /// know that without reading them.
+///
+/// A result whose `processed_tx_id` is below 0 is here by the names of its
+/// entities alone ([`super::older_answers`]): their `data` is empty.
 const V13: &str = r#"
 ALTER TABLE queries ADD COLUMN triples INTEGER NOT NULL DEFAULT 0;
 

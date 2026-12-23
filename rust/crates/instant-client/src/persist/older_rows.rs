@@ -6,7 +6,7 @@
 //!     ├─ instant_attributes ─▶ swift_attributes   every row, at the first launch
 //!     ├─ instant_triples ────▶ device_entities    up to 50,000 facts: at the first launch
 //!     │                                           more: a turn at a time, behind the client,
-//!     │                                           what the Swift client showed at a launch first
+//!     │                                           what the Swift client's lists held first
 //!     ├─ instant_outbox ─────▶ older_back         what its unanswered writes did to those rows
 //!     └─ instant_files ──────▶ files              up to 2,000 records: at the first launch
 //!                                                 more: a turn at a time, before the facts
@@ -33,6 +33,9 @@
 //! from the Swift file then ([`Tx::still_behind`]), so that a change is laid
 //! over all that is held of it.
 //!
+//! An entity comes with how new it is, as far as the answers tell that the
+//! Swift client kept ([`super::older_answers`]).
+//!
 //! The Swift client puts what a write says into its rows when the write is
 //! made, and keeps beside the write how to take it out again. The rows here
 //! are what the server said and what it took, and a read lays an unanswered
@@ -40,7 +43,7 @@
 //! taken out as they come ([`Back`]): a server that refuses it leaves
 //! nothing of it to be seen.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -53,6 +56,7 @@ use super::codec::{decode_eid, put_sval, put_varint, read_sval, unzigzag, zigzag
 use super::device::{key_of, namespace_of, sort, Entity, Fact, IMPORTING};
 use super::files::{FileKey, FileRecord, FilesTurn};
 use super::laid::{Wait, Waiting};
+use super::older_answers::what_comes_first;
 use super::swift_body::{case_of, held, member, text_of, value_text, Json, Why};
 use super::{Result, Store, Tx};
 
@@ -96,9 +100,23 @@ pub(crate) struct Source {
     conn: Connection,
 }
 
+/// An entity as the Swift file holds it.
+pub(crate) struct OlderRow {
+    pub(crate) id: Eid,
+    pub(crate) facts: Vec<Fact>,
+    /// How new it is ([`Tx::device_number`]); 0 when nothing there says.
+    pub(crate) number: i64,
+}
+
+impl From<(Eid, Vec<Fact>)> for OlderRow {
+    fn from((id, facts): (Eid, Vec<Fact>)) -> OlderRow {
+        OlderRow { id, facts, number: 0 }
+    }
+}
+
 /// What a turn read: whole entities, and where it stopped.
 pub(crate) struct Turn {
-    pub(crate) entities: Vec<(Eid, Vec<Fact>)>,
+    pub(crate) entities: Vec<OlderRow>,
     /// The id every entity up to which was read; `None` when the turn did
     /// not come further in the order of the ids.
     pub(crate) last: Option<String>,
@@ -307,7 +325,7 @@ impl Source {
 
 /// The Swift file through a connection someone else holds.
 pub(crate) struct SourceRef<'a> {
-    conn: &'a Connection,
+    pub(super) conn: &'a Connection,
 }
 
 impl SourceRef<'_> {
@@ -396,40 +414,6 @@ impl SourceRef<'_> {
         Ok(facts)
     }
 
-    /// Hand `each` the ids of what the Swift client has in memory at a
-    /// launch, until it says that is enough: the entities of the results it
-    /// keeps loaded, the newest result's first. An id may come twice.
-    fn each_shown(&self, each: &mut dyn FnMut(String) -> Result<bool>) -> Result<()> {
-        // An older file does not say which results are loaded.
-        if !self.has("instant_live_query_triples")?
-            || !self
-                .conn
-                .prepare("SELECT 1 FROM pragma_table_info('instant_live_query_results') WHERE name = 'unloaded_at_ms'")?
-                .exists([])?
-        {
-            return Ok(());
-        }
-        let results = self
-            .conn
-            .prepare(
-                "SELECT query_id FROM instant_live_query_results WHERE unloaded_at_ms IS NULL
-                 ORDER BY updated_at_ms DESC, query_id DESC",
-            )?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-        let mut of_result =
-            self.conn.prepare("SELECT DISTINCT entity_id FROM instant_live_query_triples WHERE query_id = ?1")?;
-        for result in results {
-            let mut ids = of_result.query([result])?;
-            while let Some(row) = ids.next()? {
-                if !each(row.get(0)?)? {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// The entities after `after`, in the order of their ids, until about
     /// `facts` facts are read: whole entities only, and at least one when
     /// any is left.
@@ -448,7 +432,7 @@ impl SourceRef<'_> {
         let mut open: Option<(String, Vec<Fact>)> = None;
         let close = |open: &mut Option<(String, Vec<Fact>)>, turn: &mut Turn| {
             if let Some((id, facts)) = open.take() {
-                turn.entities.push((Eid::of(&id), facts));
+                turn.entities.push((Eid::of(&id), facts).into());
                 turn.last = Some(id);
             }
         };
@@ -478,7 +462,7 @@ impl SourceRef<'_> {
             return Ok(turn);
         }
         // One entity filled the turn. It is read whole, however wide.
-        turn.entities.push((Eid::of(&id), self.entity(names, &id)?));
+        turn.entities.push((Eid::of(&id), self.entity(names, &id)?).into());
         turn.last = Some(id);
         Ok(turn)
     }
@@ -488,8 +472,8 @@ impl SourceRef<'_> {
 /// the order of its id.
 pub(crate) struct Walk {
     names: Names,
-    /// What comes first, and how much of it was read.
-    first: Vec<String>,
+    /// What comes first, each with its number, and how much of it was read.
+    first: Vec<(String, i64)>,
     read: usize,
     /// Every entity up to this one was read. `None` until what comes first
     /// is; then the empty text, which is before every id.
@@ -498,25 +482,20 @@ pub(crate) struct Walk {
 
 impl Walk {
     /// Go on from `after`. With none the walk is at its start, and first come
-    /// the entities `touched` names (what the unanswered writes changed) and
-    /// those the Swift client showed at a launch.
+    /// the entities `touched` names (what the unanswered writes changed),
+    /// those the server had `taken` writes of, and those the kept answers
+    /// held ([`what_comes_first`]).
     pub(crate) fn begin(
         source: &SourceRef<'_>,
         names: Names,
         after: Option<String>,
         touched: Vec<String>,
+        taken: Vec<(String, i64)>,
     ) -> Result<Walk> {
-        let mut first = Vec::new();
-        if after.is_none() {
-            let mut seen: HashSet<String> = touched.iter().cloned().collect();
-            first = touched;
-            source.each_shown(&mut |id| {
-                if seen.insert(id.clone()) {
-                    first.push(id);
-                }
-                Ok(true)
-            })?;
-        }
+        let first = match after {
+            None => what_comes_first(touched, taken, &source.answers()?),
+            Some(_) => Vec::new(),
+        };
         Ok(Walk { names, first, read: 0, after })
     }
 
@@ -525,10 +504,10 @@ impl Walk {
         if self.after.is_none() {
             let mut entities = Vec::new();
             let mut read = 0;
-            while let Some(id) = self.first.get(self.read).filter(|_| read < facts.max(1)) {
+            while let Some((id, number)) = self.first.get(self.read).filter(|_| read < facts.max(1)) {
                 let held = source.entity(&mut self.names, id)?;
                 read += held.len().max(1);
-                entities.push((Eid::of(id), held));
+                entities.push(OlderRow { id: Eid::of(id), facts: held, number: *number });
                 self.read += 1;
             }
             if self.read == self.first.len() {
@@ -679,46 +658,33 @@ impl Tx<'_> {
     }
 
     /// [`Tx::before_unanswered`], for what a turn read.
-    pub(crate) fn all_before_unanswered(
-        &mut self,
-        mut entities: Vec<(Eid, Vec<Fact>)>,
-    ) -> Result<Vec<(Eid, Vec<Fact>)>> {
+    pub(crate) fn all_before_unanswered(&mut self, mut entities: Vec<OlderRow>) -> Result<Vec<OlderRow>> {
         if self.row("SELECT 1 FROM older_back LIMIT 1", (), |_| Ok(()))?.is_some() {
-            for (id, facts) in &mut entities {
+            for OlderRow { id, facts, .. } in &mut entities {
                 self.before_unanswered(&key_of(id), facts)?;
             }
         }
         Ok(entities)
     }
 
-    /// Bring at once, until about `most` facts are read, the entities
-    /// `touched` names and, with `shown`, those the Swift client showed at a
-    /// launch. Returns how many were written.
+    /// Bring at once the entities `first` names, each with its number, until
+    /// about `most` facts are read. Returns how many were written.
     pub(crate) fn older_rows_first(
         &mut self,
         source: &SourceRef<'_>,
         names: &mut Names,
-        touched: &[String],
-        shown: bool,
+        first: &[(String, i64)],
         most: u64,
     ) -> Result<u64> {
         let mut entities = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
         let mut read = 0;
-        let mut take = |id: String| -> Result<bool> {
-            if seen.insert(id.clone()) {
-                let facts = source.entity(names, &id)?;
-                read += facts.len().max(1) as u64;
-                entities.push((Eid::of(&id), facts));
+        for (id, number) in first {
+            if read >= most {
+                break;
             }
-            Ok(read < most)
-        };
-        let mut more = most > 0;
-        for id in touched {
-            more = more && take(id.clone())?;
-        }
-        if shown && more {
-            source.each_shown(&mut take)?;
+            let facts = source.entity(names, id)?;
+            read += facts.len().max(1) as u64;
+            entities.push(OlderRow { id: Eid::of(id), facts, number: *number });
         }
         let entities = self.all_before_unanswered(entities)?;
         self.device_import(entities)
@@ -780,8 +746,8 @@ impl Tx<'_> {
     /// be put into its tables ([`Tx::settle_run`]) before how far the copy
     /// came is written down ([`Tx::older_rows_reached`]). Returns how many
     /// were written, and how many rows the run holds.
-    pub(crate) fn older_rows_take(&mut self, entities: Vec<(Eid, Vec<Fact>)>) -> Result<(u64, u64)> {
-        let entities = self.all_before_unanswered(entities)?;
+    pub(crate) fn older_rows_take<R: Into<OlderRow>>(&mut self, entities: Vec<R>) -> Result<(u64, u64)> {
+        let entities = self.all_before_unanswered(entities.into_iter().map(Into::into).collect())?;
         let written = self.device_import_a_part(entities)?;
         Ok((written, self.run_rows()?))
     }
@@ -865,23 +831,24 @@ pub fn bring_older_rows(store: &mut Store, facts: usize) -> Result<OlderRows> {
 /// came are one change. The last turn does the deletes of meanwhile again,
 /// by the catalog `attrs` ([`Tx::delete_again`]).
 pub(crate) fn bring_a_turn(store: &mut Store, facts: usize, attrs: Option<AttrsStore>) -> Result<OlderRows> {
-    let Some((place, names, touched)) = store.read(|tx| match tx.older_rows_place()? {
-        Some(place) => Ok(Some((place, tx.swift_names()?, tx.unanswered_touched()?))),
+    let Some((place, names, touched, taken)) = store.read(|tx| match tx.older_rows_place()? {
+        Some(place) => Ok(Some((place, tx.swift_names()?, tx.unanswered_touched()?, tx.taken_touched()?))),
         None => Ok(None),
     })?
     else {
         return Ok(OlderRows::default());
     };
     let source = Source::open(&place.source)?;
-    let mut walk = Walk::begin(&source.by_ref(), names, place.after, touched)?;
+    let mut walk = Walk::begin(&source.by_ref(), names, place.after, touched, taken)?;
     // Nothing is kept of a turn but what it wrote, so what came first and is
     // in is passed over here.
     walk.first = store.read(|tx| {
         let mut left = Vec::new();
-        for id in std::mem::take(&mut walk.first) {
+        for (id, number) in std::mem::take(&mut walk.first) {
             let key = key_of(&Eid::of(&id));
-            if tx.device_held(&key)?.is_none() && !tx.is_gone(&key)? {
-                left.push(id);
+            let is_in = tx.row("SELECT 1 FROM found_ids WHERE e = ?1", [&key], |_| Ok(()))?.is_some();
+            if !is_in && !tx.is_gone(&key)? {
+                left.push((id, number));
             }
         }
         Ok(left)

@@ -20,7 +20,9 @@
 //! and any is while the server has never answered the question. The clock is
 //! the server's own: an answer holds every transaction up to a number, and an
 //! entity's row has the number of the answer, or of the write the server
-//! took, that last changed it.
+//! took, that last changed it. An answer that an older client kept, and the
+//! rows it held, have numbers from before the server's first
+//! ([`super::older_answers`]).
 //!
 //! An entity across a link is held to the same, and handed over besides when
 //! the answer says nothing of its link:
@@ -50,7 +52,6 @@ use instant_core::compact::{CompactDiff, Eid, SVal};
 use instant_core::paging::{Cursor, PageInfo};
 use rusqlite::params;
 
-use super::codec::decode_eid;
 use super::device::{key_of, namespace_of, Asked, Fact};
 use super::laid::{Laid, Waiting};
 use super::page::{place, place_of, Order, Place};
@@ -291,11 +292,7 @@ impl Answer {
             let held = "SELECT 1 FROM query_entities WHERE q_id = ?1 AND e = ?2";
             return Ok(tx.row(held, params![self.q_id, key_of(id)], |_| Ok(()))?.is_some());
         }
-        let mut read = tx.tx.prepare_cached("SELECT e FROM query_entities WHERE q_id = ?1")?;
-        let ids: HashSet<Eid> = read
-            .query_map([self.q_id], |r| Ok(decode_eid(r.get_ref(0)?.as_blob().unwrap_or_default())))?
-            .filter_map(|id| id.transpose())
-            .collect::<rusqlite::Result<_>>()?;
+        let ids = tx.ids_of_result(self.q_id)?;
         let held = ids.contains(id);
         self.ids = Some(ids);
         Ok(held)
@@ -564,9 +561,10 @@ impl Tx<'_> {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?))
         })?;
         let Some((q_id, kept, info)) = held else { return Ok(None) };
+        let kept = kept.unwrap_or(0);
         Ok(Some(Answer {
             q_id,
-            upto: kept.unwrap_or(0).max(upto.unwrap_or(0)),
+            upto: upto.map_or(kept, |upto| kept.max(upto)),
             cut: info.and_then(|info| Cut::of(&info, &question.root, question.order.as_ref())),
             pieces: self.peer_segments_of(q_id)?,
             ids: None,
@@ -650,12 +648,20 @@ impl Tx<'_> {
     /// read again. `waiting` are the writes the server has not answered.
     pub(crate) fn answered(&mut self, key: &str, answered: &Answered<'_>, waiting: &Arc<Waiting>) -> Result<Told> {
         let mut told = Vec::new();
-        if let Answered::Changed(diff) = answered {
+        match answered {
             // One that left the answer is shown no more unless the device
             // knows better, whatever its row says, and one the answer names
             // anew is, though its row may be as it was.
-            told.extend(diff.removed.iter().cloned());
-            told.extend(diff.entered().cloned());
+            Answered::Changed(diff) => {
+                told.extend(diff.removed.iter().cloned());
+                told.extend(diff.entered().cloned());
+            }
+            Answered::Over(held, whole) => {
+                let now: HashSet<&Eid> = whole.upserted.iter().map(|(id, _)| id).collect();
+                told.extend(held.iter().filter(|id| !now.contains(id)).cloned());
+                told.extend(now.into_iter().filter(|id| !held.contains(*id)).cloned());
+            }
+            Answered::First(_) | Answered::Anew => {}
         }
         let Some(mut question) = self.beside.take(key) else { return Ok(Told::These(told)) };
         if let Answered::First(whole) = answered {
@@ -800,6 +806,9 @@ pub(crate) enum Answered<'a> {
     First(&'a CompactDiff),
     /// By this change of the one held.
     Changed(&'a CompactDiff),
+    /// These rows, over one that was held by the names of these entities
+    /// ([`super::older_answers`]).
+    Over(&'a HashSet<Eid>, &'a CompactDiff),
     /// Written whole over one held, which nobody compared it with.
     Anew,
 }

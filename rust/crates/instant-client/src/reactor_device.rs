@@ -1245,15 +1245,15 @@ impl Reactor {
         let (durable, changes) = self.durable_of_device().await?;
         let waiting = durable
             .read(|tx| match tx.older_rows_place()? {
-                Some(place) => Ok(Some((place, tx.swift_names()?, tx.unanswered_touched()?))),
+                Some(place) => Ok(Some((place, tx.swift_names()?, tx.unanswered_touched()?, tx.taken_touched()?))),
                 None => Ok(None),
             })
             .await?;
-        let Some((place, names, touched)) = waiting else { return Ok(true) };
+        let Some((place, names, touched, taken)) = waiting else { return Ok(true) };
         let mut after = place.after.clone();
         let older = tokio::task::spawn_blocking(move || {
             let source = Source::open(&place.source)?;
-            let walk = Walk::begin(&source.by_ref(), names, place.after, touched)?;
+            let walk = Walk::begin(&source.by_ref(), names, place.after, touched, taken)?;
             crate::persist::Result::Ok((source, walk))
         })
         .await

@@ -10,7 +10,10 @@
 //!     ├─ instant_outbox_quarantined ─▶ quarantined (those still held)
 //!     ├─ instant_auth_sessions ──────▶ the signed-in user
 //!     ├─ instant_local_ids ──────────▶ local ids
-//!     ├─ instant_sync_metadata ──────▶ meta, under `swift/`
+//!     ├─ instant_sync_metadata ──────▶ meta, under `swift/`; what the host noted
+//!     │                                of its lists' first pages, as its notes
+//!     ├─ instant_live_query_results ─▶ queries, each by the names of what it held
+//!     │  + instant_live_query_triples  ([`super::older_answers`])
 //!     ├─ instant_attributes ─────────▶ swift_attributes, as stored
 //!     └─ instant_triples ────────────▶ the device's copy of every entity
 //!                                      (a store of up to 50,000 facts here;
@@ -41,7 +44,8 @@
 //! with no query open finds what that client's found. A store too large to
 //! read at a launch is left for the client to bring behind its own work:
 //! the launch copies everything above and returns. What is not copied is
-//! the file index and the stored results: this store asks the server.
+//! what the stored results said of the entities they held: this store asks
+//! the server for that.
 //!
 //! A write's attributes keep the names the Swift client gave them
 //! ([`super::swift_body`]); a client resolves them when it has a catalog.
@@ -51,6 +55,7 @@
 //! other's locks (see this crate's `bundled-sqlite` feature).
 
 use super::inflate::Sha256;
+use super::older_answers::{what_comes_first, OlderAnswer};
 use super::older_rows::{way_back, Names, Source, Turn, SHOWN_AT_ONCE};
 use super::swift_body::{body_text, lower, Json, Why};
 use super::{optional, Error, OpenOptions, PageLimit, Refusal, Result, Store, Tx};
@@ -74,6 +79,12 @@ const SIGN_IN: &str = "swift/sign-in-sha256";
 const STOPS: u32 = 3;
 /// Where those launches are counted in `meta`.
 const STOPPED: &str = "swift/stopped-launches";
+
+/// How the keys of the Swift file's `instant_sync_metadata` begin that are
+/// notes of its host's, one for each long list: where the pages at its top
+/// start. A host finds such a note here by the same name
+/// ([`Tx::host_notes`]), with the time it was made before its text.
+const TOP_PAGES: &str = "infinite-query-top-pages:";
 
 /// The key of the Swift file's `instant_sync_metadata` that says the Swift
 /// client is taking back what a store holds beyond the file, and is not done.
@@ -157,6 +168,10 @@ pub struct SwiftMigration {
     /// Rows of the Swift catalog kept, each as it was stored.
     #[serde(default)]
     pub attributes: u64,
+    /// Results the Swift client had stored, each kept by the names of what it
+    /// held.
+    #[serde(default)]
+    pub answers: u64,
     /// Entities of the server's the Swift client held, written to the
     /// device's copy by this run.
     #[serde(default)]
@@ -352,7 +367,9 @@ fn migrate(
         let mut names = Names::of_catalog(&catalog);
         let mut receipt = copy(&view, tx, owner.map(|(app_id, _)| app_id), &mut names)?;
         receipt.attributes = tx.keep_swift_attributes(&catalog)?;
-        copy_rows(&view, tx, swift_db, options, &mut names, &mut receipt)?;
+        let answers = Source::over(&view).answers()?;
+        receipt.answers = tx.keep_older_answers(&answers)?;
+        copy_rows(&view, tx, swift_db, options, &mut names, &answers, &mut receipt)?;
         receipt.source_bytes = source_bytes;
         receipt.set_aside = set_aside;
         receipt.duration_micros = started.elapsed().as_micros() as u64;
@@ -1277,7 +1294,7 @@ fn read_held_aside(r: &rusqlite::Row<'_>) -> rusqlite::Result<HeldAside> {
 /// migration's transaction.
 const ROWS_A_READ: usize = 8_192;
 
-/// The rows the Swift client held of the server's answers: all of them here
+/// The rows the Swift client held of the server's `answers`: all of them here
 /// when they are few, and otherwise what it showed at a launch and a note
 /// that the rest wait ([`super::older_rows`]).
 fn copy_rows(
@@ -1286,6 +1303,7 @@ fn copy_rows(
     swift_db: &Path,
     options: SwiftMigrationOptions,
     names: &mut Names,
+    answers: &[OlderAnswer],
     receipt: &mut SwiftMigration,
 ) -> Result<()> {
     let source = Source::over(source);
@@ -1299,17 +1317,17 @@ fn copy_rows(
         let turn = source.files_turn(None, files_at_once as usize + 1)?;
         receipt.files = tx.older_files_import(&turn.records)?;
     }
-    let touched = tx.unanswered_touched()?;
+    let first = what_comes_first(tx.unanswered_touched()?, tx.taken_touched()?, answers);
     if source.holds_more_than(options.rows_at_once)? {
         tx.older_rows_begin(swift_db)?;
         receipt.older_rows_waiting = true;
         let most = options.rows_at_once.min(SHOWN_AT_ONCE);
-        receipt.older_entities += tx.older_rows_first(&source, names, &touched, true, most)?;
+        receipt.older_entities += tx.older_rows_first(&source, names, &first, most)?;
         return Ok(());
     }
     // What an unanswered write deleted is in no row of the file: it is asked
     // for by its id.
-    receipt.older_entities += tx.older_rows_first(&source, names, &touched, false, u64::MAX)?;
+    receipt.older_entities += tx.older_rows_first(&source, names, &first, u64::MAX)?;
     let mut after: Option<String> = None;
     loop {
         let Turn { entities, last, done } = source.turn(names, after.as_deref(), ROWS_A_READ)?;
@@ -1334,6 +1352,8 @@ const READ: &[&str] = &[
     "instant_schema_migrations",
     "instant_attributes",
     "instant_triples",
+    "instant_live_query_results",
+    "instant_live_query_triples",
     "instant_files",
 ];
 
@@ -1474,15 +1494,22 @@ fn copy(source: &Connection, tx: &mut Tx<'_>, app_id: Option<&str>, names: &mut 
     // ----- where the Swift client was in the server's log -------------------
     if has_table(source, "instant_sync_metadata")? {
         let mut select =
-            source.prepare("SELECT key, value FROM instant_sync_metadata ORDER BY key")?;
+            source.prepare("SELECT key, value, updated_at_ms FROM instant_sync_metadata ORDER BY key")?;
         let mut rows = select.query([])?;
         while let Some(row) = rows.next()? {
             let (key, value): (String, String) = (row.get(0)?, row.get(1)?);
+            receipt.sync_keys += 1;
+            if key.starts_with(TOP_PAGES) {
+                // One this store's host has made since stays.
+                if tx.host_note(&key)?.is_none() {
+                    tx.keep_host_note(&key, Some(&format!("{} {value}", row.get::<_, i64>(2)?)))?;
+                }
+                continue;
+            }
             tx.exec(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
                 params![format!("swift/{key}"), value],
             )?;
-            receipt.sync_keys += 1;
             if let Some(of_app) = key.strip_prefix("sync.processed_transaction_id:") {
                 if app_id.is_none_or(|app| app == of_app) {
                     receipt.processed_tx_id =

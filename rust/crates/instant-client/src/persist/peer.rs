@@ -70,6 +70,7 @@
 //! ```
 
 use super::cache::Grown;
+use super::older_answers::IS_WHOLE;
 use super::{Error, Result, Tx};
 use rusqlite::params;
 use std::collections::HashSet;
@@ -684,11 +685,11 @@ pub struct PeerApplied {
 
 impl Tx<'_> {
     /// The stored result for `hash` with the pieces over it, or `None` when
-    /// no result is stored. Reads one row, and each piece held (none, on a
+    /// none is, whole. Reads one row, and each piece held (none, on a
     /// launch before the first frame).
     pub fn peer_view(&self, hash: &str) -> Result<Option<PeerView>> {
         let held: Option<(i64, Option<i64>, Option<i64>)> = self.row(
-            "SELECT q_id, version, entity_count FROM queries WHERE hash = ?1",
+            &format!("SELECT q_id, version, entity_count FROM queries WHERE hash = ?1 AND {IS_WHOLE}"),
             [hash],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;

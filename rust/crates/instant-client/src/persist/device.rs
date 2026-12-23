@@ -57,6 +57,7 @@ use super::codec::{
 use super::answered::{Asking, Judge};
 use super::found;
 use super::laid::{Laid, Waiting};
+use super::older_rows::OlderRow;
 use super::page::{held, Order, Page};
 use super::{Result, Tx};
 
@@ -674,15 +675,19 @@ impl Tx<'_> {
     }
 
     /// The server's transaction that last changed the entity's row, as far
-    /// as this device was told. 0 for a row as an older store held it, and
-    /// for an entity with none.
+    /// as this device was told. For a row as an older store held it, a number
+    /// below 0: that of the newest answer kept there that held it
+    /// ([`super::older_answers`]). One that none did is older than them all,
+    /// and so is an entity with no row.
     pub(super) fn device_number(&mut self, id: &Eid) -> Result<i64> {
         let number = self.row(
             "SELECT tx FROM device_entities WHERE n = (SELECT n FROM found_ids WHERE e = ?1)",
             params![key_of(id)],
             |r| r.get(0),
         )?;
-        Ok(number.unwrap_or(0))
+        // 0 takes no room in the file, and nearly every row of an older
+        // store's has it.
+        Ok(number.filter(|number| *number != 0).unwrap_or(i64::MIN))
     }
 
     /// What the device holds of `id`, wherever it is: in its rows, or still
@@ -718,9 +723,8 @@ impl Tx<'_> {
         Ok(super::optional(found)?.flatten())
     }
 
-    /// Write an entity's row: over the one numbered `held`, or a new one
-    /// under the number `new` gives. `upto` is the server's transaction it
-    /// is changed by; `None` for a row as an older store held it. Returns
+    /// Write an entity's row, which is `by` this one's word: over the one
+    /// numbered `held`, or a new one under the number `new` gives. Returns
     /// its number. What finds it is not written.
     fn write_entity(
         &mut self,
@@ -729,7 +733,7 @@ impl Tx<'_> {
         key: &[u8],
         id: &Eid,
         entity: &Entity,
-        upto: Option<i64>,
+        by: Word,
     ) -> Result<i64> {
         self.laid.row_changed(id, &entity.facts);
         let mut data = Vec::with_capacity(8 + entity.facts.len() * 24);
@@ -741,9 +745,11 @@ impl Tx<'_> {
             put_sval(&mut data, &fact.value);
             put_varint(&mut data, zigzag(fact.time));
         }
-        let since = if upto.is_some() { SINCE_THE_COPY } else { 0 };
+        let (since, upto) = match by {
+            Word::OfTheOlder(upto) => (0, upto),
+            Word::Since(upto) => (SINCE_THE_COPY, upto),
+        };
         let local = since | if entity.local { CHANGED_HERE } else { 0 };
-        let upto = upto.unwrap_or(0);
         match held {
             Some(n) => {
                 // A row that keeps its marks is written without them: an
@@ -788,7 +794,7 @@ impl Tx<'_> {
         rows: &mut found::Rows,
     ) -> Result<()> {
         let upto = old.map_or(upto, |old| old.upto.max(upto));
-        let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, id, new, Some(upto))?;
+        let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, id, new, Word::Since(upto))?;
         let was = match old.and_then(|old| old.entity.as_ref()) {
             Some(old) => self.finds(id, old)?,
             None => Default::default(),
@@ -1007,7 +1013,8 @@ impl Tx<'_> {
                 if behind.is_some() {
                     // It comes now, as it is: whoever reads the rows finds
                     // what the server just stated.
-                    let n = self.write_entity(None, Tx::next_older, key, id, &entity, None)?;
+                    let by = Word::OfTheOlder(brought.upto);
+                    let n = self.write_entity(None, Tx::next_older, key, id, &entity, by)?;
                     rows.put_all(n, self.finds(id, &entity)?);
                     linked.extend(led_to(&[], &entity.facts, brought.leads));
                     changed.push(id.clone());
@@ -1025,14 +1032,18 @@ impl Tx<'_> {
             let keys = SortedKeys::of(brought.removable.iter());
             let mut going = Vec::new();
             for (at, key) in keys.iter() {
-                let Some(old) = self.device_held(key)? else { continue };
-                // Held beyond what the query stated, or changed here since:
+                let old = self.device_held(key)?;
+                // One an older store still holds goes before it has come.
+                let behind = match &old {
+                    Some(_) => None,
+                    None => self.still_behind(key, &brought.removable[at])?,
+                };
+                // Changed here since, or held beyond what the query asks for:
                 // it left the query's result, not the device.
-                let stays = old
-                    .entity
-                    .as_ref()
-                    .is_none_or(|held| held.local || held.facts.iter().any(|fact| !stated.contains(&*fact.attr)));
-                if !stays {
+                let is_of_it =
+                    |fact: &Fact| stated.contains(&*fact.attr) || brought.coverage.says_all_of(&fact.attr);
+                let held = old.as_ref().and_then(|old| old.entity.as_ref()).or(behind.as_ref());
+                if held.is_some_and(|held| !held.local && held.facts.iter().all(is_of_it)) {
                     going.push((at, key, old));
                 }
             }
@@ -1042,7 +1053,7 @@ impl Tx<'_> {
             let kept = self.held_by_results(&going.iter().map(|(_, key, _)| *key).collect::<Vec<_>>())?;
             for ((at, key, old), _) in going.into_iter().zip(kept).filter(|(_, is_kept)| !is_kept) {
                 let id = &brought.removable[at];
-                self.device_drop(key, id, Some(&old), &mut rows)?;
+                self.device_drop(key, id, old.as_ref(), &mut rows)?;
                 changed.push(id.clone());
             }
         }
@@ -1159,15 +1170,16 @@ impl Tx<'_> {
     /// Take entities an older store held: each is written only if the
     /// device holds nothing of it and it is not one that went since. Returns
     /// how many were written.
-    pub(crate) fn device_import(&mut self, entities: Vec<(Eid, Vec<Fact>)>) -> Result<u64> {
+    pub(crate) fn device_import<R: Into<OlderRow>>(&mut self, entities: Vec<R>) -> Result<u64> {
         let mut rows = found::Rows::default();
         let mut written = 0;
-        for (id, facts) in entities {
+        for row in entities {
+            let OlderRow { id, facts, number } = row.into();
             let key = key_of(&id);
             if self.device_held(&key)?.is_some() {
                 continue;
             }
-            if let Some(Held { n, entity: Some(entity), .. }) = self.import(None, &key, &id, facts)? {
+            if let Some(Held { n, entity: Some(entity), .. }) = self.import(None, &key, &id, facts, number)? {
                 rows.put_all(n, self.finds(&id, &entity)?);
                 written += 1;
             }
@@ -1188,14 +1200,14 @@ impl Tx<'_> {
     /// What finds an entity the device already held goes into the run too: a
     /// process that ended lost its run, and the copy goes over the entities
     /// of that run again ([`super::older_rows`]).
-    pub(super) fn device_import_a_part(&mut self, entities: Vec<(Eid, Vec<Fact>)>) -> Result<u64> {
+    pub(super) fn device_import_a_part(&mut self, entities: Vec<OlderRow>) -> Result<u64> {
         let mut written = 0;
-        for (id, facts) in entities {
+        for OlderRow { id, facts, number } in entities {
             let key = key_of(&id);
             let held = match self.device_held(&key)? {
                 Some(held) if held.entity.is_some() => Some(held),
                 unread => {
-                    let brought = self.import(unread.map(|held| held.n), &key, &id, facts)?;
+                    let brought = self.import(unread.map(|held| held.n), &key, &id, facts, number)?;
                     if let Some(brought) = &brought {
                         self.put_in_table(brought.n, &(found::Table::Id, 0, key))?;
                         written += 1;
@@ -1215,14 +1227,21 @@ impl Tx<'_> {
     /// Write the row of an entity the device holds nothing of (`unread`: but
     /// a row it cannot read), and not what finds it. `None` for one that
     /// says nothing, or that went meanwhile.
-    fn import(&mut self, unread: Option<i64>, key: &[u8], id: &Eid, mut facts: Vec<Fact>) -> Result<Option<Held>> {
+    fn import(
+        &mut self,
+        unread: Option<i64>,
+        key: &[u8],
+        id: &Eid,
+        mut facts: Vec<Fact>,
+        number: i64,
+    ) -> Result<Option<Held>> {
         if facts.is_empty() || self.is_gone(key)? {
             return Ok(None);
         }
         sort(&mut facts);
         let entity = Entity { facts, local: false };
-        let n = self.write_entity(unread, Tx::next_older, key, id, &entity, None)?;
-        Ok(Some(Held { n, upto: 0, entity: Some(entity) }))
+        let n = self.write_entity(unread, Tx::next_older, key, id, &entity, Word::OfTheOlder(number))?;
+        Ok(Some(Held { n, upto: number, entity: Some(entity) }))
     }
 
     // -----------------------------------------------------------------------
@@ -1505,6 +1524,16 @@ pub(crate) struct Held {
     upto: i64,
     /// `None` when this build cannot read the row.
     pub(super) entity: Option<Entity>,
+}
+
+/// Whose word a row is, and up to which of the server's transactions
+/// ([`Tx::device_number`]).
+#[derive(Clone, Copy)]
+enum Word {
+    /// It is as an older store held it.
+    OfTheOlder(i64),
+    /// It came, or changed, since.
+    Since(i64),
 }
 
 /// An entity a read came to: by the number of its row, from what finds one,

@@ -23,8 +23,9 @@
 //! every write that is settled, holds what this store holds.
 //!
 //! What the Swift client shows at a launch is the last answer to each of the
-//! queries it was asked last, so the last answers are handed over too. The
-//! copy brings none here: each came since.
+//! queries it was asked last, so the last answers that came since are handed
+//! over too. Those the copy brought are here by the names of what they held
+//! ([`super::older_answers`]), and the Swift file has them whole.
 //!
 //! A device that never had a Swift file, or has it no more, or has one the
 //! Swift client was ended right after making, hands back all its store holds.
@@ -41,6 +42,7 @@ use super::device::{sort, Fact, Rows};
 use super::files::FileRecord;
 use super::laid::{Laid, Wait, Waiting};
 use super::migrate_swift::{taken, Copy, Since, ALL_OF_IT};
+use super::older_answers::IS_WHOLE;
 use super::{
     read_steps, HeldWrite, OpenOptions, RefusedSummary, Result, Store, SwiftMigration, Tx, WriteState,
 };
@@ -284,15 +286,15 @@ impl HandBack {
         self.store.read(|tx| tx.device_gone_since_the_copy())
     }
 
-    /// Every query the store keeps the last answer to, the one used last
-    /// first. One that was answered with a number (a count) is not among
-    /// them: the Swift client keeps none.
+    /// Every query the store keeps an answer to that came since the copy, the
+    /// one used last first. One that was answered with a number (a count) is
+    /// not among them: the Swift client keeps none.
     pub fn answers(&mut self) -> Result<Vec<HandedAnswer>> {
         self.store.read(|tx| {
-            let mut read = tx.tx.prepare(
+            let mut read = tx.tx.prepare(&format!(
                 "SELECT hash, query, used_at_ms, page_info FROM queries
-                  WHERE aggregate IS NULL ORDER BY used_at_ms DESC, q_id DESC",
-            )?;
+                  WHERE aggregate IS NULL AND {IS_WHOLE} ORDER BY used_at_ms DESC, q_id DESC",
+            ))?;
             let answers = read
                 .query_map((), |r| {
                     Ok(HandedAnswer { key: r.get(0)?, query: r.get(1)?, used_at_ms: r.get(2)?, page_info: r.get(3)? })

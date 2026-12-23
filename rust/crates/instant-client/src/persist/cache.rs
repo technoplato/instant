@@ -8,11 +8,12 @@
 //! triples, as [`super::codec`] writes them, in the order of their keys.
 //! This file knows which rows to write; the codec knows what is in them.
 
-use super::codec::{read_datoms, triples_in, AttrId};
+use super::codec::{decode_eid, read_datoms, triples_in, AttrId};
+use super::older_answers::IS_WHOLE;
 use super::{EntityRows, Error, KeptResults, Result, Tx};
-use instant_core::compact::{SVal, Uuid};
+use instant_core::compact::{Eid, SVal, Uuid};
 use rusqlite::params;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What the server said about a query's result, beside its entities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,7 +230,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn hold_more(&mut self, triples: i64) {
+    pub(super) fn hold_more(&mut self, triples: i64) {
         if let Some(held) = &mut self.known.triples {
             *held = held.saturating_add_signed(triples);
         }
@@ -316,11 +317,14 @@ impl Tx<'_> {
         Ok(kept.flatten())
     }
 
-    /// A stored result, or `None`.
+    /// A stored result, or `None`. One that is held by the names of its
+    /// entities alone ([`super::older_answers`]) is none.
     pub fn load_query(&self, hash: &str) -> Result<Option<(QueryMeta, EntityRows)>> {
         let held: Option<(i64, QueryMeta)> = self.row(
-            "SELECT q_id, query, version, processed_tx_id, page_info, aggregate
-               FROM queries WHERE hash = ?1",
+            &format!(
+                "SELECT q_id, query, version, processed_tx_id, page_info, aggregate
+                   FROM queries WHERE hash = ?1 AND {IS_WHOLE}"
+            ),
             [hash],
             |r| {
                 Ok((
@@ -371,6 +375,17 @@ impl Tx<'_> {
         Ok(Some((meta, rows)))
     }
 
+    /// The entities in a stored result's own rows. What a peer's frame says
+    /// over them is not looked at.
+    pub(super) fn ids_of_result(&self, q_id: i64) -> Result<HashSet<Eid>> {
+        let mut read = self.tx.prepare_cached("SELECT e FROM query_entities WHERE q_id = ?1")?;
+        let ids = read
+            .query_map([q_id], |r| Ok(decode_eid(blob(r, 0)?)))?
+            .filter_map(|id| id.transpose())
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
     /// The hash of every query a result is stored for.
     pub fn query_hashes(&self) -> Result<Vec<String>> {
         let mut select = self
@@ -387,7 +402,8 @@ impl Tx<'_> {
     /// each result, however many are asked about.
     ///
     /// A peer's frame that names the entity is not looked into: until it is
-    /// folded into the rows it counts as one that says them all.
+    /// folded into the rows it counts as one that says them all. So does a
+    /// result that holds the entity by name alone: what it said is not here.
     pub(super) fn said_by_results(&self, e: &[u8], triples: &[(&str, &SVal)]) -> Result<Vec<bool>> {
         if triples.is_empty() || self.named_by_frames(&[e])?[0] {
             return Ok(vec![true; triples.len()]);
@@ -403,7 +419,11 @@ impl Tx<'_> {
         )?;
         let mut held = held.query([e])?;
         while let Some(row) = held.next()? {
-            read_datoms(blob(row, 0)?, |id, value, _| {
+            let data = blob(row, 0)?;
+            if data.is_empty() {
+                return Ok(vec![true; triples.len()]);
+            }
+            read_datoms(data, |id, value, _| {
                 let from = asked.partition_point(|asked| *asked.0 < value);
                 for (_, uuid, text, at) in asked[from..].iter().take_while(|asked| *asked.0 == value) {
                     said[*at] |= match id {
