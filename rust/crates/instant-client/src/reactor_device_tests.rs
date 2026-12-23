@@ -325,7 +325,7 @@ pub(super) fn attribute(space: &str, name: &str, kind: &str, holds: &str) -> ser
            "forward-identity": [format!("f-{space}-{name}"), space, name]})
 }
 
-fn fact(attr: &str, value: serde_json::Value) -> crate::persist::device::Fact {
+pub(super) fn fact(attr: &str, value: serde_json::Value) -> crate::persist::device::Fact {
     crate::persist::device::Fact {
         attr: Arc::from(attr),
         value: instant_core::compact::SVal::from_value(&CoreValue::from_json(&value)),
@@ -384,7 +384,7 @@ async fn with_many_waiting() -> (Reactor, Durable, Vec<String>) {
         let id = note(n);
         (Eid::of(&id), vec![fact("notes/id", json!(id)), fact("notes/text", json!("held")), fact("notes/at", json!(n))])
     }));
-    reactor.device_import(entities).await.expect("the device's rows");
+    reactor.take_rows(entities).await.expect("the device's rows");
     let mut waiting = Vec::new();
     for n in LINKED..LINKED + WAITING {
         let write = reactor.enqueue_write(a_note_finished(n)).await.expect("a write that waits");
@@ -539,7 +539,7 @@ async fn with_a_board_in_a_folder_of(declared: Vec<serde_json::Value>) -> (React
         (Eid::of(&note(1)), pinned),
         (Eid::of(&note(2)), of_note(2)),
     ];
-    reactor.device_import(rows).await.expect("the device's rows");
+    reactor.take_rows(rows).await.expect("the device's rows");
     reactor.take_device_changes().await;
     (reactor, durable)
 }

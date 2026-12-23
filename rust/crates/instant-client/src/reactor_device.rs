@@ -1108,28 +1108,22 @@ impl Reactor {
         Ok(changes.take())
     }
 
-    /// Bring entities an older store held into the device's copy: each is
-    /// written only if the device holds nothing of it. Returns how many
-    /// were written.
-    pub async fn device_import(&self, entities: Vec<(Eid, Vec<crate::persist::device::Fact>)>) -> Result<u64> {
-        let (durable, changes) = {
-            let s = self.state.read().await;
-            let durable = s
-                .writes
-                .durable
-                .clone()
-                .ok_or_else(|| ClientError::Persistence("this client keeps no store to write".to_string()))?;
-            (durable, s.device.changes.clone())
-        };
-        let ids: Vec<Eid> = entities.iter().map(|(id, _)| id.clone()).collect();
-        let written = durable.run(move |tx| tx.device_import(entities)).await?;
-        if written > 0 {
+    /// Take rows that the host has from the server by a way of its own, out
+    /// of a file the server's rows were kept in, say. Each entity the device
+    /// holds nothing of is one of its rows from here on: found by its id and
+    /// in every list the server was not asked for, and there for a write to
+    /// change. What is held of another is at least as new, and stays. Returns
+    /// the ones that were taken.
+    pub async fn take_rows(&self, rows: Vec<(Eid, Vec<crate::persist::device::Fact>)>) -> Result<Vec<Eid>> {
+        let durable = self.durable_of_device().await?.0;
+        let taken = durable.run(move |tx| tx.device_take(rows)).await?;
+        if !taken.is_empty() {
             let s = &mut *self.state.write().await;
-            beneath::changed(&mut s.beneath, &s.queries, &ids, |_| 0);
+            beneath::changed(&mut s.beneath, &s.queries, &taken, |_| 0);
             beneath::look(s);
-            changes.note(ids);
+            s.device.changes.note(taken.clone());
         }
-        Ok(written)
+        Ok(taken)
     }
 
     /// Whether rows an older store held are still to be brought

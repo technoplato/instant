@@ -603,6 +603,36 @@ fn what_the_device_holds_is_read_with_no_query_open_and_its_changes_are_named() 
     store.close();
 }
 
+/// A host has two rows out of a file of its own. The store holds one of them,
+/// and takes the other: it is read and written like any row of the device's.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_host_puts_in_the_rows_it_has_by_itself() {
+    use swift_ops::*;
+    let declared = json!([{"id": "todos/title", "forward-identity": ["todos/title", "todos", "title"],
+                           "value-type": "blob", "cardinality": "one"}]);
+    let (store, _signals) = open(FfiOpenOptions {
+        local_answers: true,
+        declared_attrs: Some(declared.to_string()),
+        ..options(&temp_store("by-itself"), "ws://127.0.0.1:9", FfiTransportMode::RustSocket)
+    });
+    let titled = |id: &str, title: &str| insert(id, "todos/title", &text(title));
+    let titles = || device_titles(&store.device_read(json!({"ns": "todos"}).to_string()).unwrap());
+    assert_eq!(store.take_rows(all(&[titled("t1", "one")])).unwrap(), ["t1"]);
+    assert_eq!(store.take_rows(all(&[titled("t1", "older"), titled("t2", "two")])).unwrap(), ["t2"]);
+    assert_eq!(titles(), pairs(&[("t1", "one"), ("t2", "two")]));
+    store.transact_stored(new_id(), all(&[titled("t2", "renamed")]), None).unwrap();
+    assert_eq!(titles(), pairs(&[("t1", "one"), ("t2", "renamed")]));
+
+    // Text that states more than rows is refused whole.
+    for other in [all(&[titled("t3", "three"), merge("t1", "todos/title", &text("merged"))]), "{}".to_owned()] {
+        assert!(matches!(store.take_rows(other), Err(FfiError::BadInput { .. })));
+    }
+    assert_eq!(titles().len(), 2);
+    assert_eq!(store.pending_count(), 1, "only the write waits to be sent");
+    store.close();
+}
+
 #[cfg(feature = "rust-socket")]
 #[test]
 fn rows_kept_of_an_earlier_answer_are_not_said_to_be_only_this_devices() {

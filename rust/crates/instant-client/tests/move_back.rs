@@ -14,8 +14,8 @@
 mod support;
 
 use instant_client::persist::{
-    bring_older_rows, migrate_from_swift_sqlite, migrate_from_swift_sqlite_with, FileRecord, HandBack, HandedWrite,
-    OpenOptions, Stands, Store, SwiftMigrationOptions, TAKING_BACK,
+    bring_older_rows, migrate_from_swift_sqlite, migrate_from_swift_sqlite_with, swift_operations_rows, FileRecord,
+    HandBack, HandedWrite, OpenOptions, Stands, Store, SwiftMigrationOptions, TAKING_BACK,
 };
 use instant_client::persist::device::{Rows, Scope};
 use instant_client::Reactor;
@@ -408,6 +408,26 @@ async fn what_the_device_did_since_the_copy_is_handed_back_and_nothing_else() {
     assert_eq!(changed, [recorded("file-1", "/new/file-1/a.m4a"), recorded("file-3", "/new/file-3/a.m4a")]);
     assert_eq!(gone, ["file-2"]);
     assert_eq!(device.swift_bytes(), before, "the Swift file was written");
+}
+
+/// A host puts a row into the store that it has from the server by a way of
+/// its own. The Swift file knows nothing of it, and is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_the_host_had_by_itself_is_handed_back() {
+    let device = Device::new("by-itself").await;
+    device.copy();
+    let (reactor, durable) = device.home.started().await;
+    let titled = |id: &str, title: &str| insert(id, "todos/title", &text(title));
+    let stated = format!("[{},{}]", titled("t3", "long ago"), titled("t9", "out of a file"));
+    let taken = reactor.take_rows(swift_operations_rows(&stated).expect("two rows")).await.expect("taken");
+    assert_eq!(text_of(&taken), ["t9"], "the store has t3");
+    durable.flush().await.expect("flush");
+    reactor.stop().await;
+
+    let mut back = device.hand_back().expect("the store is the newer of the two");
+    let (rows, next) = back.rows(None, 1_000).unwrap();
+    assert_eq!(titles_of(&rows), BTreeMap::from([("t9".to_string(), "out of a file".to_string())]));
+    assert!(next.is_none() && back.gone().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

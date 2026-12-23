@@ -11,7 +11,7 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 use super::by_hand::{answer, board, by_place, catalog, of_mine, says, whole, Device};
-use super::tests::{hello, note, temp_dir};
+use super::tests::{fact, hello, note, temp_dir};
 use super::*;
 use crate::persist::page::Page;
 use crate::persist::{migrate_from_swift_sqlite_with, now_ms, SwiftMigrationOptions};
@@ -270,6 +270,27 @@ async fn what_left_before_it_came_does_not_come() {
     device.brings().await;
     assert_eq!(device.by_id(&[1, 2, 3, 4], None).await, [1, 2, 4]);
     assert_eq!(device.read(my_list()).await, [1, 2]);
+}
+
+/// Note 3 has left, and the device let go of it. A host that has it in a
+/// file of its own brings it back, and the older store's copy of it does not
+/// come over that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_left_is_back_when_a_host_has_it_by_itself() {
+    for size in SIZES {
+        let older = Older::new(&format!("back-{size:?}"));
+        older.kept(&mine(), 100, vec![whole(1), whole(3)], None);
+        let device = older.opens(size).await;
+        device.connects().await;
+        device.answered(&mine(), mine_are(&[1]), 50).await;
+        assert_eq!(device.by_id(&[1, 3], None).await, [1], "{size:?}");
+
+        let kept = vec![fact("notes/at", json!(3)), fact("notes/text", json!("as the host has it"))];
+        device.reactor.take_rows(vec![(Eid::of(&note(3)), kept)]).await.expect("taken");
+        device.brings().await;
+        assert_eq!(device.by_id(&[1, 3], None).await, [1, 3], "{size:?}");
+        assert_eq!(device.row(&note(3)).await["text"], [json!("as the host has it")], "{size:?}");
+    }
 }
 
 /// The server says a note again before it has come. What it says is newer

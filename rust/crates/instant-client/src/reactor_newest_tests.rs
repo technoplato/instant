@@ -136,7 +136,7 @@ async fn what_a_waiting_write_names_is_not_taken_for_said_by_an_answer() {
         fact("notes/owner", json!("me")),
         fact("notes/text", json!("the second")),
     ];
-    device.reactor.device_import(vec![(Eid::of(&note(2)), two)]).await.expect("imported");
+    device.reactor.take_rows(vec![(Eid::of(&note(2)), two)]).await.expect("imported");
     device.answered(&mine(), mine_are(&[(1, 1), (2, 2)]), 5).await;
     device.writes(text(1, "the first")).await;
     device.goes_on(vec![(&mine(), mine_are(&[(1, 1)]))], 6).await;

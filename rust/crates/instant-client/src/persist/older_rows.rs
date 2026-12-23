@@ -224,24 +224,52 @@ pub(crate) fn way_back(
             back.entry(id.to_string()).or_default().push(Back::Made);
             continue;
         }
-        let entity = text_of(of, "entityID", "a triple")?;
-        let attribute = text_of(of, "attributeID", "a triple")?;
-        let value = value_of(member(of, "value", "a triple")?).ok_or("a value of a kind this build does not know")?;
+        let (entity, said) = triple_of(of, names)?;
         // A fact with no name is in no row here.
-        let Some(attr) = names.of(attribute) else { continue };
-        let many = names.holds_many(attribute);
+        let Some((fact, many)) = said else { continue };
         let step = match kind {
-            "retract" => Back::Put { attr, value, many },
-            "insert" => {
-                let made = of.get("txTime").and_then(|time| time.get("milliseconds")).and_then(Json::number);
-                let time = made.and_then(|digits| digits.parse().ok()).unwrap_or(0);
-                Back::Took { fact: Fact { attr, value, time }, many }
-            }
+            "retract" => Back::Put { attr: fact.attr, value: fact.value, many },
+            "insert" => Back::Took { fact, many },
             other => return Err(format!("an operation of a kind this build does not know: {other}")),
         };
         back.entry(entity.to_string()).or_default().push(step);
     }
     Ok(back)
+}
+
+/// A triple as the Swift client codes one: the entity, what it says of it,
+/// and whether an entity may hold many values there. It says nothing here
+/// under an attribute that has no name.
+fn triple_of<'a>(
+    of: &'a Json<'_>,
+    names: &mut Names,
+) -> std::result::Result<(&'a str, Option<(Fact, bool)>), Why> {
+    let entity = text_of(of, "entityID", "a triple")?;
+    let attribute = text_of(of, "attributeID", "a triple")?;
+    let value = value_of(member(of, "value", "a triple")?).ok_or("a value of a kind this build does not know")?;
+    let made = of.get("txTime").and_then(|time| time.get("milliseconds")).and_then(Json::number);
+    let time = made.and_then(|digits| digits.parse().ok()).unwrap_or(0);
+    let said = names.of(attribute).map(|attr| (Fact { attr, value, time }, names.holds_many(attribute)));
+    Ok((entity, said))
+}
+
+/// The rows that `operations` state, coded as the Swift client codes a
+/// write's ([`super::swift_operations_steps`]): by inserts and nothing else,
+/// each of them a fact and its moment.
+pub fn swift_operations_rows(operations: &str) -> std::result::Result<Vec<(Eid, Vec<Fact>)>, String> {
+    let read = Json::parse(operations)?;
+    let mut names = Names::default();
+    let mut rows: BTreeMap<&str, Vec<Fact>> = BTreeMap::new();
+    for operation in read.array().ok_or("the operations are not a list")? {
+        let (kind, of) = case_of(operation, "an operation")?;
+        if kind != "insert" {
+            return Err(format!("a row is stated by inserts, and one operation is another: {kind}"));
+        }
+        let (entity, said) = triple_of(held(of, "an operation")?, &mut names)?;
+        let (fact, _) = said.ok_or("an attribute is not named by its namespace")?;
+        rows.entry(entity).or_default().push(fact);
+    }
+    Ok(rows.into_iter().map(|(entity, facts)| (Eid::of(entity), facts)).collect())
 }
 
 /// `facts` as they were before the write that `back` takes out.

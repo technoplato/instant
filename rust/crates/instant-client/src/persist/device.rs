@@ -1191,6 +1191,37 @@ impl Tx<'_> {
         Ok(written)
     }
 
+    /// Take rows that the host has from the server by a way of its own. What
+    /// the device holds of an entity is at least as new, and stays: only one
+    /// it holds nothing of is written, also one that went. Returns those.
+    ///
+    /// They are older than every answer ([`Tx::device_number`]): a list that
+    /// the server has answered without one of them is right not to have it.
+    pub(crate) fn device_take(&mut self, stated: Vec<(Eid, Vec<Fact>)>) -> Result<Vec<Eid>> {
+        let mut rows = found::Rows::default();
+        let mut taken = Vec::new();
+        for (id, mut facts) in stated {
+            let Some(time) = facts.iter().map(|fact| fact.time).min() else { continue };
+            if self.device_entity(&id)?.is_some() {
+                continue;
+            }
+            // A row says which one it is, whether its host did or not: that
+            // is what a list finds it by.
+            let spaces: HashSet<&str> = facts.iter().map(|fact| namespace_of(&fact.attr)).collect();
+            let own = spaces.into_iter().map(|ns| Arc::from(format!("{ns}/id")));
+            let own: Vec<Arc<str>> = own.filter(|name| !facts.iter().any(|fact| fact.attr == *name)).collect();
+            facts.extend(own.into_iter().map(|attr| Fact { attr, value: id.to_sval(), time }));
+            sort(&mut facts);
+            let key = key_of(&id);
+            let unread = self.device_held(&key)?;
+            self.device_put(&key, &id, unread.as_ref(), &Entity { facts, local: false }, 0, &mut rows)?;
+            self.device_back(&key)?;
+            taken.push(id);
+        }
+        self.write_rows(&mut rows)?;
+        Ok(taken)
+    }
+
     /// [`Tx::device_import`] for one part of many: what finds the entities
     /// waits in the run ([`super::found`]), to be written with the rest.
     /// Their numbers do not wait, for without them the entity could not be

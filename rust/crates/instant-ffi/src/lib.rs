@@ -2194,6 +2194,32 @@ impl FfiStore {
         Ok(out)
     }
 
+    /// Take rows that the host has from the server by a way of its own: out
+    /// of a file the server's rows were kept in, say. They are no write:
+    /// nothing is sent, and nothing the server has answered changes for them.
+    ///
+    /// `operations_json` states them as [`FfiStore::transact_stored`] is given
+    /// a write, by inserts alone, each with its moment. An entity's own `id`
+    /// goes without saying.
+    ///
+    /// They say nothing newer than what the device was told, so what it holds
+    /// of an entity stays. Returns the ids of those it held nothing of. They
+    /// are its rows when this returns: [`FfiStore::device_read`] finds them,
+    /// also for a query the server was never asked, and a write may name them.
+    ///
+    /// Fails with `BadInput`, keeping nothing, when the text states anything
+    /// else.
+    pub fn take_rows(&self, operations_json: String) -> Result<Vec<String>, FfiError> {
+        self.called();
+        self.counters
+            .bytes_in
+            .fetch_add(operations_json.len() as u64, Ordering::Relaxed);
+        let rows = instant_client::persist::swift_operations_rows(&operations_json)
+            .map_err(|message| FfiError::BadInput { message })?;
+        let taken = self.block(self.reactor.take_rows(rows))?.map_err(store_error)?;
+        Ok(taken.iter().filter_map(Eid::to_text).collect())
+    }
+
     /// The entities of the device's copy that changed since this was last
     /// asked: by a result of the server's, by a write of this device's made,
     /// taken or refused, or by an older store's rows brought over. An entity

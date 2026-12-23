@@ -85,7 +85,7 @@ pub use migrate_swift::{
 };
 pub use hand_back::{HandBack, HandedAnswer, HandedFiles, HandedWrite, Stands};
 pub use files::{bring_older_files, FileCopies, FileRecord, OlderFiles};
-pub use older_rows::{bring_older_rows, OlderRows};
+pub use older_rows::{bring_older_rows, swift_operations_rows, OlderRows};
 pub use outbox::{
     Confirmed, HeldWrite, Made, NewWrite, OutboxRow, PageLimit, Refusal, RefusalKind,
     RefusedCounts, RefusedSummary, Resent, Slot, WriteState,

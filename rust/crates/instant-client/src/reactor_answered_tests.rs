@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::by_hand::{answer, board, by_place, catalog, is_board, number_of, numbers, of_mine, says, whole, Device};
-use super::tests::{hello, note, temp_dir};
+use super::tests::{fact, hello, note, temp_dir};
 use super::*;
 use crate::persist::device::{Facts, Follow};
 use crate::persist::page::Page;
@@ -142,6 +142,36 @@ async fn a_list_that_is_opened_again_is_not_the_first_to_go() {
     device.reactor.subscribe(mine()).await;
     device.settles().await;
     assert_eq!(device.durable.metrics().commits, before, "opened twice in a day, it is written down once");
+}
+
+/// A host has notes 1 and 2 from the server by a way of its own: out of a
+/// file, which is older than all the device was told. Note 1 is held
+/// already. Note 2 is here from now on for an edit to find, and in every
+/// list but one that the server has answered without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_a_host_has_by_itself_is_older_than_every_answer() {
+    let device = Device::new().await;
+    device.answered(&mine(), mine_are(&[1]), 5).await;
+    device.told().await;
+    let old = |n: u32| {
+        let says = [("notes/owner", json!("me")), ("notes/at", json!(n)), ("notes/text", json!("old"))];
+        (Eid::of(&note(n)), says.map(|(attr, value)| fact(attr, value)).to_vec())
+    };
+    let taken = device.reactor.take_rows(vec![old(1), old(2)]).await.expect("taken");
+    assert_eq!(numbers(taken.iter()), [2]);
+    assert_eq!(device.told().await, Some(vec![2]));
+    assert_eq!(device.row(&note(1)).await.get("text"), None, "the answer said nothing of its text");
+    assert_eq!(device.row(&note(2)).await["text"], [json!("old")]);
+    assert_eq!(device.read(Scope::of("notes")).await, [1, 2], "a list nobody asked the server for");
+    assert_eq!(device.read(my_list()).await, [1]);
+
+    device.writes(json!([["add-triple", note(2), "notes/text", "new"]])).await;
+    assert_eq!(device.read(my_list()).await, [1, 2]);
+    assert_eq!(device.row(&note(2)).await["text"], [json!("new")]);
+    // The same again changes nothing.
+    device.told().await;
+    assert!(device.reactor.take_rows(vec![old(1), old(2)]).await.expect("read").is_empty());
+    assert_eq!(device.told().await, Some(vec![]));
 }
 
 /// Another device gave note 2 away. The answer to my list says no more of
