@@ -316,79 +316,139 @@ pub struct Kept {
     pub many: bool,
 }
 
-/// What a query's result says about the entities in it beyond their facts.
+/// What an answer to a query says of the entities in it beyond their facts:
+/// the attributes of which it says every value the server holds. One that an
+/// entity in the answer came without is one the server does not hold for it.
+///
+/// ```text
+///   {notes: {}}                              all of a note but its links to many
+///   {notes: {$: {fields: [at]}}}             notes/at, and notes/id
+///   {boards: {pins: {}}}                     all of both, and boards/pins too
+///   {boards: {pins: {$: {where: …}}}}        not boards/pins: only those it found
+///   {notes: {$: {where: {board.name: …}}}}   nothing of boards: a filter brings the
+///                                            rows it looked at, with no more than it
+///                                            looked at
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct Coverage {
-    /// The query names no fields: a plain attribute an entity came without
-    /// is one the server does not hold for it.
-    pub whole: bool,
-    /// The query cuts a page somewhere (a limit, a cursor, an offset): the
-    /// links it follows are stated in part.
-    pub bounded: bool,
-    /// The links the query follows, by name.
-    pub traversed: HashSet<Arc<str>>,
-    /// Every link of the query's namespaces, by name, followed or not.
-    pub links: HashSet<Arc<str>>,
+    /// By name, `namespace/label`.
+    says: HashSet<Arc<str>>,
+}
+
+/// Where a query brings the rows of a namespace from.
+#[derive(Default)]
+struct Brings<'q> {
+    /// Each place where the query names the namespace.
+    named: Vec<Place<'q>>,
+    /// A filter looks at rows of it too, from another namespace.
+    looked_at: bool,
+}
+
+/// What a query asks for at one place.
+#[derive(Default)]
+struct Place<'q> {
+    /// `None`: every field.
+    fields: Option<Vec<&'q str>>,
+    /// The links it follows to all they lead to.
+    follows: Vec<&'q str>,
 }
 
 impl Coverage {
     /// What an InstaQL query covers, read by `attrs`.
     pub fn of(query: &serde_json::Value, attrs: &AttrsStore) -> Coverage {
-        fn name(attr: &instant_core::attrs::InstantDBAttr) -> Arc<str> {
-            Arc::from(format!("{}/{}", attr.fwd_etype(), attr.fwd_label()))
+        let mut brings = HashMap::new();
+        for (space, node) in query.as_object().into_iter().flatten() {
+            Coverage::walk(space, node, attrs, &mut brings);
         }
-        fn walk(
-            etype: &str,
-            node: &serde_json::Value,
-            attrs: &AttrsStore,
-            covered: &mut Coverage,
-            spaces: &mut HashSet<String>,
-        ) {
-            spaces.insert(etype.to_string());
-            let Some(node) = node.as_object() else { return };
-            for (key, child) in node {
-                if key == "$" {
-                    let Some(options) = child.as_object() else { continue };
-                    if options.contains_key("fields") {
-                        covered.whole = false;
-                    }
-                    const PAGES: [&str; 8] =
-                        ["limit", "first", "last", "offset", "after", "before", "afterInclusive", "beforeInclusive"];
-                    if PAGES.iter().any(|page| options.get(*page).is_some_and(|v| !v.is_null())) {
-                        covered.bounded = true;
-                    }
-                    continue;
+        let says = attrs.attrs.values().filter(|attr| {
+            let Some(space) = brings.get(attr.fwd_etype()).filter(|space| !space.looked_at) else { return false };
+            let label = attr.fwd_label();
+            // The server names an entity by its id whatever is asked for.
+            let as_a_field = |place: &Place<'_>| {
+                attr.has_ea() && place.fields.as_ref().is_none_or(|fields| label == "id" || fields.contains(&label))
+            };
+            !space.named.is_empty()
+                && space.named.iter().all(|place| as_a_field(place) || place.follows.contains(&label))
+        });
+        let name = |attr: &instant_core::attrs::InstantDBAttr| format!("{}/{}", attr.fwd_etype(), attr.fwd_label());
+        Coverage { says: says.map(|attr| Arc::from(name(attr))).collect() }
+    }
+
+    fn walk<'q>(
+        space: &str,
+        node: &'q serde_json::Value,
+        attrs: &AttrsStore,
+        brings: &mut HashMap<String, Brings<'q>>,
+    ) {
+        let mut place = Place::default();
+        for (key, child) in node.as_object().into_iter().flatten() {
+            if key == "$" {
+                let fields = child.get("fields").and_then(serde_json::Value::as_array);
+                place.fields = fields.map(|fields| fields.iter().filter_map(serde_json::Value::as_str).collect());
+                if let Some(filter) = child.get("where") {
+                    Coverage::look(space, filter, attrs, brings);
                 }
-                if let Some(attr) = attrs.fwd_ident(etype, key) {
-                    covered.traversed.insert(name(attr));
-                    let next = attr.rev_etype().unwrap_or_default().to_string();
-                    walk(&next, child, attrs, covered, spaces);
-                } else if let Some(attr) = attrs.rev_ident(etype, key) {
-                    covered.traversed.insert(name(attr));
-                    let next = attr.fwd_etype().to_string();
-                    walk(&next, child, attrs, covered, spaces);
+                continue;
+            }
+            // What is asked for across the link may be some of it: those a
+            // filter finds, or a page.
+            let options = child.get("$").and_then(serde_json::Value::as_object).into_iter().flatten();
+            let mut some = options.filter(|(option, says)| !matches!(option.as_str(), "fields" | "order") && !says.is_null());
+            let there = if let Some(attr) = attrs.fwd_ident(space, key) {
+                if some.next().is_none() {
+                    place.follows.push(key);
                 }
+                attr.rev_etype()
+            } else {
+                attrs.rev_ident(space, key).map(|attr| attr.fwd_etype())
+            };
+            if let Some(there) = there {
+                Coverage::walk(there, child, attrs, brings);
             }
         }
-        let mut covered = Coverage { whole: true, ..Coverage::default() };
-        let mut spaces = HashSet::new();
-        if let Some(roots) = query.as_object() {
-            for (etype, node) in roots {
-                walk(etype, node, attrs, &mut covered, &mut spaces);
+        brings.entry(space.to_string()).or_default().named.push(place);
+    }
+
+    /// Note the namespaces a filter over `space` looks at beside it.
+    fn look(space: &str, filter: &serde_json::Value, attrs: &AttrsStore, brings: &mut HashMap<String, Brings<'_>>) {
+        if let Some(parts) = filter.as_array() {
+            return parts.iter().for_each(|part| Coverage::look(space, part, attrs, brings));
+        }
+        for (path, says) in filter.as_object().into_iter().flatten() {
+            if matches!(path.as_str(), "and" | "or") {
+                Coverage::look(space, says, attrs, brings);
+                continue;
+            }
+            let labels: Vec<&str> = path.split('.').collect();
+            let mut space = space;
+            for (at, label) in labels.iter().enumerate() {
+                let is_last = at + 1 == labels.len();
+                let there = match attrs.fwd_ident(space, label) {
+                    // The link itself lies in the row it is followed from.
+                    Some(attr) if attr.is_ref() && !is_last => attr.rev_etype(),
+                    Some(_) => None,
+                    None => attrs.rev_ident(space, label).map(|attr| attr.fwd_etype()),
+                };
+                let Some(there) = there else { break };
+                brings.entry(there.to_string()).or_default().looked_at = true;
+                space = there;
             }
         }
-        for attr in attrs.attrs.values() {
-            if attr.is_ref() && spaces.contains(attr.fwd_etype()) {
-                covered.links.insert(name(attr));
-            }
-        }
-        covered
+    }
+
+    /// Whether the answer says every value of this attribute that an entity
+    /// in it has.
+    pub fn says_all_of(&self, name: &str) -> bool {
+        self.says.contains(name)
     }
 }
 
 /// One change of a query's result, as the device is to take it.
 pub struct Brought<'a> {
     pub diff: &'a CompactDiff,
+    /// What changed since the device last took the result, when that is
+    /// known: `diff` itself, or a part of it where `diff` says all there is.
+    pub change: Option<&'a CompactDiff>,
     /// Each attribute of the diff, by the number its triples carry.
     pub kept: &'a [Option<Kept>],
     pub coverage: &'a Coverage,
@@ -399,36 +459,34 @@ pub struct Brought<'a> {
     pub upto: i64,
 }
 
-fn merged(old: Option<&Entity>, mut new: Vec<Fact>, brought: &Brought<'_>, many_links: &HashSet<&str>) -> Entity {
+/// What the device holds of an entity once an answer said `new` of it.
+///
+/// What it held before stays where the answer does not speak of it. A fact
+/// goes when the answer says every value its attribute has ([`Coverage`]) and
+/// not this one, when it was the one value of an attribute that says another
+/// now, and when it is among the `unsaid`.
+fn merged(
+    old: Option<&Entity>,
+    mut new: Vec<Fact>,
+    coverage: &Coverage,
+    many: &HashSet<&str>,
+    unsaid: &[Fact],
+) -> Entity {
     sort(&mut new);
     let Some(old) = old else { return Entity { facts: new, local: false } };
-    let coverage = brought.coverage;
     let stated: HashSet<&str> = new.iter().map(|fact| &*fact.attr).collect();
     let spaces: HashSet<&str> = new.iter().map(|fact| namespace_of(&fact.attr)).collect();
-    let mut kept: Vec<Fact> = Vec::new();
-    for fact in &old.facts {
+    let stays = |fact: &&Fact| {
         let name = &*fact.attr;
-        let keep = if stated.contains(name) {
-            // Stated again: what was held is replaced, but a link stated in
-            // part (a page of it) is added to.
-            coverage.bounded && many_links.contains(name)
-        } else if coverage.traversed.contains(name) {
-            // A link the query follows and found nothing across.
-            coverage.bounded
-        } else if coverage.links.contains(name) {
-            // A link the query does not follow says nothing of it.
-            true
-        } else {
-            // A plain attribute the entity came without.
-            !(coverage.whole && spaces.contains(namespace_of(name)))
+        let is_said = |among: &[Fact]| {
+            let place = |held: &Fact| held.attr.cmp(&fact.attr).then_with(|| held.value.cmp(&fact.value));
+            among.binary_search_by(place).is_ok()
         };
-        let restated = new
-            .binary_search_by(|held| held.attr.cmp(&fact.attr).then_with(|| held.value.cmp(&fact.value)))
-            .is_ok();
-        if keep && !restated {
-            kept.push(fact.clone());
-        }
-    }
+        let says_all = coverage.says_all_of(name) && spaces.contains(namespace_of(name));
+        let is_replaced = stated.contains(name) && !many.contains(name);
+        !(says_all || is_replaced || is_said(unsaid) || is_said(&new))
+    };
+    let kept: Vec<Fact> = old.facts.iter().filter(stays).cloned().collect();
     if !kept.is_empty() {
         new.extend(kept);
         sort(&mut new);
@@ -830,13 +888,11 @@ impl Tx<'_> {
     /// Take one change of a query's result. Returns the entities whose rows
     /// changed.
     pub(crate) fn device_merge(&mut self, brought: &Brought<'_>) -> Result<Vec<Eid>> {
-        let many_links: HashSet<&str> = brought
-            .kept
-            .iter()
-            .flatten()
-            .filter(|kept| kept.link && kept.many)
-            .map(|kept| &*kept.name)
-            .collect();
+        let many: HashSet<&str> =
+            brought.kept.iter().flatten().filter(|kept| kept.many).map(|kept| &*kept.name).collect();
+        let changed_at: HashMap<&Eid, (&CompactDiff, usize)> = brought.change.map_or_else(HashMap::new, |change| {
+            change.upserted.iter().enumerate().map(|(at, (id, _))| (id, (change, at))).collect()
+        });
         let mut changed = Vec::new();
         let mut covered = false;
         let mut rows = found::Rows::default();
@@ -871,7 +927,11 @@ impl Tx<'_> {
                 None => self.still_behind(key, id)?,
             };
             let held = old.as_ref().and_then(|old| old.entity.as_ref()).or(behind.as_ref());
-            let entity = merged(held, new, brought, &many_links);
+            let unsaid = match (held, changed_at.get(id)) {
+                (Some(held), Some((change, at))) => self.unsaid(key, held, &new, change, *at, brought)?,
+                _ => Vec::new(),
+            };
+            let entity = merged(held, new, brought.coverage, &many, &unsaid);
             if held == Some(&entity) {
                 if behind.is_some() {
                     // It comes now, as it is: whoever reads the rows finds
@@ -910,6 +970,45 @@ impl Tx<'_> {
             self.covered_by_the_server()?;
         }
         Ok(changed)
+    }
+
+    /// What the answer said until `change` of the entity at this place there
+    /// and says no more, and no other answer that is kept says either.
+    ///
+    /// An answer that says a link in part may have let go of it for two
+    /// reasons: the link was taken away, or it leads to something the query
+    /// does not ask for any more. Who else says it settles that, as far as
+    /// anybody here knows.
+    fn unsaid(
+        &self,
+        key: &[u8],
+        held: &Entity,
+        new: &[Fact],
+        change: &CompactDiff,
+        at: usize,
+        brought: &Brought<'_>,
+    ) -> Result<Vec<Fact>> {
+        let mut went = Vec::new();
+        for datom in change.went(at) {
+            let Some(kept) = brought.kept.get(datom.a as usize).and_then(Option::as_ref) else { continue };
+            // What goes anyhow is not asked about: nearly all there is.
+            let is_replaced = !kept.many && new.iter().any(|fact| fact.attr == kept.name);
+            if is_replaced || brought.coverage.says_all_of(&kept.name) {
+                continue;
+            }
+            let place = |held: &Fact| held.attr.cmp(&kept.name).then_with(|| held.value.cmp(&datom.v));
+            if held.facts.binary_search_by(place).is_ok() {
+                went.push((kept, datom));
+            }
+        }
+        let triples: Vec<(&str, &SVal)> = went.iter().map(|(_, datom)| (change.attr_id(datom), &datom.v)).collect();
+        let said = self.said_by_results(key, &triples)?;
+        let unsaid = went.iter().zip(said).filter(|(_, said)| !said);
+        let mut unsaid: Vec<Fact> = unsaid
+            .map(|((kept, datom), _)| Fact { attr: kept.name.clone(), value: datom.v.clone(), time: 0 })
+            .collect();
+        sort(&mut unsaid);
+        Ok(unsaid)
     }
 
     /// Take writes the server accepted as its transaction `upto`. Returns

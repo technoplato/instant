@@ -212,15 +212,17 @@ pub(super) struct Gathered {
 }
 
 impl Gathered {
-    /// Write the change into the device's copy, and say what changed, and
-    /// what else a host that read for the query has to read again. Called
-    /// once the store's copy of the answer, which is kept under `key`, is as
-    /// `answered` says.
+    /// Write what the answer says into the device's copy, `diff`, and say
+    /// what changed, and what else a host that read for the query has to read
+    /// again. `change` is what the answer says otherwise than it last did,
+    /// when that is known. Called once the store's copy of the answer, which
+    /// is kept under `key`, is as `answered` says.
     pub(super) fn take(
         &self,
         tx: &mut Tx<'_>,
         key: &str,
         diff: &CompactDiff,
+        change: Option<&CompactDiff>,
         answered: &Answered<'_>,
     ) -> crate::persist::Result<()> {
         let removable = match self.removable.as_slice() {
@@ -229,6 +231,7 @@ impl Gathered {
         };
         let mut changed = tx.device_merge(&Brought {
             diff,
+            change,
             kept: &self.kept,
             coverage: &self.coverage,
             removable: &removable,
@@ -936,13 +939,13 @@ impl Reactor {
 mod answered_tests;
 
 #[cfg(test)]
-#[path = "reactor_device_tests.rs"]
-mod tests;
-
-#[cfg(test)]
 #[path = "reactor_by_hand.rs"]
 mod by_hand;
 
 #[cfg(test)]
 #[path = "reactor_said_tests.rs"]
 mod said_tests;
+
+#[cfg(test)]
+#[path = "reactor_device_tests.rs"]
+mod tests;

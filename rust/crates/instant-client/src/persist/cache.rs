@@ -8,7 +8,9 @@
 //! triples, as [`super::codec`] writes them, in the order of their keys.
 //! This file knows which rows to write; the codec knows what is in them.
 
+use super::codec::{read_datoms, AttrId};
 use super::{EntityRows, Error, Result, Tx};
+use instant_core::compact::{SVal, Uuid};
 use rusqlite::params;
 
 /// What the server said about a query's result, beside its entities.
@@ -308,6 +310,59 @@ impl Tx<'_> {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Which of these triples of the entity kept under `e`, each an attribute's
+    /// id and a value, a stored result says: one search of the key's index in
+    /// each result, however many are asked about.
+    ///
+    /// A peer's frame that names the entity is not looked into: until it is
+    /// folded into the rows it counts as one that says them all.
+    pub(super) fn said_by_results(&self, e: &[u8], triples: &[(&str, &SVal)]) -> Result<Vec<bool>> {
+        if triples.is_empty() || self.a_frame_names(e)? {
+            return Ok(vec![true; triples.len()]);
+        }
+        let mut said = vec![false; triples.len()];
+        // By value: a triple is mostly a link, and no two of one attribute
+        // lead to the same place.
+        let mut asked: Vec<(&SVal, Option<Uuid>, &str, usize)> =
+            triples.iter().enumerate().map(|(at, (attr, value))| (*value, Uuid::parse(attr), *attr, at)).collect();
+        asked.sort_by(|x, y| x.0.cmp(y.0));
+        let mut held = self.tx.prepare_cached(
+            "SELECT h.data FROM queries q CROSS JOIN query_entities h ON h.q_id = q.q_id AND h.e = ?1",
+        )?;
+        let mut held = held.query([e])?;
+        while let Some(row) = held.next()? {
+            read_datoms(blob(row, 0)?, |id, value, _| {
+                let from = asked.partition_point(|asked| *asked.0 < value);
+                for (_, uuid, text, at) in asked[from..].iter().take_while(|asked| *asked.0 == value) {
+                    said[*at] |= match id {
+                        AttrId::Uuid(id) => *uuid == Some(id),
+                        AttrId::Text(id) => id == *text,
+                    };
+                }
+            });
+            if said.iter().all(|said| *said) {
+                break;
+            }
+        }
+        Ok(said)
+    }
+
+    /// Whether a frame a peer gave, over a stored result, names the entity
+    /// kept under `e`.
+    fn a_frame_names(&self, e: &[u8]) -> Result<bool> {
+        if self.known.peer_segments == 0 {
+            return Ok(false);
+        }
+        let mut results = self.tx.prepare_cached("SELECT DISTINCT q_id FROM peer_segments")?;
+        let results = results.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+        for q_id in results {
+            if self.peer_segments_of(q_id)?.segments.iter().any(|segment| segment.find(e).is_some()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Note that a stored result was just used, so it is evicted last.

@@ -2733,7 +2733,9 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
     };
     let key = hash.to_string();
 
-    if let (Some(diff), true) = (diff, in_step) {
+    // Written as it is, or gone along with all there is.
+    let (patch, change) = if in_step { (diff, None) } else { (None, diff) };
+    if let Some(diff) = patch {
         if diff.is_empty()
             && sub.on_disk.sent == Some((version, processed_tx_id))
             && !sub.beside_is_unsaved()
@@ -2754,7 +2756,7 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
                 // Behind all the answer says: what a host is shown is held
                 // to it.
                 if let Some(device) = &device {
-                    device.take(tx, &key, &diff, &Answered::Changed(&diff))?;
+                    device.take(tx, &key, &diff, Some(&diff), &Answered::Changed(&diff))?;
                 }
                 Ok(())
             },
@@ -2791,7 +2793,7 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
             }
             if let Some(device) = &device {
                 let answered = if first { Answered::First(&whole) } else { Answered::Anew };
-                device.take(tx, &key, &whole, &answered)?;
+                device.take(tx, &key, &whole, change.as_ref(), &answered)?;
             }
             Ok(())
         },
