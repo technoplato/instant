@@ -27,8 +27,14 @@
 //!
 //! ```text
 //!   5  the entity it was found from is not in the answer
-//!   6  the link lies in that entity's row, and 2 or 3 is so of that row
+//!   6  the link lies in that entity's row, and is newer than the answer: a
+//!      write the server has not answered made it, or 3 is so of that row
 //! ```
+//!
+//! A change to a row lets in what it links to from then on, and nothing else
+//! the row linked to all along. Of a row that is only known to be newer
+//! nobody can say which of its links are, and all are let in: until the
+//! answer has gone as far, which is a moment.
 //!
 //! What came by 2 to 6 may have to go when the server says more, and no row
 //! of it changes then. So the store remembers what it handed over beside an
@@ -72,6 +78,19 @@ pub(crate) struct Asking {
     /// The namespaces the question reaches. `None` when a link leads to one
     /// that is not known.
     pub spaces: Option<HashMap<Arc<str>, Spoken>>,
+    /// The links it reaches them by, but for those it only filters by.
+    pub links: Vec<Link>,
+}
+
+/// A link that a question leads across.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Link {
+    /// `namespace/label`, its forward name.
+    pub name: Arc<str>,
+    /// It lies in the row of the entity it leads to.
+    pub reverse: bool,
+    /// The namespace of what it leads to.
+    pub to: Arc<str>,
 }
 
 /// Whether the answer to a question says which entities of a namespace there
@@ -103,7 +122,7 @@ pub(super) enum Way {
     /// in the question's order. `None` when the store cannot say where.
     Itself(Option<Place>),
     /// Across a link from these, each with whether the link lies in that
-    /// one's row. None are known of an entity read by its id.
+    /// one's row. Empty when nobody knows from where.
     Links(Vec<(Eid, bool)>),
 }
 
@@ -122,6 +141,7 @@ struct Question {
     root: String,
     order: Option<Order>,
     spaces: Option<HashMap<Arc<str>, Spoken>>,
+    links: Vec<Link>,
     shown: HashMap<Eid, Shown>,
     /// No entity of `shown` has to go while the answer's number is below
     /// this. It may be too low, which costs a look.
@@ -142,6 +162,7 @@ impl Question {
             root: String::new(),
             order: None,
             spaces: None,
+            links: Vec::new(),
             shown: HashMap::new(),
             least: i64::MAX,
             unplaced: false,
@@ -295,7 +316,7 @@ impl Answer {
                     }
                     if *holds_the_link {
                         until = until.max(tx.device_number(parent)?);
-                        if laid.touches(parent) {
+                        if laid.gives(parent, id) {
                             until = until.max(self.upto.saturating_add(1));
                         }
                     }
@@ -468,14 +489,68 @@ impl Judged {
     }
 
     /// The same of an entity read by its id, whose facts are of `spaces`.
-    fn judge_by_id(&mut self, tx: &mut Tx<'_>, laid: &Laid, id: &Eid, facts: &[Fact], spaces: &[&str]) -> Result<bool> {
+    fn judge_by_id(
+        &mut self,
+        tx: &mut Tx<'_>,
+        laid: &mut Laid,
+        id: &Eid,
+        facts: &[Fact],
+        spaces: &[&str],
+    ) -> Result<bool> {
         let way = match self.question.shown.get(id) {
             // How it was come to is what a read of the question said last.
             Some(Shown { way: Way::Links(from), .. }) if !from.is_empty() => Way::Links(from.clone()),
             _ if spaces.contains(&&*self.question.root) => self.question.stands(id, facts),
             _ => Way::Links(Vec::new()),
         };
-        self.judge(tx, laid, id, |_| way)
+        if self.judge(tx, laid, id, |_| way)? {
+            return Ok(true);
+        }
+        // Not by itself, nor by the way it was come to before.
+        let from = self.newly_from(tx, laid, id, facts, spaces)?;
+        Ok(!from.is_empty() && self.judge(tx, laid, id, |_| Way::Links(from))?)
+    }
+
+    /// Where a link that is newer than the answer leads to `id` from, across
+    /// what the question asks for: what a read of its scopes would find.
+    fn newly_from(
+        &mut self,
+        tx: &mut Tx<'_>,
+        laid: &mut Laid,
+        id: &Eid,
+        facts: &[Fact],
+        spaces: &[&str],
+    ) -> Result<Vec<(Eid, bool)>> {
+        let Judged { question: Question { links, shown, .. }, answer: Some(answer), .. } = self else {
+            return Ok(Vec::new());
+        };
+        let mut from = Vec::new();
+        for link in links.iter().filter(|link| spaces.contains(&&*link.to)) {
+            if link.reverse {
+                let parents = facts.iter().filter(|fact| fact.attr == link.name).map(|fact| fact.value.to_eid());
+                from.extend(parents.filter(|parent| shown.contains_key(parent)).map(|parent| (parent, false)));
+                continue;
+            }
+            let mut holders = tx.device_linking(&link.name, id)?;
+            holders.extend(laid.valued(id).cloned());
+            for holder in holders {
+                let is_newer = laid.gives(&holder, id)
+                    || shown.contains_key(&holder)
+                    || answer.holds(tx, &holder)? && tx.device_number(&holder)? > answer.upto;
+                if !is_newer || from.iter().any(|(other, _)| *other == holder) {
+                    continue;
+                }
+                // Under the writes it may link there no longer, or by
+                // something else.
+                let leads = |fact: &Fact| fact.attr == link.name && fact.value.to_eid() == *id;
+                let stands = !laid.touches(&holder)
+                    || laid.state(tx, &holder)?.is_some_and(|facts| facts.iter().any(leads));
+                if stands {
+                    from.push((holder, true));
+                }
+            }
+        }
+        Ok(from)
     }
 }
 
@@ -504,6 +579,7 @@ impl Tx<'_> {
         question.root = root.to_string();
         question.order = asked.order.clone();
         question.spaces = asking.spaces.clone();
+        question.links = asking.links.clone();
         question.read = self.beside.reads;
         let answer = match self.answer(&asked.key, &question, asking.upto) {
             Ok(answer) => answer,
@@ -671,7 +747,14 @@ struct JudgeById {
 impl JudgesById {
     /// The read hands over the entity `id`, which holds `facts` under the
     /// writes, `at` this place. Notes which questions leave it out.
-    pub(super) fn look(&mut self, tx: &mut Tx<'_>, laid: &Laid, at: usize, id: &Eid, facts: &[Fact]) -> Result<()> {
+    pub(super) fn look(
+        &mut self,
+        tx: &mut Tx<'_>,
+        laid: &mut Laid,
+        at: usize,
+        id: &Eid,
+        facts: &[Fact],
+    ) -> Result<()> {
         if self.0.is_empty() {
             return Ok(());
         }

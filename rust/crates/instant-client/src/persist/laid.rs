@@ -556,6 +556,12 @@ impl Laid {
         self.valued.get(id).map(HashMap::keys).unwrap_or_default()
     }
 
+    /// Whether a write links `holder` to `id`, or gives it as a value.
+    /// Whether `holder` still has it is for its state to say.
+    pub(super) fn gives(&self, holder: &Eid, id: &Eid) -> bool {
+        self.valued.get(id).is_some_and(|holders| holders.contains_key(holder))
+    }
+
     /// Every step of the line, as it is laid.
     pub(super) fn steps(&self) -> impl Iterator<Item = &[Value]> {
         self.line.iter().flat_map(|entry| entry.steps()).map(Vec::as_slice)

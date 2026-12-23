@@ -69,7 +69,7 @@ use tokio::sync::watch;
 use super::writes::AsOf;
 use super::{Attributes, PendingMutation, QuerySub, Reactor, ReactorState, Steps};
 use crate::error::{ClientError, Result};
-use crate::persist::answered::{Answered, Asking, Spoken, Told};
+use crate::persist::answered::{Answered, Asking, Link, Spoken, Told};
 use crate::persist::device::{Brought, Coverage, Follow, Kept, Leads, Rows, Scope};
 use crate::persist::laid::{Wait, Waiting};
 use crate::persist::Tx;
@@ -915,27 +915,35 @@ pub(super) fn went_on(s: &mut ReactorState, named: &[String], upto: i64) {
 }
 
 /// The namespaces a scope reaches, each with whether the answer to its
-/// question speaks of the rows there. `None` when a link leads to a
-/// namespace nobody here knows.
-fn spaces_of(scope: &Scope, attrs: &AttrsStore) -> Option<HashMap<Arc<str>, Spoken>> {
-    fn reach(
-        follows: &[Follow],
-        spoken: Spoken,
-        attrs: &AttrsStore,
-        spaces: &mut HashMap<Arc<str>, Spoken>,
-    ) -> Option<()> {
-        for follow in follows {
-            let (space, label) = follow.attr.split_once('/')?;
-            let there = if follow.reverse { space } else { attrs.fwd_ident(space, label)?.rev_etype()? };
-            let spoken = if follow.for_filter { Spoken::Not } else { spoken };
-            spaces.entry(Arc::from(there)).and_modify(|held| *held = held.and(spoken)).or_insert(spoken);
-            reach(&follow.follow, spoken, attrs, spaces)?;
-        }
-        Some(())
+/// question speaks of the rows there, and the links to those it speaks of.
+/// `None` when a link leads to a namespace nobody here knows.
+fn reach_of(scope: &Scope, attrs: &AttrsStore) -> Option<(HashMap<Arc<str>, Spoken>, Vec<Link>)> {
+    struct Reach<'a> {
+        attrs: &'a AttrsStore,
+        spaces: HashMap<Arc<str>, Spoken>,
+        links: Vec<Link>,
     }
-    let mut spaces = HashMap::from([(Arc::from(scope.ns.as_str()), Spoken::Of)]);
-    reach(&scope.follow, Spoken::Of, attrs, &mut spaces)?;
-    Some(spaces)
+    impl Reach<'_> {
+        fn across(&mut self, follows: &[Follow], spoken: Spoken) -> Option<()> {
+            for follow in follows {
+                let (space, label) = follow.attr.split_once('/')?;
+                let there = if follow.reverse { space } else { self.attrs.fwd_ident(space, label)?.rev_etype()? };
+                let there: Arc<str> = Arc::from(there);
+                let spoken = if follow.for_filter { Spoken::Not } else { spoken };
+                self.spaces.entry(there.clone()).and_modify(|held| *held = held.and(spoken)).or_insert(spoken);
+                let link = Link { name: Arc::from(follow.attr.as_str()), reverse: follow.reverse, to: there };
+                if spoken != Spoken::Not && !self.links.contains(&link) {
+                    self.links.push(link);
+                }
+                self.across(&follow.follow, spoken)?;
+            }
+            Some(())
+        }
+    }
+    let spaces = HashMap::from([(Arc::from(scope.ns.as_str()), Spoken::Of)]);
+    let mut reach = Reach { attrs, spaces, links: Vec::new() };
+    reach.across(&scope.follow, Spoken::Of)?;
+    Some((reach.spaces, reach.links))
 }
 
 /// What a host reads of the device's copy.
@@ -1025,13 +1033,14 @@ impl Reactor {
             let asked: Vec<(String, Option<AsOf>)> =
                 read.asked().into_iter().map(|key| (key.clone(), as_of(&key))).collect();
             let judging = (!asked.is_empty()).then(|| s.device.asked.judging());
-            let spaces = match &read {
+            let reach = match &read {
                 Read::Scope(scope) if scope.asked.is_some() => {
                     lock(&s.device.asked.keys).extend(asked.iter().map(|(key, _)| key.clone()));
-                    spaces_of(scope, s.catalogs.all())
+                    reach_of(scope, s.catalogs.all())
                 }
                 _ => None,
             };
+            let (spaces, links) = reach.map_or((None, Vec::new()), |(spaces, links)| (Some(spaces), links));
             durable.begin_read(move |tx| {
                 let asked: Vec<(String, Option<i64>)> =
                     asked.into_iter().map(|(key, as_of)| (key, as_of.and_then(|as_of| as_of.now()))).collect();
@@ -1039,7 +1048,7 @@ impl Reactor {
                     Read::Entities { ids, .. } => tx.device_entities_for(ids, &asked, &waiting),
                     Read::Scope(scope) => {
                         let upto = asked.first().and_then(|(_, upto)| *upto);
-                        tx.device_read_for(scope, &Asking { upto, spaces }, &waiting)
+                        tx.device_read_for(scope, &Asking { upto, spaces, links }, &waiting)
                     }
                 };
                 if let Some(judging) = &judging {
