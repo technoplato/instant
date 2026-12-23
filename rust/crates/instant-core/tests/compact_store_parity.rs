@@ -1150,6 +1150,18 @@ fn note_queries() -> Vec<(&'static str, Value, Option<Value>)> {
         ("by a text", val!({"notes": {"$": {"order": {"text": "asc"}, "limit": 12}}}), None),
         ("the done ones", val!({"notes": {"$": {"where": {"done": true}}}}), None),
         ("a number over two", val!({"notes": {"$": {"where": {"n": {"$gt": 2}}}}}), None),
+        ("a number under three", val!({"notes": {"$": {"where": {"n": {"$lt": 3}}}}}), None),
+        ("from a moment on", val!({"notes": {"$": {"where": {"at": {"$gte": "2026-03-01T10:00:00.000Z"}}}}}), None),
+        ("at a moment", val!({"notes": {"$": {"where": {"at": 1_772_359_200_000_i64}}}}), None),
+        ("not at a moment", val!({"notes": {"$": {"where": {"at": {"$not": "2026-03-01T10:00:00.000Z"}}}}}), None),
+        (
+            "at one of two moments, latest first, four",
+            val!({"notes": {"$": {
+                "where": {"at": {"$in": ["2026-03-01T10:00:00.000Z", 1_772_359_200_250_i64]}},
+                "order": {"at": "desc"}, "limit": 4
+            }}}),
+            None,
+        ),
         ("a text like", val!({"notes": {"$": {"where": {"text": {"$like": "alpha%"}}}}}), None),
         ("a text among", val!({"notes": {"$": {"where": {"text": {"$in": ["alpha", "gamma"]}}}}}), None),
         ("a text that is not", val!({"notes": {"$": {"where": {"text": {"$not": "gamma"}}}}}), None),
