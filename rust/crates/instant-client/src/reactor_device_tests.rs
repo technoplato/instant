@@ -670,6 +670,27 @@ async fn a_host_is_told_of_what_reads_differently_when_the_server_says_other_att
     }
 }
 
+/// A server has attributes of its own, so its list is never empty. One that
+/// is says nothing, as one that was left out does: what was known stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_no_attributes_takes_none_away() {
+    let (reactor, durable) = with_a_board_in_a_folder().await;
+    deliver(&reactor, hello(of_folders())).await;
+    changed(&reactor, &durable).await;
+    let said_with_rows = ServerMessage::RefreshOk {
+        computations: None,
+        attrs: Some(json!([])),
+        processed_tx_id: None,
+        processed_isn: None,
+    };
+    for says_nothing in [said_with_rows, hello(Vec::new())] {
+        deliver(&reactor, says_nothing).await;
+        assert_eq!(changed(&reactor, &durable).await, Vec::<String>::new());
+        let known = reactor.state.read().await.catalogs.server().map(|attrs| attrs.attrs.len());
+        assert_eq!(known, Some(of_folders().len()));
+    }
+}
+
 /// A write that names what neither the host nor the server ever said shows
 /// nothing. A session that says it brings the write out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

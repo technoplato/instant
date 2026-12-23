@@ -6824,6 +6824,27 @@ mod tests {
         assert!(writes::next_frame(&next, &mut s).is_some(), "the new user's session sends it");
     }
 
+    /// The session that is open when the user changes is the last user's, and
+    /// ends a little later. Nobody is told meanwhile that the next one is
+    /// signed in: the client connects. What else it said stands.
+    #[tokio::test]
+    async fn the_last_users_session_does_not_sign_the_next_user_in() {
+        use ConnectionStatus::{Authenticated, Closed, Connecting, Errored, Opened};
+        let why = Interruption::new(Cause::NoNetwork, "the device has no network");
+        for (before, after) in [
+            (Opened, Connecting),
+            (Authenticated, Connecting),
+            (Connecting, Connecting),
+            (Closed, Closed),
+            (Errored(why.clone()), Errored(why)),
+        ] {
+            let reactor = dummy_reactor();
+            let _ = reactor.status_tx.send(before);
+            reactor.change_current_user(Some("theirs".into())).await;
+            assert_eq!(*reactor.status_rx.borrow(), after);
+        }
+    }
+
     /// A host that says which sockets it is asked for.
     struct Asked(mpsc::UnboundedSender<u64>);
 
@@ -6879,7 +6900,7 @@ mod tests {
                 // The session has had its next look by now, and cannot end
                 // before it has one more.
                 let _held = reactor.state.write().await;
-                assert_eq!(*reactor.status_rx.borrow(), ConnectionStatus::Opened, "after {looks} looks");
+                assert_eq!(*reactor.status_rx.borrow(), ConnectionStatus::Connecting, "after {looks} looks");
             }
 
             let next = opens.recv().await.expect("it asks for a socket for the new user");
