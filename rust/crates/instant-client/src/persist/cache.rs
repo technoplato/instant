@@ -477,8 +477,21 @@ impl Tx<'_> {
     }
 
     /// What the host keeps under each name that begins with `prefix`.
-    pub fn host_notes(&self, _prefix: &str) -> Result<HashMap<String, String>> {
-        Ok(HashMap::new())
+    pub fn host_notes(&self, prefix: &str) -> Result<HashMap<String, String>> {
+        // The keys lie in the order of their bytes, so those that begin alike
+        // lie together: the first of another kind ends it.
+        let (from, kind) = (host_key(prefix), host_key(""));
+        let mut read = self.tx.prepare_cached("SELECT key, value FROM meta WHERE key >= ?1 ORDER BY key")?;
+        let mut rows = read.query([&from])?;
+        let mut notes = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if !key.starts_with(&from) {
+                break;
+            }
+            notes.insert(key[kind.len()..].to_string(), row.get(1)?);
+        }
+        Ok(notes)
     }
 
     /// Keep `text` for the host under `name`, or nothing with `None`.
