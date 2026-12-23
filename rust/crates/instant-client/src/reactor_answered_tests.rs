@@ -473,6 +473,78 @@ async fn an_answer_the_disk_refused_hides_nothing_newer_than_the_one_it_holds() 
 }
 
 // ---------------------------------------------------------------------------
+// What a link leads to
+// ---------------------------------------------------------------------------
+
+/// How a host reads the boards and what is pinned to them.
+fn boards_and_pins() -> Scope {
+    Scope::of("boards").following(Follow::forward("boards/pins")).for_question(&query_hash(&pinned()), None)
+}
+
+/// Board 9, with these notes pinned to it.
+fn pins_are(pins: &[u32]) -> Value {
+    let notes = pins.iter().map(|n| says(&note(*n), vec![("notes/at", json!(n))]));
+    answer(std::iter::once(a_board(9, pins)).chain(notes).collect(), None)
+}
+
+/// A note is taken off its board here, a screen opens, and it is pinned there
+/// again. The server's answer is what it was all along, and names nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_write_links_to_is_named_with_it() {
+    let device = Device::new().await;
+    device.answered(&pinned(), pins_are(&[1, 2]), 5).await;
+    device.writes(json!([["retract-triple", board(9), "boards/pins", note(2)]])).await;
+    assert_eq!(device.read(boards_and_pins()).await, [1, 9]);
+    device.told().await;
+    device.writes(json!([["add-triple", board(9), "boards/pins", note(2)]])).await;
+    assert_eq!(device.told().await, Some(vec![2, 9]));
+}
+
+/// A screen opened while a write waited, and has not read what that write
+/// hid: the board a note was on until another took its place, or the board of
+/// a note that was deleted. The write is taken back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_write_taken_back_had_hidden_is_named() {
+    let question = json!({"notes": {"board": {}}});
+    let across = Scope::of("notes").following(Follow::forward("notes/board"));
+    let scope = across.for_question(&query_hash(&question), None);
+    let device = Device::new().await;
+    let rows = vec![placed(1, 8), placed(2, 9), a_board(8, &[]), a_board(9, &[])];
+    device.answered(&question, answer(rows, None), 5).await;
+    for (steps, left) in [
+        (json!([["add-triple", note(1), "notes/board", board(9)]]), vec![1, 2, 9]),
+        (json!([["delete-entity", note(1), "notes"]]), vec![2, 9]),
+    ] {
+        let write = device.writes(steps).await;
+        assert_eq!(device.read(scope.clone()).await, left);
+        device.told().await;
+        device.reactor.discard_waiting(&[write]).await.expect("taken back");
+        let told = device.told().await.expect("so few are named");
+        assert!(told.contains(&1) && told.contains(&8), "{told:?}");
+    }
+}
+
+/// A question that nobody had open is asked again, and its answer is what is
+/// kept of it. Another answer had taken a note off the board meanwhile, and a
+/// screen that opened then has read the board without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_same_answer_links_to_again_is_named() {
+    let device = Device::new().await;
+    device.answered(&pinned(), pins_are(&[1, 2]), 5).await;
+    device.closes(&pinned()).await;
+    let texts = json!({"boards": {"pins": {"$": {"fields": ["text"]}}}});
+    device.answered(&texts, answer(vec![a_board(9, &[1]), says(&note(1), Vec::new())], None), 7).await;
+    device.closes(&texts).await;
+
+    device.reactor.subscribe(pinned()).await;
+    assert_eq!(device.read(boards_and_pins()).await, [1, 9]);
+    device.told().await;
+    // Somebody has pinned it there again.
+    device.answered(&pinned(), pins_are(&[1, 2]), 9).await;
+    assert_eq!(device.told().await, Some(vec![2, 9]));
+}
+
+// ---------------------------------------------------------------------------
 // Any story at all
 // ---------------------------------------------------------------------------
 
@@ -836,10 +908,14 @@ impl Question {
         }
     }
 
-    /// What a line of its screen says is there because something links to it.
-    fn linked(&self, line: &str) -> Option<String> {
-        let is_linked = matches!(self, Question::On(_) | Question::WithMine) || line.contains(": note ");
-        is_linked.then(|| line.split(" at ").next().unwrap_or(line).to_string())
+    /// Which of the rows it asks for by itself a line of its screen hangs on,
+    /// when the line is there because of a link.
+    fn hangs_on<'l>(&self, line: &'l str) -> Option<&'l str> {
+        match self {
+            Question::On(_) => line.split(" at ").next(),
+            Question::WithMine => Some(line),
+            _ => line.split_once(": note ").map(|(board, _)| board),
+        }
     }
 
     /// The server's answer to it.
@@ -1341,19 +1417,18 @@ impl Story {
     /// A screen that followed what it was told holds what one that opens now
     /// would read.
     ///
-    /// But for a note that lay here as it was when something came to link to
-    /// it: nobody names one until the server's answer holds it.
+    /// But for what lies across the links of a row that the server's answer
+    /// does not hold, and that this device made one of the question's: the
+    /// row alone is named, and the rest comes with the server's next answer.
     async fn the_screens_missed_nothing(&mut self) {
         for screen in &self.screens {
             let question = screen.question;
             let fresh = Screen::opens(question, &self.device).await;
             let (now, held) = (fresh.shows(), screen.shows());
-            let linked = |line: &String| question.linked(line);
-            let said: BTreeSet<String> = match self.had.get(&question) {
-                Some(state) => question.shows(&self.server.worlds[*state]).iter().filter_map(linked).collect(),
-                None => BTreeSet::new(),
-            };
-            let named = |line: &&String| linked(line).is_none_or(|there| said.contains(&there));
+            let said = self.had.get(&question).map(|state| question.shows(&self.server.worlds[*state]));
+            let answered: BTreeSet<&str> =
+                said.iter().flatten().map(|line| question.hangs_on(line).unwrap_or(line)).collect();
+            let named = |line: &&String| question.hangs_on(line).is_none_or(|row| answered.contains(row));
             let lacks: Vec<&String> = now.iter().filter(|line| !held.contains(line)).filter(named).collect();
             let has: Vec<&String> = held.iter().filter(|line| !now.contains(line)).collect();
             assert!(
