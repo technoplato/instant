@@ -2379,6 +2379,14 @@ impl FfiStore {
         self.block(self.reactor.host_note(&name))?.map_err(store_error)
     }
 
+    /// What the host keeps under each name that begins with `prefix`: for a
+    /// host that keeps a note for each thing of a kind and reads them all once,
+    /// when it opens the store.
+    pub fn host_notes(&self, prefix: String) -> Result<HashMap<String, String>, FfiError> {
+        self.called();
+        self.block(self.reactor.host_notes(&prefix))?.map_err(store_error)
+    }
+
     /// Keep `text` in the store under `name`, for the host's own use and read
     /// by nothing else, or nothing with `None`. On disk before this returns.
     pub fn keep_host_note(&self, name: String, text: Option<String>) -> Result<(), FfiError> {

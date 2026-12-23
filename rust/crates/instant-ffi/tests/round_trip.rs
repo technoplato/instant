@@ -3889,6 +3889,27 @@ fn what_the_host_notes_and_the_devices_names_are_there_at_the_next_open() {
     store.close();
 }
 
+#[test]
+fn the_hosts_notes_of_one_kind_are_read_together() {
+    let path = temp_store("host-notes-of-a-kind");
+    let open_it = || open(options(&path, "ws://127.0.0.1:9/never", FfiTransportMode::HostTransport)).0;
+    let store = open_it();
+    for name in ["list:b", "list:a", "list:", "list", "lis", "lists", "list;c", "LIST:d"] {
+        store.keep_host_note(name.into(), Some(format!("of {name}"))).unwrap();
+    }
+    store.close();
+
+    let store = open_it();
+    let lists = |names: &[&str]| -> HashMap<String, String> {
+        names.iter().map(|name| (name.to_string(), format!("of {name}"))).collect()
+    };
+    assert_eq!(store.host_notes("list:".into()).unwrap(), lists(&["list:", "list:a", "list:b"]));
+    store.keep_host_note("list:a".into(), None).unwrap();
+    assert_eq!(store.host_notes("list:".into()).unwrap(), lists(&["list:", "list:b"]));
+    assert_eq!(store.host_notes("page:".into()).unwrap(), HashMap::new());
+    store.close();
+}
+
 fn ffi_file(id: &str, created_at_ms: i64, local_path: &str) -> instant_ffi::FfiFile {
     instant_ffi::FfiFile {
         app_id: "app".into(),

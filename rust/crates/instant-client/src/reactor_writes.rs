@@ -909,6 +909,13 @@ impl Reactor {
         self.store().await?.read(move |tx| tx.host_note(&name)).await
     }
 
+    /// What the host keeps in the store under each name that begins with
+    /// `prefix`.
+    pub async fn host_notes(&self, prefix: &str) -> Result<HashMap<String, String>> {
+        let prefix = prefix.to_string();
+        self.store().await?.read(move |tx| tx.host_notes(&prefix)).await
+    }
+
     /// Keep `text` in the store for the host under `name`, or nothing with
     /// `None`: on disk before this returns.
     pub async fn keep_host_note(&self, name: &str, text: Option<String>) -> Result<()> {

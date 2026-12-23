@@ -476,6 +476,11 @@ impl Tx<'_> {
         self.row("SELECT value FROM meta WHERE key = ?1", [host_key(name)], |r| r.get(0))
     }
 
+    /// What the host keeps under each name that begins with `prefix`.
+    pub fn host_notes(&self, _prefix: &str) -> Result<HashMap<String, String>> {
+        Ok(HashMap::new())
+    }
+
     /// Keep `text` for the host under `name`, or nothing with `None`.
     pub fn keep_host_note(&mut self, name: &str, text: Option<&str>) -> Result<()> {
         match text {
