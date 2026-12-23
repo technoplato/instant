@@ -106,15 +106,10 @@ impl Touched {
             .any(|ns| self.namespaces.contains(ns))
     }
 
-    /// Whether these writes can change the answer of `query`.
-    pub(super) fn may_change(&self, query: &Value, attrs: &AttrsStore) -> bool {
-        if self.all {
-            return true;
-        }
-        if self.namespaces.is_empty() {
-            return false;
-        }
-        self.meets(&Reads::of(query, attrs))
+    /// Whether these writes can change the answer of a query that reads
+    /// `reads`: not when they touch nothing.
+    pub(super) fn may_change(&self, reads: &Reads) -> bool {
+        self.all || (!self.namespaces.is_empty() && self.meets(reads))
     }
 }
 
@@ -295,23 +290,23 @@ mod tests {
 
         let tags = serde_json::json!({"tags": {}});
         assert!(
-            !line.may_change(&tags, &attrs),
+            !line.may_change(&Reads::of(&tags, &attrs)),
             "tags never read a line"
         );
 
         let lines = serde_json::json!({"transcriptionSegments": {}});
-        assert!(line.may_change(&lines, &attrs));
+        assert!(line.may_change(&Reads::of(&lines, &attrs)));
 
         // Recordings with their segments nested: a line changes them.
         let nested = serde_json::json!({"recordings": {"segments": {}}});
-        assert!(line.may_change(&nested, &attrs));
-        assert!(!email.may_change(&nested, &attrs));
+        assert!(line.may_change(&Reads::of(&nested, &attrs)));
+        assert!(!email.may_change(&Reads::of(&nested, &attrs)));
 
         // A where path through two links reaches $users.
         let by_owner = serde_json::json!({"transcriptionSegments": {"$": {"where": {"or": [{"recording.owner.email": "x"}]}}}});
-        assert!(email.may_change(&by_owner, &attrs));
+        assert!(email.may_change(&Reads::of(&by_owner, &attrs)));
 
         // A query this cannot read is read whole.
-        assert!(line.may_change(&serde_json::json!("not an object"), &attrs));
+        assert!(line.may_change(&Reads::of(&serde_json::json!("not an object"), &attrs)));
     }
 }

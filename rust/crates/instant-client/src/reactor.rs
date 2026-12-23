@@ -84,6 +84,7 @@ use crate::frames::{ResultFrame, ResultKind};
 use crate::error::{ClientError, Result};
 use crate::failing::{self, Cause, Failure, Interruption, QueryFailure, ServerError};
 use crate::listener::Listener;
+use crate::persist::device::Facts;
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::query_data::QueryData;
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
@@ -112,6 +113,11 @@ mod page_rt;
 /// Which queries a write can change. In its own file.
 #[path = "reactor_touch.rs"]
 mod touch;
+
+/// What the device holds, beneath a write about a row that a query's answer
+/// has no word of. In its own file.
+#[path = "reactor_beneath.rs"]
+mod beneath;
 
 /// The attributes known, and by whose word. In its own file.
 #[path = "reactor_catalogs.rs"]
@@ -334,6 +340,19 @@ struct QuerySub {
     /// Who asked this query once, and waits for its answer
     /// (`reactor_once.rs`).
     readers: once::Readers,
+    /// [`QuerySub::shape`].
+    shape: ReadBy<Arc<Shape>>,
+    /// Rows that the server's last answer let go of, as it had them until
+    /// then: those a waiting write brings back ([`beneath::let_go`]).
+    last_word: HashMap<compact::Eid, Facts>,
+}
+
+/// What a query's text comes to by the attributes known, worked out once.
+struct Shape {
+    /// The namespaces its answer is read from.
+    reads: touch::Reads,
+    /// When what is known of a row is enough to judge the row by.
+    plain: Option<beneath::Plain>,
 }
 
 /// A query the server has failed or refused since it last answered it.
@@ -407,7 +426,16 @@ impl QuerySub {
             lent: None,
             owed: false,
             readers: once::Readers::default(),
+            shape: ReadBy::default(),
+            last_word: HashMap::new(),
         }
+    }
+
+    fn shape(&self, attrs: &AttrsStore) -> Arc<Shape> {
+        self.shape.get(attrs, || {
+            let reads = touch::Reads::of(&self.query, attrs);
+            Arc::new(Shape { reads, plain: beneath::Plain::of(&self.query, attrs) })
+        })
     }
 
     /// Start over from nothing: what was shown for want of the server's
@@ -805,6 +833,8 @@ pub struct ReactorState {
     writes: writes::Writes,
     /// What the device's one copy of every entity needs between changes.
     device: device_rt::DeviceState,
+    /// What lies in it beneath waiting writes (`reactor_beneath.rs`).
+    beneath: beneath::Beneath,
     /// Who waits for which stream frame (`reactor_streams.rs`).
     streams: stream_rt::StreamState,
 }
@@ -904,6 +934,7 @@ impl ReactorState {
             confirmed_write_threshold: options.confirmed_write_threshold,
             writes: writes::Writes::default(),
             device: device_rt::DeviceState::default(),
+            beneath: beneath::Beneath::default(),
             streams: stream_rt::StreamState::default(),
         }
     }
@@ -1602,8 +1633,12 @@ impl Reactor {
         let (reconnect_tx, reconnect_rx) = mpsc::unbounded_channel();
         let mut state = ReactorState::with_options(config, &options, clock);
         state.writes.connect(outgoing_tx.clone(), reconnect_tx.clone());
+        let state = Arc::new_cyclic(|this| {
+            state.beneath.brings_to(this.clone());
+            RwLock::new(state)
+        });
         Self {
-            state: Arc::new(RwLock::new(state)),
+            state,
             shutdown_tx: Mutex::new(None),
             outgoing_tx,
             outgoing_rx: Mutex::new(Some(outgoing_rx)),
@@ -3279,7 +3314,7 @@ impl Reactor {
         let attrs = s.catalogs.all();
         s.queries
             .iter()
-            .filter(|(hash, sub)| also.contains(hash) || touched.may_change(&sub.query, attrs))
+            .filter(|(hash, sub)| also.contains(hash) || touched.may_change(&sub.shape(attrs).reads))
             .map(|(hash, _)| hash.clone())
             .collect()
     }
@@ -3297,6 +3332,9 @@ impl Reactor {
     ///   write touched is the same row its subscribers already hold;
     /// - the attribute catalog is shared, and copied only for a query whose
     ///   pending writes add or change an attribute.
+    ///
+    /// A write about a row that the server's result has no word of goes over
+    /// what the device holds of the row (`reactor_beneath.rs`).
     fn recompute_queries(s: &mut ReactorState, hashes: &[String]) {
         let lent = Self::recompute_queries_lending(s, hashes, false);
         debug_assert!(lent.is_empty());
@@ -3313,6 +3351,8 @@ impl Reactor {
             catalogs,
             queries,
             pending_mutations,
+            writes,
+            beneath,
             ..
         } = s;
         // While nobody said any attribute, what is shown stays as it is.
@@ -3330,6 +3370,7 @@ impl Reactor {
             #[cfg(test)]
             tests::count_recompute();
             let processed_tx_id = sub.processed_tx_id;
+            let shape = sub.shape(attrs_store);
             let Some(store) = sub.server_store.as_mut() else { continue };
             if !sub.laid_by.as_ref().is_some_and(|by| Arc::ptr_eq(by, &attrs_store.attrs)) {
                 store.drop_pending();
@@ -3345,14 +3386,13 @@ impl Reactor {
             // (#3468): a write to a namespace the query never reads is not
             // put on its store, so it costs this query nothing when it comes
             // and nothing when it goes.
-            let reads = touch::Reads::of(&sub.query, attrs_store);
             let pending: Vec<&PendingMutation> = pending_mutations
                 .iter()
                 .filter(|mutation| {
                     !matches!(
                         (mutation.tx_id, processed_tx_id),
                         (Some(tx), Some(p)) if tx <= p
-                    ) && mutation.touches(attrs_store).meets(&reads)
+                    ) && mutation.touches(attrs_store).meets(&shape.reads)
                 })
                 .collect();
 
@@ -3407,11 +3447,8 @@ impl Reactor {
                 store.drop_pending();
             }
             // 3. The pending writes not on the store yet go on, oldest first.
-            let on = store.pending_writes().count();
-            for mutation in &pending[on..] {
-                store.begin_write(mutation.event_id);
-                store.transact_in_place(attrs, &mutation.steps_by(attrs));
-            }
+            let plain = shape.plain.as_ref().filter(|_| writes.keeps_results());
+            beneath.put_on(store, &pending, attrs, plain, &sub.last_word);
             if lend {
                 // The rebase is done; the answer is computed outside the
                 // lock. The catalog goes with it: the pending writes' own,
@@ -3447,6 +3484,7 @@ impl Reactor {
             Self::publish_answer(sub, answer);
             sub.tell_readers(attrs);
         }
+        beneath::look(s);
         lent
     }
 

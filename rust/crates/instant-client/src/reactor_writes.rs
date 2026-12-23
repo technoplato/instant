@@ -30,7 +30,7 @@
 //! from disk is never mistaken for one.
 
 use super::{
-    canonical_json, json_to_core_value, new_event_id, MutationError, Outgoing, PendingMutation,
+    beneath, canonical_json, json_to_core_value, new_event_id, MutationError, Outgoing, PendingMutation,
     PendingTx, Reactor, ReactorState, SessionCtx,
 };
 use crate::connection::{ClientOptions, ConnectionConfig};
@@ -363,13 +363,13 @@ impl QueuedWrite {
 
 /// A write on its way into the line.
 struct Entering {
-    client_event_id: String,
-    tx_steps: Value,
-    created_at_ms: i64,
+    /// Its number is given as it enters.
+    write: PendingMutation,
     on_disk: bool,
-    given: Given,
     /// The write whose place it takes, by its event id.
     over: Option<u64>,
+    /// What the device holds of the rows it may bring into an open query.
+    found: Option<beneath::Found>,
 }
 
 /// A write that waits for the server's answer ([`Reactor::waiting`]).
@@ -776,7 +776,7 @@ impl Reactor {
         steps: impl FnOnce(&mut ReactorState) -> Result<Value>,
     ) -> Result<QueuedWrite> {
         let given = self.given_to_be();
-        let (entering, turn, on_disk) = {
+        let (write, over, turn, on_disk) = {
             let mut s = self.state.write().await;
             let s = &mut *s;
             // The store takes a second insert under one id as the first
@@ -796,9 +796,18 @@ impl Reactor {
             let created_at_ms = s.writes.made_at(made_at_ms);
             let over = takes_place_of(s, &tx_steps, created_at_ms);
             let turn = s.writes.turns.take(over.as_ref().map(|(event_id, _)| *event_id), &s.writes.line);
+            let write = PendingMutation {
+                client_event_id,
+                tx_steps: core_steps(&tx_steps).into(),
+                tx_steps_json: tx_steps,
+                created_at_ms,
+                given,
+                ..Default::default()
+            };
+            let look = beneath::look_with(s, &write);
             let on_disk = s.writes.durable.as_ref().map(|durable| {
-                let slots = slots_of(&tx_steps, s.catalogs.all());
-                let (id, steps) = (client_event_id.clone(), tx_steps.to_string());
+                let slots = slots_of(&write.tx_steps_json, s.catalogs.all());
+                let (id, steps) = (write.client_event_id.clone(), write.tx_steps_json.to_string());
                 let over = over.as_ref().map(|(_, id)| id.clone());
                 durable.begin(move |tx| {
                     let write = NewWrite {
@@ -812,26 +821,20 @@ impl Reactor {
                         offered: given != Given::No,
                     };
                     match &over {
-                        Some(over) => tx.enqueue_over(over, &write, made),
-                        None => tx.enqueue_made(&write, made),
-                    }
+                        Some(over) => tx.enqueue_over(over, &write, made)?,
+                        None => tx.enqueue_made(&write, made)?,
+                    };
+                    Ok(look.map(|look| look.read(tx)))
                 })
             });
-            let entering = Entering {
-                client_event_id,
-                tx_steps,
-                created_at_ms,
-                on_disk: on_disk.is_some(),
-                given,
-                over: over.map(|(event_id, _)| event_id),
-            };
-            (entering, turn, on_disk)
+            (write, over.map(|(event_id, _)| event_id), turn, on_disk)
         };
-        if let Some(on_disk) = on_disk {
-            on_disk.await?;
-        }
+        let (on_disk, found) = match on_disk {
+            Some(on_disk) => (true, on_disk.await?),
+            None => (false, None),
+        };
         turn.arrive().await;
-        let queued = self.hold(entering).await;
+        let queued = self.hold(Entering { write, on_disk, over, found }).await;
         drop(turn);
         Ok(queued)
     }
@@ -970,25 +973,16 @@ impl Reactor {
         let (result_tx, result) = oneshot::channel();
         let mut s = self.state.write().await;
         let s = &mut *s;
+        let Entering { mut write, on_disk, over, found } = entering;
         let event_id = s.next_event_id;
         s.next_event_id += 1;
-        let client_event_id = entering.client_event_id;
-        if entering.on_disk {
+        write.event_id = event_id;
+        let client_event_id = write.client_event_id.clone();
+        if on_disk {
             s.writes.held.insert(client_event_id.clone());
         }
-        let mut write = PendingMutation {
-            event_id,
-            client_event_id: client_event_id.clone(),
-            tx_steps: core_steps(&entering.tx_steps).into(),
-            tx_steps_json: entering.tx_steps,
-            created_at_ms: entering.created_at_ms,
-            given: entering.given,
-            ..Default::default()
-        };
         // The one whose place it takes, unless its host took it back.
-        let over = entering
-            .over
-            .and_then(|over| s.pending_mutations.iter().rposition(|m| m.event_id == over));
+        let over = over.and_then(|over| s.pending_mutations.iter().rposition(|m| m.event_id == over));
         if let Some(over) = over {
             let gone = s.pending_mutations.remove(over);
             s.writes.held.remove(&gone.client_event_id);
@@ -1006,8 +1000,9 @@ impl Reactor {
             },
         );
         count_unanswered(s);
+        let anew = found.map_or_else(Vec::new, |found| beneath::came(s, found));
         // Shown by the queries that read what it writes, and no others (#3468).
-        Self::recompute_queries_touched(s, &touched, &[]);
+        Self::recompute_queries_touched(s, &touched, &anew);
         // The order on the wire is the order of the line. The write takes a
         // place in the queue of messages to send (under the state lock, so
         // in the order writes are made): with nothing on the wire it goes
@@ -1129,13 +1124,19 @@ impl Reactor {
         turn.arrive().await;
         let queued = self
             .hold(Entering {
-                client_event_id,
-                tx_steps,
-                created_at_ms,
+                write: PendingMutation {
+                    client_event_id,
+                    tx_steps: core_steps(&tx_steps).into(),
+                    tx_steps_json: tx_steps,
+                    created_at_ms,
+                    // The server was given it, and refused it.
+                    given: Given::Yes,
+                    ..Default::default()
+                },
                 on_disk: true,
-                // The server was given it, and refused it.
-                given: Given::Yes,
                 over: None,
+                // Read as it is shown.
+                found: None,
             })
             .await;
         drop(turn);
@@ -2720,6 +2721,7 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
     if s.writes.durable.is_none() {
         return;
     }
+    beneath::let_go(s, hash, diff.as_ref());
     note_shown(s, hash, diff.as_ref(), |_| true);
     let Some(standing) = s.queries.get(hash).map(|sub| sub.on_disk.standing.clone()) else { return };
     let mut left = diff.as_ref().map_or_else(Vec::new, |diff| diff.removed.clone());

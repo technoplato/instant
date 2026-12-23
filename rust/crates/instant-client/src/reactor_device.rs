@@ -67,7 +67,7 @@ use instant_core::value::Value as CoreValue;
 use tokio::sync::watch;
 
 use super::writes::AsOf;
-use super::{Attributes, PendingMutation, QuerySub, Reactor, ReactorState, Steps};
+use super::{beneath, Attributes, PendingMutation, QuerySub, Reactor, ReactorState, Steps};
 use crate::error::{ClientError, Result};
 use crate::persist::answered::{Answered, Asking, Link, Spoken, Told};
 use crate::persist::device::{name_of, Brought, Coverage, Follow, Kept, Leads, Rows, Scope};
@@ -401,8 +401,10 @@ pub(super) fn gather(s: &mut ReactorState, hash: &str, says: &CompactDiff, remov
         catalogs,
         queries,
         device,
+        beneath,
         ..
     } = s;
+    beneath::changed(beneath, queries, says.upserted.iter().map(|(id, _)| id).chain(removed), |_| 0);
     let attrs = catalogs.server()?;
     device.reads_by(attrs);
     let sub = queries.get(hash)?;
@@ -621,6 +623,7 @@ pub(super) fn restate(s: &mut ReactorState) {
     if again.is_empty() {
         return;
     }
+    beneath::changed(&mut s.beneath, &s.queries, doubts.keys(), |_| 0);
     let (changes, to_note) = (s.device.changes.clone(), s.device.to_note.clone());
     let rows = s.device.doubts.rows.clone();
     durable.submit_or(
@@ -720,6 +723,16 @@ pub(super) fn took(s: &mut ReactorState, members: &[String], tx_id: Option<i64>)
     let its_name = |m: &PendingMutation| is_member(m).then(|| m.client_event_id.clone());
     let names: Vec<String> = s.pending_mutations.iter().filter_map(its_name).collect();
     let named = named_by(taken.writes.iter().flat_map(|write| write.steps.iter()));
+    let mut own: HashMap<Eid, usize> = HashMap::new();
+    for id in taken.writes.iter().flat_map(|write| named_by(write.steps.iter())) {
+        *own.entry(id).or_default() += 1;
+    }
+    let own_on = |id: &Eid| own.get(id).copied().unwrap_or(0);
+    if taken.writes.iter().flat_map(|write| write.steps.iter()).any(|step| reaches_further(step)) {
+        beneath::any_changed(&mut s.beneath, &s.queries, own_on);
+    } else {
+        beneath::changed(&mut s.beneath, &s.queries, own.keys(), own_on);
+    }
     let (changes, lost_changes) = (s.device.changes.clone(), s.device.changes.clone());
     let not_kept = s.device.not_kept.clone();
     durable.submit_or(
@@ -765,23 +778,22 @@ fn linked_by<'s>(s: &ReactorState, steps: impl Iterator<Item = &'s Vec<CoreValue
     steps.filter(is_led).filter_map(|step| step.get(3).and_then(CoreValue::as_str)).map(Eid::of).collect()
 }
 
+/// Whether a step changes more than what it names: the holders of links to
+/// what it deletes and what goes with that, an entity it finds by a value, or
+/// the catalog the other writes are read by.
+fn reaches_further(step: &[CoreValue]) -> bool {
+    kind_of(step) == "delete-entity" || step.get(1).is_some_and(CoreValue::is_array) || step_changes_attrs(step)
+}
+
 /// A write entered the line. Called once the line is as it is now.
 ///
 /// What it names reads differently from here on, and the host is told at
-/// once. A delete changes more than it names: the holders of links to what
-/// it deletes, and what goes with it. So does a step that finds its entity
-/// by a value, and one that changes the catalog the other writes are read
-/// by.
+/// once. What it changes beside is worked out by the store.
 pub(super) fn wrote(s: &ReactorState, write: &PendingMutation) {
     let steps = write.steps_by(s.catalogs.all());
     s.device.changes.note(named_by(steps.iter()));
     s.device.changes.note(linked_by(s, steps.iter()));
-    let reaches = |step: &Vec<CoreValue>| {
-        step.first().and_then(CoreValue::as_str) == Some("delete-entity")
-            || step.get(1).is_some_and(CoreValue::is_array)
-            || step_changes_attrs(step)
-    };
-    if steps.iter().any(reaches) {
+    if steps.iter().any(|step| reaches_further(step)) {
         tell_what_is_reached(s);
     }
 }
@@ -1112,6 +1124,9 @@ impl Reactor {
         let ids: Vec<Eid> = entities.iter().map(|(id, _)| id.clone()).collect();
         let written = durable.run(move |tx| tx.device_import(entities)).await?;
         if written > 0 {
+            let s = &mut *self.state.write().await;
+            beneath::changed(&mut s.beneath, &s.queries, &ids, |_| 0);
+            beneath::look(s);
             changes.note(ids);
         }
         Ok(written)

@@ -344,7 +344,7 @@ fn judge(s: &ReactorState, place: usize) -> Verdict {
     // Rows can show a value that was set, and nothing else a step does.
     let sets_a_value = |place: &usize| slots.get(place).is_some_and(|slot| slot.said.is_some());
     let touched = write.touches(attrs);
-    let is_to_come = || s.queries.values().any(|sub| sub.is_unanswered() && touched.may_change(&sub.query, attrs));
+    let is_to_come = || s.queries.values().any(|sub| sub.is_unanswered() && touched.may_change(&sub.shape(attrs).reads));
     if unshown.iter().all(sets_a_value) && is_to_come() {
         return Verdict::TheRowsMayShowIt;
     }
