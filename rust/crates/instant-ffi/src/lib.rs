@@ -55,7 +55,6 @@ use instant_client::{
     DurableOptions, Failure, HostCommand, HostSocketDriver, HostSockets, Interruption, MutationError, PageInfo,
     PageLimit, PatchLog, QueryData, QueryState, QueuedWrite, Reactor, RefusedSummary, Retention, WhenFull,
 };
-use instant_core::attrs::AttrsStore;
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
 
@@ -256,43 +255,28 @@ pub struct FfiRoom {
     pub session_id: Option<String>,
 }
 
-/// A place in a query's order, as the server gave it.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiCursor {
-    /// The server's own cursor, as JSON: `[entity id, attribute id, value,
-    /// created-at in milliseconds]`. Handed back as it came.
-    pub tuple: String,
-    /// The attribute the query orders by, as the catalog names it:
-    /// `todos/title`. `None` when the catalog does not hold it.
-    pub attribute: Option<String>,
-}
-
 /// Where the page of a query's rows starts and ends, and whether there are
 /// rows before and after it, as the server said.
-#[derive(Debug, Clone, uniffi::Record)]
+///
+/// A cursor is the server's own, as JSON text: `[entity id, attribute id,
+/// value, created-at in milliseconds]`, of the attribute the query orders by.
+/// A host hands it back as it came, as the place another page starts after or
+/// ends before.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPageInfo {
     /// The first row of the page. `None` for a page with no rows.
-    pub start_cursor: Option<FfiCursor>,
+    pub start_cursor: Option<String>,
     /// The last row of the page.
-    pub end_cursor: Option<FfiCursor>,
+    pub end_cursor: Option<String>,
     pub has_next_page: bool,
     pub has_previous_page: bool,
 }
 
-impl FfiPageInfo {
-    /// Each end with the name `attrs` have for the attribute it orders by.
-    fn of(info: PageInfo, attrs: Option<&AttrsStore>) -> FfiPageInfo {
-        let cursor = |cursor: Option<instant_core::paging::Cursor>| {
-            cursor.map(|cursor| FfiCursor {
-                attribute: attrs
-                    .and_then(|attrs| attrs.get_attr(cursor.attr_id()))
-                    .map(|attr| format!("{}/{}", attr.fwd_etype(), attr.fwd_label())),
-                tuple: cursor.to_text(),
-            })
-        };
+impl From<PageInfo> for FfiPageInfo {
+    fn from(info: PageInfo) -> FfiPageInfo {
         FfiPageInfo {
-            start_cursor: cursor(info.start_cursor),
-            end_cursor: cursor(info.end_cursor),
+            start_cursor: info.start_cursor.map(|cursor| cursor.to_text()),
+            end_cursor: info.end_cursor.map(|cursor| cursor.to_text()),
             has_next_page: info.has_next_page,
             has_previous_page: info.has_previous_page,
         }
@@ -357,8 +341,7 @@ impl FfiAnswer {
                 let entities = persist::device::Rows { entities: answer.entities(), ..Default::default() };
                 let mut rows = Vec::new();
                 wire::encode_device_rows(&entities, &mut rows);
-                let info = key.and_then(|key| answer.page_info(key));
-                FfiAnswer::Rows { rows, page_info: info.map(|info| FfiPageInfo::of(info, Some(answer.attrs()))) }
+                FfiAnswer::Rows { rows, page_info: key.and_then(|key| answer.page_info(key)).map(Into::into) }
             }
             Some(Err(why)) => FfiAnswer::Failed { why: why.means.into(), message: why.message.clone() },
             None => FfiAnswer::Closed,
@@ -1183,13 +1166,6 @@ fn read_query(json: &str) -> Result<(serde_json::Value, Option<String>), FfiErro
 impl FfiStore {
     fn called(&self) {
         self.counters.calls_in.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Where a page starts and ends, each end with the name of the attribute
-    /// it orders by.
-    fn stated(&self, info: PageInfo) -> Result<FfiPageInfo, FfiError> {
-        let attrs = self.block(self.reactor.attrs_store())?;
-        Ok(FfiPageInfo::of(info, attrs.as_ref()))
     }
 
     /// Run `work` on the client's runtime and wait for it. Refused from one
@@ -2214,7 +2190,7 @@ impl FfiStore {
             return Ok(None);
         };
         let info = results.borrow().page_info(&key);
-        info.map(|info| self.stated(info)).transpose()
+        Ok(info.map(Into::into))
     }
 
     /// [`FfiStore::page_info`] of the result the store keeps for a query, as
@@ -2226,8 +2202,7 @@ impl FfiStore {
         self.called();
         let (query, key) = read_query(&query_json)?;
         let Some(key) = key else { return Ok(None) };
-        let info = self.block(self.reactor.kept_page_info(&query, &key))?;
-        info.map(|info| self.stated(info)).transpose()
+        Ok(self.block(self.reactor.kept_page_info(&query, &key))?.map(Into::into))
     }
 
     // -- rooms -----------------------------------------------------------------

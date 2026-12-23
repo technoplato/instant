@@ -71,11 +71,6 @@ impl ServerAnswer {
     pub fn processed_tx_id(&self) -> Option<i64> {
         self.0.processed_tx_id
     }
-
-    /// The attributes the answer is read by.
-    pub fn attrs(&self) -> &AttrsStore {
-        &self.0.attrs
-    }
 }
 
 impl fmt::Debug for ServerAnswer {

@@ -3726,11 +3726,9 @@ fn a_paged_querys_bounds_are_read_beside_its_rows() {
     let info = signals.until("the page's bounds", |_| store.page_info(subscription).unwrap());
     assert!(info.has_next_page && !info.has_previous_page);
     let (start, end) = (info.start_cursor.expect("a first row"), info.end_cursor.expect("a last row"));
-    // A cursor is the server's own, to hand back as it came, and the
-    // attribute it orders by is named as the catalog names it.
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&start.tuple).unwrap(), json!(["t1", id, "t1", 1001]));
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&end.tuple).unwrap(), json!(["t2", id, "t2", 1002]));
-    assert_eq!(end.attribute.as_deref(), Some("todos/id"));
+    // A cursor is the server's own, to hand back as it came.
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&start).unwrap(), json!(["t1", id, "t1", 1001]));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&end).unwrap(), json!(["t2", id, "t2", 1002]));
 
     // A query that is neither ordered nor paged has none, and a subscription
     // that never was is an error.
@@ -3802,8 +3800,7 @@ fn a_question_asked_once_is_answered_to_its_reader_and_nothing_of_it_is_kept() {
     let info = page_info.expect("the page's bounds");
     assert!(info.has_next_page && !info.has_previous_page);
     let end = info.end_cursor.expect("a last row");
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&end.tuple).unwrap(), json!(["t2", id, "t2", 1002]));
-    assert_eq!(end.attribute.as_deref(), Some("todos/id"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&end).unwrap(), json!(["t2", id, "t2", 1002]));
 
     assert_eq!(frame("remove-query", 0)["q"], page(2), "the server need not go on with it");
     store.flush().unwrap();
