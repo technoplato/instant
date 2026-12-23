@@ -1,0 +1,1431 @@
+//! What a host reads of the device's rows for a question, held to the
+//! server's last answer to that question.
+//!
+//! First one story for each reason a row is in a list, or is not. Then any
+//! story at all: a server that other devices change too, questions opened
+//! and closed, writes that wait, and frames that come late. A host that
+//! follows only what it is told must hold what a fresh read finds, and once
+//! the server has said everything, what the server's answer holds.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use super::tests::{attribute, hello, note, open, temp_dir, with_no_server};
+use super::*;
+use crate::durable::Durable;
+use crate::persist::device::{Facts, Follow};
+use crate::persist::page::{Order, Page};
+use crate::protocol::ServerMessage;
+use crate::reactor::query_hash;
+use crate::reactor::tests::deliver;
+
+fn board(n: u32) -> String {
+    format!("00000000-0000-4000-a000-{n:012}")
+}
+
+/// The number of a note, or of a board, by its id.
+fn number_of(id: &str) -> u32 {
+    id[24..].parse().expect("an id made here")
+}
+
+fn is_board(id: &str) -> bool {
+    id[19..].starts_with('a')
+}
+
+/// Notes say whose they are, where they stand and which board they are on. A
+/// board says which notes are pinned to it: that link lies in its own row.
+fn catalog() -> Vec<Value> {
+    let mut all: Vec<Value> = [
+        ("notes", "id"),
+        ("notes", "owner"),
+        ("notes", "at"),
+        ("notes", "text"),
+        ("boards", "id"),
+        ("boards", "name"),
+    ]
+    .map(|(space, name)| attribute(space, name, "blob", "one"))
+    .into();
+    let mut on = attribute("notes", "board", "ref", "one");
+    on["reverse-identity"] = json!(["r-notes-board", "boards", "notes"]);
+    let mut pins = attribute("boards", "pins", "ref", "many");
+    pins["reverse-identity"] = json!(["r-boards-pins", "notes", "pinnedTo"]);
+    all.extend([on, pins]);
+    all
+}
+
+fn by_place(descending: bool) -> Order {
+    Order { attr: "notes/at".to_string(), descending, one: true }
+}
+
+/// What an answer says of one entity.
+fn says(id: &str, facts: Vec<(&str, Value)>) -> Vec<Value> {
+    let space = if is_board(id) { "boards" } else { "notes" };
+    let own = (format!("{space}/id"), json!(id));
+    let facts = facts.into_iter().map(|(attr, value)| (attr.to_string(), value));
+    std::iter::once(own).chain(facts).map(|(attr, value)| json!([id, attr, value, 1])).collect()
+}
+
+/// An answer: its rows, and where its page ends when it is cut.
+fn answer(rows: Vec<Vec<Value>>, info: Option<Value>) -> Value {
+    let mut data = json!({"datalog-result": {"join-rows": [rows.concat()]}});
+    if let Some(info) = info {
+        data["page-info"] = json!({"notes": info});
+    }
+    json!([{"data": data}])
+}
+
+/// The notes of a read by ids that the question it was for shows. All that
+/// are here, when it was for none.
+fn shown(rows: &Rows) -> Vec<u32> {
+    let left_out: &[usize] = match &rows.left_out[..] {
+        [] => &[],
+        [Some(left_out)] => left_out,
+        other => panic!("it was for one question, and that is known: {other:?}"),
+    };
+    let entities = rows.entities.iter().enumerate();
+    numbers(entities.filter(|(at, _)| !left_out.contains(at)).map(|(_, (id, _))| id))
+}
+
+/// A client whose server is the test, and its store.
+struct Device {
+    reactor: Arc<Reactor>,
+    durable: Durable,
+}
+
+impl Device {
+    /// With a session open.
+    async fn new() -> Device {
+        let (reactor, durable) = with_no_server(catalog()).await;
+        let device = Device { reactor: Arc::new(reactor), durable };
+        deliver(&device.reactor, hello(catalog())).await;
+        device
+    }
+
+    /// With no session, on a store that may have been used before.
+    async fn offline(path: &Path) -> Device {
+        let (reactor, durable) = open(path).await;
+        reactor.declare_attrs(serde_json::from_value(json!(catalog())).expect("a catalog")).await;
+        Device { reactor, durable }
+    }
+
+    async fn online(path: &Path) -> Device {
+        let device = Device::offline(path).await;
+        deliver(&device.reactor, hello(catalog())).await;
+        device
+    }
+
+    /// The server's first answer to a question over this session, which
+    /// holds everything up to `upto`.
+    async fn answered(&self, question: &Value, result: Value, upto: i64) {
+        self.reactor.subscribe(question.clone()).await;
+        let (q, processed_tx_id) = (question.clone(), Some(upto));
+        let message = ServerMessage::AddQueryOk { q, result, processed_tx_id, version: None, processed_isn: None };
+        deliver(&self.reactor, message).await;
+    }
+
+    /// The server goes on to `upto`, and says which answers are others now.
+    async fn goes_on(&self, others: Vec<(&Value, Value)>, upto: i64) {
+        let others: Vec<Value> = others
+            .into_iter()
+            .map(|(question, result)| json!({"instaql-query": question, "instaql-result": result}))
+            .collect();
+        let message = ServerMessage::RefreshOk {
+            computations: Some(json!(others)),
+            attrs: None,
+            processed_tx_id: Some(upto),
+            processed_isn: None,
+        };
+        deliver(&self.reactor, message).await;
+    }
+
+    /// The server took the oldest write that waits.
+    async fn takes(&self, tx_id: Option<i64>) {
+        deliver(&self.reactor, ServerMessage::TransactOk { tx_id, isn: None }).await;
+    }
+
+    async fn writes(&self, steps: Value) -> String {
+        self.reactor.enqueue_write(steps).await.expect("a write that waits").event_id().to_string()
+    }
+
+    /// The device holds these notes of mine, and no screen shows them now.
+    async fn knows(&self, notes: &[u32], upto: i64) {
+        let every = json!({"notes": {}});
+        self.answered(&every, answer(notes.iter().map(|n| whole(*n)).collect(), None), upto).await;
+        self.reactor.unsubscribe(&every).await;
+        self.told().await;
+    }
+
+    async fn read(&self, scope: Scope) -> Vec<u32> {
+        let rows = self.reactor.device_read(scope).await.expect("read");
+        numbers(rows.entities.iter().map(|(id, _)| id))
+    }
+
+    /// Of these notes, those that are here, or that a question shows.
+    async fn by_id(&self, notes: &[u32], question: Option<&Value>) -> Vec<u32> {
+        let ids: Vec<String> = notes.iter().map(|n| note(*n)).collect();
+        let asked = question.into_iter().map(query_hash).collect();
+        shown(&self.reactor.device_entities(ids, asked).await.expect("read by ids"))
+    }
+
+    /// What the host is told to read again, once the store has done all it
+    /// was sent. `None`: everything it holds.
+    async fn told(&self) -> Option<Vec<u32>> {
+        self.durable.read(|_| Ok(())).await.expect("the store's thread");
+        let changed = self.reactor.take_device_changes().await;
+        (!changed.all).then(|| numbers(changed.ids.iter()))
+    }
+}
+
+fn numbers<'a>(ids: impl Iterator<Item = &'a Eid>) -> Vec<u32> {
+    let all: BTreeSet<u32> = ids.map(|id| number_of(&id.to_text().expect("an id made here"))).collect();
+    all.into_iter().collect()
+}
+
+// ---------------------------------------------------------------------------
+// One story for each reason
+// ---------------------------------------------------------------------------
+
+/// My notes by their place. It asks for few of their fields, so the device
+/// knows more of a note than this answer says, and keeps the note when the
+/// answer lets go of it.
+fn mine() -> Value {
+    json!({"notes": {"$": {"where": {"owner": "me"}, "order": {"at": "asc"}, "fields": ["at"]}}})
+}
+
+fn my_list() -> Scope {
+    Scope::of("notes").with("notes/owner", json!("me")).for_question(&query_hash(&mine()), Some(by_place(false)))
+}
+
+/// Mine, and at the place of its number: what the answer to [`mine`] says.
+fn of_mine(n: u32) -> Vec<Value> {
+    says(&note(n), vec![("notes/owner", json!("me")), ("notes/at", json!(n))])
+}
+
+fn mine_are(notes: &[u32]) -> Value {
+    answer(notes.iter().map(|n| of_mine(*n)).collect(), None)
+}
+
+/// The same with a field that [`mine`] does not ask for.
+fn whole(n: u32) -> Vec<Value> {
+    let mut all = of_mine(n);
+    all.push(json!([note(n), "notes/text", format!("note {n}"), 1]));
+    all
+}
+
+/// Another device gave note 2 away. The answer to my list says no more of
+/// that than that the note is not in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_the_answer_let_go_of_is_in_its_list_no_more() {
+    let dir = temp_dir("let-go");
+    let path = dir.join("store.sqlite");
+    let device = Device::online(&path).await;
+    device.knows(&[1, 2, 3], 5).await;
+    device.answered(&mine(), mine_are(&[1, 2, 3]), 5).await;
+    assert_eq!(device.read(my_list()).await, [1, 2, 3]);
+    device.told().await;
+
+    device.goes_on(vec![(&mine(), mine_are(&[1, 3]))], 6).await;
+    assert_eq!(device.told().await, Some(vec![2]));
+    assert_eq!(device.read(my_list()).await, [1, 3]);
+    assert_eq!(device.by_id(&[1, 2, 3], Some(&mine())).await, [1, 3]);
+    // The device still has the note, for whoever asks for it by its id.
+    assert_eq!(device.by_id(&[1, 2, 3], None).await, [1, 2, 3]);
+    drop(device);
+
+    // And so at the next launch, with no server to ask.
+    let device = Device::offline(&path).await;
+    assert_eq!(device.read(my_list()).await, [1, 3]);
+    assert_eq!(device.by_id(&[1, 2, 3], Some(&mine())).await, [1, 3]);
+    assert_eq!(device.by_id(&[1, 2, 3], None).await, [1, 2, 3]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Another question was asked later, and brought notes that the answer to
+/// my list is too old to hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_newer_than_the_answer_is_shown_until_the_answer_has_passed_it() {
+    let (every, mine) = (json!({"notes": {}}), mine());
+    // The server goes on, and my list stands as it was, or has one of them.
+    for (next, left) in [(None, vec![1]), (Some(mine_are(&[1, 2])), vec![1, 2])] {
+        let device = Device::new().await;
+        device.answered(&mine, mine_are(&[1]), 5).await;
+        assert_eq!(device.read(my_list()).await, [1]);
+        device.told().await;
+
+        device.answered(&every, answer(vec![whole(1), whole(2), whole(3)], None), 9).await;
+        assert_eq!(device.told().await, Some(vec![1, 2, 3]));
+        assert_eq!(device.by_id(&[1, 2, 3], Some(&mine)).await, [1, 2, 3]);
+        assert_eq!(device.read(my_list()).await, [1, 2, 3]);
+
+        // A frame of before they came says nothing of them.
+        device.goes_on(vec![], 8).await;
+        assert_eq!(device.told().await, Some(vec![]));
+
+        device.goes_on(next.into_iter().map(|next| (&mine, next)).collect(), 9).await;
+        assert_eq!(device.told().await, Some(vec![2, 3]));
+        assert_eq!(device.by_id(&[1, 2, 3], Some(&mine)).await, left);
+        assert_eq!(device.read(my_list()).await, left);
+    }
+}
+
+/// A note this device just made is in its list at once. It stays there when
+/// the server has taken it, and until the answer says whether it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_of_this_devices_is_in_its_list_until_the_answer_has_passed_it() {
+    let mine = mine();
+    // What the server said it was, and the frame that has passed it. It may
+    // not say, and is then taken for one that no answer so far holds.
+    for (taken_as, passed) in [(Some(8), 8), (None, 6)] {
+        for in_the_answer in [true, false] {
+            let device = Device::new().await;
+            device.answered(&mine, mine_are(&[1]), 5).await;
+            device.read(my_list()).await;
+            device.told().await;
+
+            let made = |n: u32| json!([
+                ["add-triple", note(n), "notes/id", note(n)],
+                ["add-triple", note(n), "notes/owner", "me"],
+                ["add-triple", note(n), "notes/at", n],
+            ]);
+            device.writes(made(2)).await;
+            assert_eq!(device.told().await, Some(vec![2]));
+            assert_eq!(device.by_id(&[2], Some(&mine)).await, [2]);
+            assert_eq!(device.read(my_list()).await, [1, 2]);
+
+            device.takes(taken_as).await;
+            device.told().await;
+            assert_eq!(device.by_id(&[2], Some(&mine)).await, [2]);
+            assert_eq!(device.read(my_list()).await, [1, 2]);
+            device.goes_on(vec![], passed - 1).await;
+            assert_eq!(device.told().await, Some(vec![]));
+
+            if in_the_answer {
+                device.goes_on(vec![(&mine, mine_are(&[1, 2]))], passed).await;
+                device.told().await;
+                assert_eq!(device.read(my_list()).await, [1, 2]);
+                // Another device deletes it.
+                device.goes_on(vec![(&mine, mine_are(&[1]))], passed + 1).await;
+            } else {
+                device.goes_on(vec![], passed).await;
+            }
+            assert_eq!(device.told().await, Some(vec![2]));
+            assert!(device.by_id(&[2], Some(&mine)).await.is_empty());
+            assert_eq!(device.read(my_list()).await, [1]);
+        }
+    }
+}
+
+/// A question nobody asked before shows what the device has for it, and the
+/// server's first answer has the last word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_never_answered_shows_what_the_device_has_until_it_is() {
+    let device = Device::new().await;
+    device.knows(&[1, 2, 3], 5).await;
+    assert_eq!(device.read(my_list()).await, [1, 2, 3]);
+    assert_eq!(device.by_id(&[1, 2, 3], Some(&mine())).await, [1, 2, 3]);
+
+    device.answered(&mine(), mine_are(&[1, 2]), 6).await;
+    assert_eq!(device.told().await, Some(vec![3]));
+    assert_eq!(device.by_id(&[1, 2, 3], Some(&mine())).await, [1, 2]);
+    assert_eq!(device.read(my_list()).await, [1, 2]);
+}
+
+/// An answer that is one page says nothing of what comes after it, and all
+/// there is to say of what stands before its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_may_lie_past_the_end_of_a_page_is_shown_and_what_lies_before_it_is_not() {
+    for descending in [false, true] {
+        let order = if descending { "desc" } else { "asc" };
+        let two = json!({"notes": {"$": {
+            "where": {"owner": "me"}, "order": {"at": order}, "limit": 2, "fields": ["at"],
+        }}});
+        // Notes 1 to 5, and the page holds 2 and 4: they end it either way.
+        let (first, last) = if descending { (4, 2) } else { (2, 4) };
+        let ends = |n: u32| json!([note(n), "notes/at", n, 1]);
+        let page_info = |more: bool| {
+            json!({"start-cursor": ends(first), "end-cursor": ends(last),
+                   "has-next-page?": more, "has-previous-page?": false})
+        };
+        let list = |keep: usize| {
+            Scope::of("notes")
+                .with("notes/owner", json!("me"))
+                .paged(Page { order: Some(by_place(descending)), keep: Some(keep), ..Page::default() })
+                .for_question(&query_hash(&two), Some(by_place(descending)))
+        };
+        let rows = || vec![of_mine(first), of_mine(last)];
+
+        let device = Device::new().await;
+        device.knows(&[1, 2, 3, 4, 5], 5).await;
+        device.answered(&two, answer(rows(), Some(page_info(true))), 5).await;
+        let past = if descending { 1 } else { 5 };
+        let mut all = vec![2, 4, past];
+        all.sort();
+        assert_eq!(device.read(list(3)).await, all);
+        assert_eq!(device.by_id(&[1, 2, 3, 4, 5], Some(&two)).await, all);
+        // A host that keeps more of it than the server's page was long.
+        assert_eq!(device.read(list(9)).await, all);
+        device.told().await;
+
+        // One that stands where the page ends may come after it.
+        let beside = json!([
+            ["add-triple", note(6), "notes/id", note(6)],
+            ["add-triple", note(6), "notes/owner", "me"],
+            ["add-triple", note(6), "notes/at", last],
+        ]);
+        device.writes(beside).await;
+        device.takes(Some(6)).await;
+        device.goes_on(vec![], 7).await;
+        device.told().await;
+        all.push(6);
+        assert_eq!(device.read(list(4)).await, all);
+        assert_eq!(device.by_id(&[1, 2, 3, 4, 5, 6], Some(&two)).await, all);
+
+        // The same two are now all there is.
+        device.goes_on(vec![(&two, answer(rows(), Some(page_info(false))))], 8).await;
+        assert_eq!(device.told().await, Some(vec![past, 6]));
+        assert_eq!(device.by_id(&[1, 2, 3, 4, 5, 6], Some(&two)).await, [2, 4]);
+        assert_eq!(device.read(list(3)).await, [2, 4]);
+    }
+}
+
+/// Boards with the notes that say they are on them.
+fn boards() -> Value {
+    json!({"boards": {"notes": {"$": {"fields": ["at"]}}}})
+}
+
+/// Boards with the notes pinned to them.
+fn pinned() -> Value {
+    json!({"boards": {"pins": {"$": {"fields": ["at"]}}}})
+}
+
+/// A note that says which board it is on.
+fn placed(n: u32, on: u32) -> Vec<Value> {
+    says(&note(n), vec![("notes/at", json!(n)), ("notes/board", json!(board(on)))])
+}
+
+/// A board, and the notes pinned to it.
+fn a_board(n: u32, pins: &[u32]) -> Vec<Value> {
+    let mut facts = vec![("boards/name", json!(format!("board {n}")))];
+    facts.extend(pins.iter().map(|pin| ("boards/pins", json!(note(*pin)))));
+    says(&board(n), facts)
+}
+
+impl Device {
+    /// The notes `scope` reaches across its link.
+    async fn across(&self, scope: Scope) -> Vec<u32> {
+        let rows = self.reactor.device_read(scope).await.expect("read");
+        let ids = rows.entities.iter().map(|(id, _)| id);
+        numbers(ids.filter(|id| !is_board(&id.to_text().expect("an id made here"))))
+    }
+}
+
+/// The answer has the last word on which notes are on a board it holds. Of
+/// a board it does not hold it says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_across_a_link_is_shown_only_as_the_answer_has_it() {
+    let (question, every) = (boards(), json!({"boards": {}}));
+    let across = |follow: Follow| Scope::of("boards").following(follow).for_question(&query_hash(&question), None);
+    let on_it = || Follow::reverse("notes/board");
+    let device = Device::new().await;
+    // Notes 1 and 2 on board 1, and note 3 on board 2.
+    let all = answer(vec![a_board(1, &[]), a_board(2, &[]), placed(1, 1), placed(2, 1), placed(3, 2)], None);
+    device.answered(&question, all, 5).await;
+    assert_eq!(device.across(across(on_it())).await, [1, 2, 3]);
+    device.told().await;
+
+    // Note 2 is taken off its board. Board 2 goes with its note, but for
+    // what another screen says of both.
+    device.answered(&every, answer(vec![a_board(1, &[]), a_board(2, &[])], None), 5).await;
+    device.knows(&[1, 2, 3], 5).await;
+    device.goes_on(vec![(&question, answer(vec![a_board(1, &[]), placed(1, 1)], None))], 6).await;
+    device.told().await;
+    assert_eq!(device.across(across(on_it())).await, [1]);
+    assert_eq!(device.by_id(&[1, 2, 3], Some(&question)).await, [1]);
+
+    // The other screen brings board 2 again, at a later time.
+    device.goes_on(vec![(&every, answer(vec![a_board(1, &[]), a_board(3, &[])], None))], 7).await;
+    device.reactor.unsubscribe(&question).await;
+    device.goes_on(vec![(&every, answer(vec![a_board(1, &[]), a_board(2, &[]), a_board(3, &[])], None))], 8).await;
+    assert_eq!(device.across(across(on_it())).await, [1, 3], "what is on a board the answer does not hold");
+
+    // A link that is read only to filter by brings every note there is
+    // across it: the answer does not say which ones let the board in.
+    assert_eq!(device.across(across(on_it().to_filter())).await, [1, 2, 3]);
+}
+
+/// A board's own row says which notes are pinned to it. What this device
+/// pinned is shown though the note itself is an old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_linked_to_since_the_answer_is_shown_until_the_answer_has_passed_the_link() {
+    let question = pinned();
+    let scope = || {
+        let across = Scope::of("boards").following(Follow::forward("boards/pins"));
+        across.for_question(&query_hash(&question), None)
+    };
+    let of_note = |n: u32| says(&note(n), vec![("notes/at", json!(n))]);
+    let pins = |pins: &[u32]| {
+        let mut rows = vec![a_board(1, pins)];
+        rows.extend(pins.iter().map(|pin| of_note(*pin)));
+        rows
+    };
+    for in_the_answer in [true, false] {
+        let device = Device::new().await;
+        device.knows(&[1, 2], 5).await;
+        device.answered(&question, answer(pins(&[1]), None), 5).await;
+        assert_eq!(device.across(scope()).await, [1]);
+        device.told().await;
+
+        device.writes(json!([["add-triple", board(1), "boards/pins", note(2)]])).await;
+        assert_eq!(device.across(scope()).await, [1, 2], "while it waits");
+        device.takes(Some(8)).await;
+        assert_eq!(device.across(scope()).await, [1, 2], "once the server has it");
+        device.told().await;
+
+        // The next answer has it, or another device took it off since, which
+        // changes nothing in what the server last said of board 1.
+        let (mut rows, upto) = if in_the_answer { (pins(&[1, 2]), 8) } else { (pins(&[1]), 9) };
+        rows.push(a_board(2, &[]));
+        device.goes_on(vec![(&question, answer(rows, None))], upto).await;
+        assert!(device.told().await.expect("so few are named").contains(&2));
+        assert_eq!(device.across(scope()).await, if in_the_answer { vec![1, 2] } else { vec![1] });
+    }
+}
+
+/// The first answer to a question says what is pinned to a board that lay
+/// here with its notes, and nothing said yet that these are linked. The rows
+/// of the notes change in nothing: the host is told of them all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_first_answer_links_to_is_named_though_its_row_is_as_it_was() {
+    let question = pinned();
+    let scope = || {
+        let across = Scope::of("boards").following(Follow::forward("boards/pins"));
+        across.for_question(&query_hash(&question), None)
+    };
+    let of_note = |n: u32| says(&note(n), vec![("notes/at", json!(n))]);
+    let device = Device::new().await;
+    device.answered(&json!({"boards": {}}), answer(vec![a_board(1, &[])], None), 5).await;
+    device.answered(&json!({"notes": {}}), answer(vec![of_note(1), of_note(2)], None), 5).await;
+    assert_eq!(device.across(scope()).await, Vec::<u32>::new());
+    device.told().await;
+
+    device.answered(&question, answer(vec![a_board(1, &[1, 2]), of_note(1), of_note(2)], None), 5).await;
+    assert_eq!(device.told().await, Some(vec![1, 2]));
+    assert_eq!(device.by_id(&[1, 2], Some(&question)).await, [1, 2]);
+    assert_eq!(device.across(scope()).await, [1, 2]);
+}
+
+/// While a device records, the server says something at every line. A frame
+/// after which nothing on the screen has to go costs the store nothing, and
+/// a host is told of a row that goes once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_that_leaves_every_row_shown_asks_the_store_nothing() {
+    let (every, mine) = (json!({"notes": {}}), mine());
+    let device = Device::new().await;
+    device.answered(&mine, mine_are(&[1, 2]), 5).await;
+    device.read(my_list()).await;
+    device.answered(&every, answer(vec![whole(1), whole(2), whole(3)], None), 9).await;
+    assert_eq!(device.read(my_list()).await, [1, 2, 3]);
+    device.told().await;
+
+    // Whether the store is sent anything by a frame: it is kept from doing
+    // it, so that what it was sent is still there to be seen.
+    let sends = async |others: Vec<(&Value, Value)>, upto: i64| {
+        let (let_go, busy) = std::sync::mpsc::channel::<()>();
+        let at_something_else = device.durable.begin_read(move |_| {
+            let _ = busy.recv();
+            Ok(())
+        });
+        device.goes_on(others, upto).await;
+        let sent = Arc::strong_count(&device.reactor.state.read().await.device.to_note) > 1;
+        let_go.send(()).expect("the store waits for it");
+        at_something_else.await.expect("the store goes on");
+        sent
+    };
+    assert!(!sends(vec![], 7).await, "note 3 may be shown until 9");
+    assert!(sends(vec![], 9).await);
+    assert_eq!(device.told().await, Some(vec![3]));
+    assert!(!sends(vec![], 10).await, "nothing is shown beside the answer now");
+
+    // Row 2 left the answer, then row 1 changes: each is told as it does.
+    assert!(sends(vec![(&mine, mine_are(&[1]))], 11).await);
+    assert_eq!(device.told().await, Some(vec![2]));
+    let moved = says(&note(1), vec![("notes/owner", json!("me")), ("notes/at", json!(7))]);
+    assert!(sends(vec![(&mine, answer(vec![moved], None))], 12).await);
+    assert_eq!(device.told().await, Some(vec![1]));
+}
+
+/// The disk may refuse an answer. The device's copy of it is then an older
+/// one, and is not taken for as new as what the server said since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_the_disk_refused_hides_nothing_newer_than_the_one_it_holds() {
+    let (every, mine) = (json!({"notes": {}}), mine());
+    let device = Device::new().await;
+    device.answered(&mine, mine_are(&[1, 2]), 5).await;
+    device.answered(&every, answer(vec![whole(1), whole(2)], None), 5).await;
+    assert_eq!(device.read(my_list()).await, [1, 2]);
+
+    let refused = format!(
+        "CREATE TEMP TRIGGER no BEFORE UPDATE ON main.queries WHEN OLD.hash = '{}' \
+         BEGIN SELECT RAISE(ABORT, 'no'); END",
+        query_hash(&mine)
+    );
+    device.durable.run(move |tx| tx.exec(&refused, ()).map(|_| ())).await.expect("a trigger");
+    let all = || answer(vec![whole(1), whole(2), whole(3)], None);
+    device.goes_on(vec![(&every, all()), (&mine, mine_are(&[1, 2, 3]))], 6).await;
+    assert_eq!(device.read(my_list()).await, [1, 2, 3]);
+    device.goes_on(vec![], 7).await;
+    assert_eq!(device.read(my_list()).await, [1, 2, 3]);
+    device.told().await;
+
+    // It takes the next one, whole.
+    device.durable.run(|tx| tx.exec("DROP TRIGGER temp.no", ()).map(|_| ())).await.expect("no trigger");
+    device.goes_on(vec![(&mine, mine_are(&[1, 3]))], 8).await;
+    assert_ne!(device.told().await, Some(vec![]));
+    assert_eq!(device.read(my_list()).await, [1, 3]);
+}
+
+// ---------------------------------------------------------------------------
+// Any story at all
+// ---------------------------------------------------------------------------
+
+/// Numbers without a pattern, the same at every run.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % n
+    }
+
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+
+    fn of<T: Clone>(&mut self, all: &[T]) -> Option<T> {
+        (!all.is_empty()).then(|| all[self.below(all.len() as u64) as usize].clone())
+    }
+}
+
+/// Notes and boards: all the server has, or what a host holds of them.
+#[derive(Clone, Debug, Default)]
+struct World {
+    notes: BTreeMap<u32, Note>,
+    /// Each with the notes pinned to it.
+    boards: BTreeMap<u32, BTreeSet<u32>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Note {
+    mine: bool,
+    at: u32,
+    text: u32,
+    on: Option<u32>,
+}
+
+impl World {
+    /// What rows of the device's say.
+    fn of<'a>(rows: impl Iterator<Item = (&'a String, &'a Facts)>) -> World {
+        let mut world = World::default();
+        for (id, facts) in rows {
+            let said = |attr: &str| facts.iter().find(|fact| &*fact.attr == attr).map(|fact| fact.value.to_json());
+            let number = |attr: &str| said(attr).and_then(|value| value.as_u64()).unwrap_or(0) as u32;
+            let linked = |attr: &str| {
+                let links = facts.iter().filter(|fact| &*fact.attr == attr);
+                links.map(|fact| number_of(&fact.value.to_eid().to_text().expect("an id made here"))).collect()
+            };
+            if is_board(id) {
+                world.boards.insert(number_of(id), linked("boards/pins"));
+            } else {
+                let on: BTreeSet<u32> = linked("notes/board");
+                let note = Note {
+                    mine: said("notes/owner") == Some(json!("me")),
+                    at: number("notes/at"),
+                    text: number("notes/text"),
+                    on: on.first().copied(),
+                };
+                world.notes.insert(number_of(id), note);
+            }
+        }
+        world
+    }
+}
+
+/// What one write does, of this device's or another's.
+#[derive(Clone, Debug)]
+enum Change {
+    Make { n: u32, mine: bool, at: u32, on: Option<u32> },
+    Give { n: u32, mine: bool },
+    Move { n: u32, at: u32 },
+    Say { n: u32, text: u32 },
+    Put { n: u32, on: u32 },
+    Delete { n: u32 },
+    Hang { board: u32 },
+    Clear { board: u32 },
+    Pin { board: u32, n: u32 },
+    Unpin { board: u32, n: u32 },
+}
+
+impl Change {
+    /// Change the server's world. `false`: what it is about is not there,
+    /// and the server refuses it.
+    fn done(&self, world: &mut World) -> bool {
+        if let Change::Make { n, mine, at, on } = *self {
+            if on.is_some_and(|on| !world.boards.contains_key(&on)) {
+                return false;
+            }
+            return world.notes.insert(n, Note { mine, at, text: 0, on }).is_none();
+        }
+        match *self {
+            Change::Make { .. } => true,
+            Change::Hang { board } => world.boards.insert(board, BTreeSet::new()).is_none(),
+            Change::Clear { board } => {
+                for note in world.notes.values_mut().filter(|note| note.on == Some(board)) {
+                    note.on = None;
+                }
+                world.boards.remove(&board).is_some()
+            }
+            Change::Delete { n } => {
+                for pins in world.boards.values_mut() {
+                    pins.remove(&n);
+                }
+                world.notes.remove(&n).is_some()
+            }
+            Change::Pin { board, n } | Change::Unpin { board, n } => {
+                let there = world.notes.contains_key(&n);
+                let Some(pins) = world.boards.get_mut(&board).filter(|_| there) else { return false };
+                pins.remove(&n);
+                if let Change::Pin { .. } = self {
+                    pins.insert(n);
+                }
+                true
+            }
+            Change::Put { on, .. } if !world.boards.contains_key(&on) => false,
+            Change::Give { n, .. } | Change::Move { n, .. } | Change::Say { n, .. } | Change::Put { n, .. } => {
+                let Some(note) = world.notes.get_mut(&n) else { return false };
+                match *self {
+                    Change::Give { mine, .. } => note.mine = mine,
+                    Change::Move { at, .. } => note.at = at,
+                    Change::Say { text, .. } => note.text = text,
+                    Change::Put { on, .. } => note.on = Some(on),
+                    _ => unreachable!("matched above"),
+                }
+                true
+            }
+        }
+    }
+
+    /// The note it changes.
+    fn of_note(&self) -> Option<u32> {
+        match *self {
+            Change::Hang { .. } | Change::Clear { .. } => None,
+            Change::Make { n, .. }
+            | Change::Give { n, .. }
+            | Change::Move { n, .. }
+            | Change::Say { n, .. }
+            | Change::Put { n, .. }
+            | Change::Delete { n }
+            | Change::Pin { n, .. }
+            | Change::Unpin { n, .. } => Some(n),
+        }
+    }
+
+    fn steps(&self) -> Value {
+        let whose = |mine: bool| if mine { "me" } else { "them" };
+        match *self {
+            Change::Make { n, mine, at, on } => {
+                let id = note(n);
+                let mut steps = vec![
+                    json!(["add-triple", id, "notes/id", id]),
+                    json!(["add-triple", id, "notes/owner", whose(mine)]),
+                    json!(["add-triple", id, "notes/at", at]),
+                    json!(["add-triple", id, "notes/text", 0]),
+                ];
+                steps.extend(on.map(|on| json!(["add-triple", id, "notes/board", board(on)])));
+                json!(steps)
+            }
+            Change::Give { n, mine } => json!([["add-triple", note(n), "notes/owner", whose(mine)]]),
+            Change::Move { n, at } => json!([["add-triple", note(n), "notes/at", at]]),
+            Change::Say { n, text } => json!([["add-triple", note(n), "notes/text", text]]),
+            Change::Put { n, on } => json!([["add-triple", note(n), "notes/board", board(on)]]),
+            Change::Delete { n } => json!([["delete-entity", note(n), "notes"]]),
+            Change::Hang { board: n } => {
+                json!([["add-triple", board(n), "boards/id", board(n)], ["add-triple", board(n), "boards/name", n]])
+            }
+            Change::Clear { board: n } => json!([["delete-entity", board(n), "boards"]]),
+            Change::Pin { board: on, n } => json!([["add-triple", board(on), "boards/pins", note(n)]]),
+            Change::Unpin { board: on, n } => json!([["retract-triple", board(on), "boards/pins", note(n)]]),
+        }
+    }
+}
+
+/// What a screen asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Question {
+    /// My notes by their place, few of their fields.
+    Mine,
+    /// The first so many of them, or the last.
+    Page { most: usize, last: bool },
+    /// Every note, and all it says.
+    Every,
+    One(u32),
+    OnBoards,
+    Pinned,
+}
+
+impl Question {
+    fn asks(&self) -> Value {
+        match self {
+            Question::Mine => mine(),
+            Question::Page { most, last } => json!({"notes": {"$": {
+                "where": {"owner": "me"},
+                "order": {"at": if *last { "desc" } else { "asc" }},
+                "limit": most,
+                "fields": ["at"],
+            }}}),
+            Question::Every => json!({"notes": {}}),
+            Question::One(n) => json!({"notes": {"$": {"where": {"id": note(*n)}}}}),
+            Question::OnBoards => boards(),
+            Question::Pinned => pinned(),
+        }
+    }
+
+    fn key(&self) -> String {
+        query_hash(&self.asks())
+    }
+
+    /// How a host reads the device for it.
+    fn scope(&self) -> Scope {
+        let my_notes = || Scope::of("notes").with("notes/owner", json!("me"));
+        let (scope, order) = match self {
+            Question::Mine => (my_notes(), Some(by_place(false))),
+            Question::Page { most, last } => {
+                let page = Page { order: Some(by_place(*last)), keep: Some(most + 1), ..Page::default() };
+                (my_notes().paged(page), Some(by_place(*last)))
+            }
+            Question::Every => (Scope::of("notes"), None),
+            Question::One(n) => (Scope::of("notes").with("notes/id", json!(note(*n))), None),
+            Question::OnBoards => (Scope::of("boards").following(Follow::reverse("notes/board")), None),
+            Question::Pinned => (Scope::of("boards").following(Follow::forward("boards/pins")), None),
+        };
+        scope.for_question(&self.key(), order)
+    }
+
+    fn is_bounded(&self) -> bool {
+        matches!(self, Question::Page { .. })
+    }
+
+    /// The notes it is about, in its order, and whether more follow.
+    fn notes(&self, world: &World) -> (Vec<u32>, bool) {
+        let mut mine: Vec<u32> = world.notes.iter().filter(|(_, note)| note.mine).map(|(n, _)| *n).collect();
+        mine.sort_by_key(|n| world.notes[n].at);
+        match self {
+            Question::Mine => (mine, false),
+            Question::Page { most, last } => {
+                if *last {
+                    mine.reverse();
+                }
+                let more = mine.len() > *most;
+                mine.truncate(*most);
+                (mine, more)
+            }
+            Question::One(n) => (world.notes.contains_key(n).then_some(*n).into_iter().collect(), false),
+            Question::Every => (world.notes.keys().copied().collect(), false),
+            Question::OnBoards | Question::Pinned => (Vec::new(), false),
+        }
+    }
+
+    /// The notes across a board's link.
+    fn across(&self, world: &World, board: u32) -> Vec<u32> {
+        match self {
+            Question::OnBoards => {
+                world.notes.iter().filter(|(_, note)| note.on == Some(board)).map(|(n, _)| *n).collect()
+            }
+            _ => world.boards[&board].iter().copied().filter(|n| world.notes.contains_key(n)).collect(),
+        }
+    }
+
+    /// What its screen shows of a world, line by line.
+    fn shows(&self, world: &World) -> Vec<String> {
+        match self {
+            Question::Mine | Question::Page { .. } => {
+                self.notes(world).0.iter().map(|n| format!("note {n} at {}", world.notes[n].at)).collect()
+            }
+            Question::Every | Question::One(_) => {
+                let line = |n: &u32| {
+                    let Note { mine, at, text, .. } = &world.notes[n];
+                    format!("note {n} at {at} says {text}, mine: {mine}")
+                };
+                self.notes(world).0.iter().map(line).collect()
+            }
+            Question::OnBoards | Question::Pinned => {
+                let mut lines = Vec::new();
+                for board in world.boards.keys() {
+                    lines.push(format!("board {board}"));
+                    for n in self.across(world, *board) {
+                        lines.push(format!("board {board}: note {n} at {}", world.notes[&n].at));
+                    }
+                }
+                lines
+            }
+        }
+    }
+
+    /// The server's answer to it.
+    fn answer(&self, world: &World) -> Value {
+        let whose = |n: &u32| ("notes/owner", json!(if world.notes[n].mine { "me" } else { "them" }));
+        let at = |n: &u32| ("notes/at", json!(world.notes[n].at));
+        match self {
+            Question::Mine | Question::Page { .. } => {
+                let (notes, more) = self.notes(world);
+                let ends = |n: Option<&u32>| n.map(|n| json!([note(*n), "notes/at", world.notes[n].at, 1]));
+                let info = json!({
+                    "start-cursor": ends(notes.first()), "end-cursor": ends(notes.last()),
+                    "has-next-page?": more, "has-previous-page?": false,
+                });
+                answer(notes.iter().map(|n| says(&note(*n), vec![whose(n), at(n)])).collect(), Some(info))
+            }
+            Question::Every | Question::One(_) => {
+                let text = |n: &u32| ("notes/text", json!(world.notes[n].text));
+                let rows = self.notes(world).0;
+                answer(rows.iter().map(|n| says(&note(*n), vec![whose(n), at(n), text(n)])).collect(), None)
+            }
+            Question::OnBoards | Question::Pinned => {
+                let mut rows = Vec::new();
+                for on in world.boards.keys() {
+                    let there = self.across(world, *on);
+                    match self {
+                        Question::Pinned => {
+                            rows.push(a_board(*on, &there));
+                            rows.extend(there.iter().map(|n| says(&note(*n), vec![at(n)])));
+                        }
+                        _ => {
+                            rows.push(a_board(*on, &[]));
+                            let link = ("notes/board", json!(board(*on)));
+                            rows.extend(there.iter().map(|n| says(&note(*n), vec![at(n), link.clone()])));
+                        }
+                    }
+                }
+                answer(rows, None)
+            }
+        }
+    }
+}
+
+/// A server as Instant's is: it looks at every open question again after
+/// something changed, each at a state of its own, and says in one frame which
+/// answers are others, and a state that none of them is older than.
+struct Server {
+    /// Its world after each transaction, the first an empty one.
+    worlds: Vec<World>,
+    /// What each open question was last told, and as of which transaction.
+    open: BTreeMap<Question, (usize, Value)>,
+    /// The state every frame so far has reached.
+    reached: usize,
+    /// What it sent and the device has not had yet.
+    wire: VecDeque<Frame>,
+}
+
+enum Frame {
+    Answers(Question, Value, usize, i64),
+    GoesOn(Vec<(Question, Value, usize)>, i64),
+    Takes(i64),
+}
+
+/// The number of the transaction that left the server's world in a state.
+fn number(state: usize) -> i64 {
+    state as i64 + 1
+}
+
+impl Server {
+    fn now(&self) -> usize {
+        self.worlds.len() - 1
+    }
+
+    /// One transaction. `false`: refused, and nothing is changed.
+    fn takes(&mut self, change: &Change) -> bool {
+        let mut world = self.worlds[self.now()].clone();
+        let taken = change.done(&mut world);
+        if taken {
+            self.worlds.push(world);
+        }
+        taken
+    }
+
+    fn some_state_since(&self, rng: &mut Rng, state: usize) -> usize {
+        state + rng.below((self.now() - state + 1) as u64) as usize
+    }
+
+    /// The device asks something.
+    fn is_asked(&mut self, rng: &mut Rng, question: Question) {
+        let state = self.some_state_since(rng, self.reached);
+        let result = question.answer(&self.worlds[state]);
+        self.wire.push_back(Frame::Answers(question, result.clone(), state, number(self.reached)));
+        self.open.insert(question, (state, result));
+    }
+
+    /// It looks at every open question again, at the `last` state or at some
+    /// states since it last did.
+    fn looks(&mut self, rng: &mut Rng, last: bool) {
+        self.reached = if last { self.now() } else { self.some_state_since(rng, self.reached) };
+        let mut others = Vec::new();
+        for (question, mut told) in std::mem::take(&mut self.open) {
+            let state = self.some_state_since(rng, told.0.max(self.reached));
+            let result = question.answer(&self.worlds[state]);
+            if result != told.1 {
+                others.push((question, result.clone(), state));
+            }
+            told = (state, result);
+            self.open.insert(question, told);
+        }
+        self.wire.push_back(Frame::GoesOn(others, number(self.reached)));
+    }
+}
+
+/// A screen: it reads the device's rows for its question when it opens, and
+/// from then on what it is told to read again. It holds what those reads
+/// handed over, and draws from that.
+struct Screen {
+    question: Question,
+    held: BTreeMap<String, Facts>,
+}
+
+fn by_text(rows: Rows) -> BTreeMap<String, Facts> {
+    rows.entities.into_iter().map(|(id, facts)| (id.to_text().expect("an id made here"), facts)).collect()
+}
+
+impl Screen {
+    async fn opens(question: Question, device: &Device) -> Screen {
+        let rows = device.reactor.device_read(question.scope()).await.expect("read");
+        Screen { question, held: by_text(rows) }
+    }
+
+    async fn hears(&mut self, changed: &DeviceChanged, device: &Device) {
+        if changed.all {
+            *self = Screen::opens(self.question, device).await;
+            return;
+        }
+        let told: Vec<String> = changed.ids.iter().filter_map(Eid::to_text).collect();
+        if told.is_empty() {
+            return;
+        }
+        if self.question.is_bounded() {
+            // A page of rows is listed again: what is in it is for the store
+            // to say. Rows are then read as they are.
+            let listed = Scope { only_ids: true, ..self.question.scope() };
+            let listed = by_text(device.reactor.device_read(listed).await.expect("list"));
+            self.held.retain(|id, _| listed.contains_key(id));
+            let read: Vec<String> =
+                listed.into_keys().filter(|id| told.contains(id) || !self.held.contains_key(id)).collect();
+            let rows = device.reactor.device_entities(read, Vec::new()).await.expect("read by ids");
+            assert!(rows.gone.is_empty(), "what is listed is there");
+            self.held.extend(by_text(rows));
+        } else {
+            let asked = vec![self.question.key()];
+            self.takes(device.reactor.device_entities(told, asked).await.expect("read by ids"), device).await;
+        }
+    }
+
+    /// What a read by ids for its question handed over.
+    async fn takes(&mut self, rows: Rows, device: &Device) {
+        let [Some(left_out)] = &rows.left_out[..] else {
+            // Only a read of the scope can tell.
+            *self = Screen::opens(self.question, device).await;
+            return;
+        };
+        let left_out = left_out.iter().map(|at| &rows.entities[*at].0);
+        let gone: Vec<String> = rows.gone.iter().chain(left_out).filter_map(Eid::to_text).collect();
+        self.held.extend(by_text(rows));
+        for id in &gone {
+            self.held.remove(id);
+        }
+    }
+
+    fn world(&self) -> World {
+        World::of(self.held.iter())
+    }
+
+    fn shows(&self) -> Vec<String> {
+        self.question.shows(&self.world())
+    }
+}
+
+struct Story {
+    rng: Rng,
+    path: PathBuf,
+    device: Device,
+    server: Server,
+    screens: Vec<Screen>,
+    /// The questions the device has open.
+    asked: BTreeSet<Question>,
+    /// The state each answer the device has had was of.
+    had: BTreeMap<Question, usize>,
+    /// This device's writes that it has heard nothing of, oldest first, each
+    /// with whether the server took it.
+    line: VecDeque<(String, Change, bool)>,
+    /// Every note and board there ever was, by whoever made it.
+    notes: Vec<u32>,
+    boards: Vec<u32>,
+    places: u32,
+    log: Vec<String>,
+}
+
+impl Story {
+    async fn begins(seed: u64, dir: &Path) -> Story {
+        let path = dir.join(format!("story-{seed}.sqlite"));
+        let device = Device::online(&path).await;
+        let server =
+            Server { worlds: vec![World::default()], open: BTreeMap::new(), reached: 0, wire: VecDeque::new() };
+        let mut story = Story {
+            rng: Rng(seed),
+            path,
+            device,
+            server,
+            screens: Vec::new(),
+            asked: BTreeSet::new(),
+            had: BTreeMap::new(),
+            line: VecDeque::new(),
+            notes: Vec::new(),
+            boards: Vec::new(),
+            places: 0,
+            log: vec![format!("story {seed}")],
+        };
+        // Other devices were here before.
+        for _ in 0..12 {
+            story.another_device_changes_something();
+        }
+        story
+    }
+
+    fn says(&self, what: &str) -> String {
+        format!("{what}\n{}", self.log.join("\n"))
+    }
+
+    fn a_place(&mut self) -> u32 {
+        self.places += 1;
+        self.rng.below(900) as u32 * 1_000 + self.places
+    }
+
+    fn a_change(&mut self) -> Change {
+        let new = |all: &[u32]| all.len() as u32 + 1;
+        let (n, board) = (self.rng.of(&self.notes), self.rng.of(&self.boards));
+        let (chance, mine) = (self.rng.below(20), self.rng.one_in(2));
+        match (chance, n, board) {
+            (0..=2, Some(n), _) => Change::Give { n, mine },
+            (3..=4, Some(n), _) => Change::Move { n, at: self.a_place() },
+            (5..=6, Some(n), _) => Change::Say { n, text: self.rng.below(1_000) as u32 + 1 },
+            (7..=8, Some(n), Some(on)) => Change::Put { n, on },
+            (9..=10, Some(n), _) => Change::Delete { n },
+            (11, _, Some(board)) if self.rng.one_in(2) => Change::Clear { board },
+            (12..=13, Some(n), Some(board)) => Change::Pin { board, n },
+            (14, Some(n), Some(board)) => Change::Unpin { board, n },
+            (15, _, _) => {
+                let board = new(&self.boards);
+                self.boards.push(board);
+                Change::Hang { board }
+            }
+            _ => {
+                let n = new(&self.notes);
+                self.notes.push(n);
+                Change::Make { n, mine: !self.rng.one_in(3), at: self.a_place(), on: board.filter(|_| mine) }
+            }
+        }
+    }
+
+    fn another_device_changes_something(&mut self) {
+        let change = self.a_change();
+        // It cannot know of what this device made and the server has not.
+        if self.server.takes(&change) {
+            self.log.push(format!("another device, as {}: {change:?}", number(self.server.now())));
+        }
+        if !self.rng.one_in(4) {
+            self.server.looks(&mut self.rng, false);
+        }
+    }
+
+    async fn this_device_changes_something(&mut self) {
+        let change = self.a_change();
+        self.log.push(format!("this device: {change:?}"));
+        let id = self.device.writes(change.steps()).await;
+        self.line.push_back((id, change, false));
+    }
+
+    /// The server comes to the oldest write of this device's.
+    async fn the_server_answers_a_write(&mut self) {
+        let Some(at) = self.line.iter().position(|(_, _, taken)| !taken) else { return };
+        if !self.rng.one_in(8) && self.server.takes(&self.line[at].1) {
+            self.line[at].2 = true;
+            let tx = number(self.server.now());
+            self.log.push(format!("the server takes {:?} as {tx}", self.line[at].1));
+            self.server.wire.push_back(Frame::Takes(tx));
+            if !self.rng.one_in(4) {
+                self.server.looks(&mut self.rng, false);
+            }
+        } else {
+            let (id, change, _) = self.line.remove(at).expect("it is there");
+            self.log.push(format!("this device takes back {change:?}"));
+            let back = self.device.reactor.discard_waiting(&[id]).await.expect("taken back");
+            assert_eq!(back.discarded.len(), 1);
+        }
+    }
+
+    /// The next thing the server sent arrives.
+    async fn a_frame_arrives(&mut self) {
+        let Some(frame) = self.server.wire.pop_front() else { return };
+        match frame {
+            Frame::Answers(question, result, state, upto) => {
+                self.log.push(format!("arrives: the answer to {question:?}, of {}, up to {upto}", number(state)));
+                let (q, processed_tx_id) = (question.asks(), Some(upto));
+                let message =
+                    ServerMessage::AddQueryOk { q, result, processed_tx_id, version: None, processed_isn: None };
+                deliver(&self.device.reactor, message).await;
+                if self.asked.contains(&question) {
+                    self.had.insert(question, state);
+                }
+            }
+            Frame::GoesOn(others, upto) => {
+                let named: Vec<String> =
+                    others.iter().map(|(question, _, state)| format!("{question:?} of {}", number(*state))).collect();
+                self.log.push(format!("arrives: up to {upto}, others are {named:?}"));
+                for (question, _, state) in &others {
+                    if self.asked.contains(question) {
+                        self.had.insert(*question, *state);
+                    }
+                }
+                let asked: Vec<(Value, Value)> =
+                    others.into_iter().map(|(question, result, _)| (question.asks(), result)).collect();
+                self.device.goes_on(asked.iter().map(|(q, result)| (q, result.clone())).collect(), upto).await;
+            }
+            Frame::Takes(tx) => {
+                self.log.push(format!("arrives: {tx} is this device's"));
+                self.device.takes(Some(tx)).await;
+                let first = self.line.pop_front().expect("a write the server took");
+                assert!(first.2);
+            }
+        }
+    }
+
+    async fn is_asked(&mut self, question: Question) {
+        self.device.reactor.subscribe(question.asks()).await;
+        self.asked.insert(question);
+        self.server.is_asked(&mut self.rng, question);
+    }
+
+    async fn a_screen_opens(&mut self) {
+        let question = match self.rng.below(8) {
+            0..=1 => Question::Mine,
+            2..=3 => Question::Page { most: self.rng.below(3) as usize + 1, last: self.rng.one_in(2) },
+            4 => Question::Every,
+            5 => Question::OnBoards,
+            6 => Question::Pinned,
+            _ => Question::One(self.rng.of(&self.notes).unwrap_or(1)),
+        };
+        if self.screens.iter().any(|screen| screen.question == question) {
+            return;
+        }
+        self.log.push(format!("a screen opens: {question:?}"));
+        // A host reads the device first and asks the server then, or asks
+        // for more than it draws at once.
+        let asks_first = self.rng.one_in(3);
+        if asks_first && !self.asked.contains(&question) {
+            self.is_asked(question).await;
+        }
+        let screen = Screen::opens(question, &self.device).await;
+        self.log.push(format!("  {question:?}: {:?}", screen.shows()));
+        self.screens.push(screen);
+        if !self.asked.contains(&question) {
+            self.is_asked(question).await;
+        }
+    }
+
+    async fn a_screen_closes(&mut self) {
+        if self.screens.is_empty() {
+            return;
+        }
+        let at = self.rng.below(self.screens.len() as u64) as usize;
+        let question = self.screens.swap_remove(at).question;
+        self.log.push(format!("a screen closes: {question:?}"));
+        self.device.reactor.unsubscribe(&question.asks()).await;
+        self.asked.remove(&question);
+        self.server.open.remove(&question);
+    }
+
+    async fn the_screens_hear(&mut self) {
+        let changed = self.device.reactor.settled_device_changes().await.expect("told");
+        let ids: Vec<Option<String>> = changed.ids.iter().map(Eid::to_text).collect();
+        self.log.push(format!("the screens hear of {}", if changed.all { "anything".into() } else { format!("{ids:?}") }));
+        for screen in &mut self.screens {
+            screen.hears(&changed, &self.device).await;
+            self.log.push(format!("  {:?}: {:?}", screen.question, screen.shows()));
+        }
+    }
+
+    /// The same once the store has written all it was sent: what the server
+    /// took is told when it is written, and the client waits for nobody.
+    async fn the_screens_hear_everything(&mut self) {
+        self.device.durable.read(|_| Ok(())).await.expect("the store's thread");
+        self.the_screens_hear().await;
+    }
+
+    /// The app is closed and opened again. What was on its way to it is lost,
+    /// but for the writes that the server took.
+    async fn is_launched_again(&mut self) {
+        while self.server.wire.iter().any(|frame| matches!(frame, Frame::Takes(_))) {
+            self.a_frame_arrives().await;
+        }
+        self.log.push("the app is launched again".to_string());
+        self.server.wire.clear();
+        self.server.open.clear();
+        self.asked.clear();
+        self.device.durable.close().await;
+        self.device = Device::offline(&self.path).await;
+        let questions: Vec<Question> = std::mem::take(&mut self.screens).iter().map(|screen| screen.question).collect();
+        for question in &questions {
+            self.screens.push(Screen::opens(*question, &self.device).await);
+        }
+        self.the_screens_are_right().await;
+        deliver(&self.device.reactor, hello(catalog())).await;
+        for question in questions {
+            self.is_asked(question).await;
+        }
+    }
+
+    /// What must be so at any time.
+    async fn the_screens_are_right(&self) {
+        let every: Vec<String> =
+            self.notes.iter().map(|n| note(*n)).chain(self.boards.iter().map(|n| board(*n))).collect();
+        let held = self.device.reactor.device_entities(every, Vec::new()).await.expect("read by ids");
+        let by_its_facts = World::of(by_text(held).iter());
+        for screen in &self.screens {
+            let (question, shown) = (screen.question, screen.shows());
+            // What the server's last answer holds, and the device has facts
+            // of that say so, is shown.
+            if let Some(state) = self.had.get(&question).filter(|_| !question.is_bounded()) {
+                let said = question.shows(&self.server.worlds[*state]);
+                let here = question.shows(&by_its_facts);
+                for line in said.iter().filter(|line| here.contains(line)) {
+                    assert!(shown.contains(line), "{}", self.says(&format!("{question:?} lacks {line:?}: {shown:#?}")));
+                }
+            }
+            // So is what this device did and nobody has answered.
+            for (at, (_, change, _)) in self.line.iter().enumerate() {
+                let mut later = self.line.iter().skip(at + 1);
+                if later.any(|(_, later, _)| later.of_note() == change.of_note()) {
+                    continue;
+                }
+                let shows = |n: u32| shown.iter().any(|line| line.contains(&format!("note {n} ")));
+                match *change {
+                    Change::Make { n, mine: true, .. } if question == Question::Mine => {
+                        assert!(shows(n), "{}", self.says(&format!("{question:?} lacks my note {n}: {shown:#?}")));
+                    }
+                    Change::Delete { n } => {
+                        assert!(!shows(n), "{}", self.says(&format!("{question:?} shows note {n}: {shown:#?}")));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A screen that followed what it was told holds what one that opens now
+    /// would read.
+    ///
+    /// But for a note that lay here as it was when something came to link to
+    /// it: nobody names one until the server's answer holds it.
+    async fn the_screens_missed_nothing(&mut self) {
+        for screen in &self.screens {
+            let question = screen.question;
+            let fresh = Screen::opens(question, &self.device).await;
+            let (now, held) = (fresh.shows(), screen.shows());
+            let across = |line: &String| line.contains(": note ").then(|| line.split(" at ").next().map(str::to_string));
+            let said: BTreeSet<_> = match self.had.get(&question) {
+                Some(state) => question.shows(&self.server.worlds[*state]).iter().filter_map(across).collect(),
+                None => BTreeSet::new(),
+            };
+            let named = |line: &&String| across(line).is_none_or(|note| said.contains(&note));
+            let lacks: Vec<&String> = now.iter().filter(|line| !held.contains(line)).filter(named).collect();
+            let has: Vec<&String> = held.iter().filter(|line| !now.contains(line)).collect();
+            assert!(
+                lacks.is_empty() && has.is_empty(),
+                "{}",
+                self.says(&format!("{question:?}: one that opens now shows {lacks:?} too, and not {has:?}"))
+            );
+        }
+        // Reading for several questions at once says of each what reading
+        // for it alone does. A screen holds what was read for it.
+        let ids: Vec<String> = self.notes.iter().map(|n| note(*n)).collect();
+        let asking = |screen: &&mut Screen| !screen.question.is_bounded();
+        let keys: Vec<String> = self.screens.iter_mut().filter(asking).map(|screen| screen.question.key()).collect();
+        let device = &self.device;
+        let together = device.reactor.device_entities(ids.clone(), keys).await.expect("read by ids");
+        let mut apart = Vec::new();
+        for screen in self.screens.iter_mut().filter(asking) {
+            let asked = vec![screen.question.key()];
+            let rows = device.reactor.device_entities(ids.clone(), asked).await.expect("read by ids");
+            assert_eq!((&rows.entities, &rows.gone), (&together.entities, &together.gone));
+            apart.extend(rows.left_out.iter().cloned());
+            screen.takes(rows, device).await;
+        }
+        assert_eq!(together.left_out, apart, "{}", self.says("together, and apart"));
+    }
+
+    /// The server answers every write and says all it has to say. Each screen
+    /// then shows what the server's own answer holds: nothing more, nothing
+    /// less, nothing older.
+    async fn everything_is_said(&mut self) {
+        while self.line.iter().any(|(_, _, taken)| !taken) {
+            self.the_server_answers_a_write().await;
+        }
+        self.server.looks(&mut self.rng, true);
+        while !self.server.wire.is_empty() {
+            self.a_frame_arrives().await;
+        }
+        self.the_screens_hear_everything().await;
+        for screen in &self.screens {
+            let question = screen.question;
+            let right = question.shows(&self.server.worlds[self.server.now()]);
+            assert_eq!(screen.shows(), right, "{}", self.says(&format!("{question:?}: what is shown, and what is so")));
+        }
+    }
+
+    async fn goes_on(&mut self) {
+        match self.rng.below(24) {
+            0..=5 => self.another_device_changes_something(),
+            6..=8 => self.this_device_changes_something().await,
+            9..=10 => self.the_server_answers_a_write().await,
+            11..=16 => self.a_frame_arrives().await,
+            17..=18 => self.a_screen_opens().await,
+            19 => self.a_screen_closes().await,
+            20..=22 => {
+                self.the_screens_hear().await;
+                self.the_screens_are_right().await;
+            }
+            _ if self.rng.one_in(4) => self.is_launched_again().await,
+            _ => self.everything_is_said().await,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screen_shows_what_the_servers_answer_holds_whatever_happens() {
+    let dir = temp_dir("any-story");
+    let stories = std::env::var("ANSWERED_STORIES").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
+    let first = std::env::var("ANSWERED_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    for seed in first..first + stories {
+        let mut story = Story::begins(seed, &dir).await;
+        for _ in 0..story.rng.below(80) + 20 {
+            story.goes_on().await;
+        }
+        if story.rng.one_in(2) {
+            story.the_screens_hear_everything().await;
+            story.the_screens_missed_nothing().await;
+        }
+        story.everything_is_said().await;
+        story.device.durable.close().await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -140,7 +140,7 @@ async fn what_one_query_brought_is_read_with_no_query_and_after_a_relaunch() {
 
         // By ids: what is held, and which ids are not.
         let some = reactor
-            .device_entities(vec!["t1".to_string(), "t404".to_string()])
+            .device_entities(vec!["t1".to_string(), "t404".to_string()], Vec::new())
             .await
             .expect("read by ids");
         assert_eq!(titles(&some), held(&[("t1", "one")]));
@@ -221,7 +221,7 @@ async fn a_write_the_server_has_not_answered_is_laid_over_what_the_device_holds(
     assert_eq!(titles(&rows), held(&[("t1", "one, changed"), ("t9", "made offline")]));
     // The changed row keeps what the write did not touch.
     assert_eq!(values(&rows, "todos/status").get("t1").map(String::as_str), Some("open"));
-    let one = reactor.device_entities(vec!["t9".to_string()]).await.expect("read by id");
+    let one = reactor.device_entities(vec!["t9".to_string()], Vec::new()).await.expect("read by id");
     assert_eq!(titles(&one), held(&[("t9", "made offline")]));
     durable.flush().await.expect("flush");
     reactor.stop().await;
@@ -291,7 +291,7 @@ async fn what_the_server_says_after_it_took_a_write_is_what_is_read() {
     assert_eq!(reactor.liveness().await.pending_writes, 1, "the write is still in the line");
 
     // By its id as well as in a list.
-    let one = reactor.device_entities(vec!["t1".to_string()]).await.expect("read by id");
+    let one = reactor.device_entities(vec!["t1".to_string()], Vec::new()).await.expect("read by id");
     assert_eq!(titles(&one), held(&[("t1", "theirs")]));
 
     // A write made now is this device's newest word, and is shown over it.

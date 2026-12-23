@@ -1945,6 +1945,17 @@ impl FfiStore {
     /// `"page"` hands over the scope. With `"only": "ids"` each entity
     /// comes back with no fact: which entities the scope holds now, for a
     /// host that holds their rows.
+    ///
+    /// `"asked": {"key": "<question_key>", "order": {"attr": "todos/at",
+    /// "desc": true, "one": true}}` says which question the scope is read
+    /// for, and the order that question states, if it is by one attribute.
+    /// The device holds rows that only look like the question's: another
+    /// device gave them away, and the answer they left says no more than
+    /// that. A read for the question leaves out those the server's last
+    /// answer leaves out, but for what a write of this device's touches, what
+    /// changed after that answer, and what lies past the page the answer is.
+    /// Links the question reads only to filter by say `"filter": true`: the
+    /// answer has no word of the rows across them, and all are handed over.
     pub fn device_read(&self, scope_json: String) -> Result<Vec<u8>, FfiError> {
         self.called();
         let scope = serde_json::from_str::<serde_json::Value>(&scope_json)
@@ -1962,9 +1973,16 @@ impl FfiStore {
 
     /// The entities `ids` name as this device holds them, as `IDR1`; the
     /// ids it holds nothing of are listed after them.
-    pub fn device_entities(&self, ids: Vec<String>) -> Result<Vec<u8>, FfiError> {
+    ///
+    /// `asked` names, each once and by its [`question_key`], the questions a
+    /// host reads them for. What the device holds is handed over whole, and
+    /// for each question comes which of it that question does not show: an
+    /// entity may look like one of its rows and be none
+    /// ([`FfiStore::device_read`]). Where a read by ids cannot tell, that is
+    /// said instead: the host then reads the question's scopes again.
+    pub fn device_entities(&self, ids: Vec<String>, asked: Vec<String>) -> Result<Vec<u8>, FfiError> {
         self.called();
-        let rows = self.block(self.reactor.device_entities(ids))?.map_err(store_error)?;
+        let rows = self.block(self.reactor.device_entities(ids, asked))?.map_err(store_error)?;
         let mut out = Vec::new();
         wire::encode_device_rows(&rows, &mut out);
         Ok(out)
@@ -1972,7 +1990,12 @@ impl FfiStore {
 
     /// The entities of the device's copy that changed since this was last
     /// asked: by a result of the server's, by a write of this device's made,
-    /// taken or refused, or by an older store's rows brought over.
+    /// taken or refused, or by an older store's rows brought over. An entity
+    /// a scope was read for is named too when a question no longer shows it,
+    /// or shows it only now, though nothing of it changed.
+    ///
+    /// One that lay here as it was, and that a changed entity links to from
+    /// now on, is not named for that alone. The server's answer names it.
     ///
     /// A query's rows are shown before the store has written them. With
     /// `settled` this waits until it has written all that was shown so far:
@@ -2756,6 +2779,15 @@ impl FfiStore {
             .fetch_add(written as u64, Ordering::Relaxed);
         written as i64
     }
+}
+
+/// What a question is kept under: the `"key"` of a scope read for it
+/// ([`FfiStore::device_read`]), and its name in the `asked` of
+/// [`FfiStore::device_entities`]. The order of a question's keys does not
+/// matter.
+#[uniffi::export]
+pub fn question_key(query_json: String) -> Result<String, FfiError> {
+    Ok(instant_client::query_hash(&read_query(&query_json)?.0))
 }
 
 /// [`FfiStore::pull_patch`], as a host calls it.

@@ -419,7 +419,7 @@ async fn a_write_taken_while_its_entity_is_still_behind_keeps_the_rest_of_the_en
             ("notes/title".to_string(), vec![json!(title)]),
         ])
     };
-    let by_id = async || held(&reactor.device_entities(vec![id.clone()]).await.expect("read by id")).remove(&id);
+    let by_id = async || held(&reactor.device_entities(vec![id.clone()], Vec::new()).await.expect("read by id")).remove(&id);
 
     // Asked for by its id, it is there before the copy comes to it.
     assert_eq!(by_id().await, Some(whole("note 30")));

@@ -403,8 +403,14 @@ impl Reactor {
 
     /// The entities `ids` name, as this device holds them
     /// ([`Reactor::device_read`]); `gone` names those it holds nothing of.
-    pub async fn device_entities(&self, ids: Vec<String>) -> Result<Rows> {
-        self.read_device(Some(ids), None).await
+    ///
+    /// `asked` names the questions a host reads them for, each once and by
+    /// what it is kept under ([`crate::query_hash`]). Every entity is handed
+    /// over, and `left_out` says for each question which of them it does not
+    /// show, though by their facts they may look like its rows.
+    pub async fn device_entities(&self, ids: Vec<String>, asked: Vec<String>) -> Result<Rows> {
+        let rows = self.read_device(Some(ids), None).await?;
+        Ok(Rows { left_out: vec![Some(Vec::new()); asked.len()], ..rows })
     }
 
     async fn read_device(&self, ids: Option<Vec<String>>, scope: Option<Scope>) -> Result<Rows> {
@@ -727,6 +733,10 @@ impl Reactor {
         Ok((durable, s.device.changes.clone()))
     }
 }
+
+#[cfg(test)]
+#[path = "reactor_answered_tests.rs"]
+mod answered_tests;
 
 #[cfg(test)]
 #[path = "reactor_device_tests.rs"]

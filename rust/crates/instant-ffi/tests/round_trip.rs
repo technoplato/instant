@@ -572,9 +572,21 @@ fn what_the_device_holds_is_read_with_no_query_open_and_its_changes_are_named() 
     store.unsubscribe(subscription);
     let done = json!({"ns": "todos", "where": ["todos/status", "done"], "follow": []}).to_string();
     assert_eq!(device_titles(&store.device_read(done).unwrap()), pairs(&[("t2", "two")]));
-    let by_ids = wire::decode_device_rows(&store.device_entities(vec!["t1".into(), "t9".into()]).unwrap()).unwrap();
+    let by_ids = wire::decode_device_rows(&store.device_entities(vec!["t1".into(), "t9".into()], Vec::new()).unwrap()).unwrap();
     assert_eq!(by_ids.entities.len(), 1);
-    assert_eq!(by_ids.gone, ["t9"]);
+    assert_eq!((by_ids.gone, by_ids.left_out), (vec!["t9".to_owned()], vec![]));
+
+    // For a question, a read by ids says what the question leaves out. One
+    // that no scope was read for has its scopes read first.
+    let question = instant_ffi::question_key(json!({"todos": {}}).to_string()).unwrap();
+    let ask = || {
+        let ids = vec!["t1".into(), "t9".into(), "t2".into()];
+        let rows = store.device_entities(ids, vec![question.clone(), "never read for".into()]).unwrap();
+        wire::decode_device_rows(&rows).unwrap().left_out
+    };
+    assert_eq!(ask(), [None, None]);
+    store.device_read(json!({"ns": "todos", "asked": {"key": question}}).to_string()).unwrap();
+    assert_eq!(ask(), [Some(vec![]), None]);
 
     // A scope that is not one is refused, not read as everything.
     assert!(matches!(store.device_read("[]".to_owned()), Err(FfiError::BadInput { .. })));

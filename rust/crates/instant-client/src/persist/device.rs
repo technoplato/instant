@@ -50,7 +50,7 @@ use super::codec::{
 };
 use super::found;
 use super::laid::{Laid, Waiting};
-use super::page::{held, Page};
+use super::page::{held, Order, Page};
 use super::{Result, Tx};
 
 /// The first byte of an entity's stored facts.
@@ -99,6 +99,11 @@ pub struct Rows {
     pub entities: Vec<(Eid, Facts)>,
     /// Of the ids a read by ids named: those the device holds nothing of.
     pub gone: Vec<Eid>,
+    /// For each question a read by ids was for: which of the entities it
+    /// does not show, each by its place in `entities`, though they may look
+    /// like its rows. `None` when a read by ids cannot tell: its scopes are
+    /// to be read again.
+    pub left_out: Vec<Option<Vec<usize>>>,
 }
 
 /// Which entities a read wants: those of a namespace, perhaps only those
@@ -114,6 +119,21 @@ pub struct Scope {
     /// Hand over which entities the read reaches, and nothing they hold:
     /// for a host that holds the rows and asks which are in the scope now.
     pub only_ids: bool,
+    /// The question the read is for. An entity that only looks like one of
+    /// its rows, and that the server's last answer to it leaves out, is not
+    /// handed over.
+    pub asked: Option<Asked>,
+}
+
+/// The question a read of the device's rows is for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    /// What the question is kept under ([`crate::query_hash`]).
+    pub key: String,
+    /// The order the question states, when it is by one attribute: it says
+    /// on which side of a page's end an entity lies. The read's own page may
+    /// state none, for a host that reads a page to its end.
+    pub order: Option<Order>,
 }
 
 /// A link to read across, from the entities one level up.
@@ -127,6 +147,10 @@ pub struct Follow {
     /// Which of the entities across the link to hand over for each entity
     /// one level up, when not all.
     pub page: Option<Page>,
+    /// It is read only because the question filters by what lies across it.
+    /// The answer does not say which entities do, so all of them are handed
+    /// over.
+    pub for_filter: bool,
 }
 
 impl Scope {
@@ -160,6 +184,12 @@ impl Scope {
         self
     }
 
+    /// Read for the question kept under `key`, which orders by `order`.
+    pub fn for_question(mut self, key: &str, order: Option<Order>) -> Scope {
+        self.asked = Some(Asked { key: key.to_string(), order });
+        self
+    }
+
     /// Whether a page is carried, here or on a link.
     pub(crate) fn is_paged(&self) -> bool {
         self.page.is_some() || self.follow.iter().any(Follow::is_paged)
@@ -180,7 +210,9 @@ impl Scope {
     /// "done"], "follow": [{"attr": "todos/owner", "reverse": false,
     /// "follow": []}]}`. The scope, and each link, may carry a `"page"`
     /// ([`Page::from_json`]); with `"only": "ids"` the read hands over
-    /// which entities, and no fact of them.
+    /// which entities, and no fact of them. `"asked": {"key": .., "order":
+    /// ..}` is the question it is for, with the order the question states,
+    /// if any; a link read only to filter by says `"filter": true`.
     pub fn from_json(json: &serde_json::Value) -> Option<Scope> {
         let filter = match json.get("where") {
             None | Some(serde_json::Value::Null) => None,
@@ -195,6 +227,12 @@ impl Scope {
             follow: Follow::list(json.get("follow"))?,
             page: json.get("page").and_then(Page::from_json),
             only_ids: json.get("only").and_then(|only| only.as_str()) == Some("ids"),
+            asked: json.get("asked").and_then(|asked| {
+                Some(Asked {
+                    key: asked.get("key")?.as_str()?.to_string(),
+                    order: asked.get("order").and_then(Order::from_json),
+                })
+            }),
         })
     }
 }
@@ -210,6 +248,12 @@ impl Follow {
 
     pub fn then(mut self, follow: Follow) -> Follow {
         self.follow.push(follow);
+        self
+    }
+
+    /// Read it only to filter by.
+    pub fn to_filter(mut self) -> Follow {
+        self.for_filter = true;
         self
     }
 
@@ -235,6 +279,7 @@ impl Follow {
                     reverse: item.get("reverse").and_then(|r| r.as_bool()).unwrap_or(false),
                     follow: Follow::list(item.get("follow"))?,
                     page: item.get("page").and_then(Page::from_json),
+                    for_filter: item.get("filter").and_then(|f| f.as_bool()).unwrap_or(false),
                 })
             })
             .collect()
@@ -1069,7 +1114,7 @@ impl Tx<'_> {
             roots.push(reading.take(id, facts));
         }
         self.follow(&roots, &scope.follow, laid, &mut reading)?;
-        Ok(Rows { entities: reading.entities, gone: Vec::new() })
+        Ok(Rows { entities: reading.entities, ..Rows::default() })
     }
 
     fn follow(&mut self, parents: &[usize], follows: &[Follow], laid: &mut Laid, reading: &mut Reading) -> Result<()> {

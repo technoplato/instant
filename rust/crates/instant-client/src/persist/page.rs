@@ -180,13 +180,7 @@ impl Page {
     /// that does not read is taken as not said: the read is then wider.
     pub fn from_json(json: &serde_json::Value) -> Option<Page> {
         let json = json.as_object()?;
-        let order = json.get("order").and_then(|order| {
-            Some(Order {
-                attr: order.get("attr")?.as_str()?.to_string(),
-                descending: order.get("desc").and_then(|d| d.as_bool()).unwrap_or(false),
-                one: order.get("one").and_then(|o| o.as_bool()).unwrap_or(false),
-            })
-        });
+        let order = json.get("order").and_then(Order::from_json);
         let keep = match (&order, json.get("keep").and_then(|keep| keep.as_u64())) {
             (Some(_), Some(keep)) => Some(keep as usize),
             _ => None,
@@ -224,6 +218,17 @@ impl Page {
                 part.indexes(into);
             }
         }
+    }
+}
+
+impl Order {
+    /// From a host's text: `{"attr": "todos/at", "desc": true, "one": true}`.
+    pub(super) fn from_json(json: &serde_json::Value) -> Option<Order> {
+        Some(Order {
+            attr: json.get("attr")?.as_str()?.to_string(),
+            descending: json.get("desc").and_then(|d| d.as_bool()).unwrap_or(false),
+            one: json.get("one").and_then(|o| o.as_bool()).unwrap_or(false),
+        })
     }
 }
 
@@ -1121,10 +1126,7 @@ impl Tx<'_> {
             }
         }
         self.follow_paged(&roots, &scope.follow, laid, &mut reading)?;
-        Ok(Rows {
-            entities: reading.entities,
-            gone: Vec::new(),
-        })
+        Ok(Rows { entities: reading.entities, ..Rows::default() })
     }
 
     /// Of `candidates`, the ones `page` keeps.

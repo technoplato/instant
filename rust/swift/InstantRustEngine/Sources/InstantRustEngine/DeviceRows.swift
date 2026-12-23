@@ -39,10 +39,14 @@ public struct DeviceRows: Sendable, Hashable {
   public var entities: [Entity]
   /// Of the ids a read by ids named: those the device holds nothing of.
   public var gone: [String]
+  /// For each question a read by ids was for: which of `entities` it does not show, by their places there, though
+  /// they may look like its rows. `nil` when a read by ids cannot tell: read its scopes again.
+  public var leftOut: [Set<Int>?]
 
-  public init(entities: [Entity] = [], gone: [String] = []) {
+  public init(entities: [Entity] = [], gone: [String] = [], leftOut: [Set<Int>?] = []) {
     self.entities = entities
     self.gone = gone
+    self.leftOut = leftOut
   }
 
   /// Reads `IDR1`.
@@ -80,7 +84,19 @@ public struct DeviceRows: Sendable, Hashable {
       var gone: [String] = []
       gone.reserveCapacity(min(goneCount, bytes.count))
       for _ in 0..<goneCount { gone.append(try reader.text16()) }
-      return DeviceRows(entities: entities, gone: gone)
+      let questionCount = Int(try reader.u32())
+      var leftOut: [Set<Int>?] = []
+      for _ in 0..<questionCount {
+        let count = try reader.u32()
+        guard count != .max else {
+          leftOut.append(nil)
+          continue
+        }
+        var places: Set<Int> = []
+        for _ in 0..<count { places.insert(Int(try reader.u32())) }
+        leftOut.append(places)
+      }
+      return DeviceRows(entities: entities, gone: gone, leftOut: leftOut)
     }
   }
 }
@@ -295,8 +311,11 @@ extension FfiStore {
   }
 
   /// The entities `ids` name as this device holds them; `gone` names those it holds nothing of.
-  public func deviceRows(ids: [String]) throws -> DeviceRows {
-    try DeviceRows(decoding: deviceEntities(ids: ids))
+  ///
+  /// - Parameter questions: Who reads them, each question once, by its `questionKey(queryJson:)`. `leftOut` says for
+  ///   each of them, in this order, which entities it does not show.
+  public func deviceRows(ids: [String], for questions: [String] = []) throws -> DeviceRows {
+    try DeviceRows(decoding: deviceEntities(ids: ids, asked: questions))
   }
 }
 

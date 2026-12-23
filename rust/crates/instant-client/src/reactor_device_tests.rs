@@ -19,7 +19,7 @@ use crate::reactor::tests::deliver;
 mod swift_store;
 use swift_store::{text, SWIFT_SCHEMA};
 
-fn temp_dir(name: &str) -> PathBuf {
+pub(super) fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("instant-client-older-behind-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a folder");
@@ -68,7 +68,7 @@ fn waiting_in(dir: &Path) -> PathBuf {
     rust
 }
 
-async fn open(path: &Path) -> (Arc<Reactor>, Durable) {
+pub(super) async fn open(path: &Path) -> (Arc<Reactor>, Durable) {
     let durable = Durable::open(path, DurableOptions::default()).expect("open the store");
     let nowhere = ConnectionConfig::admin("app", "tok").with_ws_uri("ws://127.0.0.1:9/runtime/session");
     let reactor = Reactor::open(nowhere, ClientOptions::default(), durable.clone()).await.expect("open the client");
@@ -303,7 +303,7 @@ const LINKED: u32 = 300;
 /// Writes that wait: each a note finished on the board, its draft deleted.
 const WAITING: u32 = 200;
 
-fn note(n: u32) -> String {
+pub(super) fn note(n: u32) -> String {
     format!("00000000-0000-4000-8000-{n:012}")
 }
 
@@ -320,7 +320,7 @@ fn a_note_finished(n: u32) -> serde_json::Value {
 }
 
 /// An attribute as a catalog states it, by the id `space/name`.
-fn attribute(space: &str, name: &str, kind: &str, holds: &str) -> serde_json::Value {
+pub(super) fn attribute(space: &str, name: &str, kind: &str, holds: &str) -> serde_json::Value {
     json!({"id": format!("{space}/{name}"), "value-type": kind, "cardinality": holds,
            "forward-identity": [format!("f-{space}-{name}"), space, name]})
 }
@@ -342,14 +342,14 @@ async fn alone() -> (Reactor, Durable) {
 }
 
 /// The same, whose host declared this catalog.
-async fn with_no_server(catalog: Vec<serde_json::Value>) -> (Reactor, Durable) {
+pub(super) async fn with_no_server(catalog: Vec<serde_json::Value>) -> (Reactor, Durable) {
     let (reactor, durable) = alone().await;
     reactor.declare_attrs(serde_json::from_value(json!(catalog)).expect("a catalog")).await;
     (reactor, durable)
 }
 
 /// A session opens, and says this is what the app has.
-fn hello(catalog: Vec<serde_json::Value>) -> ServerMessage {
+pub(super) fn hello(catalog: Vec<serde_json::Value>) -> ServerMessage {
     ServerMessage::InitOk {
         session_id: "a session".to_string(),
         client_id: None,
@@ -415,7 +415,7 @@ fn scopes() -> Vec<Scope> {
 /// triples of the entities the writes are laid over.
 async fn read_after(reactor: &Reactor, durable: &Durable, named: &[String]) -> (Rows, Vec<Rows>, u64) {
     durable.read(|_| Ok(instant_core::probe::reset())).await.expect("the store's thread");
-    let entities = reactor.device_entities(named.to_vec()).await.expect("read by ids");
+    let entities = reactor.device_entities(named.to_vec(), Vec::new()).await.expect("read by ids");
     let mut held = Vec::new();
     for scope in scopes() {
         held.push(reactor.device_read(scope).await.expect("read a scope"));
@@ -557,7 +557,7 @@ async fn changed(reactor: &Reactor, durable: &Durable) -> Vec<String> {
 /// The folder, the board and both notes, as the device holds them.
 async fn all_of_it(reactor: &Reactor) -> Rows {
     let ids = vec![FOLDER.to_string(), BOARD.to_string(), note(1), note(2)];
-    reactor.device_entities(ids).await.expect("read by ids")
+    reactor.device_entities(ids, Vec::new()).await.expect("read by ids")
 }
 
 /// What `attr` says of an entity, when it is held and says something.

@@ -77,6 +77,9 @@
 //!     text16 id
 //!     u32 facts, each: u32 name index, value, i64 time (ms since 1970)
 //!   u32 gone, each text16           ids asked for that the device has not
+//!   u32 questions, each:            those a read by ids was for, in order
+//!     u32 entities it leaves out, each u32 place among the entities, or
+//!     0xFFFF_FFFF                   its scopes are to be read again
 //! ```
 //!
 //! **Host commands** (`host_drain`): what a host that owns the socket is to
@@ -113,6 +116,9 @@ const FAILURES: [Failure; 4] = [
     Failure::Refused,
     Failure::Transient,
 ];
+
+/// In place of how many entities a question leaves out.
+const READ_AGAIN: u32 = u32::MAX;
 
 const TAG_NULL: u8 = 0;
 const TAG_FALSE: u8 = 1;
@@ -246,6 +252,18 @@ pub fn encode_device_rows(rows: &instant_client::persist::device::Rows, out: &mu
     for id in &rows.gone {
         if id.with_str(|text| put_text16(&mut body, text)).is_none() {
             put_text16(&mut body, "");
+        }
+    }
+    put_u32(&mut body, rows.left_out.len());
+    for left_out in &rows.left_out {
+        match left_out {
+            Some(places) => {
+                put_u32(&mut body, places.len());
+                for place in places {
+                    put_u32(&mut body, *place);
+                }
+            }
+            None => body.extend_from_slice(&READ_AGAIN.to_le_bytes()),
         }
     }
     out.extend_from_slice(&DEVICE_MAGIC);
@@ -881,14 +899,14 @@ impl DecodedChange {
     }
 }
 
-/// The host commands in a buffer [`crate::FfiStore::host_drain`] filled,
-/// in order.
 /// Device rows as a host reads them: each entity's id and its facts as
-/// `(attribute, value, time)`, then the ids the device holds nothing of.
+/// `(attribute, value, time)`, then the ids the device holds nothing of, and
+/// what each question leaves out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DecodedDeviceRows {
     pub entities: Vec<(String, Vec<(String, Value, i64)>)>,
     pub gone: Vec<String>,
+    pub left_out: Vec<Option<Vec<usize>>>,
 }
 
 pub fn decode_device_rows(bytes: &[u8]) -> Read<DecodedDeviceRows> {
@@ -918,9 +936,18 @@ pub fn decode_device_rows(bytes: &[u8]) -> Read<DecodedDeviceRows> {
     for _ in 0..reader.u32()? {
         rows.gone.push(reader.text16()?.to_owned());
     }
+    for _ in 0..reader.u32()? {
+        let left_out = match reader.u32()? {
+            READ_AGAIN => None,
+            count => Some((0..count).map(|_| Ok(reader.u32()? as usize)).collect::<Read<_>>()?),
+        };
+        rows.left_out.push(left_out);
+    }
     Ok(rows)
 }
 
+/// The host commands in a buffer [`crate::FfiStore::host_drain`] filled,
+/// in order.
 pub fn decode_host_commands(bytes: &[u8]) -> Read<Vec<HostCommand>> {
     let mut reader = Reader::new(bytes);
     let mut commands = Vec::new();
@@ -947,9 +974,10 @@ pub fn decode_host_commands(bytes: &[u8]) -> Read<Vec<HostCommand>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use instant_client::persist::device::{Fact, Rows as DeviceRows};
     use instant_client::{QueryData, ResultInfo};
     use instant_core::attrs::{AttrsStore, InstantDBAttr};
-    use instant_core::compact::{self, CompactStore};
+    use instant_core::compact::{self, CompactStore, Eid};
     use instant_core::value::OrderedFloat;
     use serde_json::json;
     use std::collections::HashMap;
@@ -1434,6 +1462,19 @@ mod tests {
             put_host_command(&mut host, &command);
         }
 
+        let fact = |attr: &str, value: Value, time| Fact { attr: attr.into(), value: SVal::from_value(&value), time };
+        let text = |text: &str, time| fact("lines/text", Value::from(text), time);
+        let rows = DeviceRows {
+            entities: vec![
+                (Eid::of(&World::id(1)), Arc::new(vec![fact("lines/final", Value::Bool(true), 5), text("one", 4)])),
+                (Eid::of(&World::id(2)), Arc::new(vec![text("文字 🙂", 6)])),
+            ],
+            gone: vec![Eid::of(&World::id(3))],
+            left_out: vec![Some(vec![1]), None, Some(Vec::new())],
+        };
+        let mut device = Vec::new();
+        encode_device_rows(&rows, &mut device);
+
         vec![
             (
                 "whole-v1.iqp",
@@ -1475,7 +1516,26 @@ mod tests {
             ),
             ("write.itx", write),
             ("host.cmds", host),
+            ("device.idr", device),
         ]
+    }
+
+    #[test]
+    fn device_rows_read_back_with_what_each_question_leaves_out() {
+        let kept = swift_fixtures().into_iter().find(|(name, _)| *name == "device.idr");
+        let (_, bytes) = kept.expect("device rows");
+        let read = decode_device_rows(&bytes).unwrap();
+        let fact = |attr: &str, value: Value, time| (attr.to_owned(), value, time);
+        let entities = [
+            (World::id(1), vec![fact("lines/final", Value::Bool(true), 5), fact("lines/text", "one".into(), 4)]),
+            (World::id(2), vec![fact("lines/text", "文字 🙂".into(), 6)]),
+        ];
+        assert_eq!(read.entities, entities);
+        assert_eq!(read.gone, [World::id(3)]);
+        assert_eq!(read.left_out, [Some(vec![1]), None, Some(vec![])]);
+        for cut in 0..bytes.len() {
+            assert!(decode_device_rows(&bytes[..cut]).is_err(), "cut to {cut} of {} bytes", bytes.len());
+        }
     }
 
     /// The Swift reader is held against what this crate writes, not against
