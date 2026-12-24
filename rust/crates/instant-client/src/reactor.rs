@@ -2033,10 +2033,10 @@ impl Reactor {
         }
 
         // Liveness: the socket just opened, which counts as a frame.
-        let mut last_frame = Instant::now();
         if let Ok(mut l) = cx.link.lock() {
-            l.last_frame_at = Some(last_frame);
+            l.last_frame_at = Some(Instant::now());
         }
+        let mut silent_at = tokio::time::Instant::now() + cx.options.silence_timeout;
         let mut authenticated_at: Option<Instant> = None;
         // Explicit init deadline: a server/proxy that answers WebSocket Pings
         // while `:init` is wedged must still time out at `connect_timeout`.
@@ -2050,6 +2050,10 @@ impl Reactor {
             ping_interval,
         );
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // When this loop last ran. Its pings wake it once an interval: later
+        // than this, and it stood still.
+        let mut ran_at = tokio::time::Instant::now();
+        let late = ping_interval + ping_interval / 2;
 
         // Messages the host of the followed lists is still at.
         let mut unheard = 0;
@@ -2059,8 +2063,34 @@ impl Reactor {
             // Nothing newer is taken in until the lists' host is done with
             // what it was told (`reactor_followed.rs`).
             let owes = cx.ear.is_owed();
-            let silence_deadline =
-                tokio::time::Instant::from_std(last_frame + cx.options.silence_timeout);
+
+            // Only the time this client listens is the server's silence. One
+            // that stood still (a long piece of work of its own, an app in the
+            // background, a machine asleep) finds what the server said
+            // meanwhile unread. The ping that is due by then goes out, and
+            // there is an interval for the answer to it.
+            let now = tokio::time::Instant::now();
+            if now - ran_at > late {
+                silent_at = silent_at.max(now + ping_interval);
+                init_deadline = init_deadline.max(now + ping_interval);
+            } else if !owes && rx.is_empty() {
+                let given_up = if authenticated_at.is_none() && now >= init_deadline {
+                    // It took the socket, and answers nothing over it.
+                    Some((Cause::Server, "init-ok", cx.options.connect_timeout))
+                } else if now >= silent_at {
+                    Some((Cause::Link, "frame", cx.options.silence_timeout))
+                } else {
+                    None
+                };
+                if let Some((cause, what, limit)) = given_up {
+                    let _ = transport.close().await;
+                    let detail = format!("no {what} from the server for {limit:?}");
+                    return SessionEnd::failed(cause, detail, stable(authenticated_at));
+                }
+            }
+            ran_at = now;
+            let judged_at = if authenticated_at.is_none() { silent_at.min(init_deadline) } else { silent_at };
+
             tokio::select! {
                 incoming = rx.recv(), if !owes => {
                     let incoming = match incoming {
@@ -2074,10 +2104,10 @@ impl Reactor {
                             };
                         }
                     };
-                    last_frame = Instant::now();
+                    silent_at = tokio::time::Instant::now() + cx.options.silence_timeout;
                     let is_message = matches!(incoming, Incoming::Message(_) | Incoming::Results(_));
                     if let Ok(mut l) = cx.link.lock() {
-                        l.last_frame_at = Some(last_frame);
+                        l.last_frame_at = Some(Instant::now());
                         l.progress.arrived += u64::from(is_message);
                     }
                     match incoming {
@@ -2299,8 +2329,9 @@ impl Reactor {
                 () = cx.ear.is_heard(), if owes => {
                     followed::lists_go_on(cx).await;
                     // Nobody listened to the server meanwhile.
-                    last_frame = Instant::now();
-                    init_deadline = tokio::time::Instant::now() + cx.options.connect_timeout;
+                    let now = tokio::time::Instant::now();
+                    silent_at = now + cx.options.silence_timeout;
+                    init_deadline = now + cx.options.connect_timeout;
                     if let Ok(mut l) = cx.link.lock() {
                         l.progress.handled += std::mem::take(&mut unheard);
                     }
@@ -2360,23 +2391,8 @@ impl Reactor {
                     let _ = transport.close().await;
                     return SessionEnd::failed(cause, detail, stable(authenticated_at));
                 }
-                _ = tokio::time::sleep_until(init_deadline), if authenticated_at.is_none() && !owes => {
-                    // It took the socket, and answers nothing over it.
-                    let _ = transport.close().await;
-                    return SessionEnd::failed(
-                        Cause::Server,
-                        format!("no init-ok from the server for {:?}", cx.options.connect_timeout),
-                        false,
-                    );
-                }
-                _ = tokio::time::sleep_until(silence_deadline), if !owes => {
-                    let _ = transport.close().await;
-                    return SessionEnd::failed(
-                        Cause::Link,
-                        format!("no frame from the server for {:?}", cx.options.silence_timeout),
-                        stable(authenticated_at),
-                    );
-                }
+                // What it comes to is said at the top of the loop.
+                () = tokio::time::sleep_until(judged_at), if !owes && rx.is_empty() => {}
             }
         }
     }
