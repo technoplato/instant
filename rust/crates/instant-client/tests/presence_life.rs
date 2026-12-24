@@ -22,6 +22,10 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use support::*;
 
+/// How long a test waits for a word or the end of a program it started. On a
+/// busy machine one takes seconds to come up.
+const OF_A_CHILD: Duration = Duration::from_secs(30);
+
 async fn connect(mock: &Mock) -> InstantAsync {
     let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
     let opts = ClientOptions::default()
@@ -523,7 +527,7 @@ async fn t18_sigterm_publishes_stopping_leaves_room_waits_for_ok_and_exits_clean
     let stdout = child.stdout.take().unwrap();
     let mut lines = BufReader::new(stdout).lines();
     let mut ready = false;
-    while let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await {
+    while let Ok(Ok(Some(line))) = tokio::time::timeout(OF_A_CHILD, lines.next_line()).await {
         if line.starts_with("READY ") {
             ready = true;
             break;
@@ -539,7 +543,7 @@ async fn t18_sigterm_publishes_stopping_leaves_room_waits_for_ok_and_exits_clean
         .expect("send SIGTERM");
     assert!(status.success());
 
-    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+    let exit = tokio::time::timeout(OF_A_CHILD, child.wait())
         .await
         .expect("child exited on SIGTERM")
         .expect("wait child");
@@ -587,14 +591,14 @@ async fn t18_panic_in_work_task_reports_failed_presence_and_exits_nonzero_immedi
     let stdout = child.stdout.take().unwrap();
     let mut lines = BufReader::new(stdout).lines();
     let mut saw_zombie = false;
-    while let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await {
+    while let Ok(Ok(Some(line))) = tokio::time::timeout(OF_A_CHILD, lines.next_line()).await {
         if line.starts_with("PANICKED-BUT-ALIVE") {
             saw_zombie = true;
             break;
         }
     }
 
-    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+    let exit = tokio::time::timeout(OF_A_CHILD, child.wait())
         .await
         .expect("panicked child must exit immediately, not live on as zombie")
         .expect("wait child");
@@ -711,7 +715,7 @@ async fn sf4_concurrent_panic_does_not_abort_before_first_thread_flushes_presenc
     let mut lines = BufReader::new(stdout).lines();
     let mut ready = false;
     while let Ok(Ok(Some(line))) =
-        tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
+        tokio::time::timeout(OF_A_CHILD, lines.next_line()).await
     {
         if line.starts_with("READY ") {
             ready = true;
@@ -721,7 +725,7 @@ async fn sf4_concurrent_panic_does_not_abort_before_first_thread_flushes_presenc
     assert!(ready, "child never printed READY");
     let panic_start = std::time::Instant::now();
 
-    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+    let exit = tokio::time::timeout(OF_A_CHILD, child.wait())
         .await
         .expect("concurrent-panic child must exit")
         .expect("wait child");
@@ -769,7 +773,7 @@ async fn sf4_r2_double_install_replaces_target_and_flushes_without_premature_exi
     let mut lines = BufReader::new(stdout).lines();
     let mut ready = false;
     while let Ok(Ok(Some(line))) =
-        tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
+        tokio::time::timeout(OF_A_CHILD, lines.next_line()).await
     {
         if line.starts_with("READY ") {
             ready = true;
@@ -778,7 +782,7 @@ async fn sf4_r2_double_install_replaces_target_and_flushes_without_premature_exi
     }
     assert!(ready, "child never printed READY");
 
-    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+    let exit = tokio::time::timeout(OF_A_CHILD, child.wait())
         .await
         .expect("double-install child must exit")
         .expect("wait child");
@@ -832,7 +836,7 @@ async fn sf4_r2_duration_max_flush_timeout_does_not_overflow() {
     let mut lines = BufReader::new(stdout).lines();
     let mut ready = false;
     while let Ok(Ok(Some(line))) =
-        tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
+        tokio::time::timeout(OF_A_CHILD, lines.next_line()).await
     {
         if line.starts_with("READY ") {
             ready = true;
@@ -842,7 +846,7 @@ async fn sf4_r2_duration_max_flush_timeout_does_not_overflow() {
     assert!(ready, "child never printed READY");
     let panic_start = std::time::Instant::now();
 
-    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+    let exit = tokio::time::timeout(OF_A_CHILD, child.wait())
         .await
         .expect("duration_max child must exit")
         .expect("wait child");

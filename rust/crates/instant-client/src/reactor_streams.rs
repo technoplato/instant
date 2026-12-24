@@ -408,7 +408,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_writer_that_carries_a_stream_on_is_told_of_each_session_once() {
-        let reactor = Reactor::new(ConnectionConfig::admin("app", "tok"));
+        // Never started: the test opens and ends the sessions by hand.
+        let nowhere = ConnectionConfig::admin("app", "tok").with_ws_uri("ws://127.0.0.1:9/runtime/session");
+        let reactor = Reactor::new(nowhere);
         let ((early_tx, mut early), (late_tx, mut late)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
 
         reactor.stream_carry_on("early", early_tx).await;

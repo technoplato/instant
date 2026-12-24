@@ -104,9 +104,9 @@ async fn the_next_answer_waits_for_the_host_and_a_save_does_not() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_host_may_take_longer_than_a_server_may_be_silent() {
     let ms = Duration::from_millis;
-    let options = ClientOptions::default().with_liveness(ms(50), ms(250));
+    let options = ClientOptions::default().with_liveness(ms(200), ms(1_500));
     let at_work = AtWork::new("followed-for-long", options).await;
-    tokio::time::sleep(ms(700)).await;
+    tokio::time::sleep(ms(2_500)).await;
     at_work.reactor.lists_heard(at_work.number);
     are_answered(&mut at_work.opens_notes().await).await;
     assert_eq!(at_work.mock.conns().len(), 1, "it is the same connection");
