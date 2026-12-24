@@ -200,8 +200,20 @@ impl Kept {
     }
 
     async fn joins(&self, said: &ServerAnswer, rows: &[u32], leaving: &[u32]) -> Joined {
+        self.joins_and_notes(said, rows, leaving, &[]).await
+    }
+
+    /// The host keeps texts of its own, by name, with the rows.
+    async fn joins_and_notes(
+        &self,
+        said: &ServerAnswer,
+        rows: &[u32],
+        leaving: &[u32],
+        kept: &[(&str, &str)],
+    ) -> Joined {
         let ids = |notes: &[u32]| notes.iter().map(|n| note(*n)).collect::<Vec<String>>();
-        self.reactor.join(&notes(), said, &ids(rows), &ids(leaving)).await
+        let kept = kept.iter().map(|(name, text)| ((*name).to_owned(), (*text).to_owned())).collect();
+        self.reactor.join(&notes(), said, &ids(rows), &ids(leaving), kept).await
     }
 
     /// The rows it is told that the device holds, each with its stamp.
@@ -285,9 +297,27 @@ async fn a_joined_row_is_the_devices_row() {
 
     kept.server.device.told().await;
     kept.shown.mark_unchanged();
-    assert_eq!(kept.joins(&said, &[1], &[2]).await, Joined::Here);
+    assert_eq!(kept.joins(&said, &[1], &[2]).await, Joined::NothingNew);
     assert_eq!(kept.server.device.told().await, Some(vec![]));
     assert!(!kept.shown.has_changed().expect("the list is open"));
+}
+
+/// What a host notes of a list goes to disk with the rows it speaks of, and
+/// costs no commit. Rows that are held already are not written, and it waits
+/// for the next ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_goes_to_disk_with_the_rows() {
+    let mut kept = Kept::new().await;
+    let said = kept.changes(&[(1, 5)]).await;
+    let durable = kept.server.device.durable.clone();
+    durable.read(|_| Ok(())).await.expect("what came before is written");
+    let before = durable.metrics().commits;
+    assert_eq!(kept.joins_and_notes(&said, &[1], &[], &[("list", "at 5"), ("day", "one")]).await, Joined::Here);
+    let of_the_list = || async { kept.reactor.host_note("list").await.expect("the store is open") };
+    assert_eq!(of_the_list().await.as_deref(), Some("at 5"));
+    assert_eq!(durable.metrics().commits - before, 1, "the rows and the notes");
+    assert_eq!(kept.joins_and_notes(&said, &[1], &[], &[("list", "at 6")]).await, Joined::NothingNew);
+    assert_eq!(of_the_list().await.as_deref(), Some("at 5"));
 }
 
 /// At a launch without a network a list is what was joined to it before. The
@@ -633,7 +663,7 @@ async fn nothing_is_joined_to_a_list_that_is_not_held() {
     let shown = kept.reactor.follow(of_mine.clone(), "at", true).await;
     let list = query_hash(&of_mine);
     assert_eq!(kept.reactor.held_rows(&list, "at").await.map(|rows| rows.len()), None);
-    assert_eq!(kept.reactor.join(&list, &said, &[note(1)], &[]).await, Joined::NothingHeld);
+    assert_eq!(kept.reactor.join(&list, &said, &[note(1)], &[], vec![]).await, Joined::NothingHeld);
     assert!(texts(&shown).is_empty());
     assert!(kept.sent(&of_mine).await.is_empty(), "it is its host's to have it asked for whole");
 }

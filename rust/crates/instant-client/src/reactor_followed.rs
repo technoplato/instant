@@ -101,6 +101,8 @@ pub struct SavedRow {
 pub enum Joined {
     /// The list holds the rows as they were said, and shows them.
     Here,
+    /// It held them so already. Nothing was written.
+    NothingNew,
     /// This device holds no answer of the list. Nothing was joined, and it
     /// has to be asked for whole.
     NothingHeld,
@@ -702,7 +704,19 @@ impl Reactor {
     /// list's other rows stay as they are, whatever is said of them.
     ///
     /// The answer has to say of a row all that the list shows of it.
-    pub async fn join(&self, list: &str, said: &ServerAnswer, rows: &[String], leaving: &[String]) -> Joined {
+    ///
+    /// `notes` are kept for the host ([`Reactor::keep_host_note`]) in the
+    /// transaction that writes the rows, so they cost no commit, and one is
+    /// never on disk without the rows it speaks of. They are kept only when
+    /// the rows are [`Joined::Here`].
+    pub async fn join(
+        &self,
+        list: &str,
+        said: &ServerAnswer,
+        rows: &[String],
+        leaving: &[String],
+        notes: Vec<(String, String)>,
+    ) -> Joined {
         let mut s = self.with_the_store_of(list).await;
         let s = &mut *s;
         let (said, upto, users) = said.to_join();
@@ -715,14 +729,19 @@ impl Reactor {
         let ids = |ids: &[String]| ids.iter().map(|id| Eid::of(id)).collect::<HashSet<Eid>>();
         store.drop_pending();
         let diff = store.join(attrs, said, &ids(rows), &ids(leaving));
-        if !diff.is_empty() {
+        let is_new = !diff.is_empty();
+        if is_new {
             // The server gave no answer that is as this one is now.
             sub.version = None;
-            writes::base_joined(s, list, diff, upto);
+            writes::base_joined(s, list, diff, writes::Join { upto, notes });
             device_rt::restate(s);
         }
         Self::recompute_queries(s, &[list.to_owned()]);
-        Joined::Here
+        if is_new {
+            Joined::Here
+        } else {
+            Joined::NothingNew
+        }
     }
 
     /// Every row this device holds of a list, with the value of one of its

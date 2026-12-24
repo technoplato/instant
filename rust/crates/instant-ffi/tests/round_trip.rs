@@ -4091,9 +4091,14 @@ fn a_host_keeps_a_list_by_what_it_asks_beside_it() {
     assert_eq!(device_titles(&said.rows()), pairs(&[("t1", "ONE"), ("t3", "three")]));
     assert_eq!((said.processed_tx_id(), said.page_info("todos".into())), (Some(90), None));
     shows(&[("t1", "one"), ("t2", "two")]);
-    let joined = store.join_list(list, said, vec!["t1".into(), "t3".into()], vec!["t2".into()]).unwrap();
-    assert_eq!(joined, FfiJoined::Here);
+    let joins = |note: &str| {
+        let notes = HashMap::from([("the list".into(), note.into())]);
+        store.join_list(list, said.clone(), vec!["t1".into(), "t3".into()], vec!["t2".into()], notes).unwrap()
+    };
+    assert_eq!(joins("up to 90"), FfiJoined::Here);
     shows(&[("t1", "ONE"), ("t3", "three")]);
+    assert_eq!(joins("up to 91"), FfiJoined::NothingNew);
+    assert_eq!(store.host_note("the list".into()).unwrap().as_deref(), Some("up to 90"), "kept with the rows");
     store.lists_heard(number);
     // A question asked again has the number of its asking beside it.
     let asked_for = |op: &str, query: &serde_json::Value| {

@@ -22,6 +22,7 @@
 //! What to ask, and what an answer means for the list, is the keeper's. A
 //! list is named by its subscription, a question by a name of the keeper's.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use instant_client::persist::device::{Fact, Rows};
@@ -126,6 +127,8 @@ impl FfiServerAnswer {
 pub enum FfiJoined {
     /// The list holds the rows as they were said, and shows them.
     Here,
+    /// It held them so already. Nothing was written.
+    NothingNew,
     /// This device holds no answer of the list. Nothing was joined, and it
     /// has to be asked for whole.
     NothingHeld,
@@ -138,6 +141,7 @@ impl From<Joined> for FfiJoined {
     fn from(joined: Joined) -> FfiJoined {
         match joined {
             Joined::Here => FfiJoined::Here,
+            Joined::NothingNew => FfiJoined::NothingNew,
             Joined::NothingHeld => FfiJoined::NothingHeld,
             Joined::ToAnotherUser => FfiJoined::ToAnotherUser,
         }
@@ -327,16 +331,24 @@ impl FfiStore {
     /// other rows stay as they are, whatever is said of them.
     ///
     /// The answer has to say of a row all that the list shows of it.
+    ///
+    /// `notes` are kept for the host by their names
+    /// ([`FfiStore::keep_host_note`]) in the transaction that writes the rows,
+    /// so they cost no commit, and one is never on disk without the rows it
+    /// speaks of. They are kept only when the rows are [`FfiJoined::Here`].
     pub fn join_list(
         &self,
         list: u64,
         said: Arc<FfiServerAnswer>,
         rows: Vec<String>,
         leaving: Vec<String>,
+        notes: HashMap<String, String>,
     ) -> Result<FfiJoined, FfiError> {
         self.called();
         let kept = self.kept(list)?;
-        let joined = self.block(async { self.reactor.join(&kept.opened().await, &said.0, &rows, &leaving).await })?;
+        let notes = Vec::from_iter(notes);
+        let joined =
+            self.block(async { self.reactor.join(&kept.opened().await, &said.0, &rows, &leaving, notes).await })?;
         Ok(joined.into())
     }
 

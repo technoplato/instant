@@ -2719,17 +2719,31 @@ fn note_shown(
 /// Called before the writes the server has not passed are put back on the
 /// store: what goes to disk is the server's result and never a local write.
 pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked: bool) {
-    base_says(s, hash, diff, asked, None);
+    base_says(s, hash, diff, asked, Join::default());
 }
 
-/// Rows of another answer were joined to a query's base, which hold
-/// everything up to the transaction `upto`. The query itself has come no
-/// further than it had.
-pub(super) fn base_joined(s: &mut ReactorState, hash: &str, diff: CompactDiff, upto: Option<i64>) {
-    base_says(s, hash, Some(diff), false, upto);
+/// What rows of another answer bring to a query's base beside themselves.
+#[derive(Default)]
+pub(super) struct Join {
+    /// They hold everything up to this transaction. The query itself has come
+    /// no further than it had.
+    pub(super) upto: Option<i64>,
+    /// What the host keeps, by name, in the same transaction as the rows.
+    pub(super) notes: Vec<(String, String)>,
 }
 
-fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked: bool, upto: Option<i64>) {
+impl Join {
+    fn keep_notes(&self, tx: &mut crate::persist::Tx<'_>) -> crate::persist::Result<()> {
+        self.notes.iter().try_for_each(|(name, text)| tx.keep_host_note(name, Some(text)))
+    }
+}
+
+/// Rows of another answer were joined to a query's base.
+pub(super) fn base_joined(s: &mut ReactorState, hash: &str, diff: CompactDiff, join: Join) {
+    base_says(s, hash, Some(diff), false, join);
+}
+
+fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked: bool, join: Join) {
     if s.writes.durable.is_none() {
         return;
     }
@@ -2757,7 +2771,7 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
     // same transaction as the query's own rows.
     let Some(says) = whole.as_ref().or(patch.as_ref()) else { return };
     let come_to = s.queries.get(hash).and_then(|sub| sub.processed_tx_id).unwrap_or(0);
-    let upto = upto.filter(|_| whole.is_none()).unwrap_or(come_to);
+    let upto = join.upto.filter(|_| whole.is_none()).unwrap_or(come_to);
     let device = super::device_rt::gather(s, hash, says, &left, upto);
     let Some(durable) = &s.writes.durable else { return };
     let Some(sub) = s.queries.get_mut(hash) else { return };
@@ -2800,7 +2814,7 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
                     let says = whole.as_ref().unwrap_or(&diff);
                     device.take(tx, &key, says, Some(&diff), &Answered::Changed(&diff))?;
                 }
-                Ok(())
+                join.keep_notes(tx)
             },
             lost,
         );
@@ -2843,7 +2857,7 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
                 };
                 device.take(tx, &key, &whole, change.as_ref(), &answered)?;
             }
-            Ok(())
+            join.keep_notes(tx)
         },
         lost,
     );
