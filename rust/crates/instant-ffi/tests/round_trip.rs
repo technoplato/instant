@@ -3939,6 +3939,18 @@ fn a_question_asked_once_is_answered_to_its_reader_and_nothing_of_it_is_kept() {
     assert!(told.try_recv().is_err(), "a call that failed asked nothing");
 }
 
+/// What a client said to the server, connection by connection.
+#[cfg(feature = "rust-socket")]
+fn heard(mock: &Mock) -> String {
+    let said = |frame: &serde_json::Value| format!("{} {} {}", frame["op"], frame["client-event-id"], frame["q"]);
+    let conns = mock.conns();
+    let of = |(n, conn): (usize, &fake_server::ConnRecord)| {
+        let frames: Vec<String> = conn.frames.iter().map(|(_, frame)| said(frame)).collect();
+        format!("\n{n}, ended {:?}:\n  {}", conn.ended.as_ref().map(|(_, how)| how), frames.join("\n  "))
+    };
+    conns.iter().enumerate().map(of).collect()
+}
+
 /// Who waits for a subscription's answer finds it in the subscription's rows:
 /// the one of the connection that is open now. What an earlier connection
 /// brought is old, and a question the server failed is asked again at once.
@@ -3955,34 +3967,56 @@ fn whoever_waits_for_a_subscriptions_answer_finds_it_in_its_rows() {
 
     let (tell, told) = std::sync::mpsc::channel();
     let waits = |subscription| store.when_answered(subscription, Arc::new(Asker(tell.clone())));
-    let hears = || told.recv_timeout(Duration::from_secs(60)).expect("the reader is told");
+    let hears_within = |time: Duration| told.recv_timeout(time).ok();
+    let hears = || hears_within(Duration::from_secs(60)).unwrap_or_else(|| panic!("the server heard {}", heard(&mock)));
     let q = json!({"todos": {}});
-    // The `n`th time the server was asked, once it was.
-    let asked = |n: usize| {
-        signals.until("the question", |_| {
-            mock.frames_with_op("add-query").get(n).map(|(_, frame)| frame["client-event-id"].clone())
-        })
+    // Waits until the server was asked another time than those it has replied to.
+    let replied = std::cell::Cell::new(0);
+    let is_asked = || {
+        let asked = || mock.frames_with_op("add-query").len() > replied.get();
+        signals.until_true("the question", asked);
     };
-    let answers = |n: usize, title: &str, tx_id: i64| {
-        let [id, name] = ["id", "title"].map(|field| fake_server::attr_id("todos", field));
-        mock.send(Ctl::SendRaw(json!({
-            "op": "add-query-ok",
-            "client-event-id": asked(n),
-            "q": q,
-            "result": [{
-                "data": {"datalog-result": {"join-rows": [[["t1", id, "t1", 1001], ["t1", name, title, tx_id]]]}},
-                "child-nodes": [],
-            }],
-            "processed-tx-id": tx_id,
-        })));
+    // The server replies to each asking so.
+    let replies = |with: &dyn Fn(&serde_json::Value) -> serde_json::Value| {
+        for (_, asked) in mock.frames_with_op("add-query").iter().skip(replied.get()) {
+            mock.send(Ctl::SendRaw(with(&asked["client-event-id"])));
+            replied.set(replied.get() + 1);
+        }
+    };
+    // It goes on so until the reader is told. The reader comes to its question on another thread: on a busy machine the
+    // server may have replied by then, and is asked once more for the reader's sake.
+    let hears_from = |with: &dyn Fn(&serde_json::Value) -> serde_json::Value| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            replies(with);
+            match hears_within(Duration::from_millis(5)) {
+                Some(answer) => return answer,
+                None => assert!(Instant::now() < deadline, "the reader is told; the server heard {}", heard(&mock)),
+            }
+        }
+    };
+    let rows = |title: &'static str, tx_id: i64| {
+        let (q, [id, name]) = (q.clone(), ["id", "title"].map(|field| fake_server::attr_id("todos", field)));
+        move |asked: &serde_json::Value| {
+            json!({
+                "op": "add-query-ok",
+                "client-event-id": asked,
+                "q": q,
+                "result": [{
+                    "data": {"datalog-result": {"join-rows": [[["t1", id, "t1", 1001], ["t1", name, title, tx_id]]]}},
+                    "child-nodes": [],
+                }],
+                "processed-tx-id": tx_id,
+            })
+        }
     };
     let mut mirror = Mirror::default();
     let subscription = store.subscribe(q.to_string()).unwrap();
 
     // Its answer is on the way.
     waits(subscription).unwrap();
-    answers(0, "one", 40);
-    assert!(matches!(hears(), FfiAnswer::Rows { .. }));
+    is_asked();
+    assert!(matches!(hears_from(&rows("one", 40)), FfiAnswer::Rows { .. }));
     mirror.pull(&store, subscription);
     assert_eq!(mirror.titles(), pairs(&[("t1", "one")]));
 
@@ -3993,17 +4027,19 @@ fn whoever_waits_for_a_subscriptions_answer_finds_it_in_its_rows() {
 
     // Over the next connection that answer is an old one.
     mock.send(Ctl::DropAll);
-    let again = asked(1);
+    is_asked();
     waits(subscription).unwrap();
-    mock.send(Ctl::SendRaw(json!({
-        "op": "error",
-        "client-event-id": again,
-        "original-event": {"op": "add-query", "q": q},
-        "status": 500,
-        "type": "operation-timed-out",
-        "message": "Operation timed out",
-    })));
-    match hears() {
+    let failed = |asked: &serde_json::Value| {
+        json!({
+            "op": "error",
+            "client-event-id": asked,
+            "original-event": {"op": "add-query", "q": q},
+            "status": 500,
+            "type": "operation-timed-out",
+            "message": "Operation timed out",
+        })
+    };
+    match hears_from(&failed) {
         FfiAnswer::Failed { why } => {
             assert_eq!((why.means, why.status), (FfiFailure::Transient, Some(500)));
             assert_eq!(why.message, "Operation timed out");
@@ -4013,17 +4049,16 @@ fn whoever_waits_for_a_subscriptions_answer_finds_it_in_its_rows() {
 
     // Whoever comes now asks now, and the subscription hears the answer too.
     waits(subscription).unwrap();
-    answers(2, "two", 41);
-    assert!(matches!(hears(), FfiAnswer::Rows { .. }));
+    assert!(matches!(hears_from(&rows("two", 41)), FfiAnswer::Rows { .. }));
     mirror.pull(&store, subscription);
     assert_eq!(mirror.titles(), pairs(&[("t1", "two")]));
     assert!(mirror.failure.is_none());
 
     // One that gives up hears nothing, and the subscription goes on.
     mock.send(Ctl::DropAll);
-    asked(3);
+    is_asked();
     store.give_up_answer(waits(subscription).unwrap());
-    answers(3, "three", 42);
+    replies(&rows("three", 42));
     signals.until_true("the subscription's answer", || {
         mirror.pull(&store, subscription);
         mirror.titles() == pairs(&[("t1", "three")])
@@ -4032,12 +4067,11 @@ fn whoever_waits_for_a_subscriptions_answer_finds_it_in_its_rows() {
 
     // A subscription that ends keeps nobody waiting for it from its answer.
     mock.send(Ctl::DropAll);
-    asked(4);
+    is_asked();
     waits(subscription).unwrap();
     store.unsubscribe(subscription);
     assert!(matches!(waits(subscription), Err(FfiError::BadInput { .. })));
-    answers(4, "four", 43);
-    assert!(matches!(hears(), FfiAnswer::Rows { .. }));
+    assert!(matches!(hears_from(&rows("four", 43)), FfiAnswer::Rows { .. }));
     store.close();
 }
 
