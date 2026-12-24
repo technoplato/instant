@@ -922,6 +922,10 @@ struct RoomState {
     /// Re-sent on `join-room` after reconnect so a reconnected daemon advertises
     /// its latest state rather than its initial state.
     latest_presence: Option<Value>,
+    /// The presence the server was last sent for this room over this session,
+    /// with the join or after it: the same again is not sent. `None` once it
+    /// refused one.
+    told_presence: Option<Value>,
 }
 
 impl ReactorState {
@@ -2174,7 +2178,8 @@ impl Reactor {
                                             queued.push(out);
                                         }
                                         let mut frames = s.asks_all();
-                                        for room in s.rooms.values() {
+                                        for room in s.rooms.values_mut() {
+                                            room.told_presence = room.latest_presence.clone();
                                             frames.push(Outgoing {
                                                 id: new_event_id(),
                                                 msg: ClientMessage::JoinRoom {
@@ -2829,6 +2834,7 @@ impl Reactor {
                 topic_senders: HashMap::new(),
                 everything: None,
                 latest_presence: initial_presence.clone(),
+                told_presence: initial_presence.clone(),
             },
         );
 
@@ -2902,6 +2908,7 @@ impl Reactor {
             topic_senders: HashMap::new(),
             everything: None,
             latest_presence: None,
+            told_presence: None,
         });
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -2932,7 +2939,8 @@ impl Reactor {
         rx
     }
 
-    /// Set this client's presence data in a room.
+    /// Set this client's presence data in a room. One that is as the server
+    /// has it is not sent: a host may say it as often as it likes.
     ///
     /// Records `data` as the room's latest presence so a later reconnect
     /// rejoins with it instead of the room's initial presence.
@@ -2941,6 +2949,10 @@ impl Reactor {
         let mut s = self.state.write().await;
         if let Some(room) = s.rooms.get_mut(&key) {
             room.latest_presence = Some(data.clone());
+            if room.told_presence.as_ref() == Some(&data) {
+                return;
+            }
+            room.told_presence = Some(data.clone());
         }
         self.enqueue(ClientMessage::SetPresence {
             room_type: room_type.to_string(),
@@ -2965,6 +2977,7 @@ impl Reactor {
             let mut s = self.state.write().await;
             if let Some(room) = s.rooms.get_mut(&key) {
                 room.latest_presence = Some(data.clone());
+                room.told_presence = Some(data.clone());
             }
             if is_live {
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -4623,6 +4636,12 @@ impl Reactor {
 
                 // 4. A room presence or leave request: unblock its waiter
                 //    immediately with `false` instead of stalling for timeout.
+                //    A presence that was refused is sent when it is said again.
+                if original_op.as_deref() == Some("set-presence") {
+                    let refused = original_event.as_ref().and_then(|e| e.get("room-id")).and_then(Value::as_str);
+                    let rooms = s.rooms.values_mut().filter(|room| Some(room.room_id.as_str()) == refused);
+                    rooms.for_each(|room| room.told_presence = None);
+                }
                 if let Some(id) = event_id.as_deref() {
                     if let Some(pos) = s
                         .pending_presence_acks
