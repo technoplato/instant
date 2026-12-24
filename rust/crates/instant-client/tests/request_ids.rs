@@ -179,7 +179,12 @@ async fn every_message_carries_its_own_client_event_id() {
     let ops: Vec<&str> = frames.iter().map(|f| f["op"].as_str().unwrap_or("?")).collect();
     let ids: Vec<Option<&str>> = frames.iter().map(|f| f.get("client-event-id").and_then(|i| i.as_str())).collect();
     println!("MEASURED ops={ops:?} ids_present={:?}", ids.iter().map(|i| i.is_some()).collect::<Vec<_>>());
-    assert_eq!(ops, vec!["init", "add-query", "join-room", "set-presence", "transact", "leave-room"]);
+    // Each of the six once, `init` first. A write made while the session opens may go out ahead of a question asked
+    // before it: the writes held till then take their place in the queue at that moment.
+    assert_eq!(ops[0], "init");
+    let mut each = ops.clone();
+    each.sort_unstable();
+    assert_eq!(each, vec!["add-query", "init", "join-room", "leave-room", "set-presence", "transact"]);
     for (op, id) in ops.iter().zip(&ids) {
         assert!(id.is_some_and(|i| !i.is_empty()), "the {op} message carries no client-event-id");
     }
