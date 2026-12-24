@@ -44,7 +44,7 @@ use instant_core::compact::{apply_catalog_step, CompactStore, Eid, MadeAt, SVal}
 use instant_core::store::step_changes_attrs;
 use instant_core::value::Value;
 
-use super::device::{name_of, namespace_of, sort, Fact, Facts, Met};
+use super::device::{name_of, namespace_of, sort, Fact, Facts, Met, Part};
 use super::{Result, Tx};
 
 // ---------------------------------------------------------------------------
@@ -742,10 +742,16 @@ impl Laid {
 
     /// The entity `id`, as it is under the writes.
     pub(super) fn state(&mut self, tx: &mut Tx<'_>, id: &Eid) -> Result<Option<Facts>> {
-        let row = |tx: &mut Tx<'_>| -> Result<Option<Facts>> {
-            Ok(tx.device_entity(id)?.map(|entity| Arc::new(entity.facts)))
+        self.state_part(tx, id, None)
+    }
+
+    /// The same, or at least as much of it as `part` looks at: writes are
+    /// laid over all an entity holds, and one that none names is its row.
+    pub(super) fn state_part(&mut self, tx: &mut Tx<'_>, id: &Eid, part: Option<&Part>) -> Result<Option<Facts>> {
+        let row = |tx: &mut Tx<'_>, part: Option<&Part>| -> Result<Option<Facts>> {
+            Ok(tx.device_entity_part(id, part)?.map(|entity| Arc::new(entity.facts)))
         };
-        let Some(steps) = self.named.get(id) else { return row(tx) };
+        let Some(steps) = self.named.get(id) else { return row(tx, part) };
         let kept = self.states.get(id).filter(|state| {
             // A write is laid whole: a mode is judged by what was before it.
             let next = steps.get(state.laid);
@@ -754,7 +760,7 @@ impl Laid {
         let (facts, from) = match kept {
             Some(State { facts, laid }) if *laid == steps.len() => return Ok(facts.clone()),
             Some(State { facts, laid }) => (facts.clone(), *laid),
-            None => (row(tx)?, 0),
+            None => (row(tx, None)?, 0),
         };
         let laid = steps.len();
         let facts = self.lay(id, facts, from);
@@ -795,17 +801,18 @@ impl Laid {
         reader.take(id, beside)
     }
 
-    /// The entity a read met, as it is under the writes.
-    pub(super) fn met(&mut self, tx: &mut Tx<'_>, met: &Met) -> Result<Option<(Eid, Facts)>> {
+    /// The entity a read met, as it is under the writes, or at least as much
+    /// of it as `part` looks at.
+    pub(super) fn met(&mut self, tx: &mut Tx<'_>, met: &Met, part: Option<&Part>) -> Result<Option<(Eid, Facts)>> {
         let id = match met {
             Met::Id(id) => id.clone(),
-            Met::Row(n) => match tx.device_row(*n, |id| !self.touches(id))? {
+            Met::Row(n) => match tx.device_row(*n, part, |id| !self.touches(id))? {
                 Some((id, None)) => id,
                 Some((id, Some(entity))) => return Ok(Some((id, Arc::new(entity.facts)))),
                 None => return Ok(None),
             },
         };
-        Ok(self.state(tx, &id)?.map(|facts| (id, facts)))
+        Ok(self.state_part(tx, &id, part)?.map(|facts| (id, facts)))
     }
 
     // -----------------------------------------------------------------------
@@ -849,7 +856,7 @@ impl Laid {
         candidates.extend(self.within(&attr.ns).cloned().map(Met::Id));
         let mut found: Option<Eid> = None;
         for met in candidates {
-            let Some((id, facts)) = self.met(tx, &met)? else { continue };
+            let Some((id, facts)) = self.met(tx, &met, None)? else { continue };
             let is_first = found.as_ref().is_none_or(|found| id.cmp_text(found).is_lt());
             if is_first && facts.iter().any(|fact| fact.attr == attr.name && fact.value == value) {
                 found = Some(id);

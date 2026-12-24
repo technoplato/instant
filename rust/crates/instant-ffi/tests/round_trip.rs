@@ -599,6 +599,33 @@ fn what_the_device_holds_is_read_with_no_query_open_and_its_changes_are_named() 
     store.device_read(json!({"ns": "todos", "asked": {"key": question}}).to_string()).unwrap();
     assert_eq!(ask(), [Some(vec![]), None]);
 
+    // A host that uses some of the facts is handed those, of the same rows:
+    // by a scope, and by ids, for a question or for none.
+    let named = |rows: Vec<u8>| -> Vec<(String, Vec<String>)> {
+        let rows = wire::decode_device_rows(&rows).unwrap();
+        let mut named: Vec<(String, Vec<String>)> = rows
+            .entities
+            .into_iter()
+            .map(|(id, facts)| (id, facts.into_iter().map(|(attr, _, _)| attr).collect()))
+            .collect();
+        named.sort();
+        named
+    };
+    let titles = json!({"ns": "todos", "where": ["todos/status", "done"], "fields": ["todos/title"]}).to_string();
+    assert_eq!(named(store.device_read(titles).unwrap()), [("t2".to_owned(), vec!["todos/title".to_owned()])]);
+    let by_ids = |fields: Option<Vec<String>>, asked: Vec<String>| {
+        store.device_entities_projected(vec!["t1".into(), "t9".into(), "t2".into()], asked, fields).unwrap()
+    };
+    let status = || Some(vec!["todos/status".to_owned()]);
+    for asked in [vec![], vec![question.clone()]] {
+        let rows = by_ids(status(), asked.clone());
+        let left_out = wire::decode_device_rows(&rows).unwrap().left_out;
+        assert_eq!(left_out, vec![Some(vec![]); asked.len()]);
+        assert_eq!(named(rows), [("t1".to_owned(), status().unwrap()), ("t2".to_owned(), status().unwrap())]);
+    }
+    let whole = store.device_entities(vec!["t1".into(), "t9".into(), "t2".into()], vec![]).unwrap();
+    assert_eq!(by_ids(None, vec![]), whole);
+
     // A scope that is not one is refused, not read as everything.
     assert!(matches!(store.device_read("[]".to_owned()), Err(FfiError::BadInput { .. })));
     store.close();

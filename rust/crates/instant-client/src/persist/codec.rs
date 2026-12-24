@@ -168,6 +168,7 @@ pub fn encode_eid(id: &Eid, out: &mut Vec<u8>) {
 // Reading
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub(super) struct Reader<'a> {
     rest: &'a [u8],
 }
@@ -267,6 +268,47 @@ fn read_value(tag: u8, r: &mut Reader<'_>, depth: u32) -> Option<Value> {
         }
         _ => return None,
     })
+}
+
+/// Pass over a value where [`read_sval`] would read it: nothing is copied.
+/// Whether the bytes of a text are one is not looked at.
+pub(super) fn skip_sval(r: &mut Reader<'_>) -> Option<()> {
+    skip_value(r, 0)
+}
+
+fn skip_value(r: &mut Reader<'_>, depth: u32) -> Option<()> {
+    let tag = r.byte()?;
+    match tag {
+        NULL | FALSE | TRUE => {}
+        INT => {
+            r.varint()?;
+        }
+        FLOAT => {
+            r.take(8)?;
+        }
+        UUID => {
+            r.take(16)?;
+        }
+        STR => skip_text(r)?,
+        ARRAY | OBJECT => {
+            if depth >= MAX_DEPTH {
+                return None;
+            }
+            for _ in 0..r.count()? {
+                if tag == OBJECT {
+                    skip_text(r)?;
+                }
+                skip_value(r, depth + 1)?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn skip_text(r: &mut Reader<'_>) -> Option<()> {
+    let len = r.count()?;
+    r.take(len).map(|_| ())
 }
 
 /// A triple's value, or its time.
@@ -673,6 +715,44 @@ mod tests {
         // A float that is not a number has no equal, itself included: by its bits.
         let nan = round_trip(&Value::Float(OrderedFloat(f64::NAN)));
         assert!(matches!(nan, Value::Float(f) if f.0.is_nan()));
+    }
+
+    /// Values of every kind, one after the other: each is passed over to
+    /// where the next one begins. Bytes that end too soon, or that are no
+    /// value, are as little passed over as read.
+    #[test]
+    fn a_value_passed_over_ends_where_one_that_is_read_does() {
+        let values = serde_json::json!([
+            null, true, false, 0, -1, 300, 1_797_438_127_044_i64, 0.5, "", "a text", "0f8c6f34-3b12-4c12-bd50-b43e13350ffd",
+            [], {}, [1, "two", [null, [3.5]]], {"a": {"b": [true, {"c": "0f8c6f34-3b12-4c12-bd50-b43e13350ffd"}]}, "": "x"},
+        ]);
+        let mut bytes = Vec::new();
+        for v in values.as_array().expect("a list") {
+            put_sval(&mut bytes, &SVal::from_value(&value(v.clone())));
+        }
+        let (mut read, mut passed) = (Reader::new(&bytes), Reader::new(&bytes));
+        while !read.is_empty() {
+            let from = read.rest;
+            let value = read_sval(&mut read).expect("a value");
+            skip_sval(&mut passed).expect("a value");
+            assert_eq!(passed.rest.len(), read.rest.len(), "{value:?}");
+            let its_own = &from[..from.len() - read.rest.len()];
+            for short in 0..its_own.len() {
+                let cut = &its_own[..short];
+                assert!(read_sval(&mut Reader::new(cut)).is_none(), "{cut:?}");
+                assert!(skip_sval(&mut Reader::new(cut)).is_none(), "{cut:?}");
+            }
+        }
+        assert!(passed.is_empty());
+
+        let nested = |deep: u32| {
+            let mut bytes = [ARRAY, 1].repeat(deep as usize);
+            bytes.push(NULL);
+            (read_sval(&mut Reader::new(&bytes)).is_some(), skip_sval(&mut Reader::new(&bytes)).is_some())
+        };
+        assert_eq!(nested(MAX_DEPTH), (true, true));
+        assert_eq!(nested(MAX_DEPTH + 1), (false, false));
+        assert!(skip_sval(&mut Reader::new(&[0xff])).is_none());
     }
 
     #[test]

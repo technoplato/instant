@@ -973,8 +973,9 @@ fn reach_of(scope: &Scope, attrs: &AttrsStore) -> Option<(HashMap<Arc<str>, Spok
 /// What a host reads of the device's copy.
 enum Read {
     Scope(Scope),
-    /// Entities by their ids, for the questions kept under `asked`.
-    Entities { ids: Vec<Eid>, asked: Vec<String> },
+    /// Entities by their ids, each with these `fields` of it or all, for the
+    /// questions kept under `asked`.
+    Entities { ids: Vec<Eid>, fields: Option<Vec<String>>, asked: Vec<String> },
 }
 
 impl Read {
@@ -1013,8 +1014,19 @@ impl Reactor {
     /// over, and `left_out` says for each question which of them it does not
     /// show, though by their facts they may look like its rows.
     pub async fn device_entities(&self, ids: Vec<String>, asked: Vec<String>) -> Result<Rows> {
+        self.device_entities_projected(ids, asked, None).await
+    }
+
+    /// [`Reactor::device_entities`], of each entity only the facts its host
+    /// uses: those of `fields`, each `namespace/label`. `None`: all of them.
+    pub async fn device_entities_projected(
+        &self,
+        ids: Vec<String>,
+        asked: Vec<String>,
+        fields: Option<Vec<String>>,
+    ) -> Result<Rows> {
         let ids = ids.iter().map(|id| Eid::of(id)).collect();
-        self.read_device(Read::Entities { ids, asked }).await
+        self.read_device(Read::Entities { ids, fields, asked }).await
     }
 
     async fn read_device(&self, read: Read) -> Result<Rows> {
@@ -1077,7 +1089,9 @@ impl Reactor {
                 let asked: Vec<(String, Option<i64>)> =
                     asked.into_iter().map(|(key, as_of)| (key, as_of.and_then(|as_of| as_of.now()))).collect();
                 let rows = match &read {
-                    Read::Entities { ids, .. } => tx.device_entities_for(ids, &asked, &waiting),
+                    Read::Entities { ids, fields, .. } => {
+                        tx.device_entities_for(ids, fields.as_deref(), &asked, &waiting)
+                    }
                     Read::Scope(scope) => {
                         let upto = asked.first().and_then(|(_, upto)| *upto);
                         tx.device_read_for(scope, &Asking { upto, spaces, links }, &waiting)

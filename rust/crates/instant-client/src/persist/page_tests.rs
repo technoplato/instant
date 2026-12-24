@@ -9,7 +9,7 @@
 //! those make of a row is held to a plain reading of its own
 //! (`laid_tests.rs`).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use instant_core::attrs::AttrsStore;
 use instant_core::value::Value;
@@ -18,7 +18,7 @@ use serde_json::{json, Value as Json};
 use super::*;
 use crate::persist::answered::{Asking, Spoken};
 use crate::persist::codec::decode_eid;
-use crate::persist::device::{eid, key_of};
+use crate::persist::device::{eid, key_of, part_tests, Rows};
 use crate::persist::found::tests::{in_step, opened_again};
 use crate::persist::laid::{Wait, Waiting};
 use crate::persist::{QueryMeta, Store};
@@ -506,9 +506,18 @@ fn expected<'a>(rows: &[&'a Row], page: &Json) -> Vec<&'a Row> {
 
 /// The ids a scope of the items, and its links, must hand over of `all`,
 /// when it is read for a question: of the rows that question lets through.
-fn reached(all: &[Row], scope: &Json, question: Option<&Question>) -> BTreeSet<String> {
-    fn across(all: &[Row], from: &[&Row], scope: &Json, question: Option<&Question>, into: &mut BTreeSet<String>) {
-        into.extend(from.iter().map(|row| row.id.clone()));
+/// Each with whether a place of the scope leads to it that names no fields.
+fn reached(all: &[Row], scope: &Json, question: Option<&Question>) -> BTreeMap<String, bool> {
+    fn across(
+        all: &[Row],
+        from: &[&Row],
+        scope: &Json,
+        question: Option<&Question>,
+        into: &mut BTreeMap<String, bool>,
+    ) {
+        for row in from {
+            *into.entry(row.id.clone()).or_default() |= scope.get("fields").is_none();
+        }
         for follow in scope["follow"].as_array().into_iter().flatten() {
             let question = question.filter(|_| follow["filter"] != json!(true));
             let link = follow["attr"].as_str().expect("a link");
@@ -531,7 +540,7 @@ fn reached(all: &[Row], scope: &Json, question: Option<&Question>) -> BTreeSet<S
     };
     let let_in = |row: &&Row| question.is_none_or(|question| question.lets_in(row));
     let roots: Vec<&Row> = all.iter().filter(of_it).filter(let_in).collect();
-    let mut into = BTreeSet::new();
+    let mut into = BTreeMap::new();
     across(all, &expected(&roots, &scope["page"]), scope, question, &mut into);
     into
 }
@@ -643,7 +652,7 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
         asked = Some(&*question);
     }
     let scope = &scope;
-    let want = reached(&all, scope, asked);
+    let want: BTreeSet<String> = reached(&all, scope, asked).into_keys().collect();
 
     let paged = Scope::from_json(scope).expect("a scope");
     assert!(paged.page.is_some(), "{scope}");
@@ -656,7 +665,7 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
         let leaves_out = (can_tell || got.entities.is_empty()).then(Vec::new);
         let ids: Vec<Eid> = got.entities.iter().map(|(id, _)| id.clone()).collect();
         let asked = [(KEY.to_string(), asking.upto)];
-        let again = store.read(|tx| tx.device_entities_for(&ids, &asked, waiting)).expect("read by ids");
+        let again = store.read(|tx| tx.device_entities_for(&ids, None, &asked, waiting)).expect("read by ids");
         assert_eq!((again.gone, again.left_out), (Vec::new(), vec![leaves_out]), "{when}: {scope}");
         assert_eq!(again.entities, got.entities, "{when}: {scope}");
     }
@@ -676,7 +685,68 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
     for (id, facts) in &got.entities {
         assert_eq!(held.get(id), Some(&facts), "{when}: {scope}");
     }
+    check_in_part(store, &all, scope, asked, &asking, waiting, &got, when);
 }
+
+/// The same read, which handed over `got`, for a host that uses some facts of
+/// the items at some places, and at others all of them. And all the items by
+/// their ids.
+#[allow(clippy::too_many_arguments)]
+fn check_in_part(
+    store: &mut Store,
+    all: &[Row],
+    scope: &Json,
+    asked: Option<&Question>,
+    asking: &Asking,
+    waiting: &Arc<Waiting>,
+    got: &Rows,
+    when: &str,
+) {
+    // By dice of its own: what happens in a world is as it was.
+    let text = format!("{when}: {scope}");
+    let seed =
+        text.bytes().fold(0xCBF2_9CE4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01B3));
+    let mut rng = Rng(seed | 1);
+    let mut named: Vec<String> = Vec::new();
+    let mut scope = scope.clone();
+    let mut name = |place: &mut Json| {
+        if !rng.one_in(4) {
+            let fields: Vec<&str> = (0..rng.below(4)).map(|_| rng.pick(&FIELDS)).collect();
+            named.extend(fields.iter().map(|field| field.to_string()));
+            place["fields"] = json!(fields);
+        }
+    };
+    name(&mut scope);
+    for follow in scope.get_mut("follow").and_then(Json::as_array_mut).into_iter().flatten() {
+        name(follow);
+    }
+
+    let uncut = reached(all, &scope, asked).into_iter().filter(|(_, is_whole)| *is_whole).map(|(id, _)| id).collect();
+    let named_scope = Scope::from_json(&scope).expect("a scope");
+    let part = store.read(|tx| tx.device_read_for(&named_scope, asking, waiting)).expect("read in part");
+    part_tests::hold(got, &named, &uncut, &part, || format!("{when}: {scope}"));
+
+    let ids: Vec<Eid> = all.iter().map(|row| eid(&row.id)).chain([eid(&item(9_999))]).collect();
+    let asked: Vec<(String, Option<i64>)> = asked.iter().map(|_| (KEY.to_string(), asking.upto)).collect();
+    let mut by_ids = |fields: Option<&[String]>| {
+        store.read(|tx| tx.device_entities_for(&ids, fields, &asked, waiting)).expect("read by ids")
+    };
+    let (whole, part) = (by_ids(None), by_ids(Some(&named)));
+    part_tests::hold(&whole, &named, &BTreeSet::new(), &part, || format!("{when}, by ids: {scope}"));
+}
+
+/// What a host may name of an item, and what no item has.
+const FIELDS: [&str; 9] = [
+    "items/at",
+    "items/file",
+    "items/flag",
+    "items/id",
+    "items/kind",
+    "items/owner",
+    "items/tags",
+    "items/under",
+    "others/at",
+];
 
 /// The number of each row of the device's.
 fn numbers(store: &mut Store) -> HashMap<String, i64> {

@@ -375,7 +375,7 @@ fn a_board(n: u32, pins: &[u32]) -> Vec<Value> {
 impl Device {
     /// The notes `scope` reaches across its link.
     async fn across(&self, scope: Scope) -> Vec<u32> {
-        let rows = self.reactor.device_read(scope).await.expect("read");
+        let rows = self.reads_scope(scope).await;
         let ids = rows.entities.iter().map(|(id, _)| id);
         numbers(ids.filter(|id| !is_board(&id.to_text().expect("an id made here"))))
     }
@@ -1242,13 +1242,13 @@ fn by_text(rows: Rows) -> BTreeMap<String, Facts> {
 
 impl Screen {
     async fn opens(question: Question, device: &Device) -> Screen {
-        let rows = device.reactor.device_read(question.scope()).await.expect("read");
+        let rows = device.reads_scope(question.scope()).await;
         Screen { question, held: by_text(rows) }
     }
 
     /// What a screen that opened now would hold, for a look at it: none does.
     async fn as_of_now(question: Question, device: &Device) -> Screen {
-        let rows = device.reactor.device_read(question.scope().once()).await.expect("read");
+        let rows = device.reads_scope(question.scope().once()).await;
         Screen { question, held: by_text(rows) }
     }
 
@@ -1265,16 +1265,16 @@ impl Screen {
             // A page of rows is listed again: what is in it is for the store
             // to say. Rows are then read as they are.
             let listed = Scope { only_ids: true, ..self.question.scope() };
-            let listed = by_text(device.reactor.device_read(listed).await.expect("list"));
+            let listed = by_text(device.reads_scope(listed).await);
             self.held.retain(|id, _| listed.contains_key(id));
             let read: Vec<String> =
                 listed.into_keys().filter(|id| told.contains(id) || !self.held.contains_key(id)).collect();
-            let rows = device.reactor.device_entities(read, Vec::new()).await.expect("read by ids");
+            let rows = device.reads_by_id(read, Vec::new()).await;
             assert!(rows.gone.is_empty(), "what is listed is there");
             self.held.extend(by_text(rows));
         } else {
             let asked = vec![self.question.key()];
-            self.takes(device.reactor.device_entities(told, asked).await.expect("read by ids"), device).await;
+            self.takes(device.reads_by_id(told, asked).await, device).await;
         }
     }
 
@@ -1568,7 +1568,7 @@ impl Story {
     async fn the_screens_are_right(&self) {
         let every: Vec<String> =
             self.notes.iter().map(|n| note(*n)).chain(self.boards.iter().map(|n| board(*n))).collect();
-        let held = self.device.reactor.device_entities(every, Vec::new()).await.expect("read by ids");
+        let held = self.device.reads_by_id(every, Vec::new()).await;
         let by_its_facts = World::of(by_text(held).iter());
         for screen in &self.screens {
             let (question, shown) = (screen.question, screen.shows());
@@ -1652,11 +1652,11 @@ impl Story {
         let asking = |screen: &&mut Screen| !screen.question.is_bounded();
         let keys: Vec<String> = self.screens.iter_mut().filter(asking).map(|screen| screen.question.key()).collect();
         let device = &self.device;
-        let together = device.reactor.device_entities(ids.clone(), keys).await.expect("read by ids");
+        let together = device.reads_by_id(ids.clone(), keys).await;
         let mut apart = Vec::new();
         for screen in self.screens.iter_mut().filter(asking) {
             let asked = vec![screen.question.key()];
-            let rows = device.reactor.device_entities(ids.clone(), asked).await.expect("read by ids");
+            let rows = device.reads_by_id(ids.clone(), asked).await;
             assert_eq!((&rows.entities, &rows.gone), (&together.entities, &together.gone));
             apart.extend(rows.left_out.iter().cloned());
             screen.takes(rows, device).await;
@@ -1692,7 +1692,7 @@ impl Story {
     async fn the_rows_are_right(&self) {
         let every: Vec<String> =
             self.notes.iter().map(|n| note(*n)).chain(self.boards.iter().map(|n| board(*n))).collect();
-        let held = self.device.reactor.device_entities(every, Vec::new()).await.expect("read by ids");
+        let held = self.device.reads_by_id(every, Vec::new()).await;
         let fact = |fact: &crate::persist::device::Fact| (fact.attr.to_string(), fact.value.to_json().to_string());
         let held: Said = by_text(held).iter().map(|(id, facts)| (id.clone(), facts.iter().map(fact).collect())).collect();
         let nothing = BTreeSet::new();

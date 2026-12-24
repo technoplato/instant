@@ -2173,6 +2173,14 @@ impl FfiStore {
     /// comes back with no fact: which entities the scope holds now, for a
     /// host that holds their rows.
     ///
+    /// The scope, and each link, may name the `"fields"` its host uses:
+    /// `["todos/title", "todos/at"]`. The others are neither read out of the
+    /// row nor handed over: a link to thousands costs a list that does not
+    /// show it nothing. Which entities come back is the same with them and
+    /// without, whether or not they name what the page and the links tell by.
+    /// An entity comes with what any place of the scope names, and whole when
+    /// a place that names nothing leads to it.
+    ///
     /// `"asked": {"key": "<question_key>", "order": {"attr": "todos/at",
     /// "desc": true, "one": true}}` says which question the scope is read
     /// for, and the order that question states, if it is by one attribute.
@@ -2213,8 +2221,21 @@ impl FfiStore {
     /// ([`FfiStore::device_read`]). Where a read by ids cannot tell, that is
     /// said instead: the host then reads the question's scopes again.
     pub fn device_entities(&self, ids: Vec<String>, asked: Vec<String>) -> Result<Vec<u8>, FfiError> {
+        self.device_entities_projected(ids, asked, None)
+    }
+
+    /// [`FfiStore::device_entities`], of each entity only the `fields` its
+    /// host uses, each `namespace/label`, as a scope names them
+    /// ([`FfiStore::device_read`]). `None`: all of them.
+    pub fn device_entities_projected(
+        &self,
+        ids: Vec<String>,
+        asked: Vec<String>,
+        fields: Option<Vec<String>>,
+    ) -> Result<Vec<u8>, FfiError> {
         self.called();
-        let rows = self.block(self.reactor.device_entities(ids, asked))?.map_err(store_error)?;
+        let read = self.reactor.device_entities_projected(ids, asked, fields);
+        let rows = self.block(read)?.map_err(store_error)?;
         let mut out = Vec::new();
         wire::encode_device_rows(&rows, &mut out);
         Ok(out)

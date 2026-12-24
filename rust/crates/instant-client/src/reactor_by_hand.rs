@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use super::tests::{attribute, hello, note, open, with_no_server};
 use super::*;
 use crate::durable::Durable;
+use crate::persist::device::part_tests;
 use crate::persist::page::Order;
 use crate::protocol::ServerMessage;
 use crate::reactor::query_hash;
@@ -199,8 +200,30 @@ impl Device {
         (!changed.all).then(|| numbers(changed.ids.iter()))
     }
 
+    /// What a host is handed of `scope`. One that uses a part of it is
+    /// handed that part of the same ([`part_tests`]).
+    pub async fn reads_scope(&self, scope: Scope) -> Rows {
+        let whole = self.reactor.device_read(scope.clone()).await.expect("read");
+        let fields = part_tests::a_choice(&whole);
+        let named = part_tests::naming(&scope, &mut || Some(fields.clone()));
+        let part = self.reactor.device_read(named).await.expect("read in part");
+        part_tests::hold(&whole, &fields, &BTreeSet::new(), &part, || format!("{scope:?}"));
+        whole
+    }
+
+    /// The same, of the entities `ids` name, for the questions kept under
+    /// `asked`.
+    pub async fn reads_by_id(&self, ids: Vec<String>, asked: Vec<String>) -> Rows {
+        let whole = self.reactor.device_entities(ids.clone(), asked.clone()).await.expect("read by ids");
+        let fields = part_tests::a_choice(&whole);
+        let part = self.reactor.device_entities_projected(ids, asked.clone(), Some(fields.clone())).await;
+        let part = part.expect("read by ids in part");
+        part_tests::hold(&whole, &fields, &BTreeSet::new(), &part, || format!("by ids, for {asked:?}"));
+        whole
+    }
+
     pub async fn read(&self, scope: Scope) -> Vec<u32> {
-        let rows = self.reactor.device_read(scope).await.expect("read");
+        let rows = self.reads_scope(scope).await;
         numbers(rows.entities.iter().map(|(id, _)| id))
     }
 
@@ -208,7 +231,7 @@ impl Device {
     pub async fn by_id(&self, notes: &[u32], question: Option<&Value>) -> Vec<u32> {
         let ids: Vec<String> = notes.iter().map(|n| note(*n)).collect();
         let asked = question.into_iter().map(query_hash).collect();
-        shown(&self.reactor.device_entities(ids, asked).await.expect("read by ids"))
+        shown(&self.reads_by_id(ids, asked).await)
     }
 
     /// What the device holds of a note or a board: each attribute by its
@@ -217,7 +240,7 @@ impl Device {
         self.settles().await;
         let space = if is_board(id) { "boards" } else { "notes" };
         let scope = Scope::of(space).with(&format!("{space}/id"), json!(id));
-        let rows = self.reactor.device_read(scope).await.expect("read");
+        let rows = self.reads_scope(scope).await;
         let mut row = BTreeMap::new();
         for fact in rows.entities.iter().flat_map(|(_, facts)| facts.iter()) {
             let (_, label) = fact.attr.split_once('/').expect("namespace/label");

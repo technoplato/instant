@@ -70,7 +70,7 @@ use instant_core::compact::{Eid, SVal};
 use rusqlite::params;
 
 use super::answered::Judge;
-use super::device::{namespace_of, Fact, Facts, Follow, Met, Reading, Rows, Scope, Seen};
+use super::device::{namespace_of, Fact, Facts, Follow, Met, Part, Reading, Scope, Seen};
 use super::laid::Laid;
 use super::{found, Result, Tx};
 
@@ -194,6 +194,14 @@ impl Page {
             order,
             keep,
         })
+    }
+
+    /// Every attribute the page tells by whether it keeps an entity.
+    pub(super) fn referenced_attrs(&self, into: &mut Vec<String>) {
+        into.extend(self.order.iter().map(|order| order.attr.clone()));
+        if let Some(pred) = &self.pred {
+            pred.referenced_attrs(into);
+        }
     }
 
     /// The attributes this page is read by an index of.
@@ -337,6 +345,20 @@ impl Pred {
             }
         }
         None
+    }
+
+    /// Every attribute the filter names.
+    fn referenced_attrs(&self, into: &mut Vec<String>) {
+        match self {
+            Pred::Any => {}
+            Pred::And(parts) | Pred::Or(parts) => parts.iter().for_each(|part| part.referenced_attrs(into)),
+            Pred::Null { attr, .. }
+            | Pred::Held { attr, .. }
+            | Pred::Eq { attr, .. }
+            | Pred::Ne { attr, .. }
+            | Pred::In { attr, .. }
+            | Pred::Cmp { attr, .. } => into.push(attr.clone()),
+        }
     }
 
     /// The parts every one of which must hold.
@@ -784,6 +806,8 @@ impl Tx<'_> {
         spaces.dedup();
         let mut read = 0;
         let mut rows = found::Rows::default();
+        let names: Vec<String> = made.iter().map(|(_, attr)| attr.clone()).collect();
+        let part = self.part(Vec::new(), &names, false)?;
         for space in spaces {
             let Some(ns) = self.known_name(space)? else {
                 continue;
@@ -791,7 +815,7 @@ impl Tx<'_> {
             let mut numbers = self.numbers("SELECT n FROM found_scopes WHERE ns = ?1 ORDER BY n", params![ns])?;
             numbers.dedup();
             for n in numbers {
-                let Some((_, Some(entity))) = self.device_row(n, |_| true)? else {
+                let Some((_, Some(entity))) = self.device_row(n, Some(&part), |_| true)? else {
                     continue;
                 };
                 read += 1;
@@ -1083,8 +1107,15 @@ impl Also<'_> {
 impl Tx<'_> {
     /// [`Tx::device_read`] for a scope that carries a page, at its root or
     /// on a link.
-    pub(super) fn device_read_paged(&mut self, scope: &Scope, laid: &mut Laid, judge: &mut Judge) -> Result<Rows> {
+    pub(super) fn device_read_paged(
+        &mut self,
+        scope: &Scope,
+        part: Option<&Part>,
+        laid: &mut Laid,
+        judge: &mut Judge,
+    ) -> Result<Reading> {
         let mut reading = Reading::default();
+        let there = Part::at(part, &scope.fields);
         let all = Page::default();
         let page = scope.page.as_ref().unwrap_or(&all);
         let also = Also::Root(scope);
@@ -1118,7 +1149,7 @@ impl Tx<'_> {
         let narrow = best.as_ref().is_some_and(|(_, found)| *found <= NARROW);
         let mut kept: Option<Vec<(Eid, Facts)>> = None;
         if !narrow {
-            kept = self.walk(page, &also, laid, judge)?;
+            kept = self.walk(page, &also, there, laid, judge)?;
         }
         let kept = match kept {
             Some(kept) => kept,
@@ -1131,26 +1162,22 @@ impl Tx<'_> {
                         found
                     }
                 };
-                self.keep(candidates, page, &also, laid, judge)?
+                self.keep(candidates, page, &also, there, laid, judge)?
             }
         };
-        let mut roots = Vec::with_capacity(kept.len());
-        for (id, facts) in kept {
-            match reading.at.get(&id) {
-                Some(at) => roots.push(*at),
-                None => roots.push(reading.take(id, facts)),
-            }
-        }
-        self.follow_paged(&roots, &scope.follow, laid, judge, &mut reading)?;
-        Ok(Rows { entities: reading.entities, ..Rows::default() })
+        let roots: Vec<usize> = kept.into_iter().map(|(id, facts)| reading.take(id, facts, there.is_none())).collect();
+        self.follow_paged(&roots, &scope.follow, part, laid, judge, &mut reading)?;
+        Ok(reading)
     }
 
-    /// Of `candidates`, the ones `page` keeps.
+    /// Of `candidates`, the ones `page` keeps, each with as much of it as
+    /// `part` looks at.
     fn keep(
         &mut self,
         candidates: Vec<Met>,
         page: &Page,
         also: &Also<'_>,
+        part: Option<&Part>,
         laid: &mut Laid,
         judge: &mut Judge,
     ) -> Result<Vec<(Eid, Facts)>> {
@@ -1166,7 +1193,7 @@ impl Tx<'_> {
             if !seen.new(&met) {
                 continue;
             }
-            let Some((id, facts)) = laid.met(self, &met)? else {
+            let Some((id, facts)) = laid.met(self, &met, part)? else {
                 continue;
             };
             if !seen.read(&met, &id) || !also.holds(&id, &facts) {
@@ -1203,7 +1230,7 @@ impl Tx<'_> {
                 if counted >= keep && last != Some(place) {
                     break;
                 }
-                let Some((id, facts)) = laid.met(self, &met)? else { continue };
+                let Some((id, facts)) = laid.met(self, &met, part)? else { continue };
                 // One not handed over takes no place: the next one does.
                 if !also.lets_in(judge, self, laid, &id, &facts)? {
                     continue;
@@ -1224,6 +1251,7 @@ impl Tx<'_> {
         &mut self,
         page: &Page,
         also: &Also<'_>,
+        part: Option<&Part>,
         laid: &mut Laid,
         judge: &mut Judge,
     ) -> Result<Option<Vec<(Eid, Facts)>>> {
@@ -1290,7 +1318,7 @@ impl Tx<'_> {
             order: page.order.clone(),
             keep: Some(0),
         };
-        let mut kept = self.keep(aside, &uncounted, also, laid, judge)?;
+        let mut kept = self.keep(aside, &uncounted, also, part, laid, judge)?;
         let mut taken: HashSet<Eid> = kept.iter().map(|(id, _)| id.clone()).collect();
 
         // An entity a write gives or takes a fact of the namespace stands
@@ -1368,7 +1396,7 @@ impl Tx<'_> {
                 if read > WALK {
                     return Ok(None);
                 }
-                let Some((id, facts)) = laid.met(self, &Met::Row(*n))? else { continue };
+                let Some((id, facts)) = laid.met(self, &Met::Row(*n), part)? else { continue };
                 if laid.is_within(ns, &id) || taken.contains(&id) {
                     continue;
                 }
@@ -1408,17 +1436,19 @@ impl Tx<'_> {
         &mut self,
         parents: &[usize],
         follows: &[Follow],
+        part: Option<&Part>,
         laid: &mut Laid,
         judge: &mut Judge,
         reading: &mut Reading,
     ) -> Result<()> {
         for follow in follows {
+            let there = Part::at(part, &follow.fields);
             let mut unasked = Judge::default();
             let judge = if follow.for_filter { &mut unasked } else { &mut *judge };
             let Some(page) = &follow.page else {
                 // Every entity across the link, as before.
-                let children = self.across(parents, follow, laid, judge, reading)?;
-                self.follow_paged(&children, &follow.follow, laid, judge, reading)?;
+                let children = self.across(parents, follow, part, laid, judge, reading)?;
+                self.follow_paged(&children, &follow.follow, part, laid, judge, reading)?;
                 continue;
             };
             let mut children: Vec<usize> = Vec::new();
@@ -1439,17 +1469,14 @@ impl Tx<'_> {
                 } else {
                     Also::Forward { parent: &parent_id }
                 };
-                for (id, facts) in self.keep(candidates, page, &also, laid, judge)? {
-                    let at = match reading.at.get(&id) {
-                        Some(at) => *at,
-                        None => reading.take(id, facts),
-                    };
+                for (id, facts) in self.keep(candidates, page, &also, there, laid, judge)? {
+                    let at = reading.take(id, facts, there.is_none());
                     if among.insert(at) {
                         children.push(at);
                     }
                 }
             }
-            self.follow_paged(&children, &follow.follow, laid, judge, reading)?;
+            self.follow_paged(&children, &follow.follow, part, laid, judge, reading)?;
         }
         Ok(())
     }

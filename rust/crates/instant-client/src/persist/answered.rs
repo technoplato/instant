@@ -763,6 +763,19 @@ struct JudgeById {
 }
 
 impl JudgesById {
+    /// The attributes of an entity that tell whether a question shows it,
+    /// beside the namespaces it is of.
+    pub(super) fn tells(&self) -> Vec<String> {
+        let questions = self.0.iter().filter_map(|judge| Some(&judge.judged.as_ref()?.question));
+        questions
+            .flat_map(|question| {
+                let order = question.order.iter().map(|order| order.attr.clone());
+                let links = question.links.iter().filter(|link| link.reverse).map(|link| link.name.to_string());
+                order.chain(links)
+            })
+            .collect()
+    }
+
     /// The read hands over the entity `id`, which holds `facts` under the
     /// writes, `at` this place. Notes which questions leave it out.
     pub(super) fn look(

@@ -77,7 +77,7 @@
 //! ```
 //!
 //! **Device rows** (`IDR1`): entities of the device's own copy, each with
-//! everything held of it ([`FfiStore::device_read`]).
+//! what its host asked for of it ([`FfiStore::device_read`]).
 //!
 //! ```text
 //!   u32 "IDR1"
@@ -251,7 +251,9 @@ fn put_sval(out: &mut Vec<u8>, value: &SVal) {
 pub fn encode_device_rows(rows: &instant_client::persist::device::Rows, out: &mut Vec<u8>) {
     let mut names: Vec<&str> = Vec::new();
     let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut body: Vec<u8> = Vec::new();
+    // About what they take: an id's text, and a value of a few letters.
+    let facts: usize = rows.entities.iter().map(|(_, facts)| facts.len()).sum();
+    let mut body: Vec<u8> = Vec::with_capacity(16 + rows.entities.len() * 44 + facts * 24);
     put_u32(&mut body, rows.entities.len());
     for (id, facts) in &rows.entities {
         if id.with_str(|text| put_text16(&mut body, text)).is_none() {
@@ -286,6 +288,7 @@ pub fn encode_device_rows(rows: &instant_client::persist::device::Rows, out: &mu
             None => body.extend_from_slice(&READ_AGAIN.to_le_bytes()),
         }
     }
+    out.reserve(8 + names.iter().map(|name| 2 + name.len()).sum::<usize>() + body.len());
     out.extend_from_slice(&DEVICE_MAGIC);
     put_u32(out, names.len());
     for name in names {

@@ -72,9 +72,10 @@ fn scope(json: serde_json::Value) -> Scope {
     Scope::from_json(&json).expect("a scope")
 }
 
-/// The ids a host's read of `json` is handed.
+/// The ids a host's read of `json` is handed, whatever part of the items it
+/// uses.
 fn read(store: &mut Store, json: serde_json::Value) -> Vec<String> {
-    ids(&store.device_read(&scope(json)).expect("read"))
+    ids(&part_tests::read(store, &scope(json), &Waiting::none()))
 }
 
 fn paged(page: serde_json::Value) -> serde_json::Value {
@@ -522,4 +523,80 @@ fn a_text_past_ascii_is_the_hosts_to_compare() {
         "keep": 0,
     });
     assert_eq!(read(&mut store, paged(bounded)), items(&[1, 2, 4]));
+}
+
+#[test]
+fn column_projection_filters_facts_while_preserving_predicates_order_and_links() {
+    let mut store = Store::open_in_memory().expect("open");
+    let big_json = json!({"nested": [1, 2.5, true, false, null, "long string value", {"k": "v"}]});
+    let mut entities = Vec::new();
+    for n in 0..20u32 {
+        let id = item(n);
+        let nid = note(n);
+        entities.push((
+            eid(&id),
+            vec![
+                fact("items/id", json!(id)),
+                fact("items/at", json!(1000 + n)),
+                fact("items/kind", json!(if n % 2 == 0 { "audio" } else { "image" })),
+                fact("items/blob", big_json.clone()),
+                fact("items/extra", json!(format!("extra-{n}"))),
+                fact("items/note", json!(nid)),
+            ],
+        ));
+        entities.push((
+            eid(&nid),
+            vec![
+                fact("notes/id", json!(nid)),
+                fact("notes/title", json!(format!("Note {n}"))),
+                fact("notes/heavy", big_json.clone()),
+            ],
+        ));
+    }
+    store.write(|tx| tx.device_import(entities)).expect("import");
+
+    // Project root to ONLY id + kind (omitting items/at used by order, items/note used by follow,
+    // and items/blob + items/extra), and project child notes to ONLY id + title.
+    let s = scope(json!({
+        "ns": "items",
+        "fields": ["items/id", "items/kind"],
+        "page": {
+            "pred": {"eq": "items/kind", "v": "audio", "one": true},
+            "order": {"attr": "items/at", "desc": true, "one": true},
+            "keep": 3
+        },
+        "follow": [{
+            "attr": "items/note",
+            "reverse": false,
+            "follow": [],
+            "fields": ["notes/id", "notes/title"]
+        }]
+    }));
+    let rows = store.device_read(&s).expect("projected read");
+    assert_eq!(rows.entities.len(), 6, "3 audio items + their 3 linked notes");
+    let mut got_ids = ids(&rows);
+    let mut want_ids = vec![item(18), item(16), item(14), note(18), note(16), note(14)];
+    want_ids.sort();
+    got_ids.sort();
+    assert_eq!(got_ids, want_ids);
+    for (id, facts) in &rows.entities {
+        let text = id.to_text().unwrap();
+        let attrs: Vec<&str> = facts.iter().map(|f| &*f.attr).collect();
+        if text.starts_with("00000000-0000-4000-8000-") {
+            assert_eq!(attrs, ["items/id", "items/kind"]);
+        } else {
+            assert_eq!(attrs, ["notes/id", "notes/title"]);
+        }
+    }
+
+    // By their ids, the same.
+    let fields = ["items/id".to_string(), "notes/title".to_string()];
+    let by_ids = store
+        .read(|tx| tx.device_entities_for(&[eid(&item(0)), eid(&note(0))], Some(&fields), &[], &Waiting::none()))
+        .expect("read by ids");
+    assert_eq!(by_ids.entities.len(), 2);
+    assert_eq!(by_ids.entities[0].1.len(), 1);
+    assert_eq!(&*by_ids.entities[0].1[0].attr, "items/id");
+    assert_eq!(by_ids.entities[1].1.len(), 1);
+    assert_eq!(&*by_ids.entities[1].1[0].attr, "notes/title");
 }

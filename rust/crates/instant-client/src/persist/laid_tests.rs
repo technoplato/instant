@@ -19,7 +19,8 @@ use instant_core::compact::Datom;
 use serde_json::{json, Value as Json};
 
 use super::*;
-use crate::persist::device::{eid, Follow, Rows, Scope};
+use crate::persist::answered::Asking;
+use crate::persist::device::{eid, part_tests, Follow, Rows, Scope};
 use crate::persist::{Error, OpenOptions, Store};
 
 // ---------------------------------------------------------------------------
@@ -420,9 +421,15 @@ fn is_a(shown: &Shown, id: &Value, ns: &str) -> bool {
     facts.is_some_and(|facts| facts.iter().any(|fact| namespace_of(&fact.attr) == ns))
 }
 
-/// The ids `scope` reaches, over what is shown.
-fn reaches(shown: &Shown, scope: &Scope) -> BTreeSet<String> {
-    fn across(shown: &Shown, from: &[String], follows: &[Follow], into: &mut BTreeSet<String>) {
+/// The ids `scope` reaches, over what is shown, each with whether a place of
+/// the scope leads to it that names no fields.
+fn reaches(shown: &Shown, scope: &Scope) -> BTreeMap<String, bool> {
+    fn reach(ids: &[String], fields: &Option<Vec<String>>, into: &mut BTreeMap<String, bool>) {
+        for id in ids {
+            *into.entry(id.clone()).or_default() |= fields.is_none();
+        }
+    }
+    fn across(shown: &Shown, from: &[String], follows: &[Follow], into: &mut BTreeMap<String, bool>) {
         let links = |facts: &[Fact], attr: &str| -> Vec<String> {
             facts.iter().filter(|fact| *fact.attr == *attr).filter_map(|fact| fact.value.to_eid().to_text()).collect()
         };
@@ -434,7 +441,7 @@ fn reaches(shown: &Shown, scope: &Scope) -> BTreeSet<String> {
                 let to = from.iter().flat_map(|id| links(&shown[id], &follow.attr));
                 to.filter(|id| shown.contains_key(id)).collect()
             };
-            into.extend(next.iter().cloned());
+            reach(&next, &follow.fields, into);
             across(shown, &next, &follow.follow, into);
         }
     }
@@ -451,7 +458,8 @@ fn reaches(shown: &Shown, scope: &Scope) -> BTreeSet<String> {
             })
     };
     let roots: Vec<String> = shown.iter().filter(|(id, facts)| of_it(id, facts)).map(|(id, _)| id.clone()).collect();
-    let mut all: BTreeSet<String> = roots.iter().cloned().collect();
+    let mut all = BTreeMap::new();
+    reach(&roots, &scope.fields, &mut all);
     across(shown, &roots, &scope.follow, &mut all);
     all
 }
@@ -480,6 +488,8 @@ fn a_scope(rng: &mut Rng) -> Scope {
 
 struct World {
     rng: Rng,
+    /// What part of a read a host uses. What happens does not go by it.
+    parts: Rng,
     store: Store,
     attrs: AttrsStore,
     line: Vec<Wait>,
@@ -497,8 +507,9 @@ impl World {
     /// With nothing in it.
     fn empty(seed: u64, store: Store) -> World {
         let rng = Rng { state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, close: seed % 2 == 1 };
+        let parts = Rng { state: !seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, close: false };
         let (attrs, line, seen, story) = (catalog(&[]), Vec::new(), Shown::new(), vec![format!("world {seed}")]);
-        World { rng, store, attrs, line, now: 0, told: None, seen, story, wrong: false }
+        World { rng, parts, store, attrs, line, now: 0, told: None, seen, story, wrong: false }
     }
 
     fn new(seed: u64, store: Store) -> World {
@@ -693,13 +704,34 @@ impl World {
             let scope = a_scope(&mut self.rng);
             let rows = self.store.read(|tx| tx.device_read(&scope, &waiting)).expect("read");
             let reached = reaches(&want, &scope);
-            let want = want.iter().filter(|(id, _)| reached.contains(*id)).map(|(id, facts)| (id.clone(), facts.clone()));
+            self.look_in_part(&scope, &rows, &want, &waiting);
+            let want = want.iter().filter(|(id, _)| reached.contains_key(*id)).map(|(id, facts)| (id.clone(), facts.clone()));
             self.same(&format!("{scope:?}"), &shown_of(&rows), &want.collect());
         }
         if self.rng.one_in(3) {
             return;
         }
         self.look_at_all(want);
+    }
+
+    /// The same read, which handed over `rows`, for a host that uses some
+    /// facts at some places, and at others all of them.
+    fn look_in_part(&mut self, scope: &Scope, rows: &Rows, shown: &Shown, waiting: &Arc<Waiting>) {
+        let (parts, mut named) = (&mut self.parts, Vec::new());
+        let scope = part_tests::naming(scope, &mut || {
+            let some = |parts: &mut Rng| {
+                let ns = parts.pick(&TYPES).0;
+                let label = parts.pick(attrs_of(ns)).split_once('-').expect("a letter and a label").1;
+                format!("{ns}/{}", if parts.one_in(4) { "id" } else { label })
+            };
+            let fields: Vec<String> = (0..parts.below(5)).map(|_| some(parts)).collect();
+            let fields = Some(fields).filter(|_| !parts.one_in(4));
+            named.extend(fields.iter().flatten().cloned());
+            fields
+        });
+        let uncut = reaches(shown, &scope).into_iter().filter(|(_, is_whole)| *is_whole).map(|(id, _)| id).collect();
+        let part = self.store.read(|tx| tx.device_read_for(&scope, &Asking::default(), waiting)).expect("read in part");
+        part_tests::hold(rows, &named, &uncut, &part, || format!("{scope:?}\n{}", self.story.join("\n")));
     }
 
     /// Every entity, held to what the plain reading has of it: and who reads

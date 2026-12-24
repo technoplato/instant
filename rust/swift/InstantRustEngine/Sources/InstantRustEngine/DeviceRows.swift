@@ -7,8 +7,8 @@ import Foundation
 /// links, or by ids, with no query open and nothing asked of the server.
 ///
 /// ```text
-///   FfiStore.deviceRead / deviceEntities ──▶ IDR1 bytes ──▶ DeviceRows
-///                                            (rust/crates/instant-ffi/src/wire.rs)
+///   FfiStore.deviceRead / deviceEntitiesProjected ──▶ IDR1 bytes ──▶ DeviceRows
+///                                                     (rust/crates/instant-ffi/src/wire.rs)
 /// ```
 public struct DeviceRows: Sendable, Hashable {
   /// One thing held of an entity.
@@ -243,7 +243,7 @@ public struct DeviceQuestion: Sendable, Hashable {
 }
 
 /// Which entities a device read wants: those of a namespace, perhaps only those with one value of one attribute, and
-/// what they link to; perhaps only a page of them (``DevicePage``).
+/// what they link to; perhaps only a page of them (``DevicePage``), and of each only the facts its host uses.
 public struct DeviceScope: Sendable, Hashable {
   /// A link to read across from the entities one level up.
   public struct Follow: Sendable, Hashable {
@@ -254,28 +254,36 @@ public struct DeviceScope: Sendable, Hashable {
     public var follow: [Follow]
     /// Which of the entities across the link to hand over for each entity one level up, when not all.
     public var page: DevicePage?
+    /// The facts the host uses of the entities across the link (``DeviceScope/fields``).
+    public var fields: [String]?
     /// The question reads the link only to filter by it: its answer has no word of the rows across, so all of them are
     /// handed over.
     public var forFilter: Bool
 
     public init(
-      attribute: String, reverse: Bool, follow: [Follow] = [], page: DevicePage? = nil, forFilter: Bool = false
+      attribute: String, reverse: Bool, follow: [Follow] = [], page: DevicePage? = nil, fields: [String]? = nil,
+      forFilter: Bool = false
     ) {
       self.attribute = attribute
       self.reverse = reverse
       self.follow = follow
       self.page = page
+      self.fields = fields
       self.forFilter = forFilter
     }
 
-    /// The link with no page, here or below: every entity across it.
+    /// The link with no page and no facts named, here or below: every entity across it, with all it holds.
     public var whole: Follow {
       Follow(attribute: attribute, reverse: reverse, follow: follow.map(\.whole), forFilter: forFilter)
     }
 
+    /// Whether a page is carried, on the link or below it.
+    public var isPaged: Bool { page != nil || follow.contains(where: \.isPaged) }
+
     fileprivate var json: [String: Any] {
       var object: [String: Any] = ["attr": attribute, "reverse": reverse, "follow": follow.map(\.json)]
       if let page { object["page"] = page.json }
+      if let fields { object["fields"] = fields }
       if forFilter { object["filter"] = true }
       return object
     }
@@ -287,6 +295,12 @@ public struct DeviceScope: Sendable, Hashable {
   public var follow: [Follow]
   /// Which of those entities to hand over, when not all.
   public var page: DevicePage?
+  /// The facts the host uses of them, each `namespace/label`. Nil: all they hold.
+  ///
+  /// The engine passes over the others where they lie, so a link to thousands that a list does not show costs it
+  /// nothing. What the scope itself chooses by need not be named. An entity comes with what any place of the scope
+  /// names, and whole when a place that names nothing leads to it.
+  public var fields: [String]?
   /// Hand over which entities the read reaches, and no fact of them: for a host that holds the rows and asks which
   /// are in the scope now.
   public var onlyIDs: Bool
@@ -296,23 +310,24 @@ public struct DeviceScope: Sendable, Hashable {
 
   public init(
     namespace: String, filter: (attribute: String, value: String)? = nil, follow: [Follow] = [],
-    page: DevicePage? = nil, onlyIDs: Bool = false, asked: DeviceQuestion? = nil
+    page: DevicePage? = nil, fields: [String]? = nil, onlyIDs: Bool = false, asked: DeviceQuestion? = nil
   ) {
     self.namespace = namespace
     self.filter = filter
     self.follow = follow
     self.page = page
+    self.fields = fields
     self.onlyIDs = onlyIDs
     self.asked = asked
   }
 
   /// Whether a page is carried, here or on a link.
-  public var isPaged: Bool { page != nil || follow.contains { $0 != $0.whole } }
+  public var isPaged: Bool { page != nil || follow.contains(where: \.isPaged) }
 
   public static func == (lhs: DeviceScope, rhs: DeviceScope) -> Bool {
     lhs.namespace == rhs.namespace && lhs.filter?.attribute == rhs.filter?.attribute
       && lhs.filter?.value == rhs.filter?.value && lhs.follow == rhs.follow && lhs.page == rhs.page
-      && lhs.onlyIDs == rhs.onlyIDs && lhs.asked == rhs.asked
+      && lhs.fields == rhs.fields && lhs.onlyIDs == rhs.onlyIDs && lhs.asked == rhs.asked
   }
 
   public func hash(into hasher: inout Hasher) {
@@ -321,6 +336,7 @@ public struct DeviceScope: Sendable, Hashable {
     hasher.combine(filter?.value)
     hasher.combine(follow)
     hasher.combine(page)
+    hasher.combine(fields)
     hasher.combine(onlyIDs)
     hasher.combine(asked)
   }
@@ -330,6 +346,7 @@ public struct DeviceScope: Sendable, Hashable {
     var object: [String: Any] = ["ns": namespace, "follow": follow.map(\.json)]
     if let filter { object["where"] = [filter.attribute, filter.value] }
     if let page { object["page"] = page.json }
+    if let fields { object["fields"] = fields }
     if onlyIDs { object["only"] = "ids" }
     if let asked { object["asked"] = asked.json }
     let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
@@ -353,10 +370,12 @@ extension FfiStore {
 
   /// The entities `ids` name as this device holds them; `gone` names those it holds nothing of.
   ///
-  /// - Parameter questions: Who reads them, each question once, by its `questionKey(queryJson:)`. `leftOut` says for
-  ///   each of them, in this order, which entities it does not show.
-  public func deviceRows(ids: [String], for questions: [String] = []) throws -> DeviceRows {
-    try DeviceRows(decoding: deviceEntities(ids: ids, asked: questions))
+  /// - Parameters:
+  ///   - questions: Who reads them, each question once, by its `questionKey(queryJson:)`. `leftOut` says for each of
+  ///     them, in this order, which entities it does not show.
+  ///   - fields: The facts the host uses of them, as a scope names them (``DeviceScope/fields``). Nil: all they hold.
+  public func deviceRows(ids: [String], for questions: [String] = [], fields: [String]? = nil) throws -> DeviceRows {
+    try DeviceRows(decoding: deviceEntitiesProjected(ids: ids, asked: questions, fields: fields))
   }
 }
 

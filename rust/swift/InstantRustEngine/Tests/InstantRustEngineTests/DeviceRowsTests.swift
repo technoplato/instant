@@ -54,6 +54,29 @@ struct DeviceRowsTests {
     #expect(ordered != scope, "the same rows read for two questions are two scopes")
   }
 
+  /// A host that shows a line's text asks for that, and is handed no more. Which entities the scope reads is another
+  /// matter: some of the facts of every entity is no page of them.
+  @Test func aScopeNamesTheFactsItsHostUses() throws {
+    let words = DeviceScope.Follow(attribute: "words/line", reverse: true, fields: [])
+    var scope = DeviceScope(namespace: "lines", follow: [words], fields: ["lines/text"])
+    let expected: [String: Any] = [
+      "ns": "lines",
+      "follow": [["attr": "words/line", "reverse": true, "follow": [Any](), "fields": [Any]()] as [String: Any]],
+      "fields": ["lines/text"],
+    ]
+    #expect(try object(scope) == expected as NSDictionary)
+    #expect(!scope.isPaged)
+    #expect(words.whole == DeviceScope.Follow(attribute: "words/line", reverse: true))
+
+    var ofAll = scope
+    ofAll.fields = nil
+    #expect(ofAll != scope, "the same rows read for two hosts are two scopes")
+
+    let speaker = DeviceScope.Follow(attribute: "words/speaker", reverse: false, page: DevicePage(keep: 1))
+    scope.follow[0].follow = [speaker]
+    #expect(scope.isPaged, "a page two links down")
+  }
+
   private func object(_ scope: DeviceScope) throws -> NSDictionary? {
     try JSONSerialization.jsonObject(with: Data(scope.json.utf8)) as? NSDictionary
   }

@@ -37,7 +37,9 @@
 //!
 //! A read may carry a page ([`super::page`]): the part of its filter, order
 //! and bound the store answers itself, from an index, so that a host is
-//! handed a page of a namespace and not the namespace.
+//! handed a page of a namespace and not the namespace. And it may name the
+//! facts its host uses: the others are passed over where they lie
+//! ([`Part`]).
 //!
 //! It may say which question it is for, and is then held to what the server
 //! last answered that question ([`super::answered`]). For that a row has a
@@ -52,10 +54,10 @@ use instant_core::compact::{CompactDiff, Datom, Eid, SVal};
 use instant_core::value::Value;
 use rusqlite::params;
 
-use super::codec::{
-    decode_eid, encode_eid, put_sval, put_varint, read_sval, unzigzag, zigzag, Reader, SortedKeys,
-};
 use super::answered::{Asking, Judge};
+use super::codec::{
+    decode_eid, encode_eid, put_sval, put_varint, read_sval, skip_sval, unzigzag, zigzag, Reader, SortedKeys,
+};
 use super::found;
 use super::laid::{Laid, Waiting};
 use super::older_rows::OlderRow;
@@ -125,6 +127,12 @@ pub struct Scope {
     pub follow: Vec<Follow>,
     /// Which of those entities to hand over, when not all.
     pub page: Option<Page>,
+    /// The facts its host uses of them, each attribute as `namespace/label`.
+    /// `None`: all they hold. What the read chooses them by need not be
+    /// named, and is then not handed over. An entity comes with what any
+    /// place of the scope names, and whole when a place that names nothing
+    /// leads to it.
+    pub fields: Option<Vec<String>>,
     /// Hand over which entities the read reaches, and nothing they hold:
     /// for a host that holds the rows and asks which are in the scope now.
     pub only_ids: bool,
@@ -158,6 +166,8 @@ pub struct Follow {
     /// Which of the entities across the link to hand over for each entity
     /// one level up, when not all.
     pub page: Option<Page>,
+    /// The facts its host uses of those across the link ([`Scope::fields`]).
+    pub fields: Option<Vec<String>>,
     /// It is read only because the question filters by what lies across it.
     /// The answer does not say which entities do, so all of them are handed
     /// over.
@@ -192,6 +202,12 @@ impl Scope {
     /// Hand over only what `page` keeps of them.
     pub fn paged(mut self, page: Page) -> Scope {
         self.page = Some(page);
+        self
+    }
+
+    /// Hand over only these facts of them, each `namespace/label`.
+    pub fn selecting(mut self, fields: Vec<String>) -> Scope {
+        self.fields = Some(fields);
         self
     }
 
@@ -230,8 +246,9 @@ impl Scope {
     /// From a host's text: `{"ns": "todos", "where": ["todos/status",
     /// "done"], "follow": [{"attr": "todos/owner", "reverse": false,
     /// "follow": []}]}`. The scope, and each link, may carry a `"page"`
-    /// ([`Page::from_json`]); with `"only": "ids"` the read hands over
-    /// which entities, and no fact of them. `"asked": {"key": .., "order":
+    /// ([`Page::from_json`]), and the `"fields"` its host uses
+    /// ([`Scope::fields`]); with `"only": "ids"` the read hands over which
+    /// entities, and no fact of them. `"asked": {"key": .., "order":
     /// ..}` is the question it is for, with the order the question states,
     /// if any; a read made once says `"once": true` there ([`Scope::once`]).
     /// A link read only to filter by says `"filter": true`.
@@ -248,6 +265,7 @@ impl Scope {
             filter,
             follow: Follow::list(json.get("follow"))?,
             page: json.get("page").and_then(Page::from_json),
+            fields: fields_of(json),
             only_ids: json.get("only").and_then(|only| only.as_str()) == Some("ids"),
             asked: json.get("asked").and_then(|asked| {
                 Some(Asked {
@@ -287,6 +305,13 @@ impl Follow {
         self
     }
 
+    /// Hand over only these facts of the entities across the link, each
+    /// `namespace/label`.
+    pub fn selecting(mut self, fields: Vec<String>) -> Follow {
+        self.fields = Some(fields);
+        self
+    }
+
     fn is_paged(&self) -> bool {
         self.page.is_some() || self.follow.iter().any(Follow::is_paged)
     }
@@ -302,11 +327,19 @@ impl Follow {
                     reverse: item.get("reverse").and_then(|r| r.as_bool()).unwrap_or(false),
                     follow: Follow::list(item.get("follow"))?,
                     page: item.get("page").and_then(Page::from_json),
+                    fields: fields_of(item),
                     for_filter: item.get("filter").and_then(|f| f.as_bool()).unwrap_or(false),
                 })
             })
             .collect()
     }
+}
+
+/// The attributes a host names in `"fields"`. `None` when it names none, or
+/// something that is no name: it is then handed all there is.
+fn fields_of(json: &serde_json::Value) -> Option<Vec<String>> {
+    let names = json.get("fields")?.as_array()?.iter();
+    names.map(|name| name.as_str().map(str::to_string)).collect()
 }
 
 /// The namespace of an attribute's name: what is before the first `/`.
@@ -578,6 +611,8 @@ pub(crate) struct Names {
     loaded: bool,
     by_name: HashMap<Arc<str>, i64>,
     by_id: HashMap<i64, Arc<str>>,
+    /// Of these, the ones that say which entity it is: `todos/id`.
+    ids: HashSet<i64>,
     /// Whether an entity that goes is written down ([`IMPORTING`]).
     gone_kept: Option<bool>,
     /// The attributes that have an index ([`super::page`]), each with the
@@ -592,24 +627,114 @@ impl Names {
         *self = Names::default();
     }
 
+    fn add(&mut self, id: i64, name: String) {
+        let name: Arc<str> = Arc::from(name);
+        if name.ends_with("/id") {
+            self.ids.insert(id);
+        }
+        self.by_name.insert(name.clone(), id);
+        self.by_id.insert(id, name);
+    }
+
     /// Whether an older store's rows are being brought, as far as is known.
     pub(super) fn copying(&self) -> bool {
         self.gone_kept != Some(false)
     }
 }
 
-fn decode(data: &[u8], local: i64, names: &Names) -> Option<Entity> {
+// ---------------------------------------------------------------------------
+// A row's bytes
+// ---------------------------------------------------------------------------
+
+/// What a read looks at of an entity it does not hand over whole. The rest is
+/// passed over where it lies: a link to thousands, or a long text, is not
+/// copied to be thrown away.
+///
+/// ```text
+///   the row      notes/at    notes/body   notes/id     notes/pins   notes/title
+///   looked at    the order       ·        whose it is      ·        asked for
+///   handed over      ·           ·            ·            ·        asked for
+/// ```
+///
+/// What a read chooses its entities by is looked at whether or not its host
+/// asked for it. So is every `id`: it says which namespace the entity is of.
+/// Where a row has facts of a namespace and no `id` among them, the first
+/// one says it ([`decode`]). So whatever a read asks of an entity, a part of
+/// it answers as the whole does.
+pub(super) struct Part {
+    /// What is handed over, each `namespace/label`, in order.
+    asked_for: Vec<String>,
+    /// What is looked at, by the numbers its names are kept under.
+    looked_at: HashSet<i64>,
+    /// Nothing is handed over but which entities there are.
+    only_ids: bool,
+}
+
+impl Part {
+    /// This part, at a place of the scope that asks for `fields`. `None`: the
+    /// entities there are handed over whole.
+    pub(super) fn at<'p>(part: Option<&'p Part>, fields: &Option<Vec<String>>) -> Option<&'p Part> {
+        part.filter(|part| part.only_ids || fields.is_some())
+    }
+
+    /// Leave of `facts` what is asked for.
+    fn cut(&self, facts: &mut Facts) {
+        let is_asked_for = |fact: &Fact| self.asked_for.binary_search_by(|name| (**name).cmp(&fact.attr)).is_ok();
+        match Arc::get_mut(facts) {
+            Some(own) => own.retain(is_asked_for),
+            None => *facts = Arc::new(facts.iter().filter(|fact| is_asked_for(fact)).cloned().collect()),
+        }
+    }
+}
+
+/// The entity a row's bytes say, or as much of it as `part` looks at. `None`
+/// when this build cannot read them.
+fn decode(data: &[u8], local: i64, names: &Names, part: Option<&Part>) -> Option<Entity> {
+    fn fact(attr: &Arc<str>, r: &mut Reader<'_>) -> Option<Fact> {
+        let value = read_sval(r)?;
+        Some(Fact { attr: attr.clone(), value, time: unzigzag(r.varint()?) })
+    }
     let mut r = Reader::new(data);
     if r.byte()? != FORMAT {
         return None;
     }
     let n = r.count()?;
-    let mut facts = Vec::with_capacity(n);
+    let mut facts = Vec::with_capacity(part.map_or(n, |part| n.min(part.asked_for.len() + 4)));
+    // The facts of one attribute lie together, and so do a namespace's: each
+    // is asked about once. `first` is where the first fact lies of a
+    // namespace none of whose facts is taken so far.
+    let mut attr: Option<(i64, &Arc<str>, bool)> = None;
+    let (mut space, mut is_said) = ("", false);
+    let mut first: Option<(&Arc<str>, Reader<'_>)> = None;
     for _ in 0..n {
-        let attr = names.by_id.get(&(r.varint()? as i64))?.clone();
-        let value = read_sval(&mut r)?;
-        let time = unzigzag(r.varint()?);
-        facts.push(Fact { attr, value, time });
+        let number = r.varint()? as i64;
+        let (name, is_taken) = match attr {
+            Some((held, name, is_taken)) if held == number => (name, is_taken),
+            _ => {
+                let name = names.by_id.get(&number)?;
+                if part.is_some() && namespace_of(name) != space {
+                    if let Some((name, mut r)) = first.take() {
+                        facts.push(fact(name, &mut r)?);
+                    }
+                    (space, is_said) = (namespace_of(name), false);
+                }
+                (name, part.is_none_or(|part| part.looked_at.contains(&number)))
+            }
+        };
+        attr = Some((number, name, is_taken));
+        if is_taken {
+            facts.push(fact(name, &mut r)?);
+            (is_said, first) = (true, None);
+            continue;
+        }
+        if !is_said && first.is_none() {
+            first = Some((name, r.clone()));
+        }
+        skip_sval(&mut r)?;
+        r.varint()?;
+    }
+    if let Some((name, mut r)) = first {
+        facts.push(fact(name, &mut r)?);
     }
     r.is_empty().then_some(Entity { facts, local: local & CHANGED_HERE != 0 })
 }
@@ -628,10 +753,7 @@ impl Tx<'_> {
         let mut read = self.tx.prepare_cached("SELECT id, name FROM device_names")?;
         let mut rows = read.query(())?;
         while let Some(row) = rows.next()? {
-            let (id, name): (i64, String) = (row.get(0)?, row.get(1)?);
-            let name: Arc<str> = Arc::from(name);
-            self.names.by_name.insert(name.clone(), id);
-            self.names.by_id.insert(id, name);
+            self.names.add(row.get(0)?, row.get(1)?);
         }
         self.names.loaded = true;
         Ok(())
@@ -645,9 +767,7 @@ impl Tx<'_> {
         }
         self.exec("INSERT INTO device_names (name) VALUES (?1)", params![name])?;
         let id = self.tx.last_insert_rowid();
-        let name: Arc<str> = Arc::from(name);
-        self.names.by_name.insert(name.clone(), id);
-        self.names.by_id.insert(id, name);
+        self.names.add(id, name.to_string());
         Ok(id)
     }
 
@@ -671,13 +791,20 @@ impl Tx<'_> {
     /// its number. A row this build cannot read holds nothing it can say:
     /// the next statement of the entity writes it again, in its place.
     pub(crate) fn device_held(&mut self, key: &[u8]) -> Result<Option<Held>> {
+        self.device_held_part(key, None)
+    }
+
+    /// The same, with as much of the entity as `part` looks at.
+    fn device_held_part(&mut self, key: &[u8], part: Option<&Part>) -> Result<Option<Held>> {
         self.load_names()?;
-        let found = self.row(
+        self.row(
             "SELECT n, local, tx, data FROM device_entities WHERE n = (SELECT n FROM found_ids WHERE e = ?1)",
             params![key],
-            |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get(2)?, r.get::<_, Vec<u8>>(3)?)),
-        )?;
-        Ok(found.map(|(n, local, upto, data)| Held { n, upto, entity: decode(&data, local, self.names) }))
+            |r| {
+                let data = r.get_ref(3)?.as_blob().unwrap_or_default();
+                Ok(Held { n: r.get(0)?, upto: r.get(2)?, entity: decode(data, r.get(1)?, self.names, part) })
+            },
+        )
     }
 
     /// The server's transaction that last changed the entity's row, as far
@@ -699,18 +826,25 @@ impl Tx<'_> {
     /// What the device holds of `id`, wherever it is: in its rows, or still
     /// in an older store whose rows have not all come.
     pub(crate) fn device_entity(&mut self, id: &Eid) -> Result<Option<Entity>> {
+        self.device_entity_part(id, None)
+    }
+
+    /// The same, or at least as much of it as `part` looks at.
+    pub(super) fn device_entity_part(&mut self, id: &Eid, part: Option<&Part>) -> Result<Option<Entity>> {
         let key = key_of(id);
-        match self.device_held(&key)? {
+        match self.device_held_part(&key, part)? {
             Some(held) => Ok(held.entity),
             None => self.still_behind(&key, id),
         }
     }
 
-    /// The id of the entity numbered `n`, and the entity when `wanted` says
-    /// so of the id: what is not wanted is not read.
+    /// The id of the entity numbered `n`, and as much of the entity as `part`
+    /// looks at, when `wanted` says so of the id: what is not wanted is not
+    /// read.
     pub(super) fn device_row(
         &mut self,
         n: i64,
+        part: Option<&Part>,
         wanted: impl FnOnce(&Eid) -> bool,
     ) -> Result<Option<(Eid, Option<Entity>)>> {
         self.load_names()?;
@@ -722,7 +856,7 @@ impl Tx<'_> {
                 if !wanted(&id) {
                     return Ok(Some((id, None)));
                 }
-                let entity = decode(r.get_ref(2)?.as_blob().unwrap_or_default(), r.get(1)?, names);
+                let entity = decode(r.get_ref(2)?.as_blob().unwrap_or_default(), r.get(1)?, names, part);
                 Ok(entity.map(|entity| (id, Some(entity))))
             },
         );
@@ -922,7 +1056,7 @@ impl Tx<'_> {
             let mut found = read.query(params![before.unwrap_or(i64::MAX)])?;
             while let Some(row) = found.next()? {
                 let id = decode_eid(row.get_ref(1)?.as_blob().unwrap_or_default());
-                let entity = decode(row.get_ref(3)?.as_blob().unwrap_or_default(), row.get(2)?, names);
+                let entity = decode(row.get_ref(3)?.as_blob().unwrap_or_default(), row.get(2)?, names, None);
                 let Some((id, entity)) = id.zip(entity) else { continue };
                 taken += entity.facts.len().max(1);
                 rows.entities.push((id, Arc::new(entity.facts)));
@@ -1335,30 +1469,44 @@ impl Tx<'_> {
     }
 
     /// The entities `ids` name, as the device holds them under the writes of
-    /// `waiting`.
+    /// `waiting`: for the tests, who hold what comes to what comes in part
+    /// ([`part_tests`]).
     #[cfg(test)]
     pub(crate) fn device_entities(&mut self, ids: &[Eid], waiting: &Arc<Waiting>) -> Result<Rows> {
-        self.device_entities_for(ids, &[], waiting)
+        let whole = self.device_entities_for(ids, None, &[], waiting)?;
+        let fields = part_tests::a_choice(&whole);
+        let part = self.device_entities_for(ids, Some(&fields), &[], waiting)?;
+        part_tests::hold(&whole, &fields, &Default::default(), &part, || "by ids".to_string());
+        Ok(whole)
     }
 
     /// The entities `ids` name, as the device holds them under the writes of
-    /// `waiting`, and which of them each of the questions `asked` leaves out.
-    /// A question is named by what it is kept under, with the transaction
-    /// its answer is known to hold everything up to.
+    /// `waiting`, each with the facts of `fields` or, with none, all it
+    /// holds; and which of them each of the questions `asked` leaves out. A
+    /// question is named by what it is kept under, with the transaction its
+    /// answer is known to hold everything up to.
     pub(crate) fn device_entities_for(
         &mut self,
         ids: &[Eid],
+        fields: Option<&[String]>,
         asked: &[(String, Option<i64>)],
         waiting: &Arc<Waiting>,
     ) -> Result<Rows> {
         let mut judges = self.judges_by_id(asked);
         let read = self.under(waiting, |tx, laid| {
+            let part = match fields {
+                Some(fields) => Some(tx.part(fields.to_vec(), &judges.tells(), false)?),
+                None => None,
+            };
             let mut rows = Rows::default();
             let mut seen: HashSet<&Eid> = HashSet::new();
             for id in ids.iter().filter(|id| seen.insert(*id)) {
-                match laid.state(tx, id)? {
-                    Some(facts) => {
+                match laid.state_part(tx, id, part.as_ref())? {
+                    Some(mut facts) => {
                         judges.look(tx, laid, rows.entities.len(), id, &facts)?;
+                        if let Some(part) = &part {
+                            part.cut(&mut facts);
+                        }
                         rows.entities.push((id.clone(), facts));
                     }
                     None => rows.gone.push(id.clone()),
@@ -1371,10 +1519,16 @@ impl Tx<'_> {
     }
 
     /// The entities of `scope`, and those its links lead to, as the device
-    /// holds them under the writes of `waiting`.
+    /// holds them under the writes of `waiting`: for the tests, as
+    /// [`Tx::device_entities`] is.
     #[cfg(test)]
     pub(crate) fn device_read(&mut self, scope: &Scope, waiting: &Arc<Waiting>) -> Result<Rows> {
-        self.device_read_for(scope, &Asking::default(), waiting)
+        let whole = self.device_read_for(scope, &Asking::default(), waiting)?;
+        let fields = part_tests::a_choice(&whole);
+        let named = part_tests::naming(scope, &mut || Some(fields.clone()));
+        let part = self.device_read_for(&named, &Asking::default(), waiting)?;
+        part_tests::hold(&whole, &fields, &Default::default(), &part, || format!("{scope:?}"));
+        Ok(whole)
     }
 
     /// The entities of `scope`, and those its links lead to, as the device
@@ -1382,24 +1536,69 @@ impl Tx<'_> {
     /// knows of the question the scope is for.
     pub(crate) fn device_read_for(&mut self, scope: &Scope, asking: &Asking, waiting: &Arc<Waiting>) -> Result<Rows> {
         let mut judge = self.judge(&scope.ns, scope.asked.as_ref(), asking)?;
-        let read = self.under(waiting, |tx, laid| match scope.is_paged() {
-            true => tx.device_read_paged(scope, laid, &mut judge),
-            false => tx.device_read_whole(scope, laid, &mut judge),
+        let read = self.under(waiting, |tx, laid| {
+            let part = tx.part_of(scope)?;
+            let reading = match scope.is_paged() {
+                true => tx.device_read_paged(scope, part.as_ref(), laid, &mut judge)?,
+                false => tx.device_read_whole(scope, part.as_ref(), laid, &mut judge)?,
+            };
+            Ok(reading.over(part.as_ref()))
         });
         self.judged(judge, read.is_err());
-        let mut rows = read?;
-        if scope.only_ids {
-            let nothing = Facts::default();
-            for (_, facts) in &mut rows.entities {
-                *facts = nothing.clone();
+        read
+    }
+
+    /// The part of an entity that is `asked_for`, and beside it what a read
+    /// `tells` by which entities to hand over.
+    pub(super) fn part(&mut self, mut asked_for: Vec<String>, tells: &[String], only_ids: bool) -> Result<Part> {
+        self.load_names()?;
+        let mut looked_at = self.names.ids.clone();
+        // One that no row uses is in none.
+        let numbers = asked_for.iter().chain(tells).filter_map(|name| self.names.by_name.get(name.as_str()));
+        looked_at.extend(numbers);
+        asked_for.sort_unstable();
+        Ok(Part { asked_for, looked_at, only_ids })
+    }
+
+    /// The part a read of `scope` looks at of what it does not hand over
+    /// whole. `None` when that is nothing.
+    fn part_of(&mut self, scope: &Scope) -> Result<Option<Part>> {
+        let (mut asked_for, mut tells) = (Vec::new(), Vec::new());
+        let mut is_whole = true;
+        let mut places = vec![(&scope.fields, &scope.page, &scope.follow)];
+        while let Some((fields, page, follows)) = places.pop() {
+            is_whole &= fields.is_none();
+            asked_for.extend(fields.iter().flatten().cloned());
+            if let Some(page) = page {
+                page.referenced_attrs(&mut tells);
+            }
+            for follow in follows {
+                tells.push(follow.attr.clone());
+                places.push((&follow.fields, &follow.page, &follow.follow));
             }
         }
-        Ok(rows)
+        if is_whole && !scope.only_ids {
+            return Ok(None);
+        }
+        tells.extend(scope.filter.iter().map(|(attr, _)| attr.clone()));
+        let order = scope.asked.as_ref().and_then(|asked| asked.order.as_ref());
+        tells.extend(order.map(|order| order.attr.clone()));
+        if scope.only_ids {
+            asked_for.clear();
+        }
+        self.part(asked_for, &tells, scope.only_ids).map(Some)
     }
 
     /// [`Tx::device_read`] of a scope with no page: every entity of it.
-    fn device_read_whole(&mut self, scope: &Scope, laid: &mut Laid, judge: &mut Judge) -> Result<Rows> {
+    fn device_read_whole(
+        &mut self,
+        scope: &Scope,
+        part: Option<&Part>,
+        laid: &mut Laid,
+        judge: &mut Judge,
+    ) -> Result<Reading> {
         let mut reading = Reading::default();
+        let there = Part::at(part, &scope.fields);
         // What the rows say is in the scope, by the shortest way to it, and
         // what a write may have put in it.
         let candidates = match &scope.filter {
@@ -1420,7 +1619,7 @@ impl Tx<'_> {
             if matches!(&met, Met::Id(id) if reading.at.contains_key(id)) {
                 continue;
             }
-            let Some((id, facts)) = laid.met(self, &met)? else { continue };
+            let Some((id, facts)) = laid.met(self, &met, there)? else { continue };
             if reading.at.contains_key(&id) {
                 continue;
             }
@@ -1430,16 +1629,17 @@ impl Tx<'_> {
             if !judge.lets_in(self, laid, &id, &facts)? {
                 continue;
             }
-            roots.push(reading.take(id, facts));
+            roots.push(reading.take(id, facts, there.is_none()));
         }
-        self.follow(&roots, &scope.follow, laid, judge, &mut reading)?;
-        Ok(Rows { entities: reading.entities, ..Rows::default() })
+        self.follow(&roots, &scope.follow, part, laid, judge, &mut reading)?;
+        Ok(reading)
     }
 
     fn follow(
         &mut self,
         parents: &[usize],
         follows: &[Follow],
+        part: Option<&Part>,
         laid: &mut Laid,
         judge: &mut Judge,
         reading: &mut Reading,
@@ -1449,8 +1649,8 @@ impl Tx<'_> {
             // across it.
             let mut unasked = Judge::default();
             let judge = if follow.for_filter { &mut unasked } else { &mut *judge };
-            let children = self.across(parents, follow, laid, judge, reading)?;
-            self.follow(&children, &follow.follow, laid, judge, reading)?;
+            let children = self.across(parents, follow, part, laid, judge, reading)?;
+            self.follow(&children, &follow.follow, part, laid, judge, reading)?;
         }
         Ok(())
     }
@@ -1461,10 +1661,12 @@ impl Tx<'_> {
         &mut self,
         parents: &[usize],
         follow: &Follow,
+        part: Option<&Part>,
         laid: &mut Laid,
         judge: &mut Judge,
         reading: &mut Reading,
     ) -> Result<Vec<usize>> {
+        let there = Part::at(part, &follow.fields);
         let mut next: Vec<Met> = Vec::new();
         let mut parent_ids: HashSet<Eid> = HashSet::new();
         // Which of the parents link to an entity, for who asks: a link that
@@ -1497,41 +1699,41 @@ impl Tx<'_> {
                 continue;
             }
             let read = match &met {
-                Met::Id(id) => reading.at.get(id).copied(),
+                // One that another place read in part, and this one hands
+                // over whole, is read again.
+                Met::Id(id) => reading.at.get(id).copied().filter(|at| there.is_some() || reading.whole[*at]),
                 Met::Row(_) => None,
             };
             let at = match read {
                 Some(at) => at,
                 None => {
-                    let Some((id, facts)) = laid.met(self, &met)? else { continue };
-                    if !seen.read(&met, &id) {
+                    let Some((id, facts)) = laid.met(self, &met, there)? else { continue };
+                    // One that does not link here may be handed over already,
+                    // from another place. This one asks nothing of it.
+                    if !seen.read(&met, &id) || !links(&facts) {
                         continue;
                     }
-                    match reading.at.get(&id) {
-                        Some(at) => *at,
-                        None if links(&facts) => {
-                            let from = || match follow.reverse {
-                                true => facts
-                                    .iter()
-                                    .filter(|fact| *fact.attr == *follow.attr)
-                                    .map(|fact| fact.value.to_eid())
-                                    .filter(|parent| parent_ids.contains(parent))
-                                    .map(|parent| (parent, false))
-                                    .collect(),
-                                false => linked_by
-                                    .get(&id)
-                                    .into_iter()
-                                    .flatten()
-                                    .map(|parent| (reading.entities[*parent].0.clone(), true))
-                                    .collect(),
-                            };
-                            if !judge.lets_across(self, laid, &id, from)? {
-                                continue;
-                            }
-                            reading.take(id, facts)
+                    if !reading.at.contains_key(&id) {
+                        let from = || match follow.reverse {
+                            true => facts
+                                .iter()
+                                .filter(|fact| *fact.attr == *follow.attr)
+                                .map(|fact| fact.value.to_eid())
+                                .filter(|parent| parent_ids.contains(parent))
+                                .map(|parent| (parent, false))
+                                .collect(),
+                            false => linked_by
+                                .get(&id)
+                                .into_iter()
+                                .flatten()
+                                .map(|parent| (reading.entities[*parent].0.clone(), true))
+                                .collect(),
+                        };
+                        if !judge.lets_across(self, laid, &id, from)? {
+                            continue;
                         }
-                        None => continue,
                     }
+                    reading.take(id, facts, there.is_none())
                 }
             };
             if links(&reading.entities[at].1) {
@@ -1609,14 +1811,36 @@ impl Seen {
 pub(super) struct Reading {
     pub(super) entities: Vec<(Eid, Facts)>,
     pub(super) at: HashMap<Eid, usize>,
+    /// Of each entity, whether it is handed over whole.
+    whole: Vec<bool>,
 }
 
 impl Reading {
-    pub(super) fn take(&mut self, id: Eid, facts: Facts) -> usize {
+    /// Hand over the entity, whole or in part, and say where it is. One that
+    /// was handed over in part before is whole from here on.
+    pub(super) fn take(&mut self, id: Eid, facts: Facts, whole: bool) -> usize {
+        if let Some(at) = self.at.get(&id).copied() {
+            if whole && !self.whole[at] {
+                self.entities[at].1 = facts;
+                self.whole[at] = true;
+            }
+            return at;
+        }
         let at = self.entities.len();
         self.at.insert(id.clone(), at);
         self.entities.push((id, facts));
+        self.whole.push(whole);
         at
+    }
+
+    /// What the read hands over: of an entity that is not whole, what is
+    /// asked for of the `part` it looked at.
+    fn over(mut self, part: Option<&Part>) -> Rows {
+        if let Some(part) = part {
+            let parts = self.entities.iter_mut().zip(&self.whole).filter(|(_, whole)| !**whole);
+            parts.for_each(|((_, facts), _)| part.cut(facts));
+        }
+        Rows { entities: self.entities, ..Rows::default() }
     }
 }
 
@@ -1934,3 +2158,7 @@ mod tests {
 #[cfg(test)]
 #[path = "device_page_tests.rs"]
 mod page_tests;
+
+#[cfg(test)]
+#[path = "part_tests.rs"]
+pub(crate) mod part_tests;

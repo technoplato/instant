@@ -22,7 +22,7 @@ pub(in crate::persist) fn in_step(store: &mut Store, when: &str) {
         .read(|tx| {
             let mut want = BTreeSet::new();
             for n in tx.numbers("SELECT n FROM device_entities", ())? {
-                let (id, entity) = tx.device_row(n, |_| true)?.expect("a row this build can read");
+                let (id, entity) = tx.device_row(n, None, |_| true)?.expect("a row this build can read");
                 let entity = entity.expect("it was wanted");
                 want.extend(tx.finds(&id, &entity)?.into_iter().map(|place| (place, n)));
             }
