@@ -354,7 +354,7 @@ impl Mock {
                                 },
                                 "add-query" => {
                                     let q = v["q"].clone();
-                                    let ns = q.as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default();
+                                    let ns = namespace_of(&q);
                                     if opts.error_for_ns.as_deref() == Some(ns.as_str()) {
                                         replies.push(json!({
                                             "op": "error", "status": 400,
@@ -495,7 +495,7 @@ impl Mock {
                         Ctl::Refresh { only } => {
                             let mut comps = vec![];
                             for q in &subs {
-                                let ns = q.as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default();
+                                let ns = namespace_of(q);
                                 if only.is_empty() || only.contains(&ns) {
                                     comps.push(json!({"instaql-query": q, "instaql-result": self.result_for(q)}));
                                 }
@@ -508,7 +508,7 @@ impl Mock {
                         Ctl::RefreshWithTx { only, tx_id } => {
                             let mut comps = vec![];
                             for q in &subs {
-                                let ns = q.as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default();
+                                let ns = namespace_of(q);
                                 if only.is_empty() || only.contains(&ns) {
                                     comps.push(json!({"instaql-query": q, "instaql-result": self.result_for(q)}));
                                 }
@@ -573,6 +573,12 @@ fn with_event_id(mut reply: Value, request: &Value) -> Value {
         obj.insert("client-event-id".to_string(), id.clone());
     }
     reply
+}
+
+/// What a query reads first. `$$ruleParams` is for the app's rules alone.
+fn namespace_of(q: &Value) -> String {
+    let mut keys = q.as_object().into_iter().flat_map(|o| o.keys());
+    keys.find(|key| !key.starts_with("$$")).cloned().unwrap_or_default()
 }
 
 /// Simple evaluator: `{ns: {}}` or `{ns: {"$": {"where": {field: value}}}}`.
