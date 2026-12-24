@@ -52,6 +52,14 @@ struct DeviceRowsTests {
     expected["asked"] = ["key": "9f", "order": ["attr": "lines/at", "desc": true, "one": true] as [String: Any]]
     #expect(try object(ordered) == expected as NSDictionary)
     #expect(ordered != scope, "the same rows read for two questions are two scopes")
+
+    scope.asked = DeviceQuestion(key: "9f", isReadOnce: true)
+    expected["asked"] = ["key": "9f", "once": true] as [String: Any]
+    #expect(try object(scope) == expected as NSDictionary)
+
+    scope.asked = DeviceQuestion(key: "9f", rowsAreShown: true)
+    expected["asked"] = ["key": "9f", "shown": true] as [String: Any]
+    #expect(try object(scope) == expected as NSDictionary)
   }
 
   /// A host that shows a line's text asks for that, and is handed no more. Which entities the scope reads is another

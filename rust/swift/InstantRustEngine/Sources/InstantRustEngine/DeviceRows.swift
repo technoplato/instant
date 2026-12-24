@@ -227,17 +227,33 @@ public struct DeviceQuestion: Sendable, Hashable {
   /// The rows are read once, and nobody follows what becomes of them. A screen that has the question open is told of
   /// what this read alone was handed.
   public var isReadOnce: Bool
+  /// The host shows the rows the scope itself names already, and reads what they lead to: a row that comes to a
+  /// question may link to rows that did not change, and it alone is named then.
+  ///
+  /// ```text
+  ///   a page is put into a notebook on screen
+  ///   named, and read by their ids      the notebook, the page
+  ///   read of the page, and shown       its marks
+  /// ```
+  ///
+  /// The scope then names rows of one place of the question, with the links the question goes on by from there. One of
+  /// them that the question does not show after all leads nowhere.
+  public var rowsAreShown: Bool
 
-  public init(key: String, order: DevicePage.Order? = nil, isReadOnce: Bool = false) {
+  public init(
+    key: String, order: DevicePage.Order? = nil, isReadOnce: Bool = false, rowsAreShown: Bool = false
+  ) {
     self.key = key
     self.order = order
     self.isReadOnce = isReadOnce
+    self.rowsAreShown = rowsAreShown
   }
 
   fileprivate var json: [String: Any] {
     var object: [String: Any] = ["key": key]
     if let order { object["order"] = order.json }
     if isReadOnce { object["once"] = true }
+    if rowsAreShown { object["shown"] = true }
     return object
   }
 }
