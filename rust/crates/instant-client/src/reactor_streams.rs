@@ -84,6 +84,8 @@ pub(super) struct StreamState {
     /// The write streams this process is writing, by the id the client gave
     /// each. A stream has one writer: two would send its chunks twice.
     writing: HashSet<String>,
+    /// A session is open, and the writers registered by then were told so.
+    open: bool,
     closed: bool,
 }
 
@@ -151,6 +153,23 @@ impl Reactor {
             .streams
             .writers
             .insert(stream_id.to_string(), signals);
+    }
+
+    /// The same for a writer that has a stream to open again. It is told of
+    /// every session, the one that is open now as well, and of each once:
+    /// it is registered and told under one lock, as a session that opens is
+    /// marked and tells the others under it ([`reconnected`]). Told twice, it
+    /// asks for its stream twice, and stands until both are answered.
+    pub(crate) async fn stream_carry_on(
+        &self,
+        stream_id: &str,
+        signals: mpsc::UnboundedSender<WriterSignal>,
+    ) {
+        let mut s = self.state.write().await;
+        if s.streams.open {
+            let _ = signals.send(WriterSignal::Reconnected);
+        }
+        s.streams.writers.insert(stream_id.to_string(), signals);
     }
 
     pub(crate) async fn stream_forget_writer(&self, stream_id: &str) {
@@ -341,6 +360,7 @@ pub(super) fn refused(
 
 /// A connection ended. Nobody will answer what was asked on it.
 pub(super) fn disconnected(s: &mut ReactorState) {
+    s.streams.open = false;
     for (_, waiting) in s.streams.starting.drain() {
         let _ = waiting.send(Started::Disconnected);
     }
@@ -352,6 +372,7 @@ pub(super) fn disconnected(s: &mut ReactorState) {
 /// A connection is authenticated: writers reopen their streams, readers
 /// subscribe again from where they are.
 pub(super) fn reconnected(s: &mut ReactorState) {
+    s.streams.open = true;
     for writer in s.streams.writers.values() {
         let _ = writer.send(WriterSignal::Reconnected);
     }
@@ -363,6 +384,7 @@ pub(super) fn reconnected(s: &mut ReactorState) {
 
 /// The client was stopped: everyone waiting is told, and nothing new starts.
 pub(super) fn closed(s: &mut ReactorState) {
+    s.streams.open = false;
     s.streams.closed = true;
     for (_, waiting) in s.streams.starting.drain() {
         let _ = waiting.send(Started::Closed);
@@ -372,5 +394,36 @@ pub(super) fn closed(s: &mut ReactorState) {
     }
     for (_, reader) in s.streams.readers.drain() {
         let _ = reader.send(ReadUpdate::Closed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ConnectionConfig;
+
+    fn told(signals: &mut mpsc::UnboundedReceiver<WriterSignal>) -> Vec<String> {
+        std::iter::from_fn(|| signals.try_recv().ok()).map(|signal| format!("{signal:?}")).collect()
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_carries_a_stream_on_is_told_of_each_session_once() {
+        let reactor = Reactor::new(ConnectionConfig::admin("app", "tok"));
+        let ((early_tx, mut early), (late_tx, mut late)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+
+        reactor.stream_carry_on("early", early_tx).await;
+        assert!(told(&mut early).is_empty(), "no session is open yet");
+        reconnected(&mut *reactor.state.write().await);
+        reactor.stream_carry_on("late", late_tx).await;
+        assert_eq!(told(&mut early), ["Reconnected"]);
+        assert_eq!(told(&mut late), ["Reconnected"]);
+
+        disconnected(&mut *reactor.state.write().await);
+        let (between_tx, mut between) = mpsc::unbounded_channel();
+        reactor.stream_carry_on("between", between_tx).await;
+        assert!(told(&mut between).is_empty(), "the session is over: the next one tells it");
+        reconnected(&mut *reactor.state.write().await);
+        assert_eq!(told(&mut between), ["Reconnected"]);
+        assert_eq!(told(&mut early), ["Disconnected", "Reconnected"]);
     }
 }

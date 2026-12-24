@@ -17,6 +17,9 @@
 //!   it opens the stream again with the reconnect token it made at first,
 //!   which is what makes it the same writer; the server answers with how
 //!   many bytes it holds, and the writer sends the rest again.
+//! - **A writer takes text at any time:** with no connection, and while the
+//!   server has not answered that it is the writer again. The text is kept,
+//!   and goes out with what the server lacks.
 //! - **A reader is fed by its own subscription's frames.** It counts the
 //!   bytes it has delivered. After a reconnect it subscribes again from that
 //!   byte, and skips anything the server repeats, so nothing is delivered
@@ -46,11 +49,11 @@
 use crate::durable::Durable;
 use crate::error::{ClientError, Result};
 use crate::persist::StreamWriter;
-use crate::reactor::{
-    ConnectionStatus, ReadUpdate, Reactor, Started, StreamEvent, StreamFile, WriterSignal,
-};
+use crate::reactor::{ReadUpdate, Reactor, Started, StreamEvent, StreamFile, WriterSignal};
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -190,6 +193,7 @@ impl Streams {
             buffer: VecDeque::new(),
             buffer_offset: 0,
             buffer_bytes: 0,
+            sent: 0,
             connected: true,
             ending: None,
             waiting_for_end: Vec::new(),
@@ -260,6 +264,7 @@ impl Streams {
                     (chunk, len)
                 })
                 .collect();
+            let buffer_bytes = buffer.iter().map(|(_, len)| len).sum();
             let stream_id = held.stream_id.unwrap_or_default();
             let (signal_tx, signals) = mpsc::unbounded_channel();
             let (command_tx, commands) = mpsc::unbounded_channel();
@@ -270,23 +275,19 @@ impl Streams {
                 reconnect_token: held.reconnect_token,
                 stream_id: stream_id.clone(),
                 signal_tx: signal_tx.clone(),
-                buffer_bytes: buffer.iter().map(|(_, len)| len).sum(),
                 buffer,
                 buffer_offset,
+                buffer_bytes,
+                sent: buffer_offset + buffer_bytes,
                 connected: false,
                 ending: held.done.then_some(held.abort_reason),
                 waiting_for_end: Vec::new(),
                 durable: Some(durable.clone()),
             };
-            // The writer is told of every connection from here on. If one is
-            // open now it is told so itself; with none, it waits for the
-            // next, and takes writes meanwhile.
-            self.reactor
-                .stream_register_writer(&writer.route(), signal_tx.clone())
-                .await;
-            if self.reactor.connection_status() == ConnectionStatus::Authenticated {
-                let _ = signal_tx.send(WriterSignal::Reconnected);
-            }
+            // The writer is told of every connection from here on, and of the
+            // one that is open now. With none, it waits for the next, and
+            // takes writes meanwhile.
+            self.reactor.stream_carry_on(&writer.route(), signal_tx.clone()).await;
             tokio::spawn(writer.run(commands, signals));
             streams.push(WriteStream {
                 commands: command_tx,
@@ -399,6 +400,17 @@ impl WriteStream {
     }
 }
 
+/// The server's answer to a stream asked for, when it comes.
+type Opening = Pin<Box<dyn Future<Output = Started> + Send>>;
+
+/// Waits for the answer to what was asked; with nothing asked, for ever.
+async fn answered(opening: &mut Option<Opening>) -> Started {
+    match opening {
+        Some(answer) => answer.await,
+        None => std::future::pending().await,
+    }
+}
+
 struct Writer {
     reactor: Arc<Reactor>,
     client_id: String,
@@ -412,6 +424,9 @@ struct Writer {
     /// The byte offset of the first chunk in `buffer`.
     buffer_offset: u64,
     buffer_bytes: u64,
+    /// How far the text goes that may have reached the server: all that a
+    /// process before this one kept, and what this writer has sent.
+    sent: u64,
     connected: bool,
     /// Set once the stream is ending: `Some(reason)` when aborted.
     ending: Option<Option<String>>,
@@ -508,6 +523,7 @@ impl Writer {
         if self.connected {
             self.reactor
                 .stream_append(&self.stream_id, vec![chunk], offset, false, None);
+            self.sent = self.end_offset();
         }
         Ok(())
     }
@@ -530,15 +546,20 @@ impl Writer {
         }
     }
 
-    /// Open the stream again as the same writer and send what the server
-    /// lacks. Returns `false` when the stream is over for good.
-    async fn reopen(&mut self) -> bool {
+    /// Ask for the stream again, as the same writer. Text is taken while the
+    /// answer is not there, and sent when it is ([`Writer::opened`]).
+    fn ask_to_open(&mut self) -> Opening {
         self.connected = false;
-        match self
-            .reactor
-            .stream_start(&self.client_id, &self.reconnect_token, self.rule_params.clone())
-            .await
-        {
+        let reactor = self.reactor.clone();
+        let (client_id, token) = (self.client_id.clone(), self.reconnect_token.clone());
+        let rule_params = self.rule_params.clone();
+        Box::pin(async move { reactor.stream_start(&client_id, &token, rule_params).await })
+    }
+
+    /// The server's answer: send what it lacks. Returns `false` when the
+    /// stream is over for good.
+    async fn opened(&mut self, answer: Started) -> bool {
+        match answer {
             Started::Ok { stream_id, offset } => {
                 if stream_id != self.stream_id {
                     self.reactor.stream_forget_writer(&self.route()).await;
@@ -553,13 +574,10 @@ impl Writer {
                 self.reactor
                     .stream_register_writer(&self.stream_id, self.signal_tx.clone())
                     .await;
-                self.discard_flushed(offset);
-                if offset > self.end_offset() {
-                    // The server holds more than this writer does: it writes
-                    // on from where the server is.
-                    self.buffer.clear();
-                    self.buffer_bytes = 0;
-                    self.buffer_offset = offset;
+                if offset > self.sent {
+                    self.write_on_from(offset);
+                } else {
+                    self.discard_flushed(offset);
                 }
                 if !self.buffer.is_empty() {
                     self.reactor.stream_append(
@@ -570,6 +588,7 @@ impl Writer {
                         None,
                     );
                 }
+                self.sent = self.end_offset();
                 self.connected = true;
                 self.send_end();
                 true
@@ -590,6 +609,30 @@ impl Writer {
         }
     }
 
+    /// The server holds `offset` bytes, more than this writer knows of: a
+    /// power cut can take the store's last save. The text it has not been
+    /// sent goes behind them, and the store keeps it at its new place.
+    fn write_on_from(&mut self, offset: u64) {
+        let kept_to = self.end_offset();
+        self.discard_flushed(self.sent);
+        self.buffer_offset = offset;
+        let Some(durable) = &self.durable else { return };
+        let id = self.client_id.clone();
+        let chunks: Vec<String> = self.buffer.iter().map(|(chunk, _)| chunk.clone()).collect();
+        durable.submit("move a write stream's text", move |tx| {
+            tx.mark_stream_flushed(&id, kept_to)?;
+            if chunks.is_empty() {
+                return tx.append_stream_chunk(&id, offset, "");
+            }
+            let mut at = offset;
+            for chunk in &chunks {
+                tx.append_stream_chunk(&id, at, chunk)?;
+                at += chunk.len() as u64;
+            }
+            Ok(())
+        });
+    }
+
     async fn run(
         mut self,
         commands: mpsc::UnboundedReceiver<Command>,
@@ -606,7 +649,13 @@ impl Writer {
         mut signals: mpsc::UnboundedReceiver<WriterSignal>,
     ) {
         let mut handle_held = true;
-        loop {
+        let mut opening: Option<Opening> = None;
+        // With its handle dropped, a stream that is ending goes on until the
+        // server has all of it, and one that was asked for until it is sent
+        // what it was given. Then a stream that was not ended is left open on
+        // the server, as an abandoned writer's is; with a store it is still
+        // held there, for `resume_write_streams`.
+        while handle_held || self.ending.is_some() || opening.is_some() {
             tokio::select! {
                 command = commands.recv(), if handle_held => match command {
                     Some(Command::Write(chunk, kept)) => {
@@ -630,14 +679,14 @@ impl Writer {
                             }
                         }
                     }
-                    // The handle was dropped. A stream that is ending goes
-                    // on until the server has all of it. One that was not
-                    // ended is left open on the server, as an abandoned
-                    // writer's is; with a store it is still held there, for
-                    // `resume_write_streams`.
-                    None if self.ending.is_some() => handle_held = false,
-                    None => return,
+                    None => handle_held = false,
                 },
+                answer = answered(&mut opening) => {
+                    opening = None;
+                    if !self.opened(answer).await {
+                        return;
+                    }
+                }
                 signal = signals.recv() => match signal {
                     Some(WriterSignal::Flushed { offset, done }) => {
                         self.flushed(offset, done);
@@ -648,9 +697,7 @@ impl Writer {
                     }
                     Some(WriterSignal::Disconnected) => self.connected = false,
                     Some(WriterSignal::Reconnected | WriterSignal::AppendFailed) => {
-                        if !self.reopen().await {
-                            return;
-                        }
+                        opening = Some(self.ask_to_open());
                     }
                     Some(WriterSignal::Closed) | None => {
                         self.finish(|| Err(ClientError::ConnectionClosed));

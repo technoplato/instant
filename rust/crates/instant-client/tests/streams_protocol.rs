@@ -106,14 +106,16 @@ async fn after_a_reconnect_the_writer_shows_its_token_and_resends_only_what_was_
     assert_eq!(restart["reconnect-token"], start["reconnect-token"]);
     assert_eq!(restart["client-id"], "client-1");
 
-    // The server has three bytes. Only what it lacks is sent again.
+    // The server has three bytes. Only what it lacks is sent again, and what
+    // was written before it answered, though nobody holds the stream now.
+    stream.write("ccc").await.unwrap();
+    drop(stream);
     mock.send(Ctl::SendRaw(json!({
         "op": "start-stream-ok", "client-event-id": event_id(&restart), "stream-id": "s1", "offset": 3
     })));
     let (conn, resent) = frame(&mock, "append-stream", 2).await;
     assert_eq!(conn, 1);
-    assert_eq!((resent["chunks"].clone(), resent["offset"].clone()), (json!(["bbb"]), json!(3)));
-    drop(stream);
+    assert_eq!((resent["chunks"].clone(), resent["offset"].clone()), (json!(["bbb", "ccc"]), json!(3)));
     reactor.stop().await;
 }
 
@@ -269,6 +271,15 @@ async fn process(url: &str, path: &std::path::Path) -> (Arc<Reactor>, Streams, D
     (reactor, streams, durable)
 }
 
+/// Writes `text` to a kept stream. It returns once the text is on disk,
+/// whatever the server says, or with none there.
+async fn written(stream: &mut instant_client::streams::WriteStream, text: &str) {
+    tokio::time::timeout(Duration::from_secs(5), stream.write(text))
+        .await
+        .expect("a write returns once it is kept")
+        .expect("kept");
+}
+
 /// What the store holds of write streams: each writer, and its chunks.
 async fn kept(durable: &Durable) -> Vec<(StreamWriter, Vec<(u64, String)>)> {
     durable
@@ -376,10 +387,7 @@ async fn a_write_stream_is_carried_on_by_the_next_process_with_nothing_lost_or_s
     assert_eq!(resumed.len(), 1);
     let mut stream = resumed.remove(0);
     assert_eq!((stream.client_id(), stream.stream_id()), ("client-1", "s1"));
-    tokio::time::timeout(Duration::from_secs(5), stream.write("ddd"))
-        .await
-        .expect("a write with no connection returns once it is kept")
-        .unwrap();
+    written(&mut stream, "ddd").await;
     // Asking again brings no second writer for the same stream.
     assert!(streams.resume_write_streams().await.unwrap().is_empty());
 
@@ -427,7 +435,7 @@ async fn a_stream_carried_on_while_connected_opens_at_once_and_resends_nothing_t
     server.send(Ctl::SendRaw(json!({
         "op": "start-stream-ok", "client-event-id": event_id(&restart), "stream-id": "s1", "offset": 9
     })));
-    stream.write("ddd").await.unwrap();
+    written(&mut stream, "ddd").await;
     let (_, next) = frame(&server, "append-stream", 0).await;
     assert_eq!((next["chunks"].clone(), next["offset"].clone()), (json!(["ddd"]), json!(9)), "nothing the server holds is sent again");
 
@@ -446,11 +454,40 @@ async fn a_stream_carried_on_while_connected_opens_at_once_and_resends_nothing_t
         reactor.connection_status() != instant_client::reactor::ConnectionStatus::Authenticated
     })
     .await;
-    stream.write("eee").await.unwrap();
+    written(&mut stream, "eee").await;
     until("the chunk is kept at the byte the server is at", async || {
         kept(&durable).await[0].1 == vec![(12, "eee".to_string())]
     })
     .await;
+    reactor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn text_is_kept_while_the_server_has_not_said_how_much_of_the_stream_it_holds() {
+    let (first_server, path, _) = a_stream_left_unfinished("carried-on-unanswered").await;
+    let server = Mock::start_at(first_server.addr, Opts::default()).await;
+    let (reactor, streams, durable) = process(&server.url(), &path).await;
+    let mut stream = streams.resume_write_streams().await.expect("resume").remove(0);
+    let (_, restart) = frame(&server, "start-stream", 0).await;
+
+    // It has not answered: the text is on disk at once, and none is sent.
+    written(&mut stream, "ddd").await;
+    let chunks = |held: &[(u64, &str)]| held.iter().map(|(at, text)| (*at, text.to_string())).collect::<Vec<_>>();
+    assert_eq!(kept(&durable).await[0].1, chunks(&[(3, "bbb"), (6, "ccc"), (9, "ddd")]));
+    assert!(appends(&server).is_empty());
+
+    // It holds three bytes more than the store does: a power cut can take
+    // the store's last save. What was written since goes behind them, and
+    // the store has it where the server will.
+    server.send(Ctl::SendRaw(json!({
+        "op": "start-stream-ok", "client-event-id": event_id(&restart), "stream-id": "s1", "offset": 12
+    })));
+    let (_, sent) = frame(&server, "append-stream", 0).await;
+    assert_eq!((sent["chunks"].clone(), sent["offset"].clone()), (json!(["ddd"]), json!(12)));
+    assert_eq!(kept(&durable).await[0].1, chunks(&[(12, "ddd")]));
+    written(&mut stream, "eee").await;
+    let (_, next) = frame(&server, "append-stream", 1).await;
+    assert_eq!((next["chunks"].clone(), next["offset"].clone()), (json!(["eee"]), json!(15)));
     reactor.stop().await;
 }
 
