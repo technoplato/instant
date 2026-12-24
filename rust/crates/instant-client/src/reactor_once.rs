@@ -21,6 +21,7 @@
 //! where that happens, and is a child of the reactor's module to reach the
 //! state of a query.
 
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::future::Future;
 
@@ -42,6 +43,8 @@ struct Said {
     attrs: AttrsStore,
     page_info: Option<CoreValue>,
     processed_tx_id: Option<i64>,
+    /// Which of the client's users it was said to ([`ReactorState::users`]).
+    users: u64,
 }
 
 /// An answer, or why the server gave none.
@@ -70,6 +73,12 @@ impl ServerAnswer {
     /// The newest transaction the answer includes.
     pub fn processed_tx_id(&self) -> Option<i64> {
         self.0.processed_tx_id
+    }
+
+    /// What it says, up to which transaction, and to which user.
+    pub(super) fn to_join(&self) -> (&CompactDiff, Option<i64>, u64) {
+        let Said { rows, processed_tx_id, users, .. } = &*self.0;
+        (rows, *processed_tx_id, *users)
     }
 }
 
@@ -138,6 +147,7 @@ impl Once {
     pub(super) fn is_answered(
         self,
         attrs: Option<&AttrsStore>,
+        users: u64,
         result: ResultSource<'_>,
         processed_tx_id: Option<i64>,
     ) {
@@ -149,7 +159,12 @@ impl Once {
         let mut sub = QuerySub::new(self.query, results);
         sub.readers = self.readers;
         sub.set_server_result(attrs, result, None, processed_tx_id, false);
-        sub.tell_readers(attrs);
+        sub.tell_readers(attrs, users);
+    }
+
+    /// Whoever else waits for the answer to the same question.
+    pub(super) fn is_joined_by(&mut self, others: Once) {
+        self.readers.0.extend(others.readers.0);
     }
 
     pub(super) fn has_failed(mut self, why: &Arc<QueryFailure>) {
@@ -161,18 +176,25 @@ impl QuerySub {
     /// Tell its readers what the server said last of this query, if that is
     /// what they wait for. While its rows are out being computed they wait
     /// for them.
-    pub(super) fn tell_readers(&mut self, attrs: &AttrsStore) {
+    pub(super) fn tell_readers(&mut self, attrs: &AttrsStore, users: u64) {
         if !self.readers.wait_for(self.refreshes) {
             return;
         }
-        let Some(store) = &self.server_store else { return };
+        if let Some(said) = self.said(attrs, users) {
+            self.readers.tell(self.refreshes, &said);
+        }
+    }
+
+    /// What the server said last of this query, when that is here.
+    pub(super) fn said(&self, attrs: &AttrsStore, users: u64) -> Option<ServerAnswer> {
         let said = Said {
-            rows: store.whole(),
+            rows: self.server_store.as_ref()?.whole(),
             attrs: attrs.clone(),
             page_info: self.page_info.clone(),
             processed_tx_id: self.processed_tx_id,
+            users,
         };
-        self.readers.tell(self.refreshes, &ServerAnswer(Arc::new(said)));
+        Some(ServerAnswer(Arc::new(said)))
     }
 
     pub(super) fn fail_readers(&mut self, why: &Arc<QueryFailure>) {
@@ -191,10 +213,11 @@ impl QuerySub {
 }
 
 impl ReactorState {
-    /// The question of this hash, open here or asked for its readers.
+    /// The question of this hash: open here, asked for its readers, or asked
+    /// beside a list.
     pub(super) fn question(&self, hash: &str) -> Option<&Value> {
         let open = self.queries.get(hash).map(|sub| &sub.query);
-        open.or_else(|| self.once.get(hash).map(|once| &once.query))
+        open.or_else(|| self.once.get(hash).map(|once| &once.query)).or_else(|| self.followed.question(hash))
     }
 
     /// The server was sent this question and has yet to reply.
@@ -206,6 +229,16 @@ impl ReactorState {
     /// nobody's.
     pub(super) fn is_not_asked(&mut self, hash: &str) {
         self.requests.retain(|_, request| !matches!(request, Request::AddQuery(asked) if asked == hash));
+    }
+
+    /// Nobody has this question open any more, and these readers of it wait.
+    pub(super) fn is_left_to(&mut self, hash: &str, readers: Once) {
+        match self.once.entry(hash.to_owned()) {
+            Entry::Occupied(mut waiting) => waiting.get_mut().is_joined_by(readers),
+            Entry::Vacant(none) => {
+                none.insert(readers);
+            }
+        }
     }
 
     /// The query is opened while its readers wait: one answer serves both.
@@ -253,8 +286,13 @@ impl Reactor {
                 sub.readers.join(reader, sub.refreshes.saturating_sub(u64::from(is_current)));
                 if is_current {
                     if let Some(attrs) = s.catalogs.server() {
-                        sub.tell_readers(attrs);
+                        sub.tell_readers(attrs, s.users);
                     }
+                    return;
+                }
+                // The server is not asked for it. Its host will say when it
+                // is as the server has it.
+                if s.followed.stands_by(hash) {
                     return;
                 }
             }
@@ -265,9 +303,7 @@ impl Reactor {
         }
         // An open one that is not on its way is one the server failed, and
         // lets go of. It is due again some time later; who comes now asks now.
-        if !s.is_asked(hash) {
-            self.ask(s, hash);
-        }
+        self.ask(s, hash);
     }
 
     async fn reader_left(&self, hash: &str) {
@@ -280,15 +316,15 @@ impl Reactor {
         let Some(once) = s.once.get_mut(hash) else { return };
         once.readers.let_go();
         if once.readers.is_empty() {
-            send(&self.outgoing_tx, [s.askings.ends(hash, &once.query)]);
+            let question = once.query.clone();
             s.once.remove(hash);
-            s.is_not_asked(hash);
+            send(&self.outgoing_tx, s.ends_if_unwanted(hash, &question));
         }
     }
 
-    /// Send the server the question with this hash. Queued under the state
-    /// lock (see `run_session`).
+    /// Have the server answer the question with this hash whole, unless that
+    /// answer is on its way. Queued under the state lock (see `run_session`).
     pub(super) fn ask(&self, s: &mut ReactorState, hash: &str) {
-        send(&self.outgoing_tx, s.asks(hash));
+        send(&self.outgoing_tx, s.asks_whole(hash));
     }
 }

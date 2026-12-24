@@ -27,6 +27,8 @@
 //! This is a part of the reactor, and a child of its module to reach the
 //! state of a query.
 
+use std::collections::HashSet;
+
 use super::*;
 
 /// The values for an app's permission rules, in a question.
@@ -131,9 +133,19 @@ impl Askings {
         }
     }
 
+    /// The server has answered it as it was asked last, and says what
+    /// changes.
+    pub(super) fn goes_on(&self, hash: &str) -> bool {
+        self.last.get(hash).is_some_and(|asking| asking.text == Text::Followed && asking.is_answered)
+    }
+
     fn becomes(&mut self, hash: &str, text: Text) {
         let as_it_is = Asking { number: 0, text, is_answered: false };
-        self.last.entry(hash.to_owned()).or_insert(as_it_is).text = text;
+        let asking = self.last.entry(hash.to_owned()).or_insert(as_it_is);
+        // One that was ended is of no more use, whatever comes.
+        if asking.text != Text::Ended {
+            asking.text = text;
+        }
     }
 
     /// Which question a frame speaks of, by the text in it. `None` when that
@@ -167,10 +179,11 @@ impl ReactorState {
     /// or its refusal, comes back to it. An older request it still waits for
     /// is nobody's from here, and a pause it waits out is over.
     pub(super) fn asks(&mut self, hash: &str) -> Vec<Outgoing> {
-        let Some(question) = self.question(hash).cloned() else { return Vec::new() };
-        if let Some(sub) = self.queries.get_mut(hash) {
-            sub.goes_out();
-        }
+        // Nobody waits for an answer to a list that stands by.
+        let is_wanted = self.is_open(hash) || self.once.contains_key(hash);
+        let Some(question) = self.question(hash).filter(|_| is_wanted).cloned() else { return Vec::new() };
+        self.asked_for(hash).for_each(QuerySub::goes_out);
+        self.goes_out_beside(hash);
         self.is_not_asked(hash);
         let is_spent = self.askings.last.get(hash).is_some_and(|asking| asking.text == Text::Spent);
         let over = is_spent.then(|| self.askings.ends(hash, &question));
@@ -185,6 +198,32 @@ impl ReactorState {
     pub(super) fn asks_anew(&mut self, hash: &str) -> Vec<Outgoing> {
         self.askings.becomes(hash, Text::Spent);
         self.asks(hash)
+    }
+
+    /// What asks this question so that a whole answer comes. One that is on
+    /// its way will do.
+    pub(super) fn asks_whole(&mut self, hash: &str) -> Vec<Outgoing> {
+        if self.is_asked(hash) {
+            Vec::new()
+        } else if self.askings.goes_on(hash) {
+            self.asks_anew(hash)
+        } else {
+            self.asks(hash)
+        }
+    }
+
+    /// What asks the server of a new session everything that is asked here.
+    /// It has heard of no question yet, and gave up on nothing.
+    pub(super) fn asks_all(&mut self) -> Vec<Outgoing> {
+        self.askings = Askings::default();
+        for sub in self.queries.values_mut() {
+            sub.goes_out();
+            sub.given_up = None;
+        }
+        self.followed.begins_anew();
+        let shown = self.queries.keys().filter(|hash| !self.followed.stands_by(hash));
+        let hashes: HashSet<String> = shown.chain(self.once.keys()).chain(self.followed.hashes()).cloned().collect();
+        hashes.iter().flat_map(|hash| self.asks(hash)).collect()
     }
 
     /// Which open question these rows are for, which hold everything up to
@@ -233,7 +272,7 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 impl QuerySub {
     /// It is asked for, and nothing is held of the asking to come: its
     /// versions begin at one again.
-    fn goes_out(&mut self) {
+    pub(super) fn goes_out(&mut self) {
         self.served = false;
         self.version = None;
         if let Some(failing) = &mut self.failing {
@@ -270,22 +309,28 @@ impl Reactor {
         let (mut asked, mut longest) = (0, Duration::ZERO);
         for text in texts {
             let Some(Named { hash, is_last: true }) = s.askings.named(text) else { continue };
-            let Some(sub) = s.queries.get_mut(&hash) else { continue };
-            // Its rows are behind, whatever the server says next of others.
-            sub.served = false;
-            asked += 1;
-            if sub.waits() {
+            // Who shows it and who asks it beside a list wait for one asking.
+            let is_next = |before: &&GivenUp| now.saturating_duration_since(before.asked_at) < A_RUN_ENDS_AFTER;
+            let (mut is_open, mut waits, mut before) = (false, false, 0);
+            for sub in s.asked_for(&hash) {
+                // Its rows are behind, whatever the server says next of others.
+                sub.served = false;
+                is_open = true;
+                waits |= sub.waits();
+                before = before.max(sub.given_up.as_ref().filter(is_next).map_or(0, |before| before.times));
+            }
+            asked += u32::from(is_open);
+            if waits || !is_open {
                 continue;
             }
-            let is_next = |before: &&GivenUp| now.saturating_duration_since(before.asked_at) < A_RUN_ENDS_AFTER;
-            let before = sub.given_up.as_ref().filter(is_next).map_or(0, |before| before.times);
             let most = cx.options.retry_max.max(LONGEST_PAUSE);
             let pause = failing::pause_up_to(most, cx.options, before, error.retry_at_ms, now_ms);
-            let again = (!pause.is_zero()).then(|| asks_later(cx, &hash, pause));
-            let is_at_once = again.is_none();
-            sub.given_up = Some(GivenUp { times: before.saturating_add(1), asked_at: now + pause, again });
+            for sub in s.asked_for(&hash) {
+                let again = (!pause.is_zero()).then(|| asks_later(cx, &hash, pause));
+                sub.given_up = Some(GivenUp { times: before.saturating_add(1), asked_at: now + pause, again });
+            }
             s.askings.becomes(&hash, Text::Spent);
-            if is_at_once {
+            if pause.is_zero() {
                 send(cx.outgoing_tx, s.asks(&hash));
             }
             longest = longest.max(pause);

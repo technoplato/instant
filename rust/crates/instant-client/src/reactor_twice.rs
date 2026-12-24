@@ -28,7 +28,7 @@
 //! While nobody is told, the write waits as it did: it shows, and it counts.
 
 use super::*;
-use crate::reactor::Later;
+use crate::reactor::{followed, Later};
 use std::hash::{Hash, Hasher};
 
 /// How long a refusal waits for the rows that may show there is nothing to
@@ -224,6 +224,7 @@ pub(super) fn said_again_before(s: &mut ReactorState) {
     let known = taken.len();
     let done = said_again(s, taken).split_off(known);
     if !done.is_empty() {
+        followed::saved(s, &done, newest);
         accept(s, &done, newest);
     }
 }
@@ -384,6 +385,7 @@ fn settle(
             // As far as any of its rows have come.
             let newest = s.queries.values().filter_map(|sub| sub.processed_tx_id).max();
             let taken = said_again(s, vec![id.to_string()]);
+            followed::saved(s, &taken, newest);
             return accept(s, &taken, newest);
         }
         Verdict::ALaterWriteWaits => Until::ALaterWrite,

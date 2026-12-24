@@ -146,6 +146,12 @@ pub use once::{Answered, ServerAnswer};
 pub(crate) use writes::core_steps;
 pub use writes::{Answer, QueuedWrite, TakenBack, Waiting};
 
+/// Lists that their host keeps by small questions. In its own file.
+#[path = "reactor_followed.rs"]
+mod followed;
+pub use followed::{Joined, ListWord, ListsTold, SavedRow};
+use followed::Followed;
+
 /// Who waits for which stream frame. In its own file.
 #[path = "reactor_streams.rs"]
 mod stream_rt;
@@ -807,8 +813,12 @@ pub struct ReactorState {
     local_answers: bool,
     queries: HashMap<String, QuerySub>,
     /// The questions nobody has open, asked for one answer
-    /// (`reactor_once.rs`), by their hash. None is among `queries`.
+    /// (`reactor_once.rs`), by their hash. None is among `queries`, but for
+    /// one that stands by there.
     once: HashMap<String, once::Once>,
+    /// Which of `queries` their host keeps by small questions, and those
+    /// questions (`reactor_followed.rs`).
+    followed: Followed,
     /// Callers waiting for a write's result, by the write's event id.
     pending_txs: HashMap<u64, PendingTx>,
     /// Requests of this connection whose reply needs routing, by the
@@ -932,6 +942,7 @@ impl ReactorState {
             local_answers: options.local_answers,
             queries: HashMap::new(),
             once: HashMap::new(),
+            followed: Followed::default(),
             pending_txs: HashMap::new(),
             requests: HashMap::new(),
             askings: Askings::default(),
@@ -1570,6 +1581,8 @@ pub struct Reactor {
     mutation_error_tx: Listener<MutationError>,
     /// Who hears what the connection does.
     connection_events: Listener<ConnectionEvent>,
+    /// Who keeps the followed lists.
+    ear: Arc<followed::Ear>,
     /// Force the connection loop to drop the socket and reconnect (JS `changeCurrentUser`).
     reconnect_tx: mpsc::UnboundedSender<()>,
     reconnect_rx: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
@@ -1595,6 +1608,7 @@ struct SessionCtx<'a> {
     outgoing_tx: &'a mpsc::UnboundedSender<Outgoing>,
     options: &'a ClientOptions,
     link: &'a Arc<std::sync::Mutex<LinkStats>>,
+    ear: &'a followed::Ear,
     /// Which of the client's users it was opened as ([`ReactorState::users`]).
     opened_as: u64,
 }
@@ -1652,6 +1666,7 @@ impl Reactor {
             auth_rx,
             mutation_error_tx: Listener::default(),
             connection_events: Listener::default(),
+            ear: Arc::default(),
             reconnect_tx,
             reconnect_rx: Mutex::new(Some(reconnect_rx)),
             online_tx: watch::channel(true).0,
@@ -1688,6 +1703,7 @@ impl Reactor {
         let outgoing_tx = self.outgoing_tx.clone();
         let options = self.options.clone();
         let link = self.link.clone();
+        let ear = self.ear.clone();
         let mut online = self.online_tx.subscribe();
         let mut route = self.route_tx.subscribe();
         tokio::spawn(async move {
@@ -1780,6 +1796,7 @@ impl Reactor {
                                     outgoing_tx: &outgoing_tx,
                                     options: &options,
                                     link: &link,
+                                    ear: &ear,
                                     opened_as,
                                 },
                                 &config,
@@ -1923,6 +1940,7 @@ impl Reactor {
             s.requests.clear();
             s.pending_leaves.clear();
             s.pending_presence_acks.clear();
+            s.followed.session_ended();
             stream_rt::disconnected(&mut s);
         }
         // Nothing that arrived over it is still being read.
@@ -2010,7 +2028,7 @@ impl Reactor {
         let mut authenticated_at: Option<Instant> = None;
         // Explicit init deadline: a server/proxy that answers WebSocket Pings
         // while `:init` is wedged must still time out at `connect_timeout`.
-        let init_deadline = tokio::time::Instant::now() + cx.options.connect_timeout;
+        let mut init_deadline = tokio::time::Instant::now() + cx.options.connect_timeout;
         let stable = |since: Option<Instant>| {
             since.is_some_and(|t| t.elapsed() >= cx.options.backoff_reset_after)
         };
@@ -2021,12 +2039,18 @@ impl Reactor {
         );
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        // Messages the host of the followed lists is still at.
+        let mut unheard = 0;
+
         // Message processing loop
         loop {
+            // Nothing newer is taken in until the lists' host is done with
+            // what it was told (`reactor_followed.rs`).
+            let owes = cx.ear.is_owed();
             let silence_deadline =
                 tokio::time::Instant::from_std(last_frame + cx.options.silence_timeout);
             tokio::select! {
-                incoming = rx.recv() => {
+                incoming = rx.recv(), if !owes => {
                     let incoming = match incoming {
                         Some(i) => i,
                         // The read task ended without saying why.
@@ -2141,18 +2165,7 @@ impl Reactor {
                                             }
                                             queued.push(out);
                                         }
-                                        let mut frames: Vec<Outgoing> = Vec::new();
-                                        // Its server has heard of no question yet, and
-                                        // gave up on nothing.
-                                        s.askings = Askings::default();
-                                        let hashes: Vec<String> =
-                                            s.queries.keys().chain(s.once.keys()).cloned().collect();
-                                        for hash in &hashes {
-                                            if let Some(sub) = s.queries.get_mut(hash) {
-                                                sub.given_up = None;
-                                            }
-                                            frames.extend(s.asks(hash));
-                                        }
+                                        let mut frames = s.asks_all();
                                         for room in s.rooms.values() {
                                             frames.push(Outgoing {
                                                 id: new_event_id(),
@@ -2228,6 +2241,7 @@ impl Reactor {
                                                 .status_tx
                                                 .send(ConnectionStatus::Authenticated);
                                             attempt.opened();
+                                            followed::session_opened(cx, &mut s);
                                             stream_rt::reconnected(&mut s);
                                             writes::connection_ready(&mut s);
                                         }
@@ -2259,8 +2273,23 @@ impl Reactor {
                             }
                         }
                     }
+                    if is_message {
+                        followed::frame_is_over(cx).await;
+                        unheard += 1;
+                    }
+                    if !cx.ear.is_owed() {
+                        if let Ok(mut l) = cx.link.lock() {
+                            l.progress.handled += std::mem::take(&mut unheard);
+                        }
+                    }
+                }
+                () = cx.ear.is_heard(), if owes => {
+                    followed::lists_go_on(cx).await;
+                    // Nobody listened to the server meanwhile.
+                    last_frame = Instant::now();
+                    init_deadline = tokio::time::Instant::now() + cx.options.connect_timeout;
                     if let Ok(mut l) = cx.link.lock() {
-                        l.progress.handled += u64::from(is_message);
+                        l.progress.handled += std::mem::take(&mut unheard);
                     }
                 }
                 Some(out) = outgoing_rx.recv(), if authenticated_at.is_some() && unsent.is_none() => {
@@ -2318,7 +2347,7 @@ impl Reactor {
                     let _ = transport.close().await;
                     return SessionEnd::failed(cause, detail, stable(authenticated_at));
                 }
-                _ = tokio::time::sleep_until(init_deadline), if authenticated_at.is_none() => {
+                _ = tokio::time::sleep_until(init_deadline), if authenticated_at.is_none() && !owes => {
                     // It took the socket, and answers nothing over it.
                     let _ = transport.close().await;
                     return SessionEnd::failed(
@@ -2327,7 +2356,7 @@ impl Reactor {
                         false,
                     );
                 }
-                _ = tokio::time::sleep_until(silence_deadline) => {
+                _ = tokio::time::sleep_until(silence_deadline), if !owes => {
                     let _ = transport.close().await;
                     return SessionEnd::failed(
                         Cause::Link,
@@ -2507,6 +2536,7 @@ impl Reactor {
             let mut s = self.state.write().await;
             s.queries.clear();
             s.once.clear();
+            s.followed.are_closed();
             for (_, pending) in s.pending_txs.drain() {
                 let _ = pending
                     .result_sender
@@ -2533,25 +2563,39 @@ impl Reactor {
     /// server's answer is compared with: an answer that restates them writes
     /// nothing back to the disk.
     pub async fn subscribe(&self, query: Value) -> watch::Receiver<QueryState> {
+        self.open_query(query, None).await
+    }
+
+    /// [`Reactor::subscribe`], for a query that its host keeps as `list` says
+    /// when there is one ([`Reactor::follow`]).
+    async fn open_query(&self, query: Value, list: Option<followed::List>) -> watch::Receiver<QueryState> {
         let hash = ReactorState::query_hash(&query);
         {
             let mut s = self.state.write().await;
-            if let Some(rx) = self.join_query(&mut s, &hash) {
-                return rx;
-            }
-            if !s.writes.keeps_results() {
-                return self.add_query(&mut s, hash, query, None);
+            if s.queries.contains_key(&hash) || !s.writes.keeps_results() {
+                return self.join_or_add_query(&mut s, hash, query, None, list);
             }
         }
         // Read with the state lock free; the query is not registered yet, so
         // no answer for it can arrive before its rows are in place.
         let stored = writes::read_stored(&self.state, &hash).await;
         let mut s = self.state.write().await;
-        // Someone else may have subscribed to it meanwhile.
-        if let Some(rx) = self.join_query(&mut s, &hash) {
-            return rx;
+        self.join_or_add_query(&mut s, hash, query, stored, list)
+    }
+
+    /// Someone else may have subscribed to it by now.
+    fn join_or_add_query(
+        &self,
+        s: &mut ReactorState,
+        hash: String,
+        query: Value,
+        stored: Option<writes::Stored>,
+        list: Option<followed::List>,
+    ) -> watch::Receiver<QueryState> {
+        if let Some(list) = list {
+            send(&self.outgoing_tx, s.is_followed_as(&hash, list));
         }
-        self.add_query(&mut s, hash, query, stored)
+        self.join_query(s, &hash).unwrap_or_else(|| self.add_query(s, hash, query, stored))
     }
 
     /// One more subscriber for a query the reactor already holds. `None`
@@ -2583,7 +2627,10 @@ impl Reactor {
     ) -> watch::Receiver<QueryState> {
         let (tx, rx) = watch::channel(QueryState::Loading);
         let mut sub = QuerySub::new(query, tx);
-        sub.readers = s.readers_of(&hash);
+        let stands_by = s.followed.stands_by(&hash);
+        if !stands_by {
+            sub.readers = s.readers_of(&hash);
+        }
         s.queries.insert(hash.clone(), sub);
         if let Some(stored) = stored {
             writes::show_stored(s, &hash, stored);
@@ -2592,7 +2639,7 @@ impl Reactor {
 
         // Tell the server we want results for this query, unless its answer
         // is on the way to someone who asked it once.
-        if !s.is_asked(&hash) {
+        if !stands_by {
             self.ask(s, &hash);
         }
         rx
@@ -2614,18 +2661,17 @@ impl Reactor {
         };
         if remove {
             device_rt::closes(&s, &hash);
+            let (stood_by, over) = s.is_followed_no_more(&hash);
+            send(&self.outgoing_tx, over);
             let left = s.queries.remove(&hash).and_then(QuerySub::left_to_its_readers);
             // An answer that is on the way to a reader is waited for. Any
             // other is nobody's, and a reader of none asks for itself.
-            if left.is_none() || !s.is_asked(&hash) {
-                s.is_not_asked(&hash);
-                send(&self.outgoing_tx, [s.askings.ends(&hash, query)]);
+            if !stood_by && (left.is_none() || !s.is_asked(&hash)) {
+                send(&self.outgoing_tx, s.ends_if_unwanted(&hash, query));
             }
             if let Some(left) = left {
-                s.once.insert(hash.clone(), left);
-                if !s.is_asked(&hash) {
-                    self.ask(&mut s, &hash);
-                }
+                s.is_left_to(&hash, left);
+                self.ask(&mut s, &hash);
             }
         }
     }
@@ -2717,6 +2763,7 @@ impl Reactor {
             s.user = None;
             s.session_id = None;
             s.init_refused = None;
+            s.followed.is_anothers();
             // The session that is open is the last user's, and is over. This
             // one's is not there yet.
             self.status_tx.send_if_modified(|status| {
@@ -3312,12 +3359,13 @@ impl Reactor {
             // What it computed is a true answer as of the writes it held; a
             // write that came meanwhile is put on next.
             Self::publish_answer(sub, answer);
-            sub.tell_readers(&l.attrs);
+            sub.tell_readers(&l.attrs, s.users);
             if std::mem::take(&mut sub.owed) {
                 again.push(l.hash);
             }
         }
         Self::recompute_queries(s, &again);
+        s.followed.are_given_back();
     }
 
     /// The queries `touched` can change, and those named in `also`.
@@ -3364,6 +3412,7 @@ impl Reactor {
             pending_mutations,
             writes,
             beneath,
+            users,
             ..
         } = s;
         // While nobody said any attribute, what is shown stays as it is.
@@ -3493,7 +3542,7 @@ impl Reactor {
                 .answer
                 .refresh(store, attrs, sub.page_info.as_ref(), &sub.core_query);
             Self::publish_answer(sub, answer);
-            sub.tell_readers(attrs);
+            sub.tell_readers(attrs, *users);
         }
         beneath::look(s);
         lent
@@ -3730,22 +3779,34 @@ impl Reactor {
         if is_awaited && is_last {
             s.is_not_asked(&hash);
             if let Some(once) = s.once.remove(&hash) {
-                // Nobody has it open: its readers are told with the lock
-                // free, and nothing else here is any the wiser.
-                send(cx.outgoing_tx, [s.askings.ends(&hash, &once.query)]);
-                let attrs = s.catalogs.server().cloned();
-                drop(guard);
-                return once.is_answered(attrs.as_ref(), result, processed_tx_id);
+                let (attrs, users) = (s.catalogs.server().cloned(), s.users);
+                if s.is_open(&hash) {
+                    once.is_answered(attrs.as_ref(), users, result, processed_tx_id);
+                } else {
+                    // Nobody has it open: its readers are told with the lock
+                    // free, and nothing else here is any the wiser.
+                    send(cx.outgoing_tx, [s.askings.ends(&hash, &once.query)]);
+                    drop(guard);
+                    return once.is_answered(attrs.as_ref(), users, result, processed_tx_id);
+                }
             }
         }
         if is_last {
             s.askings.is_answered(&hash);
             // A refresh can overtake the first answer, which the server works
             // out beside it. What is held is the newer then.
-            let held = s.queries.get(&hash).and_then(|sub| sub.version);
+            let held = s.asked_for(&hash).filter_map(|sub| sub.version).max();
             if held.zip(version).is_some_and(|(held, said)| said < held) {
                 return;
             }
+            let said = s.is_answered_beside(&hash, result, version, processed_tx_id);
+            let whole = s.followed.is_answered_whole(&hash);
+            s.followed.is_answered(whole, said.into_iter().collect(), processed_tx_id);
+        }
+        s.followed.rows_came();
+        // One that stands by is not what was answered.
+        if s.followed.stands_by(&hash) {
+            return;
         }
 
         if let Some(attrs_store) = s.catalogs.server() {
@@ -3817,10 +3878,13 @@ impl Reactor {
         // Each computation is one query's new result: it brings that
         // query's store in step, and only that query is recomputed.
         let mut updated: Vec<String> = Vec::new();
+        // For the host of the followed lists: those answered whole, and the
+        // answers to the questions beside them.
+        let (mut whole, mut said) = (Vec::new(), Vec::new());
         for comp in &comps {
             let query = comp.query;
             let named = match (comp.key, query) {
-                (Some(k), _) if s.queries.contains_key(k) => Some(Named { hash: k.to_string(), is_last: true }),
+                (Some(k), _) if s.is_open(k) => Some(Named { hash: k.to_string(), is_last: true }),
                 (_, Some(q)) => {
                     // Of an asking before the last, whole rows are all that
                     // can still be of use, and not for long.
@@ -3832,14 +3896,22 @@ impl Reactor {
             };
             let is_last = named.as_ref().is_none_or(|named| named.is_last);
             let hash = named.map(|named| named.hash);
+            // The server was told to say no more of one that stands by.
+            if hash.as_ref().is_some_and(|hash| s.followed.stands_by(hash) && !s.is_open(hash)) {
+                continue;
+            }
             // A delta for the version this query holds patches its store in
             // place. Any other delta falls through to the branch below,
-            // which asks for the query again.
-            if is_last && refresh_delta::apply(s, hash.as_deref(), comp.delta, comp.version, processed_tx_id) {
+            // which asks for the query again. So does one for a question
+            // beside a list, whose rows are kept nowhere.
+            let is_beside = hash.as_ref().is_some_and(|hash| s.followed.question(hash).is_some());
+            let is_patched = is_last && !is_beside;
+            if is_patched && refresh_delta::apply(s, hash.as_deref(), comp.delta, comp.version, processed_tx_id) {
                 if let Ok(mut l) = link.lock() {
                     l.counters.deltas_applied += 1;
                 }
                 if let Some(h) = hash {
+                    whole.extend(s.followed.is_answered_whole(&h));
                     updated.push(h);
                 }
                 continue;
@@ -3851,12 +3923,12 @@ impl Reactor {
                         l.counters.computations_without_result += 1;
                     }
                     if let Some(h) = hash {
-                        if let Some(sub) = s.queries.get(&h) {
+                        if let Some(asked) = s.question(&h).filter(|_| s.is_open(&h)) {
                             // Its rows changed, and not here. They are asked
                             // for whole, once: what else the server says of
                             // it now is of the asking that is over.
                             tracing::warn!(
-                                query = %sub.query,
+                                query = %asked,
                                 "instant-client: refresh-ok computation carried no array instaql-result; resubscribing query"
                             );
                             send(cx.outgoing_tx, s.asks_anew(&h));
@@ -3888,13 +3960,20 @@ impl Reactor {
             let version = comp.version;
             let want_diff = s.writes.keeps_results();
             let mut diff = None;
+            if is_last && s.is_open(&hash) {
+                s.askings.is_answered(&hash);
+                // Whatever a refresh before this one lost is in it.
+                s.asked_for(&hash).for_each(|sub| sub.given_up = None);
+                said.extend(s.is_answered_beside(&hash, result, version, processed_tx_id));
+                whole.extend(s.followed.is_answered_whole(&hash));
+            }
+            if s.followed.stands_by(&hash) {
+                continue;
+            }
             if let Some(attrs_store) = s.catalogs.server() {
                 if let Some(sub) = s.queries.get_mut(&hash) {
                     let want_diff = want_diff && sub.on_disk.wants_changes();
                     diff = if is_last {
-                        // Whatever a refresh before this one lost is in it.
-                        sub.given_up = None;
-                        s.askings.is_answered(&hash);
                         sub.set_server_result(attrs_store, result, version, processed_tx_id, want_diff)
                     } else {
                         sub.takes_earlier(attrs_store, result, processed_tx_id, want_diff)
@@ -3918,9 +3997,12 @@ impl Reactor {
         // It covers no query the server has yet to answer over this
         // connection, or has failed: such a one's rows are an earlier
         // session's, and a write the server has taken since is on them only
-        // while it stays in the line.
+        // while it stays in the line. Nor one that stands by, which goes on
+        // with its questions once its host has looked at their answers.
+        let ReactorState { queries, followed, pending_mutations, .. } = &mut *s;
+        let is_covered = |hash: &String, sub: &QuerySub| sub.served && !followed.stands_by(hash);
         if let Some(isn) = processed_isn.map(Arc::<str>::from) {
-            for sub in s.queries.values_mut().filter(|sub| sub.served) {
+            for (_, sub) in queries.iter_mut().filter(|(hash, sub)| is_covered(hash, sub)) {
                 sub.note_isn(Some(&isn));
             }
         }
@@ -3930,13 +4012,12 @@ impl Reactor {
             // recomputed only when its store holds one of them on top: one
             // that never read what they wrote holds none of them, and its
             // answer is the same (#3468).
-            let passed: std::collections::HashSet<u64> = s
-                .pending_mutations
+            let passed: std::collections::HashSet<u64> = pending_mutations
                 .iter()
                 .filter(|m| m.tx_id.is_some_and(|tx| tx <= ptx))
                 .map(|m| m.event_id)
                 .collect();
-            for (hash, sub) in s.queries.iter_mut().filter(|(_, sub)| sub.served) {
+            for (hash, sub) in queries.iter_mut().filter(|(hash, sub)| is_covered(hash, sub)) {
                 if sub.processed_tx_id.is_none_or(|cur| ptx > cur) {
                     sub.processed_tx_id = Some(ptx);
                     let holds_a_passed_write = sub
@@ -3948,8 +4029,13 @@ impl Reactor {
                     }
                 }
             }
-            device_rt::went_on(s, &updated[..named], ptx);
+            followed.answers_stand(ptx);
+            let stands_by: Vec<String> = followed.stand_by().cloned().collect();
+            let others = |hash: &str| updated[..named].iter().chain(&stands_by).any(|other| other == hash);
+            device_rt::went_on(s, i64::MAX, ptx, |hash| !others(hash));
         }
+        s.followed.rows_came();
+        s.followed.is_answered(whole, said, processed_tx_id);
 
         writes::twice::the_rows_came(cx, s);
 
@@ -4000,22 +4086,27 @@ impl Reactor {
             s.askings.has_failed(hash);
         }
         if let Some(once) = s.once.remove(hash) {
-            return once.has_failed(&why);
+            once.has_failed(&why);
         }
-        let Some(sub) = s.queries.get_mut(hash) else { return };
-        let times = sub.failing.as_ref().map_or(0, |failing| failing.times).saturating_add(1);
-        let pause = failing::pause(cx.options, times, error.retry_at_ms, crate::persist::now_ms());
-        tracing::warn!(
-            query = %sub.query,
-            again = ?(means == Failure::Transient).then_some(pause),
-            "instant-client: the server failed a query: {}",
-            error.message
-        );
-        let again = (means == Failure::Transient).then(|| asks_later(cx, hash, pause));
-        sub.served = false;
-        sub.failing = Some(Failing { why: why.clone(), times, again });
-        sub.fail_readers(&why);
-        sub.publish_failure(why);
+        if !s.is_open(hash) {
+            return;
+        }
+        for sub in s.asked_for(hash) {
+            let times = sub.failing.as_ref().map_or(0, |failing| failing.times).saturating_add(1);
+            let pause = failing::pause(cx.options, times, error.retry_at_ms, crate::persist::now_ms());
+            tracing::warn!(
+                query = %sub.query,
+                again = ?(means == Failure::Transient).then_some(pause),
+                "instant-client: the server failed a query: {}",
+                error.message
+            );
+            let again = (means == Failure::Transient).then(|| asks_later(cx, hash, pause));
+            sub.served = false;
+            sub.failing = Some(Failing { why: why.clone(), times, again });
+            sub.fail_readers(&why);
+            sub.publish_failure(why.clone());
+        }
+        s.has_failed_beside(hash, &why);
         writes::twice::the_rows_came(cx, s);
     }
 
@@ -4310,7 +4401,7 @@ impl Reactor {
                 let asked = client_event_id.and_then(|id| s.requests.remove(&id));
                 if let Some(Request::AddQuery(hash)) = asked {
                     // One that is answered has nothing to wait for.
-                    if !s.queries.get(&hash).is_some_and(|sub| sub.served) {
+                    if s.once.contains_key(&hash) || s.asked_for(&hash).any(|sub| !sub.served) {
                         send(cx.outgoing_tx, s.asks_anew(&hash));
                     }
                 }
@@ -6637,6 +6728,7 @@ mod tests {
             message,
         };
         Reactor::handle_server_message(cx, &transport, true, frame).await;
+        followed::frame_is_over(cx).await;
     }
 
     /// A session opened now.
@@ -6649,6 +6741,7 @@ mod tests {
             outgoing_tx: &reactor.outgoing_tx,
             options: &reactor.options,
             link: &reactor.link,
+            ear: &reactor.ear,
             opened_as: reactor.state.read().await.users,
         }
     }

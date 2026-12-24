@@ -391,11 +391,18 @@ fn entity_of(step: &[CoreValue]) -> Option<&str> {
 /// anew, since whose last copy on disk `removed` left the result. One that
 /// came back is not removed.
 ///
+/// `upto` is the server's transaction as of which that is said.
+///
 /// Called once the base is as the server says, with no write on it.
-pub(super) fn gather(s: &mut ReactorState, hash: &str, says: &CompactDiff, removed: &[Eid]) -> Option<Gathered> {
+pub(super) fn gather(
+    s: &mut ReactorState,
+    hash: &str,
+    says: &CompactDiff,
+    removed: &[Eid],
+    upto: i64,
+) -> Option<Gathered> {
     let asked = s.device.asked.about(hash);
     let waiting = if removed.is_empty() && asked.is_none() { Waiting::none() } else { waiting(s) };
-    let upto = s.queries.get(hash)?.processed_tx_id.unwrap_or(0);
     let since = taken_since(s, upto);
     let ReactorState {
         catalogs,
@@ -526,7 +533,7 @@ fn hold(s: &mut ReactorState, from: i64, to: i64) {
     }
 }
 
-fn kind_of(step: &[CoreValue]) -> &str {
+pub(super) fn kind_of(step: &[CoreValue]) -> &str {
     step.first().and_then(CoreValue::as_str).unwrap_or_default()
 }
 
@@ -874,18 +881,22 @@ fn tell_what_is_reached(s: &ReactorState) {
     }));
 }
 
-/// The server has gone on to transaction `upto`, and says of every query it
-/// serves, but for the `named`, that its answer stands. What a host was shown
-/// beside such an answer, as newer than it, may be older than it now. So may
-/// what this device wrote.
+/// The server has gone on to transaction `upto`, and says of the queries that
+/// `stands` picks, of those it serves, that their answers stand. What a host
+/// was shown beside such an answer, as newer than it, may be older than it
+/// now. So may what this device wrote.
+///
+/// One that comes from before `from`, which the other answers have been held
+/// to by now, is held to all since then.
 ///
 /// A frame that leaves nothing to look at, the usual one, sends the store
 /// nothing.
-pub(super) fn went_on(s: &mut ReactorState, named: &[String], upto: i64) {
-    let from = s.device.doubts.held_to;
+pub(super) fn went_on(s: &mut ReactorState, from: i64, upto: i64, stands: impl Fn(&str) -> bool) {
+    let held_to = s.device.doubts.held_to;
+    let from = from.min(held_to);
     if from < upto {
         hold(s, from, upto);
-        s.device.doubts.held_to = upto;
+        s.device.doubts.held_to = held_to.max(upto);
     }
     restate(s);
     let Some(durable) = &s.writes.durable else { return };
@@ -898,11 +909,11 @@ pub(super) fn went_on(s: &mut ReactorState, named: &[String], upto: i64) {
             return;
         }
         let keys = lock(&asked.keys);
-        let is_due = |key: &String| match on_their_way {
+        let is_due = |key: &String, sub: &QuerySub| match on_their_way {
             true => keys.contains(key),
-            false => due.get(key).is_some_and(|least| *least <= upto),
+            false => due.get(key).is_some_and(|least| Some(*least) <= sub.processed_tx_id),
         };
-        let served = s.queries.iter().filter(|(key, sub)| sub.served && is_due(key) && !named.contains(key));
+        let served = s.queries.iter().filter(|(key, sub)| sub.served && stands(key) && is_due(key, sub));
         served.map(|(key, sub)| (key.clone(), sub.on_disk.as_of(sub.processed_tx_id))).collect()
     };
     if moved.is_empty() {
@@ -1367,6 +1378,10 @@ mod brought_tests;
 #[cfg(test)]
 #[path = "reactor_by_hand.rs"]
 mod by_hand;
+
+#[cfg(test)]
+#[path = "reactor_followed_tests.rs"]
+mod followed_tests;
 
 #[cfg(test)]
 #[path = "reactor_newest_tests.rs"]

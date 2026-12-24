@@ -1,0 +1,758 @@
+//! Lists that are kept by small questions.
+//!
+//! The server restates a list whole when one row of it changes. For a list
+//! of a few thousand rows that is megabytes a change. Such a list can be
+//! *followed*. It stands by then: the server is not asked for it. Its host
+//! asks small questions beside it, such as which rows changed since, and
+//! joins to it the rows that their answers bring.
+//!
+//! ```text
+//!   a list that stands by ◀── join ── its host ◀── words, in order ──┐
+//!                                        │                           │
+//!                                        └── ask_beside ──▶ the server's frames
+//! ```
+//!
+//! What to ask, and what an answer means for the list, is the host's. Here
+//! is kept what it relies on:
+//!
+//! - **Order.** The host is told what the server says a frame at a time, and
+//!   the next frame is taken only when the host is done with the last
+//!   ([`Reactor::lists_heard`]). So a row is never joined over a newer one.
+//!   This device's own writes, and whatever else it sends, go on meanwhile.
+//! - **Numbers.** A list that stands by holds every transaction of the
+//!   server's up to its number, as any answer does. When nothing is left to
+//!   do about a frame it goes on to the lowest number of its questions.
+//! - **This device's writes.** One that the server took stays over the list
+//!   until the list has come to it. That is after the host heard of it
+//!   ([`ListWord::Saved`]) and joined its rows.
+//!
+//! This is a part of the reactor, and a child of its module to reach the
+//! state of a query.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use instant_core::compact::{Eid, SVal};
+use instant_core::value::Value as CoreValue;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::Notify;
+
+use super::device_rt::kind_of;
+use super::*;
+
+/// What the host of the followed lists is told at once, in the order in
+/// which it happened.
+#[derive(Clone, Debug)]
+pub struct ListsTold {
+    /// What to say when the host is done with it ([`Reactor::lists_heard`]).
+    pub number: u64,
+    pub words: Vec<ListWord>,
+}
+
+/// Something the host of the followed lists has to know.
+#[derive(Clone, Debug)]
+pub enum ListWord {
+    /// A session opened. Every question beside a list is asked again over
+    /// it, and this comes before the first answer.
+    Opened {
+        session: u64,
+        /// When the server's last rows came at a time when it had answered
+        /// every question, in milliseconds since 1970: nothing it said until
+        /// then was missed. `None` when there was no such time for the user
+        /// there is now.
+        heard_at_ms: Option<i64>,
+    },
+    /// What one frame answered, all of it.
+    Answers {
+        /// The followed lists it answered whole, by what they are kept under
+        /// ([`query_hash`]). Their rows are here by now.
+        whole: Vec<String>,
+        /// What it answered of the questions beside lists, each with the
+        /// names it was asked under.
+        said: Vec<(Vec<String>, ServerAnswer)>,
+        /// The newest transaction the server knew.
+        upto: Option<i64>,
+    },
+    /// The server took writes of this device's that change these rows.
+    Saved(Vec<SavedRow>),
+    /// The server failed a question beside lists.
+    Failed {
+        asked_as: Vec<String>,
+        why: Arc<QueryFailure>,
+        /// It is asked again by itself after a pause. Otherwise it is let go
+        /// of.
+        is_asked_again: bool,
+    },
+}
+
+/// A row that a write of this device's changed, of a table with a followed
+/// list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedRow {
+    pub table: String,
+    pub id: String,
+    /// What was last said of its stamp. `None` when it was deleted, or its
+    /// stamp was left as it was.
+    pub stamp: Option<Value>,
+}
+
+/// What came of [`Reactor::join`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joined {
+    /// The list holds the rows as they were said, and shows them.
+    Here,
+    /// This device holds no answer of the list. Nothing was joined, and it
+    /// has to be asked for whole.
+    NothingHeld,
+    /// They were said to another user than the one there is now. Nothing
+    /// was joined.
+    ToAnotherUser,
+}
+
+/// An open query that its host keeps by small questions.
+pub(super) struct List {
+    /// The server is not asked for it.
+    stands_by: bool,
+    /// The table whose rows it lists.
+    table: String,
+    /// The field that every change of a row moves.
+    stamp: String,
+}
+
+/// A question that is asked beside lists.
+struct Beside {
+    /// It is asked, answered and failed as an open query is. No rows stay in
+    /// it, and nobody watches it.
+    sub: QuerySub,
+    /// Each list that asks it, and the name it does so under.
+    asked_by: Vec<(String, String)>,
+}
+
+/// What the client knows of its followed lists.
+#[derive(Default)]
+pub(super) struct Followed {
+    /// The open lists that are followed, by their hash.
+    lists: HashMap<String, List>,
+    /// The questions beside them, by their hash.
+    beside: HashMap<String, Beside>,
+    /// The number of the session that is open.
+    session: Option<u64>,
+    /// How many have opened.
+    sessions: u64,
+    /// [`ListWord::Opened`].
+    heard_at_ms: Option<i64>,
+    /// What the host is to be told when the frame is over, or the next one
+    /// where it was said outside of any.
+    words: Vec<ListWord>,
+    /// Says that stores which were out being computed are back.
+    given_back: Arc<Notify>,
+}
+
+// ---------------------------------------------------------------------------
+// The host
+// ---------------------------------------------------------------------------
+
+/// The host of the followed lists, and how much of what it was told it is
+/// done with.
+pub(super) struct Ear {
+    listener: Listener<ListsTold>,
+    told: AtomicU64,
+    heard: watch::Sender<u64>,
+}
+
+impl Default for Ear {
+    fn default() -> Self {
+        Ear { listener: Listener::default(), told: AtomicU64::new(0), heard: watch::channel(0).0 }
+    }
+}
+
+impl Ear {
+    fn listen(&self) -> Option<UnboundedReceiver<ListsTold>> {
+        let told = self.listener.listen()?;
+        // Nobody answers any more to what the last host was told.
+        self.heard.send_replace(self.told.load(Ordering::SeqCst));
+        Some(told)
+    }
+
+    fn tell(&self, words: Vec<ListWord>) {
+        let number = self.told.fetch_add(1, Ordering::SeqCst) + 1;
+        self.listener.tell(ListsTold { number, words });
+    }
+
+    fn hears(&self, number: u64) {
+        self.heard.send_if_modified(|heard| {
+            let is_more = number > *heard;
+            *heard = number.max(*heard);
+            is_more
+        });
+    }
+
+    /// The host is still at something it was told. One that has gone is not.
+    pub(super) fn is_owed(&self) -> bool {
+        *self.heard.borrow() < self.told.load(Ordering::SeqCst) && self.listener.is_there()
+    }
+
+    /// Returns once the host is done with all it was told, or has gone.
+    pub(super) async fn is_heard(&self) {
+        let mut heard = self.heard.subscribe();
+        let left = self.listener.left();
+        tokio::pin!(left);
+        while self.is_owed() {
+            tokio::select! {
+                _ = heard.changed() => {}
+                () = &mut left => return,
+            }
+        }
+    }
+}
+
+/// All of a frame is taken in. The host is told what is in it for its lists;
+/// when that is nothing, they go on.
+pub(super) async fn frame_is_over(cx: &SessionCtx<'_>) {
+    if !cx.ear.listener.had_one() {
+        return;
+    }
+    let mut s = cx.state.write().await;
+    if !cx.ear.listener.is_there() {
+        return send(cx.outgoing_tx, s.follows_no_list());
+    }
+    let words = std::mem::take(&mut s.followed.words);
+    if !words.is_empty() {
+        cx.ear.tell(words);
+    } else if !cx.ear.is_owed() {
+        go_on(cx, &mut s);
+    }
+}
+
+/// The host is done with all it was told.
+pub(super) async fn lists_go_on(cx: &SessionCtx<'_>) {
+    go_on(cx, &mut cx.state.write().await);
+}
+
+/// Each list that stands by, and is as the server had it, now holds all that
+/// the answers to its questions do. It goes on to the lowest of their
+/// numbers, once each has one, and lets go of the writes that it passes.
+fn go_on(cx: &SessionCtx<'_>, s: &mut ReactorState) {
+    let ReactorState { followed, queries, .. } = &mut *s;
+    let mut moved: Vec<String> = Vec::new();
+    let (mut from, mut to) = (i64::MAX, i64::MIN);
+    for (hash, _) in followed.lists.iter().filter(|(_, list)| list.stands_by) {
+        let Some(number) = followed.all_answered_up_to(hash) else { continue };
+        let Some(sub) = queries.get_mut(hash).filter(|sub| sub.served) else { continue };
+        let held = sub.processed_tx_id.unwrap_or(0);
+        if held < number {
+            sub.processed_tx_id = Some(number);
+            (from, to) = (from.min(held), to.max(number));
+            moved.push(hash.clone());
+        }
+    }
+    if !moved.is_empty() {
+        device_rt::went_on(s, from, to, |hash| moved.iter().any(|moved| moved == hash));
+    }
+    // A list may have become current, or shown what a write says.
+    writes::twice::the_rows_came(cx, s);
+    if moved.is_empty() {
+        return;
+    }
+    moved.retain(|hash| s.holds_a_write_it_passed(hash));
+    match Reactor::cleanup_confirmed_mutations(s) {
+        Some(touched) => Reactor::recompute_queries_touched(s, &touched, &moved),
+        None => Reactor::recompute_queries(s, &moved),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Who asks what
+// ---------------------------------------------------------------------------
+
+impl List {
+    /// `None` for a query that lists no one table.
+    fn of(query: &Value, stamp: &str, stands_by: bool) -> Option<List> {
+        let mut tables = query.as_object()?.keys().filter(|key| !key.starts_with("$$"));
+        let table = tables.next().filter(|_| tables.next().is_none())?.clone();
+        Some(List { stands_by, table, stamp: stamp.to_owned() })
+    }
+}
+
+impl Beside {
+    fn new(question: Value) -> Beside {
+        let (nobody, _) = watch::channel(QueryState::Loading);
+        Beside { sub: QuerySub::new(question, nobody), asked_by: Vec::new() }
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.asked_by.iter().map(|(_, name)| name.clone()).collect()
+    }
+}
+
+impl Followed {
+    /// The list with this hash is open, and the server is not asked for it.
+    pub(super) fn stands_by(&self, hash: &str) -> bool {
+        self.lists.get(hash).is_some_and(|list| list.stands_by)
+    }
+
+    /// Those lists.
+    pub(super) fn stand_by(&self) -> impl Iterator<Item = &String> {
+        self.lists.iter().filter(|(_, list)| list.stands_by).map(|(hash, _)| hash)
+    }
+
+    fn is_followed(&self, hash: &str) -> bool {
+        self.lists.contains_key(hash)
+    }
+
+    /// The questions beside lists.
+    pub(super) fn hashes(&self) -> impl Iterator<Item = &String> {
+        self.beside.keys()
+    }
+
+    /// The question with this hash, when it is asked beside a list.
+    pub(super) fn question(&self, hash: &str) -> Option<&Value> {
+        self.beside.get(hash).map(|beside| &beside.sub.query)
+    }
+
+    /// What every question beside this list is answered up to. `None` while
+    /// one of them is not, and for a list with none.
+    fn all_answered_up_to(&self, list: &str) -> Option<i64> {
+        let its = self.beside.values().filter(|beside| beside.asked_by.iter().any(|(of, _)| of == list));
+        // An answer without a number may be as old as any.
+        its.map(|Beside { sub, .. }| sub.served.then_some(sub.processed_tx_id.unwrap_or(0))).min().flatten()
+    }
+
+    /// The server's rows came, and are taken in.
+    pub(super) fn rows_came(&mut self) {
+        if !self.lists.is_empty() && self.beside.values().all(|beside| beside.sub.served) {
+            self.heard_at_ms = Some(crate::persist::now_ms());
+        }
+    }
+
+    /// The server says of each question it answered, and did not restate,
+    /// that its answer stands as of this transaction.
+    pub(super) fn answers_stand(&mut self, upto: i64) {
+        for Beside { sub, .. } in self.beside.values_mut().filter(|beside| beside.sub.served) {
+            sub.processed_tx_id = sub.processed_tx_id.max(Some(upto));
+        }
+    }
+
+    /// This followed list, when an answer to it is what the server says of
+    /// it whole.
+    pub(super) fn is_answered_whole(&self, hash: &str) -> Vec<String> {
+        let its = self.lists.get_key_value(hash).filter(|(_, list)| !list.stands_by);
+        its.map(|(hash, _)| hash.clone()).into_iter().collect()
+    }
+
+    /// The host is to be told of what one frame answered.
+    pub(super) fn is_answered(&mut self, whole: Vec<String>, said: Vec<(Vec<String>, ServerAnswer)>, upto: Option<i64>) {
+        if !whole.is_empty() || !said.is_empty() {
+            self.words.push(ListWord::Answers { whole, said, upto });
+        }
+    }
+
+    pub(super) fn session_ended(&mut self) {
+        self.session = None;
+    }
+
+    /// The server of a new session gave up on nothing.
+    pub(super) fn begins_anew(&mut self) {
+        self.beside.values_mut().for_each(|beside| beside.sub.given_up = None);
+    }
+
+    /// The client is another user from here on. What was heard, was heard
+    /// for the last one.
+    pub(super) fn is_anothers(&mut self) {
+        self.session = None;
+        self.heard_at_ms = None;
+    }
+
+    /// Stores that were out being computed are back.
+    pub(super) fn are_given_back(&self) {
+        self.given_back.notify_waiters();
+    }
+
+    /// The client has stopped, and has no query any more.
+    pub(super) fn are_closed(&mut self) {
+        let given_back = std::mem::take(&mut self.given_back);
+        *self = Followed { given_back, sessions: self.sessions, ..Followed::default() };
+        self.are_given_back();
+    }
+}
+
+impl ReactorState {
+    /// Somebody goes on with the answers to this question: it is open here
+    /// and does not stand by, or it is asked beside a list.
+    pub(super) fn is_open(&self, hash: &str) -> bool {
+        self.queries.contains_key(hash) && !self.followed.stands_by(hash) || self.followed.question(hash).is_some()
+    }
+
+    /// Whoever goes on with the answers to this question.
+    pub(super) fn asked_for<'a>(&'a mut self, hash: &str) -> impl Iterator<Item = &'a mut QuerySub> {
+        let shown = if self.followed.stands_by(hash) { None } else { self.queries.get_mut(hash) };
+        shown.into_iter().chain(self.followed.beside.get_mut(hash).map(|beside| &mut beside.sub))
+    }
+
+    /// It is asked for: what is held of it beside lists is of the asking
+    /// before.
+    pub(super) fn goes_out_beside(&mut self, hash: &str) {
+        if let Some(Beside { sub, .. }) = self.followed.beside.get_mut(hash) {
+            // A question's number is its last answer's own, and that is of
+            // the asking to come.
+            sub.processed_tx_id = None;
+        }
+    }
+
+    /// The server answered this question. When it is asked beside a list,
+    /// what its host is to be told of that: the rows are kept nowhere here.
+    pub(super) fn is_answered_beside(
+        &mut self,
+        hash: &str,
+        result: ResultSource<'_>,
+        version: Option<i64>,
+        processed_tx_id: Option<i64>,
+    ) -> Option<(Vec<String>, ServerAnswer)> {
+        let beside = self.followed.beside.get_mut(hash)?;
+        let attrs = self.catalogs.server()?;
+        beside.sub.set_server_result(attrs, result, version, processed_tx_id, false);
+        let said = beside.sub.said(attrs, self.users)?;
+        beside.sub.server_store = None;
+        Some((beside.names(), said))
+    }
+
+    /// The server failed this question.
+    pub(super) fn has_failed_beside(&mut self, hash: &str, why: &Arc<QueryFailure>) {
+        let Some(beside) = self.followed.beside.get(hash) else { return };
+        let (asked_as, is_asked_again) = (beside.names(), why.means == Failure::Transient);
+        if !is_asked_again {
+            self.followed.beside.remove(hash);
+        }
+        self.followed.words.push(ListWord::Failed { asked_as, why: why.clone(), is_asked_again });
+    }
+
+    /// The server need not go on with this question when nobody here asks it
+    /// any more.
+    pub(super) fn ends_if_unwanted(&mut self, hash: &str, question: &Value) -> Option<Outgoing> {
+        if self.is_open(hash) || self.once.contains_key(hash) {
+            return None;
+        }
+        self.is_not_asked(hash);
+        Some(self.askings.ends(hash, question))
+    }
+
+    /// Those of whom `is_over` is true ask their questions no more.
+    fn lets_go(&mut self, is_over: impl Fn(&(String, String)) -> bool) -> Vec<Outgoing> {
+        let mut over: Vec<(String, Value)> = Vec::new();
+        self.followed.beside.retain(|hash, beside| {
+            beside.asked_by.retain(|asked| !is_over(asked));
+            let is_asked = !beside.asked_by.is_empty();
+            if !is_asked {
+                over.push((hash.clone(), beside.sub.query.clone()));
+            }
+            is_asked
+        });
+        over.into_iter().filter_map(|(hash, question)| self.ends_if_unwanted(&hash, &question)).collect()
+    }
+
+    /// A query that opens, or is open, is kept by its host from here on.
+    pub(super) fn is_followed_as(&mut self, hash: &str, list: List) -> Vec<Outgoing> {
+        let stands_by = list.stands_by;
+        let is_open = self.queries.contains_key(hash);
+        // The server is asked for one that is open, unless it stood by.
+        let stood_by = if is_open { self.followed.stands_by(hash) } else { stands_by };
+        self.followed.lists.insert(hash.to_owned(), List { stands_by: stood_by, ..list });
+        match (stood_by, stands_by) {
+            (false, true) => self.puts_by(hash).into_iter().collect(),
+            (true, false) => self.asks_for_all_of(hash),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The server is asked for this whole list.
+    fn asks_for_all_of(&mut self, hash: &str) -> Vec<Outgoing> {
+        let Some(list) = self.followed.lists.get_mut(hash) else { return Vec::new() };
+        list.stands_by = false;
+        self.asks_whole(hash)
+    }
+
+    /// The server is asked for this list no more.
+    fn puts_by(&mut self, hash: &str) -> Option<Outgoing> {
+        let list = self.followed.lists.get_mut(hash).filter(|list| !list.stands_by)?;
+        list.stands_by = true;
+        let sub = self.queries.get_mut(hash)?;
+        sub.goes_out();
+        sub.given_up = None;
+        let query = sub.query.clone();
+        self.ends_if_unwanted(hash, &query)
+    }
+
+    /// Nobody keeps this list any more. Says whether it stood by, and what
+    /// ends the questions that are left of it.
+    pub(super) fn is_followed_no_more(&mut self, hash: &str) -> (bool, Vec<Outgoing>) {
+        let Some(list) = self.followed.lists.remove(hash) else { return (false, Vec::new()) };
+        (list.stands_by, self.lets_go(|(of, _)| of == hash))
+    }
+
+    /// Whoever kept the lists has gone. Each is a query like any other.
+    fn follows_no_list(&mut self) -> Vec<Outgoing> {
+        self.followed.words.clear();
+        let mut out = self.lets_go(|_| true);
+        for (hash, list) in std::mem::take(&mut self.followed.lists) {
+            if list.stands_by {
+                out.extend(self.asks_whole(&hash));
+            }
+        }
+        out
+    }
+
+    /// Whether a write lies over this query that its answer holds by now.
+    fn holds_a_write_it_passed(&self, hash: &str) -> bool {
+        let Some(sub) = self.queries.get(hash) else { return false };
+        let (Some(store), Some(upto)) = (&sub.server_store, sub.processed_tx_id) else { return false };
+        let on: HashSet<u64> = store.pending_writes().collect();
+        self.pending_mutations.iter().any(|m| m.tx_id.is_some_and(|tx| tx <= upto) && on.contains(&m.event_id))
+    }
+}
+
+impl QuerySub {
+    /// It is as the server has it, by the word of who keeps it.
+    fn is_current(&mut self) {
+        self.served = true;
+        self.failing = None;
+        self.refreshes += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What happens
+// ---------------------------------------------------------------------------
+
+/// A session opened, and the server is asked everything over it.
+pub(super) fn session_opened(cx: &SessionCtx<'_>, s: &mut ReactorState) {
+    let followed = &mut s.followed;
+    followed.sessions += 1;
+    let session = followed.sessions;
+    followed.session = Some(session);
+    if cx.ear.listener.had_one() {
+        followed.words.push(ListWord::Opened { session, heard_at_ms: followed.heard_at_ms });
+    }
+}
+
+/// The server took these writes, as its transaction `taken`. They are still
+/// in the line, unanswered.
+///
+/// A list that stands by may have come to that transaction already, by the
+/// numbers of its questions, and may lack what the writes changed all the
+/// same: a question of what changed since finds no row by a stamp that was
+/// left as it was. So the list goes back to before them until its host has
+/// looked.
+pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>) {
+    let ReactorState { followed, queries, pending_mutations, catalogs, .. } = s;
+    let Followed { lists, words, .. } = followed;
+    if lists.is_empty() {
+        return;
+    }
+    let attrs = catalogs.all();
+    let stamps: BTreeMap<&str, &str> = lists.values().map(|list| (&*list.table, &*list.stamp)).collect();
+    let mut rows: BTreeMap<(&str, String), Option<Value>> = BTreeMap::new();
+    for write in pending_mutations.iter().filter(|write| members.contains(&write.client_event_id)) {
+        for step in write.steps_by(attrs).iter() {
+            // One that finds its row by a value names none here.
+            let Some(id) = step.get(1).and_then(CoreValue::as_str) else { continue };
+            let named = step.get(2).and_then(CoreValue::as_str);
+            let kind = kind_of(step);
+            if kind == "delete-entity" {
+                // One that does not say of which table may be of each.
+                for table in stamps.keys().filter(|table| named.is_none_or(|named| named == **table)) {
+                    rows.insert((*table, id.to_owned()), None);
+                }
+                continue;
+            }
+            let Some(attr) = named.and_then(|named| attrs.get_attr(named)) else { continue };
+            let Some((table, stamp)) = stamps.get_key_value(attr.fwd_etype()) else { continue };
+            let said = rows.entry((*table, id.to_owned())).or_default();
+            if attr.fwd_label() == *stamp {
+                *said = step.get(3).filter(|_| kind == "add-triple").map(core_value_to_json);
+            }
+        }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let is_changed = |list: &List| rows.keys().any(|(table, _)| *table == list.table);
+    for (hash, _) in lists.iter().filter(|(_, list)| list.stands_by && is_changed(list)) {
+        let Some(sub) = queries.get_mut(hash) else { continue };
+        sub.processed_tx_id = match (sub.processed_tx_id, taken) {
+            (Some(held), Some(taken)) => Some(held.min(taken - 1)),
+            (held, _) => held,
+        };
+    }
+    let row = |((table, id), stamp): ((&str, String), _)| SavedRow { table: table.to_owned(), id, stamp };
+    let rows = rows.into_iter().map(row).collect();
+    words.push(ListWord::Saved(rows));
+}
+
+// ---------------------------------------------------------------------------
+// What the host does
+// ---------------------------------------------------------------------------
+
+/// Each of these names a list by what it is kept under ([`query_hash`]), and
+/// does nothing for one that is not followed.
+impl Reactor {
+    /// Hear what the host of the followed lists has to know, from here on.
+    /// `None` while another listens.
+    ///
+    /// Say [`Reactor::lists_heard`] when done with each thing that is told:
+    /// until then nothing more is taken in of what the server says. When the
+    /// receiver is dropped, every list is asked for whole.
+    pub async fn listen_for_lists(&self) -> Option<UnboundedReceiver<ListsTold>> {
+        let s = self.state.write().await;
+        let told = self.ear.listen()?;
+        if let Some(session) = s.followed.session {
+            self.ear.tell(vec![ListWord::Opened { session, heard_at_ms: None }]);
+        }
+        Some(told)
+    }
+
+    /// The host is done with all it was told up to this number.
+    pub fn lists_heard(&self, number: u64) {
+        self.ear.hears(number);
+    }
+
+    /// Open a list that its host keeps, or keep one that is open. The rows
+    /// in it are shown as any query's are ([`Reactor::subscribe`]), and
+    /// [`Reactor::unsubscribe`] closes it.
+    ///
+    /// `stamp` is the field that every change of a row moves. A list that
+    /// `stands_by` from the start is not asked for: what the store held of
+    /// it is shown, with this device's writes over it.
+    ///
+    /// With nobody to hear of it, or of more than one table, it is a query
+    /// like any other.
+    pub async fn follow(&self, query: Value, stamp: &str, stands_by: bool) -> watch::Receiver<QueryState> {
+        let list = List::of(&query, stamp, stands_by).filter(|_| self.ear.listener.is_there());
+        self.open_query(query, list).await
+    }
+
+    /// Nobody keeps this list any more. Whoever shows it all the same is
+    /// shown the server's whole answers.
+    pub async fn unfollow(&self, list: &str) {
+        let mut s = self.state.write().await;
+        let (stood_by, mut out) = s.is_followed_no_more(list);
+        if stood_by {
+            out.extend(s.asks_whole(list));
+        }
+        send(&self.outgoing_tx, out);
+    }
+
+    /// Ask a question beside a list, over this session and each one to come,
+    /// until it is let go of. Its answers are told under `name`, which is no
+    /// other question's. The first holds all there is to it.
+    pub async fn ask_beside(&self, list: &str, name: &str, question: Value) {
+        let mut s = self.state.write().await;
+        if !s.followed.is_followed(list) {
+            return;
+        }
+        let hash = query_hash(&question);
+        let beside = s.followed.beside.entry(hash.clone()).or_insert_with(|| Beside::new(question));
+        beside.asked_by.push((list.to_owned(), name.to_owned()));
+        send(&self.outgoing_tx, s.asks_whole(&hash));
+    }
+
+    /// The question of this name is asked no more.
+    pub async fn let_go(&self, name: &str) {
+        let mut s = self.state.write().await;
+        send(&self.outgoing_tx, s.lets_go(|(_, asked_as)| asked_as == name));
+    }
+
+    /// The server is asked for this list no more.
+    pub async fn stand_by(&self, list: &str) {
+        let mut s = self.state.write().await;
+        send(&self.outgoing_tx, s.puts_by(list));
+    }
+
+    /// The server is asked for the whole list, over this session and each
+    /// one to come, until it stands by. One that is open already is answered
+    /// whole again.
+    pub async fn ask_whole(&self, list: &str) {
+        let mut s = self.state.write().await;
+        send(&self.outgoing_tx, s.asks_for_all_of(list));
+    }
+
+    /// This list, which stands by, is as the server has it over this
+    /// session. Whoever reads it once is answered from here until the
+    /// session ends.
+    pub async fn is_current(&self, list: &str, session: u64) {
+        let mut s = self.state.write().await;
+        let ReactorState { followed, queries, catalogs, users, .. } = &mut *s;
+        if followed.session != Some(session) || !followed.stands_by(list) {
+            return;
+        }
+        let Some(sub) = queries.get_mut(list) else { return };
+        sub.is_current();
+        Self::publish_answer(sub, None);
+        if let Some(attrs) = catalogs.server() {
+            sub.tell_readers(attrs, *users);
+        }
+    }
+
+    /// Have a list hold the rows `rows` as `said` says them, each whole in
+    /// the place of what it held of it, and hold those of `leaving` no more.
+    /// A row of `rows` that is not in the answer is held no more either. The
+    /// list's other rows stay as they are, whatever is said of them.
+    ///
+    /// The answer has to say of a row all that the list shows of it.
+    pub async fn join(&self, list: &str, said: &ServerAnswer, rows: &[String], leaving: &[String]) -> Joined {
+        let mut s = self.with_the_store_of(list).await;
+        let s = &mut *s;
+        let (said, upto, users) = said.to_join();
+        if users != s.users {
+            return Joined::ToAnotherUser;
+        }
+        let Some(attrs) = s.catalogs.server() else { return Joined::NothingHeld };
+        let Some(sub) = s.queries.get_mut(list).filter(|sub| !sub.local_only) else { return Joined::NothingHeld };
+        let Some(store) = sub.server_store.as_mut() else { return Joined::NothingHeld };
+        let ids = |ids: &[String]| ids.iter().map(|id| Eid::of(id)).collect::<HashSet<Eid>>();
+        store.drop_pending();
+        let diff = store.join(attrs, said, &ids(rows), &ids(leaving));
+        if !diff.is_empty() {
+            // The server gave no answer that is as this one is now.
+            sub.version = None;
+            writes::base_joined(s, list, diff, upto);
+            device_rt::restate(s);
+        }
+        Self::recompute_queries(s, &[list.to_owned()]);
+        Joined::Here
+    }
+
+    /// Every row this device holds of a list, with the value of one of its
+    /// fields: the first one, and `None` for a row without any. This device's
+    /// own writes are not in it.
+    ///
+    /// `None` when it holds no answer of the list.
+    pub async fn held_rows(&self, list: &str, field: &str) -> Option<Vec<(Eid, Option<SVal>)>> {
+        let s = self.with_the_store_of(list).await;
+        let table = &s.followed.lists.get(list)?.table;
+        let sub = s.queries.get(list).filter(|sub| !sub.local_only)?;
+        let rows = sub.server_store.as_ref()?.whole();
+        let attr = s.catalogs.server().and_then(|attrs| attrs.fwd_ident(table, field));
+        let place = attr.and_then(|attr| rows.attr_ids().iter().position(|id| **id == *attr.id));
+        let value = |facts: &[instant_core::compact::Datom]| {
+            let facts = CompactStore::values_of(facts, u32::try_from(place?).ok()?);
+            Some(facts.first()?.v.clone())
+        };
+        Some(rows.upserted.iter().map(|(id, facts)| (id.clone(), value(facts))).collect())
+    }
+
+    /// The state, with this query's store in it. While that is out being
+    /// computed, it is waited for.
+    async fn with_the_store_of(&self, hash: &str) -> RwLockWriteGuard<'_, ReactorState> {
+        loop {
+            let s = self.state.write().await;
+            if s.queries.get(hash).is_none_or(|sub| sub.lent.is_none()) {
+                return s;
+            }
+            // Made while the lock is held, it misses none that come back.
+            let given_back = s.followed.given_back.clone();
+            let given_back = given_back.notified();
+            drop(s);
+            given_back.await;
+        }
+    }
+}

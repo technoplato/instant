@@ -2049,6 +2049,7 @@ pub(super) fn transact_ok(
     // more, and one a later write has said again since was taken with that.
     members.retain(|id| s.pending_mutations.iter().any(|m| &m.client_event_id == id && m.tx_id.is_none()));
     let members = twice::said_again(s, members);
+    super::followed::saved(s, &members, tx_id);
     // What the server took goes into the device's one copy of every entity,
     // read from the line while the writes are still in it.
     super::device_rt::took(s, &members, tx_id);
@@ -2718,6 +2719,17 @@ fn note_shown(
 /// Called before the writes the server has not passed are put back on the
 /// store: what goes to disk is the server's result and never a local write.
 pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked: bool) {
+    base_says(s, hash, diff, asked, None);
+}
+
+/// Rows of another answer were joined to a query's base, which hold
+/// everything up to the transaction `upto`. The query itself has come no
+/// further than it had.
+pub(super) fn base_joined(s: &mut ReactorState, hash: &str, diff: CompactDiff, upto: Option<i64>) {
+    base_says(s, hash, Some(diff), false, upto);
+}
+
+fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked: bool, upto: Option<i64>) {
     if s.writes.durable.is_none() {
         return;
     }
@@ -2744,7 +2756,9 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
     // The device's one copy of every entity takes the same change, in the
     // same transaction as the query's own rows.
     let Some(says) = whole.as_ref().or(patch.as_ref()) else { return };
-    let device = super::device_rt::gather(s, hash, says, &left);
+    let come_to = s.queries.get(hash).and_then(|sub| sub.processed_tx_id).unwrap_or(0);
+    let upto = upto.filter(|_| whole.is_none()).unwrap_or(come_to);
+    let device = super::device_rt::gather(s, hash, says, &left, upto);
     let Some(durable) = &s.writes.durable else { return };
     let Some(sub) = s.queries.get_mut(hash) else { return };
     let (version, processed_tx_id) = (sub.version, sub.processed_tx_id);

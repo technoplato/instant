@@ -26,6 +26,23 @@ impl<T> Listener<T> {
         }
     }
 
+    /// Somebody has asked to listen, and may have gone since.
+    pub(crate) fn had_one(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    pub(crate) fn is_there(&self) -> bool {
+        self.lock().as_ref().is_some_and(|listener| !listener.is_closed())
+    }
+
+    /// Returns when whoever listens now has gone.
+    pub(crate) async fn left(&self) {
+        let listener = self.lock().clone();
+        if let Some(listener) = listener {
+            listener.closed().await;
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<UnboundedSender<T>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
