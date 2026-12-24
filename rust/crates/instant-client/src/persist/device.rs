@@ -149,7 +149,9 @@ pub struct Asked {
     pub key: String,
     /// The order the question states, when it is by one attribute: it says
     /// on which side of a page's end an entity lies. The read's own page may
-    /// state none, for a host that reads a page to its end.
+    /// state none, for a host that reads a page to its end. With none here
+    /// the question's own text says whether it is in the order the server
+    /// made the rows in.
     pub order: Option<Order>,
     /// Nobody goes on from what the read hands over ([`Scope::once`]).
     pub once: bool,

@@ -14,7 +14,7 @@
 //!   1  the answer holds it
 //!   2  a write the server has not answered touches it
 //!   3  it changed after the answer was made     its number > the answer's
-//!   4  the answer was cut, and it may lie past the cut
+//!   4  the answer was cut, and it lies past the cut
 //! ```
 //!
 //! and any is while the server has never answered the question. The clock is
@@ -23,6 +23,11 @@
 //! took, that last changed it. An answer that an older client kept, and the
 //! rows it held, have numbers from before the server's first
 //! ([`super::older_answers`]).
+//!
+//! Where an entity lies is told as the server tells it: by the value the
+//! question orders by, or by when the server made the entity, and of two at
+//! one place by their ids ([`Cut`]). One that nobody here can place, a text
+//! say, may lie past the cut and is handed over.
 //!
 //! An entity across a link is held to the same, and handed over besides when
 //! the answer says nothing of its link:
@@ -122,7 +127,8 @@ impl Spoken {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Way {
     /// It is one of those the question asks for by itself, and stands here
-    /// in the question's order. `None` when the store cannot say where.
+    /// in the question's order ([`Question::stands`]). `None` when the store
+    /// cannot say where.
     Itself(Option<Place>),
     /// Across a link from these, each with whether the link lies in that
     /// one's row. Empty when nobody knows from where.
@@ -141,6 +147,7 @@ struct Shown {
 /// A question reads were for.
 struct Question {
     /// The namespace it asks for, and in what order, as the last read said.
+    /// One that said none may be in the order the server made the rows in.
     root: String,
     order: Option<Order>,
     spaces: Option<HashMap<Arc<str>, Spoken>>,
@@ -175,9 +182,14 @@ impl Question {
     }
 
     /// Where an entity that holds `facts` stands among those the question
-    /// asks for by itself.
+    /// asks for by itself: in the order a host stated for it, or else in the
+    /// order the server made them in. The answer says whether that is the
+    /// question's ([`Cut::of`]).
     fn stands(&self, id: &Eid, facts: &[Fact]) -> Way {
-        Way::Itself(self.order.as_ref().and_then(|order| place(order, id, facts)))
+        Way::Itself(match &self.order {
+            Some(order) => place(order, id, facts),
+            None => made(&self.root, facts),
+        })
     }
 
     /// Whether the answer speaks of an entity whose facts are of `spaces`.
@@ -185,6 +197,30 @@ impl Question {
     fn speaks_of(&self, spaces: &[&str]) -> Option<Spoken> {
         let Some(reached) = &self.spaces else { return Some(Spoken::Perhaps) };
         spaces.iter().filter_map(|space| reached.get(*space).copied()).reduce(Spoken::and)
+    }
+}
+
+/// Where the entity that holds `facts` stands among those of the namespace
+/// `root` by when the server made it: at the time of the fact that says which
+/// entity it is. `None` when nothing here says that.
+fn made(root: &str, facts: &[Fact]) -> Option<Place> {
+    let own = facts.iter().find(|fact| fact.attr.strip_prefix(root) == Some("/id"))?;
+    (own.time > 0).then(|| made_at(own.time))
+}
+
+fn made_at(time: i64) -> Place {
+    Place::Number(time as f64)
+}
+
+/// Whether the rows `asked` asks of `root` go down from the one the server
+/// made last. `None` when they are in another order than that of making,
+/// which is the order of a question that states none.
+fn newest_first(asked: &str, root: &str) -> Option<bool> {
+    let asked: serde_json::Value = serde_json::from_str(asked).ok()?;
+    let order = &asked.get(root)?["$"]["order"];
+    match order {
+        serde_json::Value::Null => Some(false),
+        order => Some(order.get("serverCreatedAt")? == "desc"),
     }
 }
 
@@ -303,7 +339,7 @@ impl Answer {
     fn allows(&mut self, tx: &mut Tx<'_>, laid: &Laid, id: &Eid, way: &Way) -> Result<Allowed> {
         let mut until = tx.device_number(id)?;
         match way {
-            Way::Itself(place) => match self.cut.as_ref().map_or(Past::No, |cut| cut.hides(*place)) {
+            Way::Itself(place) => match self.cut.as_ref().map_or(Past::No, |cut| cut.hides(id, *place)) {
                 Past::Yes => return Ok(Allowed::Until(i64::MAX)),
                 Past::Unsaid => return Ok(Allowed::WhileCut),
                 Past::No => {}
@@ -335,12 +371,21 @@ enum Allowed {
     No,
 }
 
-/// Where the page an answer is ends, on each side that more rows lie: where
-/// the first or the last of the page stands. `None` within when the store
-/// cannot say.
+/// Where the page an answer is ends, on each side that more rows lie: the
+/// first or the last of the page, and where it stands. `None` within when the
+/// store cannot say.
+///
+/// ```text
+///   up      10 a   20 b   20 d │ 20 e   30 f       20 c is before the end: it left the page
+///   down    30 f   20 e   20 d │ 20 b   10 a       here 20 c lies past the end
+/// ```
+///
+/// Two at one place stand by their ids, up or down as the places do. That is
+/// the server's own order, so one that ties with the end is on one side of it
+/// for certain.
 struct Cut {
-    before: Option<Option<Place>>,
-    after: Option<Option<Place>>,
+    before: Option<Option<(Place, Eid)>>,
+    after: Option<Option<(Place, Eid)>>,
     descending: bool,
 }
 
@@ -352,26 +397,32 @@ enum Past {
 }
 
 impl Cut {
-    /// From the page info kept with an answer. `None` for an answer that is
-    /// all there is.
-    fn of(info: &str, root: &str, order: Option<&Order>) -> Option<Cut> {
+    /// From the page info kept with the answer to `asked`. `None` for an
+    /// answer that is all there is.
+    fn of(info: &str, asked: &str, root: &str, order: Option<&Order>) -> Option<Cut> {
         let every: serde_json::Value = serde_json::from_str(info).ok()?;
         let info = PageInfo::from_json(every.get(root)?)?;
+        if !info.has_previous_page && !info.has_next_page {
+            return None;
+        }
+        let descending = order.map(|order| order.descending).or_else(|| newest_first(asked, root));
         let stands = |cursor: &Option<Cursor>| {
-            let cursor = order.and(cursor.as_ref())?;
-            place_of(&SVal::from_value(cursor.value()))
+            let cursor = descending.and(cursor.as_ref())?;
+            let place = match order {
+                Some(_) => place_of(&SVal::from_value(cursor.value()))?,
+                None => made_at(cursor.created_at_ms()),
+            };
+            Some((place, Eid::of(cursor.entity_id())))
         };
-        let cut = Cut {
+        Some(Cut {
             before: info.has_previous_page.then(|| stands(&info.start_cursor)),
             after: info.has_next_page.then(|| stands(&info.end_cursor)),
-            descending: order.is_some_and(|order| order.descending),
-        };
-        (cut.before.is_some() || cut.after.is_some()).then_some(cut)
+            descending: descending.unwrap_or(false),
+        })
     }
 
-    /// One that stands beside the last of the page may lie past it: which of
-    /// two that stand together comes first is the server's to say.
-    fn hides(&self, place: Option<Place>) -> Past {
+    /// Whether the entity `id`, which stands at `place`, lies past an end.
+    fn hides(&self, id: &Eid, place: Option<Place>) -> Past {
         let Some(place) = place else { return Past::Unsaid };
         let (first, last) = match self.descending {
             true => (&self.after, &self.before),
@@ -382,9 +433,9 @@ impl Cut {
             match edge {
                 None => {}
                 Some(None) => past = Past::Unsaid,
-                Some(Some(edge)) => {
-                    let stands = place.cmp(edge);
-                    if stands == beyond || stands.is_eq() {
+                Some(Some((edge, last))) => {
+                    let stands = place.cmp(edge).then_with(|| id.to_sval().cmp(&last.to_sval()));
+                    if stands == beyond {
                         return Past::Yes;
                     }
                 }
@@ -565,15 +616,19 @@ impl Judged {
 
 impl Tx<'_> {
     fn answer(&mut self, key: &str, question: &Question, upto: Option<i64>) -> Result<Option<Answer>> {
-        let held = self.row("SELECT q_id, processed_tx_id, page_info FROM queries WHERE hash = ?1", [key], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?))
+        let held = "SELECT q_id, processed_tx_id, page_info, query FROM queries WHERE hash = ?1";
+        let held = self.row(held, [key], |r| {
+            let info = r.get_ref(2)?.as_str_or_null().unwrap_or_default();
+            let asked = r.get_ref(3)?.as_str().unwrap_or_default();
+            let cut = info.and_then(|info| Cut::of(info, asked, &question.root, question.order.as_ref()));
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, cut))
         })?;
-        let Some((q_id, kept, info)) = held else { return Ok(None) };
+        let Some((q_id, kept, cut)) = held else { return Ok(None) };
         let kept = kept.unwrap_or(0);
         Ok(Some(Answer {
             q_id,
             upto: upto.map_or(kept, |upto| kept.max(upto)),
-            cut: info.and_then(|info| Cut::of(&info, &question.root, question.order.as_ref())),
+            cut,
             pieces: self.peer_segments_of(q_id)?,
             ids: None,
             asked: 0,
