@@ -26,6 +26,7 @@
 use std::cell::LazyCell;
 use std::fmt;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use instant_core::compact::wire::{ResultSeed, ResultTriples};
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -49,6 +50,8 @@ pub struct ResultFrame {
     /// who together are one holder of those bytes.
     pub text: Arc<Utf8Bytes>,
     pub kind: ResultKind,
+    /// When it was read ([`crate::connection::ServerFrame::came`]).
+    pub came: SystemTime,
 }
 
 #[derive(Clone)]
@@ -252,6 +255,7 @@ impl FrameParts {
             client_event_id,
             text: text(),
             kind,
+            came: SystemTime::now(),
         })))
     }
 }

@@ -7,6 +7,7 @@
 mod by_hand;
 mod support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use by_hand::{answer, asking, eventually, open, request, rows_of, sees, todo, waiting_for_the_test, Rows};
@@ -37,7 +38,7 @@ impl AtWork {
         let mock = Mock::start(waiting_for_the_test()).await;
         mock.put("todos", "t1", json!({"title": "one"}));
         let (reactor, _durable) = open(name, &mock, options).await;
-        let mut told = reactor.listen_for_lists().await.expect("there is no other host");
+        let mut told = reactor.listen_for_lists(Arc::new(|| 0)).await.expect("there is no other host");
         let opened = next(&mut told).await;
         assert!(matches!(opened.words[..], [ListWord::Opened { session: 1, .. }]), "{opened:?}");
         reactor.lists_heard(opened.number);

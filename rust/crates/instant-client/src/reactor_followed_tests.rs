@@ -4,8 +4,9 @@
 //! That nothing newer is taken in while the host is at something is the
 //! session loop's, and is tested over a socket (`tests/followed.rs`).
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
@@ -14,8 +15,7 @@ use tokio::sync::watch;
 use super::askings_tests::{heard, list, Server};
 use super::by_hand::{answer, board, catalog, number_of, numbers, says, Device};
 use super::tests::{hello, note, temp_dir};
-use crate::connection::ClientOptions;
-use crate::persist::now_ms;
+use crate::connection::{ClientOptions, NativeTransport, ServerFrame};
 use crate::protocol::ServerMessage;
 use crate::reactor::followed::{self, Joined, ListWord, ListsTold, SavedRow};
 use crate::reactor::tests::{deliver, session_of};
@@ -124,6 +124,8 @@ struct Kept {
     reactor: Arc<Reactor>,
     /// What the host is told.
     told: UnboundedReceiver<ListsTold>,
+    /// Its clock.
+    clock: Arc<AtomicI64>,
     /// The number of what it looked at last.
     number: u64,
     shown: watch::Receiver<QueryState>,
@@ -133,9 +135,12 @@ impl Kept {
     /// A host comes, and opens the list.
     async fn opens(server: Server, stands_by: bool) -> Kept {
         let reactor = server.device.reactor.clone();
-        let told = reactor.listen_for_lists().await.expect("there is no other host");
+        let clock = Arc::new(AtomicI64::new(0));
+        let read = clock.clone();
+        let told = reactor.listen_for_lists(Arc::new(move || read.load(Ordering::SeqCst))).await;
+        let told = told.expect("there is no other host");
         let shown = reactor.follow(list(), "at", stands_by).await;
-        Kept { server, reactor, told, number: 0, shown }
+        Kept { server, reactor, told, clock, number: 0, shown }
     }
 
     /// The list was answered whole: notes 1 and 2, as of time 1. Since then
@@ -244,6 +249,15 @@ impl Kept {
     async fn sent(&mut self, question: &Value) -> Vec<&'static str> {
         self.server.hears().await;
         self.server.sent(question)
+    }
+
+    /// A session opens. When the last answers came before it, as the host is
+    /// told.
+    async fn last_heard(&mut self) -> Option<i64> {
+        self.server.opens_a_session().await;
+        let words = self.looks();
+        let [ListWord::Opened { heard_at_ms, .. }] = words[..] else { panic!("{words:?}") };
+        heard_at_ms
     }
 
     // The client
@@ -401,7 +415,7 @@ async fn a_list_whose_host_has_gone_is_a_query_like_any_other() {
     let of_mine = json!({"notes": {"$": {"where": {"owner": "me"}}}});
     kept.reactor.follow(of_mine.clone(), "at", true).await;
     assert_eq!(kept.sent(&of_mine).await, ["asked"]);
-    assert!(kept.reactor.listen_for_lists().await.is_some(), "another host can come");
+    assert!(kept.reactor.listen_for_lists(Arc::new(|| 0)).await.is_some(), "another host can come");
 }
 
 /// Of a query that reads two tables, no one stamp says what changed.
@@ -621,26 +635,33 @@ async fn a_read_waits_until_the_list_is_current_again() {
     assert_eq!(kept.sent(&list()).await, ["asked", "ended"], "nobody asked the server for the list");
 }
 
-/// A frame that came while the server had answered every question proves that
-/// nothing was missed until then. One that came while an answer was still to
-/// come proves nothing.
+/// Nothing was missed until the server's last answers came, whatever they
+/// were to. By the host's clock, that is when they were read: they can have
+/// waited in line for minutes before the client took them up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_host_is_told_until_when_nothing_was_missed() {
+async fn the_host_is_told_when_the_last_answers_came() {
     let mut kept = Kept::new().await;
-    let before = now_ms();
+    let minutes = |n: i64| n * 60_000;
+    let was_at = |heard: Option<i64>, time: i64| {
+        let ago = time - heard.expect("answers came");
+        assert!((0..minutes(1)).contains(&ago), "{ago} ms before");
+    };
+    kept.clock.store(minutes(100), Ordering::SeqCst);
     kept.goes_on(20).await;
-    let after = now_ms();
-    kept.asks("note 1", &one(1)).await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    kept.goes_on(21).await;
-    kept.server.opens_a_session().await;
-    let words = kept.looks();
-    let [ListWord::Opened { session: 2, heard_at_ms: Some(heard_at_ms) }] = words[..] else { panic!("{words:?}") };
-    assert!((before..=after).contains(&heard_at_ms), "{before} {heard_at_ms} {after}");
+    kept.clock.store(minutes(200), Ordering::SeqCst);
+    was_at(kept.last_heard().await, minutes(100));
+
+    let (computations, attrs, processed_tx_id, processed_isn) = (None, None, Some(30), None);
+    let message = ServerMessage::RefreshOk { computations, attrs, processed_tx_id, processed_isn };
+    let came = SystemTime::now() - Duration::from_secs(300);
+    let (session, socket) = (session_of(&kept.reactor).await, NativeTransport::never_connected());
+    Reactor::handle_server_message(&session, &socket, true, ServerFrame { client_event_id: None, message, came }).await;
+    drop(session);
+    was_at(kept.last_heard().await, minutes(195));
 }
 
 /// The user changes. What was said to the last one is not the next one's to
-/// see, and nothing was heard for them yet.
+/// see.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_was_said_to_one_user_is_not_joined_for_the_next() {
     let mut kept = Kept::new().await;
@@ -648,10 +669,6 @@ async fn what_was_said_to_one_user_is_not_joined_for_the_next() {
     kept.reactor.change_current_user(Some("the next".to_owned())).await;
     assert_eq!(kept.joins(&said, &[1], &[]).await, Joined::ToAnotherUser);
     assert_eq!(texts(&kept.shown), ["1 at 1", "2 at 1"]);
-    kept.reactor.is_current(&notes(), 1).await;
-    kept.server.opens_a_session().await;
-    let words = kept.looks();
-    assert!(matches!(words[..], [ListWord::Opened { session: 2, heard_at_ms: None }]), "{words:?}");
 }
 
 /// Rows can be joined to an answer, and this device holds none.

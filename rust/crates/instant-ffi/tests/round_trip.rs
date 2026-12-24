@@ -4004,9 +4004,16 @@ fn whoever_waits_for_a_subscriptions_answer_finds_it_in_its_rows() {
 /// about.
 struct Keeper(std::sync::mpsc::Sender<(u64, Vec<FfiListWord>)>);
 
+/// What the clock of whoever keeps the lists says.
+const KEEPERS_TIME: i64 = 1_000_000_000;
+
 impl instant_ffi::FfiListKeeper for Keeper {
     fn told(&self, number: u64, words: Vec<FfiListWord>) {
         let _ = self.0.send((number, words));
+    }
+
+    fn now_ms(&self) -> i64 {
+        KEEPERS_TIME
     }
 }
 
@@ -4121,11 +4128,22 @@ fn a_host_keeps_a_list_by_what_it_asks_beside_it() {
     assert!(matches!(&words[..], [FfiListWord::Saved { rows }] if *rows == [row.clone()]), "{words:?}");
     store.lists_heard(number);
 
+    // Over the next session it is asked again. Nothing was missed until the
+    // last answers came, by the keeper's clock.
+    todo("t3", "a title", "new");
+    mock.send(Ctl::DropAll);
+    let (number, words) = hears();
+    let [FfiListWord::Opened { session: 2, heard_at_ms: Some(at) }] = words[..] else { panic!("{words:?}") };
+    assert!((KEEPERS_TIME - 60_000..=KEEPERS_TIME).contains(&at), "{at}");
+    store.lists_heard(number);
+    let (number, words) = hears();
+    assert_eq!(device_titles(&its_answer(words).rows()), pairs(&[("t1", "ONE"), ("t3", "a title")]));
+    store.lists_heard(number);
+
     // A question that is let go of ends, and a list that nobody keeps is
     // asked for whole.
     store.let_go_of("what is new".into()).unwrap();
     signals.until_true("the question ends", || asked_for("remove-query", &news) == 1);
-    todo("t3", "a title", "new");
     store.unfollow(list).unwrap();
     signals.until_true("the list is asked for", || asked_for("add-query", &every) == 2);
     shows(&[("t1", "ONE"), ("t2", "two"), ("t3", "a title")]);

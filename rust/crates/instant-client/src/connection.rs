@@ -71,6 +71,7 @@ use crate::failing::Cause;
 use crate::protocol::{ClientMessage, Feature, ServerMessage};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
+use std::time::SystemTime;
 use tokio::sync::mpsc;
 #[cfg(feature = "native-socket")]
 use tokio::sync::Mutex;
@@ -535,6 +536,7 @@ pub(crate) fn parse_value_to_incoming(value: serde_json::Value) -> Incoming {
         Ok(message) => Incoming::Message(ServerFrame {
             client_event_id,
             message,
+            came: SystemTime::now(),
         }),
         Err(e) => {
             let err_str = e.to_string();
@@ -601,6 +603,9 @@ pub struct ServerFrame {
     pub client_event_id: Option<String>,
     /// The message itself.
     pub message: ServerMessage,
+    /// When it was read. It can wait in line before the client takes it up.
+    /// By the system's clock, which goes on while the device sleeps.
+    pub came: SystemTime,
 }
 
 /// Read a text frame: the message, and the `client-event-id` beside it.
@@ -615,6 +620,7 @@ pub fn parse_frame(text: &str) -> std::result::Result<ServerFrame, serde_json::E
     Ok(ServerFrame {
         client_event_id,
         message,
+        came: SystemTime::now(),
     })
 }
 
@@ -1191,7 +1197,8 @@ mod tests {
             &ok[0],
             Incoming::Message(ServerFrame {
                 client_event_id: Some(id),
-                message: ServerMessage::TransactOk { tx_id: Some(3), .. }
+                message: ServerMessage::TransactOk { tx_id: Some(3), .. },
+                ..
             }) if id == "e-3"
         ));
 

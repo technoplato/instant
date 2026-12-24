@@ -19,9 +19,12 @@ extension FfiStore {
   /// it. So whatever a host does about a list, it does before anything newer is there.
   ///
   /// Nil when somebody hears of this store's lists already. They are followed for as long as the stream is read.
-  public func listNews() throws -> AsyncStream<ListNews>? {
+  ///
+  /// - Parameter now: The host's clock, by which it is told until when it missed nothing. It is read on the client's
+  ///   thread that takes in what the server says, and must do nothing else.
+  public func listNews(now: @escaping @Sendable () -> Date) throws -> AsyncStream<ListNews>? {
     let (news, told) = AsyncStream<ListNews>.makeStream()
-    return try keepLists(keeper: ListKeeper(told)) ? news : nil
+    return try keepLists(keeper: ListKeeper(told, now: now)) ? news : nil
   }
 
   /// Every row this device holds of a followed list, by its id, with the value of one field: `.null` for a row without
@@ -45,14 +48,20 @@ extension FfiServerAnswer {
 /// Hears what happens to the lists, and ends the news when the client lets go of it.
 private final class ListKeeper: FfiListKeeper {
   private let news: AsyncStream<ListNews>.Continuation
+  private let now: @Sendable () -> Date
 
-  init(_ news: AsyncStream<ListNews>.Continuation) {
+  init(_ news: AsyncStream<ListNews>.Continuation, now: @escaping @Sendable () -> Date) {
     self.news = news
+    self.now = now
   }
 
   deinit { news.finish() }
 
   func told(number: UInt64, words: [FfiListWord]) {
     news.yield(ListNews(number: number, words: words))
+  }
+
+  func nowMs() -> Int64 {
+    Int64(now().timeIntervalSince1970 * 1_000)
   }
 }

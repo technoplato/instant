@@ -2763,7 +2763,7 @@ impl Reactor {
             s.user = None;
             s.session_id = None;
             s.init_refused = None;
-            s.followed.is_anothers();
+            s.followed.session_ended();
             // The session that is open is the last user's, and is over. This
             // one's is not there yet.
             self.status_tx.send_if_modified(|status| {
@@ -3802,7 +3802,6 @@ impl Reactor {
             let said = s.is_answered_beside(&hash, result, version, processed_tx_id);
             s.followed.is_answered(s.followed.whole(&hash), said, processed_tx_id);
         }
-        s.followed.rows_came();
         // All the rest is for who shows its rows.
         if !s.is_shown(&hash) {
             return;
@@ -4030,7 +4029,6 @@ impl Reactor {
             let others = |hash: &str| updated[..named].iter().chain(&stands_by).any(|other| other == hash);
             device_rt::went_on(s, i64::MAX, ptx, |hash| !others(hash));
         }
-        s.followed.rows_came();
         s.followed.is_answered(whole, said, processed_tx_id);
 
         writes::twice::the_rows_came(cx, s);
@@ -4113,7 +4111,9 @@ impl Reactor {
             client_event_id,
             text,
             kind,
+            came,
         } = frame;
+        cx.ear.answers_came(came);
         match kind {
             ResultKind::AddQueryOk {
                 q,
@@ -4178,7 +4178,11 @@ impl Reactor {
         let ServerFrame {
             client_event_id,
             message: msg,
+            came,
         } = frame;
+        if matches!(msg, ServerMessage::AddQueryOk { .. } | ServerMessage::RefreshOk { .. }) {
+            cx.ear.answers_came(came);
+        }
         // Where a write landed in the database's commit order, for a caller
         // that asks ([`Reactor::last_transact_isn`]).
         if let ServerMessage::TransactOk { isn: Some(isn), .. } = &msg {
@@ -6722,6 +6726,7 @@ mod tests {
         let frame = ServerFrame {
             client_event_id: asked.map(str::to_owned),
             message,
+            came: std::time::SystemTime::now(),
         };
         Reactor::handle_server_message(cx, &transport, true, frame).await;
         followed::lists_go_on(cx).await;

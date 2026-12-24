@@ -43,6 +43,11 @@ pub trait FfiListKeeper: Send + Sync {
     /// by this `number`. Until then nothing more is taken in of what the
     /// server says.
     fn told(&self, number: u64, words: Vec<FfiListWord>);
+
+    /// The time by the keeper's clock, in milliseconds since 1970. It is
+    /// asked with each of the server's answers, on the client's thread that
+    /// takes them in: read a clock, and do nothing else here.
+    fn now_ms(&self) -> i64;
 }
 
 /// Something the keeper of the lists has to know.
@@ -52,9 +57,10 @@ pub enum FfiListWord {
     /// and this comes before the first answer.
     Opened {
         session: u64,
-        /// When the server's last rows came at a time when it had answered
-        /// every question, in milliseconds since 1970: nothing it said until
-        /// then was missed. `None` when there was no such time.
+        /// When the server's last answers came, whatever they were to, by
+        /// the keeper's clock ([`FfiListKeeper::now_ms`]). Nothing that it
+        /// said until then was missed. `None` when none came since the keeper
+        /// began to listen.
         heard_at_ms: Option<i64>,
     },
     /// What one frame answered, all of it.
@@ -235,7 +241,11 @@ impl FfiStore {
     /// keeper is there already.
     pub fn keep_lists(&self, keeper: Arc<dyn FfiListKeeper>) -> Result<bool, FfiError> {
         self.called();
-        let Some(mut told) = self.block(self.reactor.listen_for_lists())? else {
+        // The keeper is let go of when the store closes, and not when the
+        // last of the client goes.
+        let clock = Arc::downgrade(&keeper);
+        let clock = Arc::new(move || clock.upgrade().map_or(0, |keeper| keeper.now_ms()));
+        let Some(mut told) = self.block(self.reactor.listen_for_lists(clock))? else {
             return Ok(false);
         };
         let shared = self.shared.clone();

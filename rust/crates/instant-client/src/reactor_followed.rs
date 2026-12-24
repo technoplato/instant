@@ -31,6 +31,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use instant_core::compact::{Eid, SVal};
 use instant_core::value::Value as CoreValue;
@@ -39,6 +41,7 @@ use tokio::sync::Notify;
 
 use super::device_rt::kind_of;
 use super::*;
+use crate::persist::ClockFn;
 
 /// What the host of the followed lists is told at once, in the order in
 /// which it happened.
@@ -56,10 +59,9 @@ pub enum ListWord {
     /// it, and this comes before the first answer.
     Opened {
         session: u64,
-        /// When the server's last rows came at a time when it had answered
-        /// every question, in milliseconds since 1970: nothing it said until
-        /// then was missed. `None` when there was no such time for the user
-        /// there is now.
+        /// When the server's last answers came, whatever they were to, by
+        /// the host's clock. Nothing that it said until then was missed.
+        /// `None` when none came since the host began to listen.
         heard_at_ms: Option<i64>,
     },
     /// What one frame answered, all of it.
@@ -141,8 +143,6 @@ pub(super) struct Followed {
     session: Option<u64>,
     /// How many have opened.
     sessions: u64,
-    /// [`ListWord::Opened`].
-    heard_at_ms: Option<i64>,
     /// What the host is to be told when the frame is over ([`lists_go_on`]).
     words: Vec<ListWord>,
     /// Says that stores which were out being computed are back.
@@ -159,20 +159,47 @@ pub(super) struct Ear {
     listener: Listener<ListsTold>,
     told: AtomicU64,
     heard: watch::Sender<u64>,
+    last_answers: Mutex<LastAnswers>,
+}
+
+/// When the server's last answers came ([`ListWord::Opened`]).
+#[derive(Default)]
+struct LastAnswers {
+    /// The host's.
+    clock: Option<ClockFn>,
+    came_at_ms: Option<i64>,
 }
 
 impl Default for Ear {
     fn default() -> Self {
-        Ear { listener: Listener::default(), told: AtomicU64::new(0), heard: watch::channel(0).0 }
+        Ear {
+            listener: Listener::default(),
+            told: AtomicU64::new(0),
+            heard: watch::channel(0).0,
+            last_answers: Mutex::default(),
+        }
     }
 }
 
 impl Ear {
-    fn listen(&self) -> Option<UnboundedReceiver<ListsTold>> {
+    fn listen(&self, clock: ClockFn) -> Option<UnboundedReceiver<ListsTold>> {
         let told = self.listener.listen()?;
         // Nobody answers any more to what the last host was told.
         self.heard.send_replace(self.told.load(Ordering::SeqCst));
+        *self.last_answers() = LastAnswers { clock: Some(clock), came_at_ms: None };
         Some(told)
+    }
+
+    /// Answers of the server's are taken up that came at this time. They can
+    /// have waited in line for minutes.
+    pub(super) fn answers_came(&self, came: SystemTime) {
+        let mut last = self.last_answers();
+        let Some(now) = last.clock.as_ref().map(|clock| clock()) else { return };
+        last.came_at_ms = Some(now - came.elapsed().unwrap_or_default().as_millis() as i64);
+    }
+
+    fn last_answers(&self) -> MutexGuard<'_, LastAnswers> {
+        self.last_answers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn tell(&self, words: Vec<ListWord>) {
@@ -314,13 +341,6 @@ impl Followed {
         its.map(|Beside { sub, .. }| sub.served.then_some(sub.processed_tx_id.unwrap_or(0))).min().flatten()
     }
 
-    /// The server's rows came, and are taken in.
-    pub(super) fn rows_came(&mut self) {
-        if !self.lists.is_empty() && self.beside.values().all(|beside| beside.sub.served) {
-            self.heard_at_ms = Some(crate::persist::now_ms());
-        }
-    }
-
     /// The server says of each question it answered, and did not restate,
     /// that its answer stands as of this transaction.
     pub(super) fn answers_stand(&mut self, upto: i64) {
@@ -355,13 +375,6 @@ impl Followed {
     /// The server of a new session gave up on nothing.
     pub(super) fn begins_anew(&mut self) {
         self.beside.values_mut().for_each(|beside| beside.sub.given_up = None);
-    }
-
-    /// The client is another user from here on. What was heard, was heard
-    /// for the last one.
-    pub(super) fn is_anothers(&mut self) {
-        self.session = None;
-        self.heard_at_ms = None;
     }
 
     /// Stores that were out being computed are back.
@@ -536,7 +549,7 @@ pub(super) fn session_opened(cx: &SessionCtx<'_>, s: &mut ReactorState) {
     let session = followed.sessions;
     followed.session = Some(session);
     if cx.ear.listener.had_one() {
-        followed.words.push(ListWord::Opened { session, heard_at_ms: followed.heard_at_ms });
+        followed.words.push(ListWord::Opened { session, heard_at_ms: cx.ear.last_answers().came_at_ms });
     }
 }
 
@@ -607,9 +620,12 @@ impl Reactor {
     /// Say [`Reactor::lists_heard`] when done with each thing that is told:
     /// until then nothing more is taken in of what the server says. When the
     /// receiver is dropped, every list is asked for whole.
-    pub async fn listen_for_lists(&self) -> Option<UnboundedReceiver<ListsTold>> {
+    ///
+    /// The host is told times by its own `clock`, which is read with each of
+    /// the server's answers.
+    pub async fn listen_for_lists(&self, clock: ClockFn) -> Option<UnboundedReceiver<ListsTold>> {
         let s = self.state.write().await;
-        let told = self.ear.listen()?;
+        let told = self.ear.listen(clock)?;
         if let Some(session) = s.followed.session {
             self.ear.tell(vec![ListWord::Opened { session, heard_at_ms: None }]);
         }
