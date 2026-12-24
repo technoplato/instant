@@ -32,7 +32,8 @@
 //!   holds it, and the device holds nothing of it that the query did not
 //!   state. An entity this device changed since a query last stated it stays
 //!   (a row moved to another list has left the first list's result, not the
-//!   device).
+//!   device). Of a result that lists every row there is
+//!   ([`Brought::lists_all`]) it goes all the same.
 //!
 //! A read may carry a page ([`super::page`]): the part of its filter, order
 //! and bound the store answers itself, from an index, so that a host is
@@ -492,6 +493,11 @@ pub struct Brought<'a> {
     /// The entities that left the result which no other open query holds
     /// and no unanswered write touches.
     pub removable: &'a [Eid],
+    /// The result is every row that meets the query's conditions. What left
+    /// it was deleted or meets them no more, and goes whole. Of any other
+    /// result a row stays that this device changed, or holds more of than the
+    /// query asks for: a page can leave out one that is still there.
+    pub lists_all: bool,
     /// The result holds every transaction of the server's up to this one.
     pub upto: i64,
     /// This device's writes that the server took as later ones: they stand
@@ -1039,11 +1045,12 @@ impl Tx<'_> {
                     None => self.still_behind(key, &brought.removable[at])?,
                 };
                 // Changed here since, or held beyond what the query asks for:
-                // it left the query's result, not the device.
+                // it left the query's result, and perhaps not the device.
                 let is_of_it =
                     |fact: &Fact| stated.contains(&*fact.attr) || brought.coverage.says_all_of(&fact.attr);
+                let is_all_of_it = |held: &Entity| !held.local && held.facts.iter().all(is_of_it);
                 let held = old.as_ref().and_then(|old| old.entity.as_ref()).or(behind.as_ref());
-                if held.is_some_and(|held| !held.local && held.facts.iter().all(is_of_it)) {
+                if held.is_some_and(|held| brought.lists_all || is_all_of_it(held)) {
                     going.push((at, key, old));
                 }
             }

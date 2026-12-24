@@ -15,8 +15,9 @@ use tokio::sync::watch;
 
 use super::askings_tests::{heard, list, Server};
 use super::by_hand::{answer, board, catalog, number_of, numbers, says, Device};
-use super::tests::{hello, note, temp_dir};
+use super::tests::{alone_keeping, hello, note, temp_dir};
 use crate::connection::{ClientOptions, NativeTransport, ServerFrame};
+use crate::persist::KeptResults;
 use crate::protocol::ServerMessage;
 use crate::reactor::followed::{self, Joined, ListWord, ListsTold, SavedRow};
 use crate::reactor::tests::{deliver, session_of};
@@ -224,7 +225,7 @@ impl Kept {
 
     /// The rows it is told that the device holds, each with its stamp.
     async fn holds(&self) -> Vec<(u32, Option<Value>)> {
-        let held = self.reactor.held_rows(&notes(), "at").await.expect("an answer of the list");
+        let held = self.reactor.held_rows(&notes(), "at", "notes").await.expect("an answer of the list");
         let number = |id: &instant_core::compact::Eid| number_of(&id.to_text().expect("an id made here"));
         let mut held: Vec<(u32, Option<Value>)> =
             held.iter().map(|(id, stamp)| (number(id), stamp.as_ref().map(|stamp| stamp.to_json()))).collect();
@@ -341,9 +342,11 @@ async fn a_list_holds_what_its_rows_link_to_beside_them() {
         boards
     };
     assert_eq!(boards(), [(1, Some(json!("old"))), (2, Some(json!("old")))]);
-    let held = kept.reactor.held_rows(&list, "at").await.expect("an answer of the list");
+    let held = kept.reactor.held_rows(&list, "at", "notes").await.expect("an answer of the list");
     assert_eq!(numbers(held.iter().map(|(id, _)| id)), [1, 2], "the board is no note");
     assert!(held.iter().all(|(_, at)| at.is_some()), "{held:?}");
+    let held = kept.reactor.held_rows(&list, "id", "boards").await.expect("an answer of the list");
+    assert_eq!(numbers(held.iter().map(|(id, _)| id)), [1]);
 
     let board_one = json!({"boards": {"$": {"where": {"id": board(1)}}}});
     kept.reactor.ask_beside(&list, "the boards", board_one.clone()).await;
@@ -403,6 +406,27 @@ async fn a_row_goes_with_the_last_list_that_holds_it() {
         kept.reactor.join(&query_hash(&last), &said, &[], &[note(1)], vec![]).await;
         assert_eq!(kept.server.device.row(&note(1)).await, BTreeMap::new(), "{last} let go of it");
     }
+}
+
+/// When too many answers are kept, those that nobody has open go. That of a
+/// list that stands by stays, though the server is not asked for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_of_a_list_that_stands_by_is_kept() {
+    let (reactor, durable) = alone_keeping(KeptResults { results: 1, ..KeptResults::default() }).await;
+    let device = Device { reactor: Arc::new(reactor), durable: durable.clone() };
+    deliver(&device.reactor, hello(catalog())).await;
+    let kept = Kept::on(device).await;
+    for n in [1, 2] {
+        kept.server.device.answered(&one(n), are(&[(n, 1)]), 10).await;
+        kept.server.device.closes(&one(n)).await;
+    }
+    let is_kept = |question: Value| {
+        let key = query_hash(&question);
+        durable.read(move |tx| Ok(tx.load_query(&key)?.is_some()))
+    };
+    assert!(!is_kept(one(1)).await.expect("read"), "there were too many");
+    assert!(is_kept(list()).await.expect("read"));
+    assert_eq!(texts(&kept.shown), ["1 at 1", "2 at 1"]);
 }
 
 /// What a host notes of a list goes to disk with the rows it speaks of, and
@@ -768,7 +792,7 @@ async fn nothing_is_joined_to_a_list_that_is_not_held() {
     let of_mine = json!({"notes": {"$": {"where": {"owner": "me"}}}});
     let shown = kept.reactor.follow(of_mine.clone(), "at", true).await;
     let list = query_hash(&of_mine);
-    assert_eq!(kept.reactor.held_rows(&list, "at").await.map(|rows| rows.len()), None);
+    assert_eq!(kept.reactor.held_rows(&list, "at", "notes").await.map(|rows| rows.len()), None);
     assert_eq!(kept.reactor.join(&list, &said, &[note(1)], &[], vec![]).await, Joined::NothingHeld);
     assert!(texts(&shown).is_empty());
     assert!(kept.sent(&of_mine).await.is_empty(), "it is its host's to have it asked for whole");

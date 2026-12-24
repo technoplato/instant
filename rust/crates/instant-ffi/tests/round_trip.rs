@@ -4055,7 +4055,7 @@ fn a_host_keeps_a_list_by_what_it_asks_beside_it() {
     assert!(matches!(&words[..], [FfiListWord::Answers { whole, said, .. }] if is_the_list(whole, said)), "{words:?}");
     shows(&[("t1", "one"), ("t2", "two")]);
     let held = |field: &str| {
-        let rows = store.held_rows(list, field.into()).unwrap().expect("it holds an answer");
+        let rows = store.held_rows(list, field.into(), "todos".into()).unwrap().expect("it holds an answer");
         let rows = wire::decode_device_rows(&rows).unwrap().entities;
         let value = |(id, facts): (String, Vec<(String, Value, i64)>)| {
             (id, facts.first().map(|(_, value, _)| value.as_str().unwrap_or_default().to_owned()))
@@ -4067,6 +4067,8 @@ fn a_host_keeps_a_list_by_what_it_asks_beside_it() {
     let of = |id: &str, value: Option<&str>| (id.to_owned(), value.map(str::to_owned));
     assert_eq!(held("title"), [of("t1", Some("one")), of("t2", Some("two"))]);
     assert_eq!(held("a field that nobody wrote"), [of("t1", None), of("t2", None)]);
+    let of_no_table = store.held_rows(list, "title".into(), "a table that nobody has".into()).unwrap();
+    assert!(wire::decode_device_rows(&of_no_table.expect("it holds an answer")).unwrap().entities.is_empty());
 
     // It stands by, and is kept by a question for what is new.
     let news = json!({"todos": {"$": {"where": {"status": "new"}}}});

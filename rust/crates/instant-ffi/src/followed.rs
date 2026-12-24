@@ -362,15 +362,16 @@ impl FfiStore {
         Ok(joined.into())
     }
 
-    /// Every row this device holds of a list, with the value of one of its
-    /// fields alone, as `IDR1` ([`wire`]): an entity without a fact is a row
-    /// without a value. This device's own writes are not in it.
+    /// The rows of one table that this device holds of a list, each with the
+    /// value of one of its fields alone, as `IDR1` ([`wire`]): an entity
+    /// without a fact is a row without a value. The table is the list's own,
+    /// or one that its rows link to. This device's own writes are not in it.
     ///
     /// `None` when it holds no answer of the list.
-    pub fn held_rows(&self, list: u64, field: String) -> Result<Option<Vec<u8>>, FfiError> {
+    pub fn held_rows(&self, list: u64, field: String, table: String) -> Result<Option<Vec<u8>>, FfiError> {
         self.called();
         let kept = self.kept(list)?;
-        let held = self.block(async { self.reactor.held_rows(&kept.opened().await, &field).await })?;
+        let held = self.block(async { self.reactor.held_rows(&kept.opened().await, &field, &table).await })?;
         let attr: Arc<str> = field.into();
         let facts = |value: Option<SVal>| {
             Arc::new(Vec::from_iter(value.map(|value| Fact { attr: attr.clone(), value, time: 0 })))

@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
-use instant_core::compact::{Eid, SVal};
+use instant_core::compact::{Datoms, Eid, SVal};
 use instant_core::value::Value as CoreValue;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
@@ -760,23 +760,31 @@ impl Reactor {
         }
     }
 
-    /// Every row this device holds of a list, with the value of one of its
-    /// fields: the first one, and `None` for a row without any. This device's
-    /// own writes are not in it.
+    /// The rows of one table that this device holds of a list, each with the
+    /// value of one of its fields: the first one, and `None` for a row without
+    /// any. The table is the list's own, or one that its rows link to. This
+    /// device's own writes are not in it.
     ///
     /// `None` when it holds no answer of the list.
-    pub async fn held_rows(&self, list: &str, field: &str) -> Option<Vec<(Eid, Option<SVal>)>> {
+    pub async fn held_rows(&self, list: &str, field: &str, table: &str) -> Option<Vec<(Eid, Option<SVal>)>> {
         let s = self.with_the_store_of(list).await;
-        let table = &s.followed.lists.get(list)?.table;
+        if !s.followed.is_followed(list) {
+            return None;
+        }
         let sub = s.queries.get(list).filter(|sub| !sub.local_only)?;
         let rows = sub.server_store.as_ref()?.whole();
-        let attr = s.catalogs.server().and_then(|attrs| attrs.fwd_ident(table, field));
-        let place = attr.and_then(|attr| rows.attr_ids().iter().position(|id| **id == *attr.id));
-        let value = |facts: &[instant_core::compact::Datom]| {
-            let facts = CompactStore::values_of(facts, u32::try_from(place?).ok()?);
-            Some(facts.first()?.v.clone())
+        let place = |field| {
+            let attr = s.catalogs.server()?.fwd_ident(table, field)?;
+            u32::try_from(rows.attr_ids().iter().position(|id| **id == *attr.id)?).ok()
         };
-        Some(rows.upserted.iter().map(|(id, facts)| (id.clone(), value(facts))).collect())
+        // The server names every entity by its id, whatever is asked for.
+        let (field, id) = (place(field), place("id"));
+        let row = |(entity, facts): &(Eid, Datoms)| {
+            let first = |place: Option<u32>| CompactStore::values_of(facts, place?).first();
+            let value = first(field);
+            value.or(first(id)).map(|_| (entity.clone(), value.map(|fact| fact.v.clone())))
+        };
+        Some(rows.upserted.iter().filter_map(row).collect())
     }
 
     /// The state, with this query's store in it. While that is out being

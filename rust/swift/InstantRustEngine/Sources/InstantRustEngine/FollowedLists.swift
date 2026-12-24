@@ -27,12 +27,14 @@ extension FfiStore {
     return try keepLists(keeper: ListKeeper(told, now: now)) ? news : nil
   }
 
-  /// Every row this device holds of a followed list, by its id, with the value of one field: `.null` for a row without
-  /// one. This device's own writes are not in it.
+  /// The rows of one table that this device holds of a followed list, by their ids, each with the value of one field:
+  /// `.null` for a row without one. This device's own writes are not in it.
   ///
   /// Nil when the device holds no answer of the list.
-  public func heldValues(of field: String, in list: UInt64) throws -> [String: EngineValue]? {
-    guard let held = try heldRows(list: list, field: field) else { return nil }
+  ///
+  /// - Parameter table: The list's own, or one that its rows link to.
+  public func heldValues(of field: String, table: String, in list: UInt64) throws -> [String: EngineValue]? {
+    guard let held = try heldRows(list: list, field: field, table: table) else { return nil }
     let rows = try DeviceRows(decoding: held).entities
     return Dictionary(rows.map { ($0.id, $0.facts.first?.value ?? .null) }, uniquingKeysWith: { $1 })
   }

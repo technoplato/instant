@@ -10,7 +10,7 @@ use super::*;
 use crate::connection::{ClientOptions, ConnectionConfig};
 use crate::durable::{Durable, DurableOptions};
 use crate::persist::page::{Order, Page};
-use crate::persist::{migrate_from_swift_sqlite_with, SwiftMigrationOptions};
+use crate::persist::{migrate_from_swift_sqlite_with, KeptResults, SwiftMigrationOptions};
 use crate::protocol::ServerMessage;
 use crate::reactor::tests::deliver;
 
@@ -335,7 +335,13 @@ pub(super) fn fact(attr: &str, value: serde_json::Value) -> crate::persist::devi
 
 /// A client with no server, whose host declares nothing, and its store.
 async fn alone() -> (Reactor, Durable) {
-    let durable = Durable::in_memory(DurableOptions::default()).expect("open a store");
+    alone_keeping(KeptResults::default()).await
+}
+
+/// The same, that keeps no more answers than this.
+pub(super) async fn alone_keeping(results: KeptResults) -> (Reactor, Durable) {
+    let options = DurableOptions { results, ..DurableOptions::default() };
+    let durable = Durable::in_memory(options).expect("open a store");
     let nowhere = ConnectionConfig::admin("app", "tok").with_ws_uri("ws://127.0.0.1:9/runtime/session");
     let reactor = Reactor::open(nowhere, ClientOptions::default(), durable.clone()).await.expect("open the client");
     (reactor, durable)

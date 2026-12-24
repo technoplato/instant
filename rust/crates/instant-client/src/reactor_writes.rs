@@ -2719,7 +2719,7 @@ fn note_shown(
 /// Called before the writes the server has not passed are put back on the
 /// store: what goes to disk is the server's result and never a local write.
 pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked: bool) {
-    base_says(s, hash, diff, asked, Join::default());
+    base_says(s, hash, diff, asked, None);
 }
 
 /// What rows of another answer bring to a query's base beside themselves.
@@ -2738,12 +2738,15 @@ impl Join {
     }
 }
 
-/// Rows of another answer were joined to a query's base.
+/// Rows of another answer were joined to the base of a list that its host
+/// keeps. It is every row that meets the list's conditions, so one that left
+/// it was deleted or meets them no more: it goes from the device whole,
+/// unless somebody else holds it.
 pub(super) fn base_joined(s: &mut ReactorState, hash: &str, diff: CompactDiff, join: Join) {
-    base_says(s, hash, Some(diff), false, join);
+    base_says(s, hash, Some(diff), false, Some(join));
 }
 
-fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked: bool, join: Join) {
+fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked: bool, join: Option<Join>) {
     if s.writes.durable.is_none() {
         return;
     }
@@ -2771,8 +2774,10 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
     // same transaction as the query's own rows.
     let Some(says) = whole.as_ref().or(patch.as_ref()) else { return };
     let come_to = s.queries.get(hash).and_then(|sub| sub.processed_tx_id).unwrap_or(0);
+    let lists_all = join.is_some();
+    let join = join.unwrap_or_default();
     let upto = join.upto.filter(|_| whole.is_none()).unwrap_or(come_to);
-    let device = super::device_rt::gather(s, hash, says, &left, upto);
+    let device = super::device_rt::gather(s, hash, says, &left, upto, lists_all);
     let Some(durable) = &s.writes.durable else { return };
     let Some(sub) = s.queries.get_mut(hash) else { return };
     let (version, processed_tx_id) = (sub.version, sub.processed_tx_id);

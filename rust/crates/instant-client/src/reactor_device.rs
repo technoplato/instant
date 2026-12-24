@@ -316,6 +316,8 @@ struct Speaker {
     /// This device's writes that the server took as later ones.
     since: Arc<Waiting>,
     leads: Arc<Leads>,
+    /// It is every row that meets the query's conditions.
+    lists_all: bool,
 }
 
 impl Speaker {
@@ -328,8 +330,9 @@ impl Speaker {
         change: Option<&CompactDiff>,
         removable: &[Eid],
     ) -> crate::persist::Result<Vec<Eid>> {
-        let Speaker { kept, coverage, upto, since, leads } = self;
-        tx.device_merge(&Brought { diff, change, kept, coverage, removable, upto: *upto, since, leads })
+        let Speaker { kept, coverage, upto, since, leads, lists_all } = self;
+        let (upto, lists_all) = (*upto, *lists_all);
+        tx.device_merge(&Brought { diff, change, kept, coverage, removable, lists_all, upto, since, leads })
     }
 }
 
@@ -391,7 +394,8 @@ fn entity_of(step: &[CoreValue]) -> Option<&str> {
 /// anew, since whose last copy on disk `removed` left the result. One that
 /// came back is not removed.
 ///
-/// `upto` is the server's transaction as of which that is said.
+/// `upto` is the server's transaction as of which that is said. The base
+/// `lists_all` when it is every row that meets the query's conditions.
 ///
 /// Called once the base is as the server says, with no write on it.
 pub(super) fn gather(
@@ -400,6 +404,7 @@ pub(super) fn gather(
     says: &CompactDiff,
     removed: &[Eid],
     upto: i64,
+    lists_all: bool,
 ) -> Option<Gathered> {
     let asked = s.device.asked.about(hash);
     let waiting = if removed.is_empty() && asked.is_none() { Waiting::none() } else { waiting(s) };
@@ -440,7 +445,7 @@ pub(super) fn gather(
     }
     device.doubts.held_to = device.doubts.held_to.min(upto);
     Some(Gathered {
-        speaker: Speaker { kept, coverage, upto, since, leads: device.leads() },
+        speaker: Speaker { kept, coverage, upto, since, leads: device.leads(), lists_all },
         removable,
         waiting,
         asked,
@@ -625,7 +630,7 @@ pub(super) fn restate(s: &mut ReactorState) {
         device.reads_by(attrs);
         let kept = diff.attr_ids().iter().map(|id| device.name(attrs, id)).collect();
         let coverage = device.covers(attrs, &hash, &sub.query);
-        again.push((Speaker { kept, coverage, upto, since, leads: device.leads() }, diff));
+        again.push((Speaker { kept, coverage, upto, since, leads: device.leads(), lists_all: false }, diff));
     }
     if again.is_empty() {
         return;
