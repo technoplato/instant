@@ -14,7 +14,7 @@ use super::*;
 use crate::failing::Failure;
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::reactor::tests::{deliver, deliver_over, session_of};
-use crate::reactor::{query_hash, Answered, ConnectionStatus, ServerAnswer};
+use crate::reactor::{new_event_id, query_hash, Answered, ConnectionStatus, Request, ServerAnswer};
 
 /// Every note, and all it says.
 fn every() -> Value {
@@ -439,7 +439,8 @@ async fn a_question_the_server_holds_already_is_asked_anew() {
     assert_eq!(asked.len(), 2, "{asked:?}");
     for sent in asked {
         let Sent::Asked(question, id) = sent else { panic!("asked: {sent:?}") };
-        deliver_over(&session, Some(id.as_str()), ServerMessage::AddQueryExists { client_event_id: Some(id.clone()) }).await;
+        deliver_over(&session, Some(id.as_str()), ServerMessage::AddQueryExists { client_event_id: Some(id.clone()) })
+            .await;
         let sent = device.sent().await;
         assert!(sent.len() == 2 && sent[0].is(false, &question) && sent[1].is(true, &question), "{sent:?}");
     }
@@ -452,7 +453,8 @@ async fn a_question_the_server_holds_already_is_asked_anew() {
     // One that is answered has nothing to wait for.
     let id = new_event_id();
     device.reactor.state.write().await.requests.insert(id.clone(), Request::AddQuery(query_hash(&every())));
-    deliver_over(&session, Some(id.as_str()), ServerMessage::AddQueryExists { client_event_id: Some(id.clone()) }).await;
+    deliver_over(&session, Some(id.as_str()), ServerMessage::AddQueryExists { client_event_id: Some(id.clone()) })
+        .await;
     device.sent_nothing("it is answered").await;
 }
 
