@@ -410,7 +410,8 @@ struct Judged {
     question: Question,
     /// `None` while the server has never answered.
     answer: Option<Answer>,
-    /// What this read remembered: one it comes to twice is not judged again.
+    /// What this read handed over that another link might not have let in: one
+    /// it comes to twice is there for every place, and not judged again.
     now: HashSet<Eid>,
 }
 
@@ -483,6 +484,7 @@ impl Judged {
             Allowed::Known | Allowed::Until(_) => true,
             Allowed::WhileCut => {
                 question.unplaced = true;
+                self.now.insert(id.clone());
                 true
             }
             Allowed::No => false,

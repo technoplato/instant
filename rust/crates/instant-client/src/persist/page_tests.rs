@@ -529,7 +529,12 @@ fn reached(all: &[Row], scope: &Json, question: Option<&Question>) -> BTreeMap<S
                     true => all.iter().filter(|other| points(other, row)).collect(),
                     false => all.iter().filter(|other| points(row, other)).collect(),
                 };
-                next.retain(|other| question.is_none_or(|question| question.lets_across(other, row, !reverse)));
+                // One that is handed over already is there for every place
+                // that leads to it, whatever the answer says of this link.
+                next.retain(|other| {
+                    let is_there = into.contains_key(&other.id);
+                    is_there || question.is_none_or(|question| question.lets_across(other, row, !reverse))
+                });
                 across(all, &expected(&next, &follow["page"]), follow, question, into);
             }
         }
