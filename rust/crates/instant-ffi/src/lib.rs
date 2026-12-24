@@ -2235,6 +2235,13 @@ impl FfiStore {
     /// One that reads a scope once and holds nothing of it says `"once": true`
     /// in `"asked"`: the store then remembers nothing of that read, and takes
     /// no row it handed over for one that an open screen holds.
+    ///
+    /// A row that comes to a question may link to rows that did not change,
+    /// and it alone is named then. A host that was handed it by its id, by
+    /// [`FfiStore::device_entities`], and shows it, reads what it leads to
+    /// by a scope of the rows it is one of, with the links the question goes
+    /// on by from there, a page of their ids (`{"pred": {"in": "todos/id",
+    /// "vs": ["<id>"], "one": true}}`), and `"shown": true` in `"asked"`.
     pub fn device_read(&self, scope_json: String) -> Result<Vec<u8>, FfiError> {
         self.called();
         let scope = serde_json::from_str::<serde_json::Value>(&scope_json)

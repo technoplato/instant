@@ -1095,7 +1095,7 @@ impl Also<'_> {
     }
 
     /// Whether the read hands over a candidate of whom all this holds.
-    fn lets_in(&self, judge: &mut Judge, tx: &mut Tx<'_>, laid: &Laid, id: &Eid, facts: &[Fact]) -> Result<bool> {
+    fn lets_in(&self, judge: &mut Judge, tx: &mut Tx<'_>, laid: &mut Laid, id: &Eid, facts: &[Fact]) -> Result<bool> {
         match self {
             Also::Root(_) => judge.lets_in(tx, laid, id, facts),
             Also::Reverse { parent, .. } => judge.lets_across(tx, laid, id, || vec![((*parent).clone(), false)]),
@@ -1148,7 +1148,8 @@ impl Tx<'_> {
 
         let narrow = best.as_ref().is_some_and(|(_, found)| *found <= NARROW);
         let mut kept: Option<Vec<(Eid, Facts)>> = None;
-        if !narrow {
+        // A walk asks nobody about what a write touches.
+        if !narrow && !judge.goes_on_from_shown() {
             kept = self.walk(page, &also, there, laid, judge)?;
         }
         let kept = match kept {
