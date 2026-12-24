@@ -389,6 +389,44 @@ async fn a_change_of_the_asking_before_is_not_put_on_the_present_answer() {
     assert_eq!(notes(&shown), [2, 3], "one of its own is put on");
 }
 
+/// Nor is a change of the present asking put on rows from before it, which
+/// had the same version. It came ahead of the answer, so that may be from
+/// before it too: the list is asked for once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_ahead_of_the_answer_is_not_put_on_older_rows() {
+    let (mut server, shown) = Server::with_a_list().await;
+    let (text, _) = server.asking(&list());
+    server.refreshes(vec![json!({"instaql-query": text, "instaql-result": null})]).await;
+    let second = server.asking(&list());
+    let change = json!({"base-version": 1, "added": row(3), "removed": [], "removed-entities": [note(1)]});
+    server.refreshes(vec![json!({"instaql-query": second.0, "instaql-delta": change, "version": 2})]).await;
+    assert_eq!(notes(&shown), [1]);
+    server.answers_asking(&second, are(&[1, 2])).await;
+    assert_eq!(notes(&shown), [1, 2]);
+    server.answers(&list(), are(&[2, 3])).await;
+    assert_eq!(notes(&shown), [2, 3]);
+    assert_eq!(server.sent(&list()), ["asked", "ended", "asked", "ended", "asked"]);
+}
+
+/// The server works out a first answer and a refresh side by side, and the
+/// refresh can come first. The answer that comes after it is older, as its
+/// version says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_answer_that_a_refresh_overtook_takes_nothing_back() {
+    let mut server = Server::new().await;
+    let shown = server.device.reactor.subscribe(list()).await;
+    assert!(server.restates(&list(), &are(&[1, 2])).await, "{FOLLOWS_NO_MORE}");
+    server.answers(&list(), are(&[1])).await;
+    assert_eq!(notes(&shown), [1, 2]);
+
+    // The next change is one of what is held.
+    let (text, _) = server.asking(&list());
+    let change = json!({"base-version": 2, "added": row(3), "removed": [], "removed-entities": []});
+    server.refreshes(vec![json!({"instaql-query": text, "instaql-delta": change, "version": 3})]).await;
+    assert_eq!(notes(&shown), [1, 2, 3]);
+    assert_eq!(server.sent(&list()), ["asked"]);
+}
+
 /// The server failed an asking that is over. Nothing is wrong with the
 /// present one, whose answer is on its way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
