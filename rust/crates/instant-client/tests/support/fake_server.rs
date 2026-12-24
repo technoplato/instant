@@ -6,9 +6,10 @@
 //! │  instant-client's reactor, and lets a test close, drop or hang the socket,    │
 //! │  push refresh-ok frames, and script error and transact replies.               │
 //! │                                                                               │
-//! │  It listens on 127.0.0.1 only, on a port the OS picks, so no test that uses   │
-//! │  it leaves this machine. Its frames were checked against the real server's    │
-//! │  (init-ok, add-query-ok, refresh-ok, and error with `original-event`).        │
+//! │  It listens on 127.0.0.1 only, each on a port of its own, so no test that     │
+//! │  uses it leaves this machine or meets another test's. Its frames were checked │
+//! │  against the real server's (init-ok, add-query-ok, refresh-ok, and error with │
+//! │  `original-event`).                                                           │
 //! │                                                                               │
 //! │  WHY: before this, no test in the workspace opened a socket, so none covered  │
 //! │  a drop, a reconnect, two subscriptions or an error.                          │
@@ -21,6 +22,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -163,17 +165,29 @@ pub(crate) struct Mock {
 
 impl Mock {
     pub(crate) async fn start(opts: Opts) -> Mock {
-        Self::start_at("127.0.0.1:0".parse().unwrap(), opts).await
+        Self::start_at(Self::free_addr().await, opts).await
     }
 
     /// A loopback address nothing listens on: a client that connects to it is
-    /// refused, until a test starts a server there with `start_at`.
+    /// refused, until a test starts a server there with `start_at`, and again
+    /// once that one stops.
+    ///
+    /// Each is given once, and lies below the ports a system gives out by
+    /// itself (from 32768 on Linux, from 49152 on macOS). One of those, let go
+    /// of here, is soon another test's: Linux picks them at random.
     pub(crate) async fn free_addr() -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap()
+        static GIVEN: AtomicU32 = AtomicU32::new(0);
+        loop {
+            // Two processes that run side by side start far apart.
+            let nth = std::process::id().wrapping_mul(1_009).wrapping_add(GIVEN.fetch_add(1, Ordering::Relaxed));
+            let at = SocketAddr::from(([127, 0, 0, 1], 12_000 + (nth % 20_000) as u16));
+            if TcpListener::bind(at).await.is_ok() {
+                return at;
+            }
+        }
     }
 
-    /// Start on a given loopback address (port 0 lets the OS pick).
+    /// Start on a given loopback address.
     pub(crate) async fn start_at(at: SocketAddr, opts: Opts) -> Mock {
         assert!(at.ip().is_loopback(), "the fake server listens on loopback only");
         let listener = TcpListener::bind(at).await.unwrap();
