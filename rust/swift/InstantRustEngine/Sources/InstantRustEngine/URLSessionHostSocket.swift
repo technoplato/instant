@@ -1,5 +1,9 @@
 import Foundation
 
+#if canImport(FoundationNetworking)
+  import FoundationNetworking
+#endif
+
 /// Carries the Rust client's WebSocket on `URLSessionWebSocketTask`.
 ///
 /// ```text
@@ -36,7 +40,9 @@ public final class URLSessionHostSocket: NSObject, RustEngineHostSocket, URLSess
     super.init()
     // The same session the Swift client's own socket uses (InstantURLSessionLiveWebSocket).
     let configuration = URLSessionConfiguration.ephemeral
-    configuration.waitsForConnectivity = true
+    #if !os(Linux)  // nothing there can set it
+      configuration.waitsForConnectivity = true
+    #endif
     configuration.timeoutIntervalForRequest = 5
     configuration.timeoutIntervalForResource = 7 * 24 * 60 * 60
     let delegateQueue = OperationQueue()

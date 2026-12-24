@@ -1,5 +1,6 @@
-# Made by rust/scripts/build_instant_xcframework.sh from crates/instant-ffi.
+# Made by rust/scripts/build_instant_xcframework.sh, or build_instant_linux.sh, from crates/instant-ffi.
 /InstantRustFFI.xcframework/
+/InstantRustFFI.artifactbundle/
 /Sources/InstantRustEngine/Generated/
 /.build/
 /.swiftpm/
