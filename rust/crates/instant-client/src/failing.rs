@@ -80,7 +80,14 @@ impl QueryFailure {
 
 impl From<&ServerError> for QueryFailure {
     fn from(error: &ServerError) -> QueryFailure {
-        QueryFailure::new(error.of_a_query(), error.message.clone())
+        QueryFailure {
+            means: error.of_a_query(),
+            message: error.message.clone(),
+            status: error.status,
+            server_type: error.kind.clone(),
+            hint: error.hint.clone(),
+            trace_id: error.trace_id.clone(),
+        }
     }
 }
 
