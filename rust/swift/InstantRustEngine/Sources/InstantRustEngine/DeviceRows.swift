@@ -210,22 +210,34 @@ public struct DeviceScope: Sendable, Hashable {
     public var follow: [Follow]
     /// Which of the entities across the link to hand over for each entity one level up, when not all.
     public var page: DevicePage?
+    /// Optional column projection (`namespace/label` names) for entities reached across this link.
+    /// Nil hands over every fact held of each entity.
+    public var fields: [String]?
 
-    public init(attribute: String, reverse: Bool, follow: [Follow] = [], page: DevicePage? = nil) {
+    public init(
+      attribute: String, reverse: Bool, follow: [Follow] = [], page: DevicePage? = nil, fields: [String]? = nil
+    ) {
       self.attribute = attribute
       self.reverse = reverse
       self.follow = follow
       self.page = page
+      self.fields = fields
     }
 
-    /// The link with no page, here or below: every entity across it.
+    /// The link with no page and no field projection, here or below: every entity and fact across it.
     public var whole: Follow {
-      Follow(attribute: attribute, reverse: reverse, follow: follow.map(\.whole))
+      Follow(attribute: attribute, reverse: reverse, follow: follow.map(\.whole), fields: nil)
+    }
+
+    /// Whether a page is carried on this link or below.
+    public var isPaged: Bool {
+      page != nil || follow.contains(where: \.isPaged)
     }
 
     fileprivate var json: [String: Any] {
       var object: [String: Any] = ["attr": attribute, "reverse": reverse, "follow": follow.map(\.json)]
       if let page { object["page"] = page.json }
+      if let fields { object["fields"] = fields }
       return object
     }
   }
@@ -236,28 +248,32 @@ public struct DeviceScope: Sendable, Hashable {
   public var follow: [Follow]
   /// Which of those entities to hand over, when not all.
   public var page: DevicePage?
+  /// Optional column projection (`namespace/label` names) for entities of `namespace`.
+  /// Nil hands over every fact held of each entity.
+  public var fields: [String]?
   /// Hand over which entities the read reaches, and no fact of them: for a host that holds the rows and asks which
   /// are in the scope now.
   public var onlyIDs: Bool
 
   public init(
     namespace: String, filter: (attribute: String, value: String)? = nil, follow: [Follow] = [],
-    page: DevicePage? = nil, onlyIDs: Bool = false
+    page: DevicePage? = nil, fields: [String]? = nil, onlyIDs: Bool = false
   ) {
     self.namespace = namespace
     self.filter = filter
     self.follow = follow
     self.page = page
+    self.fields = fields
     self.onlyIDs = onlyIDs
   }
 
   /// Whether a page is carried, here or on a link.
-  public var isPaged: Bool { page != nil || follow.contains { $0 != $0.whole } }
+  public var isPaged: Bool { page != nil || follow.contains(where: \.isPaged) }
 
   public static func == (lhs: DeviceScope, rhs: DeviceScope) -> Bool {
     lhs.namespace == rhs.namespace && lhs.filter?.attribute == rhs.filter?.attribute
       && lhs.filter?.value == rhs.filter?.value && lhs.follow == rhs.follow && lhs.page == rhs.page
-      && lhs.onlyIDs == rhs.onlyIDs
+      && lhs.fields == rhs.fields && lhs.onlyIDs == rhs.onlyIDs
   }
 
   public func hash(into hasher: inout Hasher) {
@@ -266,6 +282,7 @@ public struct DeviceScope: Sendable, Hashable {
     hasher.combine(filter?.value)
     hasher.combine(follow)
     hasher.combine(page)
+    hasher.combine(fields)
     hasher.combine(onlyIDs)
   }
 
@@ -274,6 +291,7 @@ public struct DeviceScope: Sendable, Hashable {
     var object: [String: Any] = ["ns": namespace, "follow": follow.map(\.json)]
     if let filter { object["where"] = [filter.attribute, filter.value] }
     if let page { object["page"] = page.json }
+    if let fields { object["fields"] = fields }
     if onlyIDs { object["only"] = "ids" }
     let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
     return String(decoding: data, as: UTF8.self)
@@ -297,6 +315,21 @@ extension FfiStore {
   /// The entities `ids` name as this device holds them; `gone` names those it holds nothing of.
   public func deviceRows(ids: [String]) throws -> DeviceRows {
     try DeviceRows(decoding: deviceEntities(ids: ids))
+  }
+
+  /// The entities `ids` name as this device holds them, projected to `fields` (`namespace/label`) when non-nil.
+  /// Uses the ABI-compatible JSON channel on `deviceRead` and falls back to `deviceEntities` on older binaries.
+  public func deviceRows(ids: [String], fields: [String]?) throws -> DeviceRows {
+    guard let fields else { return try deviceRows(ids: ids) }
+    let payload: [String: Any] = ["ids": ids, "fields": fields]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+      return try deviceRows(ids: ids)
+    }
+    do {
+      return try DeviceRows(decoding: deviceRead(scopeJson: String(decoding: data, as: UTF8.self)))
+    } catch FfiError.BadInput(_) {
+      return try deviceRows(ids: ids)
+    }
   }
 }
 

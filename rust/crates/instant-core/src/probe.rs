@@ -4,8 +4,10 @@
 //! A cost test that reads wall time passes on a fast machine and fails on a
 //! slow or busy one. These count the work itself (how many times a row was
 //! compared against the rows already kept, how many times a store or the
-//! attribute catalog was copied whole, how many times a query was run), so the same test gives the
-//! same number everywhere.
+//! attribute catalog was copied whole, how many times a query was run, how many
+//! times a link of a changed row was compared with another triple, how many
+//! times an entity's triples were replaced), so the same test gives the same
+//! number everywhere.
 //!
 //! The counters exist only in test builds of this crate and in builds with
 //! the `test-counters` feature (which other crates' tests turn on). In any
@@ -22,6 +24,8 @@ mod counters {
         pub(super) static STORE_COPIES: Cell<u64> = const { Cell::new(0) };
         pub(super) static CATALOG_COPIES: Cell<u64> = const { Cell::new(0) };
         pub(super) static QUERY_RUNS: Cell<u64> = const { Cell::new(0) };
+        pub(super) static LINK_COMPARES: Cell<u64> = const { Cell::new(0) };
+        pub(super) static ROW_SETS: Cell<u64> = const { Cell::new(0) };
         pub(super) static QUERY_RUN_HOOK: RefCell<Option<Box<dyn Fn()>>> =
             const { RefCell::new(None) };
     }
@@ -63,6 +67,22 @@ pub(crate) fn count_query_run() {
     }
 }
 
+/// One link of a changed entity was compared with another triple, to find
+/// whether the link went or came (the index of who points at whom).
+#[inline(always)]
+pub(crate) fn count_link_compare() {
+    #[cfg(any(test, feature = "test-counters"))]
+    counters::LINK_COMPARES.with(|c| c.set(c.get() + 1));
+}
+
+/// One entity's triples were replaced in a store: each write step that
+/// changes an entity does it once, and so does loading the entity.
+#[inline(always)]
+pub(crate) fn count_row_set() {
+    #[cfg(any(test, feature = "test-counters"))]
+    counters::ROW_SETS.with(|c| c.set(c.get() + 1));
+}
+
 /// How many duplicate checks this thread has made since [`reset`].
 #[cfg(any(test, feature = "test-counters"))]
 pub fn dedup_probes() -> u64 {
@@ -88,6 +108,20 @@ pub fn query_runs() -> u64 {
     counters::QUERY_RUNS.with(|c| c.get())
 }
 
+/// How many times this thread has compared a link of a changed entity with
+/// another triple since [`reset`].
+#[cfg(any(test, feature = "test-counters"))]
+pub fn link_compares() -> u64 {
+    counters::LINK_COMPARES.with(|c| c.get())
+}
+
+/// How many times this thread has replaced an entity's triples in a store
+/// since [`reset`].
+#[cfg(any(test, feature = "test-counters"))]
+pub fn row_sets() -> u64 {
+    counters::ROW_SETS.with(|c| c.get())
+}
+
 /// Call `hook` on this thread each time a query starts to run, so a test can
 /// look at the state of the world at that moment. `None` removes it.
 #[cfg(any(test, feature = "test-counters"))]
@@ -102,4 +136,6 @@ pub fn reset() {
     counters::STORE_COPIES.with(|c| c.set(0));
     counters::CATALOG_COPIES.with(|c| c.set(0));
     counters::QUERY_RUNS.with(|c| c.set(0));
+    counters::LINK_COMPARES.with(|c| c.set(0));
+    counters::ROW_SETS.with(|c| c.set(0));
 }

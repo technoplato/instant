@@ -1581,13 +1581,46 @@ impl FfiStore {
     /// host that holds their rows.
     pub fn device_read(&self, scope_json: String) -> Result<Vec<u8>, FfiError> {
         self.called();
-        let scope = serde_json::from_str::<serde_json::Value>(&scope_json)
-            .ok()
-            .as_ref()
-            .and_then(instant_client::persist::device::Scope::from_json)
-            .ok_or_else(|| FfiError::BadInput {
-                message: "the scope is not {\"ns\": .., \"where\": [attr, value], \"follow\": [..]}".to_owned(),
-            })?;
+        let parsed = serde_json::from_str::<serde_json::Value>(&scope_json).map_err(|_| FfiError::BadInput {
+            message: "the scope is not {\"ns\": .., \"where\": [attr, value], \"follow\": [..]}".to_owned(),
+        })?;
+        // Projected entity-by-id read over the same ABI-stable JSON channel:
+        // `{"ids": ["..."], "fields": ["ns/attr", ...]}`.
+        if let Some(ids_val) = parsed.get("ids").and_then(serde_json::Value::as_array) {
+            let mut ids = Vec::with_capacity(ids_val.len());
+            for v in ids_val {
+                let Some(s) = v.as_str() else {
+                    return Err(FfiError::BadInput {
+                        message: "ids must be an array of strings".to_owned(),
+                    });
+                };
+                ids.push(s.to_owned());
+            }
+            let fields = match parsed.get("fields").and_then(serde_json::Value::as_array) {
+                Some(arr) => {
+                    let mut f = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        let Some(s) = v.as_str() else {
+                            return Err(FfiError::BadInput {
+                                message: "fields must be an array of strings".to_owned(),
+                            });
+                        };
+                        f.push(s.to_owned());
+                    }
+                    Some(f)
+                }
+                None => None,
+            };
+            let rows = self
+                .block(self.reactor.device_entities_projected(ids, fields))?
+                .map_err(store_error)?;
+            let mut out = Vec::new();
+            wire::encode_device_rows(&rows, &mut out);
+            return Ok(out);
+        }
+        let scope = instant_client::persist::device::Scope::from_json(&parsed).ok_or_else(|| FfiError::BadInput {
+            message: "the scope is not {\"ns\": .., \"where\": [attr, value], \"follow\": [..]}".to_owned(),
+        })?;
         let rows = self.block(self.reactor.device_read(scope))?.map_err(store_error)?;
         let mut out = Vec::new();
         wire::encode_device_rows(&rows, &mut out);
@@ -1599,6 +1632,22 @@ impl FfiStore {
     pub fn device_entities(&self, ids: Vec<String>) -> Result<Vec<u8>, FfiError> {
         self.called();
         let rows = self.block(self.reactor.device_entities(ids))?.map_err(store_error)?;
+        let mut out = Vec::new();
+        wire::encode_device_rows(&rows, &mut out);
+        Ok(out)
+    }
+
+    /// The entities `ids` name as this device holds them, projected to
+    /// `fields` (`namespace/label` names) when `Some`, as `IDR1`.
+    pub fn device_entities_projected(
+        &self,
+        ids: Vec<String>,
+        fields: Option<Vec<String>>,
+    ) -> Result<Vec<u8>, FfiError> {
+        self.called();
+        let rows = self
+            .block(self.reactor.device_entities_projected(ids, fields))?
+            .map_err(store_error)?;
         let mut out = Vec::new();
         wire::encode_device_rows(&rows, &mut out);
         Ok(out)

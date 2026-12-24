@@ -269,6 +269,61 @@ fn read_value(tag: u8, r: &mut Reader<'_>, depth: u32) -> Option<Value> {
     })
 }
 
+/// Skip a value inside an array or object without heap allocation.
+fn skip_value(tag: u8, r: &mut Reader<'_>, depth: u32) -> Option<()> {
+    match tag {
+        NULL | FALSE | TRUE => Some(()),
+        INT => {
+            r.varint()?;
+            Some(())
+        }
+        FLOAT => {
+            r.take(8)?;
+            Some(())
+        }
+        UUID => {
+            r.take(16)?;
+            Some(())
+        }
+        STR => {
+            let len = r.count()?;
+            r.take(len)?;
+            Some(())
+        }
+        ARRAY => {
+            if depth >= MAX_DEPTH {
+                return None;
+            }
+            let n = r.count()?;
+            for _ in 0..n {
+                let tag = r.byte()?;
+                skip_value(tag, r, depth + 1)?;
+            }
+            Some(())
+        }
+        OBJECT => {
+            if depth >= MAX_DEPTH {
+                return None;
+            }
+            let n = r.count()?;
+            for _ in 0..n {
+                let key_len = r.count()?;
+                r.take(key_len)?;
+                let tag = r.byte()?;
+                skip_value(tag, r, depth + 1)?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Skip a triple's encoded value without decoding or allocating.
+pub(super) fn skip_sval(r: &mut Reader<'_>) -> Option<()> {
+    let tag = r.byte()?;
+    skip_value(tag, r, 0)
+}
+
 /// A triple's value, or its time.
 pub(super) fn read_sval(r: &mut Reader<'_>) -> Option<SVal> {
     Some(match r.byte()? {

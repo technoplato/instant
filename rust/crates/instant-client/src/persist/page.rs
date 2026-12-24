@@ -69,7 +69,7 @@ use instant_core::compact::{Eid, SVal};
 use rusqlite::params;
 
 use super::codec::decode_eid;
-use super::device::{namespace_of, Entity, Fact, Follow, Over, Reading, Rows, Scope};
+use super::device::{namespace_of, DecodeMask, Entity, Fact, Follow, Over, Reading, Rows, Scope};
 use super::{Result, Tx};
 
 /// Past this many candidates a way of finding them is not the narrow one.
@@ -198,6 +198,16 @@ impl Page {
             order,
             keep,
         })
+    }
+
+    /// Every attribute this page's filter or order inspects on an entity.
+    pub(super) fn referenced_attrs(&self, into: &mut Vec<String>) {
+        if let Some(order) = &self.order {
+            into.push(order.attr.clone());
+        }
+        if let Some(pred) = &self.pred {
+            pred.referenced_attrs(into);
+        }
     }
 
     /// The attributes this page is read by an index of.
@@ -330,6 +340,24 @@ impl Pred {
             }
         }
         None
+    }
+
+    /// Every attribute referenced anywhere in this predicate.
+    pub(super) fn referenced_attrs(&self, into: &mut Vec<String>) {
+        match self {
+            Pred::Any => {}
+            Pred::And(parts) | Pred::Or(parts) => {
+                for part in parts {
+                    part.referenced_attrs(into);
+                }
+            }
+            Pred::Null { attr, .. }
+            | Pred::Held { attr, .. }
+            | Pred::Eq { attr, .. }
+            | Pred::Ne { attr, .. }
+            | Pred::In { attr, .. }
+            | Pred::Cmp { attr, .. } => into.push(attr.clone()),
+        }
     }
 
     /// The parts every one of which must hold.
@@ -1058,10 +1086,10 @@ enum Also<'a> {
 }
 
 impl Also<'_> {
-    fn holds(&self, facts: &[Fact]) -> bool {
+    fn holds(&self, facts: &[Fact], matched_ns: bool) -> bool {
         match self {
             Also::Root { ns, filter } => {
-                in_namespace(facts, ns)
+                (matched_ns || in_namespace(facts, ns))
                     && filter.is_none_or(|(attr, value)| {
                         facts
                             .iter()
@@ -1086,6 +1114,12 @@ impl Tx<'_> {
         let also = Also::Root {
             ns: &scope.ns,
             filter: scope.filter.as_ref(),
+        };
+        let root_mask = self.root_decode_mask(scope)?;
+        let root_out = if scope.only_ids {
+            Some(&[][..])
+        } else {
+            scope.fields.as_deref()
         };
 
         // The scope's own value is a way in, as it was before there were pages.
@@ -1117,7 +1151,7 @@ impl Tx<'_> {
         let narrow = best.as_ref().is_some_and(|(_, found)| *found <= NARROW);
         let mut kept: Option<Vec<(Eid, Vec<Fact>)>> = None;
         if !narrow {
-            kept = self.walk(page, &also, over)?;
+            kept = self.walk(page, &also, over, root_mask.as_ref())?;
         }
         let kept = match kept {
             Some(kept) => kept,
@@ -1134,17 +1168,16 @@ impl Tx<'_> {
                 }
                 // And what an unanswered write may have put in it.
                 candidates.extend(over.touched().cloned());
-                self.keep(candidates, page, &also, over)?
+                self.keep(candidates, page, &also, over, root_mask.as_ref())?
             }
         };
         let mut roots = Vec::with_capacity(kept.len());
         for (id, facts) in kept {
-            match reading.at.get(&id) {
-                Some(at) => roots.push(*at),
-                None => roots.push(reading.take(id, facts)),
-            }
+            let at = self.put_reading(&mut reading, id, facts, root_out, over)?;
+            roots.push(at);
         }
-        self.follow_paged(&roots, &scope.follow, over, &mut reading)?;
+        self.follow_paged(&roots, &scope.follow, scope.only_ids, over, &mut reading)?;
+        reading.finish(scope.only_ids);
         Ok(Rows {
             entities: reading.entities,
             gone: Vec::new(),
@@ -1158,6 +1191,7 @@ impl Tx<'_> {
         page: &Page,
         also: &Also<'_>,
         over: &Over,
+        mask: Option<&DecodeMask>,
     ) -> Result<Vec<(Eid, Vec<Fact>)>> {
         let bound = match (&page.order, page.keep) {
             (Some(order), Some(keep)) => Some((order, keep)),
@@ -1171,10 +1205,10 @@ impl Tx<'_> {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let Some(facts) = self.state(&id, over)? else {
+            let Some((facts, matched_ns)) = self.state_projected(&id, over, mask)? else {
                 continue;
             };
-            if !also.holds(&facts) {
+            if !also.holds(&facts, matched_ns) {
                 continue;
             }
             let passed = match &page.pred {
@@ -1212,7 +1246,7 @@ impl Tx<'_> {
                     break;
                 }
                 last = Some(place);
-                if let Some(facts) = self.state(&id, over)? {
+                if let Some((facts, _)) = self.state_projected(&id, over, mask)? {
                     kept.push((id, facts));
                 }
             }
@@ -1229,6 +1263,7 @@ impl Tx<'_> {
         page: &Page,
         also: &Also<'_>,
         over: &Over,
+        mask: Option<&DecodeMask>,
     ) -> Result<Option<Vec<(Eid, Vec<Fact>)>>> {
         let (Some(order), Some(keep)) = (&page.order, page.keep) else {
             return Ok(None);
@@ -1294,7 +1329,7 @@ impl Tx<'_> {
             order: page.order.clone(),
             keep: Some(0),
         };
-        let mut kept = self.keep(aside, &uncounted, also, over)?;
+        let mut kept = self.keep(aside, &uncounted, also, over, mask)?;
         let mut taken: HashSet<Eid> = kept.iter().map(|(id, _)| id.clone()).collect();
 
         let mut counted = 0usize;
@@ -1348,14 +1383,14 @@ impl Tx<'_> {
                 if over.touches(&id) || taken.contains(&id) {
                     continue;
                 }
-                let Some(facts) = self.device_entity(e)?.map(|entity| entity.facts) else {
+                let Some((facts, matched_ns)) = self.device_entity_projected(e, mask)? else {
                     continue;
                 };
                 // An entity under several keys is read at the one its value in effect has.
                 if place(order, &id, &facts).map(|place| place.key()).as_ref() != Some(k) {
                     continue;
                 }
-                if !also.holds(&facts) {
+                if !also.holds(&facts, matched_ns) {
                     continue;
                 }
                 let passed = match &page.pred {
@@ -1381,15 +1416,22 @@ impl Tx<'_> {
         &mut self,
         parents: &[usize],
         follows: &[Follow],
+        only_ids: bool,
         over: &Over,
         reading: &mut Reading,
     ) -> Result<()> {
         for follow in follows {
             let Some(page) = &follow.page else {
                 // Every entity across the link, as before.
-                let children = self.across(parents, follow, over, reading)?;
-                self.follow_paged(&children, &follow.follow, over, reading)?;
+                let children = self.across(parents, follow, only_ids, over, reading)?;
+                self.follow_paged(&children, &follow.follow, only_ids, over, reading)?;
                 continue;
+            };
+            let child_mask = self.follow_decode_mask(follow, only_ids)?;
+            let child_out = if only_ids {
+                Some(&[][..])
+            } else {
+                follow.fields.as_deref()
             };
             let attr = if follow.reverse {
                 self.known_name(&follow.attr)?
@@ -1425,17 +1467,14 @@ impl Tx<'_> {
                 } else {
                     Also::Nothing
                 };
-                for (id, facts) in self.keep(candidates, page, &also, over)? {
-                    let at = match reading.at.get(&id) {
-                        Some(at) => *at,
-                        None => reading.take(id, facts),
-                    };
+                for (id, facts) in self.keep(candidates, page, &also, over, child_mask.as_ref())? {
+                    let at = self.put_reading(reading, id, facts, child_out, over)?;
                     if among.insert(at) {
                         children.push(at);
                     }
                 }
             }
-            self.follow_paged(&children, &follow.follow, over, reading)?;
+            self.follow_paged(&children, &follow.follow, only_ids, over, reading)?;
         }
         Ok(())
     }

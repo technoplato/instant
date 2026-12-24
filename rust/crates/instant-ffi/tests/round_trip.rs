@@ -556,6 +556,30 @@ fn what_the_device_holds_is_read_with_no_query_open_and_its_changes_are_named() 
     assert_eq!(by_ids.entities.len(), 1);
     assert_eq!(by_ids.gone, ["t9"]);
 
+    // Column projection over scope `device_read`, ABI-compatible ids JSON, and `device_entities_projected`.
+    let proj_scope = json!({"ns": "todos", "fields": ["todos/title"], "follow": []}).to_string();
+    let proj_rows = wire::decode_device_rows(&store.device_read(proj_scope).unwrap()).unwrap();
+    assert_eq!(proj_rows.entities.len(), 2);
+    assert!(proj_rows.entities.iter().all(|(_, f)| f.len() == 1 && f[0].0 == "todos/title"));
+
+    let proj_ids_json = json!({"ids": ["t1", "t9"], "fields": ["todos/status"]}).to_string();
+    let proj_ids = wire::decode_device_rows(&store.device_read(proj_ids_json).unwrap()).unwrap();
+    assert_eq!(proj_ids.entities.len(), 1);
+    assert_eq!(proj_ids.gone, ["t9"]);
+    assert_eq!(proj_ids.entities[0].1.len(), 1);
+    assert_eq!(proj_ids.entities[0].1[0].0, "todos/status");
+
+    let proj_direct = wire::decode_device_rows(
+        &store
+            .device_entities_projected(vec!["t2".into(), "t9".into()], Some(vec!["todos/title".into()]))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(proj_direct.entities.len(), 1);
+    assert_eq!(proj_direct.gone, ["t9"]);
+    assert_eq!(proj_direct.entities[0].1.len(), 1);
+    assert_eq!(proj_direct.entities[0].1[0].0, "todos/title");
+
     // A scope that is not one is refused, not read as everything.
     assert!(matches!(store.device_read("[]".to_owned()), Err(FfiError::BadInput { .. })));
     store.close();

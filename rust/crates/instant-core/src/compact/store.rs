@@ -119,18 +119,33 @@ struct Layer {
     reads_the_store: bool,
 }
 
-/// How many changed entities a store notes between two readings of
-/// [`CompactStore::take_changes`]. A change of more is not one to patch an
-/// answer from: the query is run whole, which costs about the same.
+/// The fewest changed entities a store notes between two readings of
+/// [`CompactStore::take_changes`]: a small store notes this many whatever
+/// its size.
 pub const CHANGES_KEPT: usize = 64;
+
+/// How many changed entities a store of `entity_count` entities notes
+/// between two readings of [`CompactStore::take_changes`]: half of them,
+/// and never fewer than [`CHANGES_KEPT`]. Past that the store stops noting,
+/// and a kept answer is found whole.
+///
+/// The note of a change is the entity's triples as they were, shared, not
+/// copied: a store that notes half its entities holds no more than half of
+/// itself twice. Whether a burst the store did note is worth following is
+/// for the kept answer to say, which knows how many rows it keeps
+/// (`IncrementalQuery`).
+#[inline]
+pub fn adaptive_change_cap(entity_count: usize) -> usize {
+    (entity_count / 2).max(CHANGES_KEPT)
+}
 
 /// The entities that changed since a kept answer was last brought in step.
 #[derive(Default)]
 struct Changes {
     /// Each changed entity's triples as they were then (`None`: it had none).
     before: HashMap<Eid, Option<Datoms>>,
-    /// More than [`CHANGES_KEPT`] entities changed, or the store was rebuilt:
-    /// which ones is no longer known.
+    /// More than the adaptive cap of entities changed, or the store was
+    /// rebuilt: which ones is no longer known.
     lost: bool,
 }
 
@@ -143,11 +158,11 @@ impl Changes {
     }
 
     #[inline]
-    fn note(&mut self, id: &Eid, old: &Option<Datoms>) {
+    fn note(&mut self, id: &Eid, old: &Option<Datoms>, entity_count: usize) {
         if self.lost || self.before.contains_key(id) {
             return;
         }
-        if self.before.len() >= CHANGES_KEPT {
+        if self.before.len() >= adaptive_change_cap(entity_count) {
             self.lost = true;
             self.before.clear();
             return;
@@ -528,6 +543,7 @@ impl CompactStore {
     /// kept in step here, and when a pending write is on top, the write's
     /// record of what the entity was. Returns what the entity held before.
     fn set_entity(&mut self, id: &Eid, new: Option<Datoms>, seen: u32) -> Option<Datoms> {
+        crate::probe::count_row_set();
         let old = self.put_entity(id, new, seen);
         if let Some(layer) = self.layers.last_mut() {
             if !layer.entities.contains_key(id) {
@@ -561,42 +577,72 @@ impl CompactStore {
                 recording.insert(id.clone(), old.clone());
             }
         }
+        let entity_count = self.entities.len();
         if let Some(changes) = &mut self.changes {
-            changes.note(id, &old);
+            changes.note(id, &old, entity_count);
         }
         self.relink(id, old.as_deref().unwrap_or(&[]), new.as_deref().unwrap_or(&[]));
         old
     }
 
     /// Bring the reverse-link index in step with an entity's change.
+    ///
+    /// Both rows are sorted by attribute and then by value (the rule of
+    /// [`Datoms`]), so their links are walked side by side, once: a link only
+    /// in the old row is taken off the index, a link only in the new row is
+    /// put on, a link in both is left alone. That is one comparison a link.
+    /// Looking each link up in the whole other row was links times triples:
+    /// 360,000 comparisons for a change that moved no link of 600.
+    ///
+    /// The index is left exactly as the lookups left it, order within a list
+    /// included: links are taken off in the old row's order as the walk
+    /// meets them, and the new ones are put on after it, in the new row's
+    /// order.
+    ///
+    /// A pair the walk fails to match (the order calls two values equal that
+    /// `==` does not, or a row that is not sorted) is taken off and put on
+    /// again, which leaves the same entry in the list.
     fn relink(&mut self, id: &Eid, old: &[Datom], new: &[Datom]) {
-        let is_ref = &self.attr_is_ref;
-        let links = |datoms: &[Datom]| datoms.iter().any(|d| is_ref[d.a as usize]);
-        if !links(old) && !links(new) {
+        use std::cmp::Ordering;
+
+        // The same row put back: nothing went and nothing came.
+        if std::ptr::eq(old, new) {
             return;
         }
-        for gone in old.iter().filter(|d| self.attr_is_ref[d.a as usize]) {
-            if new.iter().any(|d| d.a == gone.a && d.v == gone.v) {
-                continue;
-            }
-            let target = link_target(&gone.v);
-            if let Some(list) = self.links.get_mut(&target) {
-                if let Some(at) = list.iter().position(|(a, e)| *a == gone.a && e == id) {
-                    list.swap_remove(at);
+        let is_ref = &self.attr_is_ref;
+        let mut was = old.iter().filter(|d| is_ref[d.a as usize]).peekable();
+        let mut now = new.iter().filter(|d| is_ref[d.a as usize]).peekable();
+        let mut came: Vec<&Datom> = Vec::new();
+        loop {
+            let (order, kept) = match (was.peek(), now.peek()) {
+                (None, None) => break,
+                (Some(_), None) => (Ordering::Less, false),
+                (None, Some(_)) => (Ordering::Greater, false),
+                (Some(gone), Some(come)) => {
+                    crate::probe::count_link_compare();
+                    let order = gone.a.cmp(&come.a).then_with(|| gone.v.cmp(&come.v));
+                    (order, order == Ordering::Equal && gone.v == come.v)
                 }
-                if list.is_empty() {
-                    self.links.remove(&target);
+            };
+            // The old row's link is next in order, or is the new row's.
+            if order != Ordering::Greater {
+                if let Some(gone) = was.next() {
+                    if !kept {
+                        unlink(&mut self.links, id, gone);
+                    }
+                }
+            }
+            // The new row's link is next in order, or is the old row's.
+            if order != Ordering::Less {
+                if let Some(come) = now.next() {
+                    if !kept {
+                        came.push(come);
+                    }
                 }
             }
         }
-        for added in new.iter().filter(|d| self.attr_is_ref[d.a as usize]) {
-            if old.iter().any(|d| d.a == added.a && d.v == added.v) {
-                continue;
-            }
-            self.links
-                .entry(link_target(&added.v))
-                .or_default()
-                .push((added.a, id.clone()));
+        for come in came {
+            self.links.entry(link_target(&come.v)).or_default().push((come.a, id.clone()));
         }
     }
 
@@ -1095,7 +1141,7 @@ impl CompactStore {
     /// ([`super::query::IncrementalQuery`]), at the cost of what changed.
     ///
     /// Noting costs one lookup for an entity that changes, and stops by
-    /// itself past [`CHANGES_KEPT`] entities.
+    /// itself past [`adaptive_change_cap`] entities.
     pub fn watch_changes(&mut self) {
         self.changes = Some(Changes::default());
     }
@@ -1110,8 +1156,8 @@ impl CompactStore {
     /// (`None`: it had none). An entity that changed and changed back is
     /// named too; its triples now say so.
     ///
-    /// `None` when nothing was being noted, when more than [`CHANGES_KEPT`]
-    /// entities changed, or when the store was rebuilt: the caller reads the
+    /// `None` when nothing was being noted, when more entities changed than
+    /// [`adaptive_change_cap`] allows, or when the store was rebuilt: the caller reads the
     /// store whole and calls [`Self::watch_changes`] again.
     pub fn take_changes(&mut self) -> Option<Vec<(Eid, Option<Datoms>)>> {
         let changes = self.changes.as_mut()?;
@@ -1697,6 +1743,20 @@ fn step_reads_the_store(step: &[Value]) -> bool {
     }
 }
 
+/// Whether a step changes the entity it names by its id and nothing else,
+/// and reads nothing else to do it: it adds, retracts or merges a triple of
+/// that entity, with no lookup and no mode. A write made only of such steps
+/// leaves every entity it does not name as it was, whatever the store holds
+/// of them, so what it does to one entity can be kept while the others
+/// change ([`step_reads_the_store`] says what the other kinds read).
+pub fn step_writes_one_entity(step: &[Value]) -> bool {
+    matches!(
+        step.first().and_then(Value::as_str),
+        Some("add-triple" | "retract-triple" | "deep-merge-triple")
+    ) && step.get(1).is_some_and(Value::is_string)
+        && !step_reads_the_store(step)
+}
+
 /// How many steps from the start of `steps` are plain `add-triple`s of one
 /// entity: its id a string, no lookup, no mode.
 fn plain_adds_of_one_entity(steps: &[&Vec<Value>]) -> usize {
@@ -1718,6 +1778,19 @@ fn plain_adds_of_one_entity(steps: &[&Vec<Value>]) -> usize {
 /// The entity a link's value points at.
 fn link_target(v: &SVal) -> Eid {
     v.to_eid()
+}
+
+/// Take one link of `id`'s off the index of who points at whom.
+fn unlink(links: &mut HashMap<Eid, Vec<(AttrSym, Eid)>>, id: &Eid, gone: &Datom) {
+    let target = link_target(&gone.v);
+    if let Some(list) = links.get_mut(&target) {
+        if let Some(at) = list.iter().position(|(a, e)| *a == gone.a && e == id) {
+            list.swap_remove(at);
+        }
+        if list.is_empty() {
+            links.remove(&target);
+        }
+    }
 }
 
 /// Put a triple among an entity's: one with the same attribute and an equal

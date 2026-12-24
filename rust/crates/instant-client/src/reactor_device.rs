@@ -23,9 +23,9 @@ use instant_core::compact::{CompactDiff, Eid};
 use instant_core::value::Value as CoreValue;
 use tokio::sync::watch;
 
-use super::{writes, PendingMutation, Reactor, ReactorState};
+use super::{PendingMutation, Reactor, ReactorState};
 use crate::error::{ClientError, Result};
-use crate::persist::device::{Brought, Coverage, Kept, Over, Rows, Scope};
+use crate::persist::device::{Brought, Coverage, Kept, Laying, Over, Rows, Scope};
 use crate::persist::Tx;
 
 /// How many changed entities are named. Past it, the answer is that any may
@@ -213,37 +213,43 @@ pub(super) fn gather(s: &mut ReactorState, hash: &str, removed: &[Eid]) -> Optio
     })
 }
 
-/// The catalog the unanswered writes are read by, and the steps of each
-/// that `which` picks, oldest first: read as a query's answer reads them
+/// The catalog the unanswered writes are read by, every one of them as a
+/// read lays it ([`PendingMutation::laying`]), oldest first, and of each
+/// whether `which` picks it: read as a query's answer reads them
 /// ([`Reactor::recompute_queries`]).
+///
+/// Each write is handed over as the same shared thing every time, so
+/// nothing of a write is copied here, and the store knows the writes it
+/// has laid before ([`Tx::lay_over_kept`]).
 fn pending_steps(
     s: &ReactorState,
     mut which: impl FnMut(&PendingMutation) -> bool,
-) -> Option<(AttrsStore, Vec<Vec<Vec<CoreValue>>>)> {
+) -> Option<(AttrsStore, Vec<Arc<Laying>>, Vec<bool>)> {
     let declared = s.attrs_store.is_none();
     let attrs = s.attrs_store.as_ref().or(s.declared_attrs.as_ref())?.clone();
-    let mut steps = Vec::new();
-    for mutation in s.pending_mutations.iter().filter(|m| which(m)) {
-        if !declared {
-            steps.push(mutation.tx_steps.clone());
-            continue;
-        }
-        match crate::named_attrs::resolve(&mutation.tx_steps_json, &attrs) {
-            Ok(Some(named)) => steps.push(writes::core_steps(&named)),
-            Ok(None) => steps.push(mutation.tx_steps.clone()),
-            Err(_) => {}
-        }
+    let mut writes = Vec::with_capacity(s.pending_mutations.len());
+    let mut picked = Vec::with_capacity(s.pending_mutations.len());
+    for mutation in s.pending_mutations.iter() {
+        let Some(laying) = mutation.laying(declared.then_some(&attrs)) else { continue };
+        writes.push(laying);
+        picked.push(which(mutation));
     }
-    Some((attrs, steps))
+    Some((attrs, writes, picked))
 }
 
 /// The server took the writes `members` names: they go into the device's
 /// copy. Called while they are still in the line.
 pub(super) fn took(s: &mut ReactorState, members: &[String]) {
     let Some(durable) = s.writes.durable.clone() else { return };
-    let Some((mut attrs, steps)) = pending_steps(s, |m| members.contains(&m.client_event_id)) else {
+    let Some((mut attrs, writes, taken)) = pending_steps(s, |m| members.contains(&m.client_event_id)) else {
         return;
     };
+    let steps: Vec<Vec<Vec<CoreValue>>> = writes
+        .iter()
+        .zip(&taken)
+        .filter(|(_, taken)| **taken)
+        .map(|(write, _)| write.steps.clone())
+        .collect();
     if steps.is_empty() {
         return;
     }
@@ -289,16 +295,30 @@ impl Reactor {
     /// device's writes, with the writes it has not answered laid on top.
     /// Nothing is asked of the server.
     pub async fn device_read(&self, scope: Scope) -> Result<Rows> {
-        self.read_device(None, Some(scope)).await
+        self.read_device(None, None, Some(scope)).await
     }
 
     /// The entities `ids` name, as this device holds them
     /// ([`Reactor::device_read`]); `gone` names those it holds nothing of.
     pub async fn device_entities(&self, ids: Vec<String>) -> Result<Rows> {
-        self.read_device(Some(ids), None).await
+        self.read_device(Some(ids), None, None).await
     }
 
-    async fn read_device(&self, ids: Option<Vec<String>>, scope: Option<Scope>) -> Result<Rows> {
+    /// The entities `ids` name, projected to `fields` (`namespace/label`) when `Some`.
+    pub async fn device_entities_projected(
+        &self,
+        ids: Vec<String>,
+        fields: Option<Vec<String>>,
+    ) -> Result<Rows> {
+        self.read_device(Some(ids), fields, None).await
+    }
+
+    async fn read_device(
+        &self,
+        ids: Option<Vec<String>>,
+        fields: Option<Vec<String>>,
+        scope: Option<Scope>,
+    ) -> Result<Rows> {
         let wait = {
             let s = self.state.read().await;
             let durable = s
@@ -348,13 +368,17 @@ impl Reactor {
             }
             durable.begin_read(move |tx| {
                 let also: &[Eid] = ids.as_deref().unwrap_or(&[]);
-                let over = match pending {
-                    Some((mut attrs, steps)) if !steps.is_empty() => tx.lay_over(&mut attrs, &steps, also)?,
-                    _ => Over::nothing(),
+                // Every waiting write is handed over, and which of them
+                // this read asked for: the store keeps what it laid.
+                let kept = match pending {
+                    Some((mut attrs, writes, picked)) => Some(tx.lay_over_kept(&mut attrs, &writes, &picked, also)?),
+                    None => None,
                 };
+                let nothing = Over::nothing();
+                let over: &Over = kept.as_deref().unwrap_or(&nothing);
                 match (&ids, &scope) {
-                    (Some(ids), _) => tx.device_entities(ids, &over),
-                    (None, Some(scope)) => tx.device_read(scope, &over),
+                    (Some(ids), _) => tx.device_entities_projected(ids, fields.as_deref(), over),
+                    (None, Some(scope)) => tx.device_read(scope, over),
                     (None, None) => Ok(Rows::default()),
                 }
             })

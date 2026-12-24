@@ -922,8 +922,14 @@ fn note_queries() -> Vec<(&'static str, Value, Option<Value>)> {
             val!({"notes": {"$": {"order": {"serverCreatedAt": "asc"}, "last": 8}}}),
             Some(page(cursor(1, 1_000_001), cursor(9, 1_000_009), false)),
         ),
-        // Not kept in step (a row is not decided by its own triples): run whole each time.
+        // 1-hop linked queries: kept in step via the 1-hop parent-child link index.
         ("with their owners", val!({"notes": {"owner": {}}}), None),
+        (
+            "users with their newest notes",
+            val!({"users": {"$": {"order": {"handle": "asc"}}, "notes": {"$": {"order": {"n": "desc"}, "limit": 3}}}}),
+            None,
+        ),
+        // Cross-entity `where` filters: run whole each time.
         ("by their owner's handle", val!({"notes": {"$": {"where": {"owner.handle": "alice"}}}}), None),
         ("users with a note that is done", val!({"users": {"$": {"where": {"notes.done": true}}}}), None),
     ]
@@ -1124,7 +1130,31 @@ fn some_change(rng: &mut Rng, clock: &mut i64, next_write: &mut u64, on: &mut Ve
             Change::DropPending
         }
         23 if rng.below(4) == 0 => Change::PageMoves(t),
-        _ => Change::Nothing,
+        // Also mutate users & note->owner links to stress 1-hop forward & reverse link indexes.
+        _ => match rng.below(3) {
+            0 => {
+                let user = if rng.below(2) == 0 { "user-1" } else { "user-2" };
+                let handle = if rng.below(2) == 0 { "alice" } else { "bob" };
+                Change::Delta(compact::TriplesDelta {
+                    base_version: 1,
+                    added: vec![vec![val!(user), val!("a-user-handle"), val!(handle), Value::Int(t)]],
+                    ..Default::default()
+                })
+            }
+            1 => {
+                let id = note_id(rng.below(NOTES));
+                let owner = if rng.below(2) == 0 { "user-1" } else { "user-2" };
+                Change::Delta(compact::TriplesDelta {
+                    base_version: 1,
+                    added: vec![
+                        vec![val!(id.as_str()), val!("a-note-id"), val!(id.as_str()), Value::Int(t)],
+                        vec![val!(id.as_str()), val!("a-note-owner"), val!(owner), Value::Int(t)],
+                    ],
+                    ..Default::default()
+                })
+            }
+            _ => Change::Nothing,
+        },
     }
 }
 
@@ -1265,7 +1295,7 @@ fn an_answer_kept_in_step_is_the_query_run_whole_after_every_change() {
         let (patched, same, whole) = totals[name];
         let kept = !matches!(
             name,
-            "with their owners" | "by their owner's handle" | "users with a note that is done"
+            "by their owner's handle" | "users with a note that is done"
         );
         if kept {
             assert!(
@@ -1329,4 +1359,160 @@ fn a_delta_of_one_row_patches_the_answer_and_runs_no_query() {
     );
     assert!(kept.refresh(&mut store, &mut attrs.clone(), None, &q).is_none());
     assert_eq!(kept.whole_runs(), 1);
+}
+
+/// 1-hop forward & reverse link queries stay incremental across parent updates,
+/// child updates, link reassignments, and deletions; and a burst of 100 or of
+/// 300 changes over 10,000 rows is followed by its changes (`whole_runs == 1`),
+/// while one of more changes than half the rows kept is found whole.
+#[test]
+fn one_hop_links_and_adaptive_bursts_patch_incrementally_with_exact_parity() {
+    let attrs = notes_world();
+    let mut initial = Vec::new();
+    for (u, handle) in [("user-1", "alice"), ("user-2", "bob")] {
+        initial.push(vec![val!(u), val!("a-user-id"), val!(u), Value::Int(900_000)]);
+        initial.push(vec![val!(u), val!("a-user-handle"), val!(handle), Value::Int(900_000)]);
+    }
+    for i in 0..40 {
+        let id = note_id(i);
+        let owner = if i % 2 == 0 { "user-1" } else { "user-2" };
+        initial.push(vec![val!(id.as_str()), val!("a-note-id"), val!(id.as_str()), Value::Int(1_000_000 + i as i64)]);
+        initial.push(vec![val!(id.as_str()), val!("a-note-n"), Value::Int(i as i64), Value::Int(1_000_000 + i as i64)]);
+        initial.push(vec![val!(id.as_str()), val!("a-note-text"), val!("initial"), Value::Int(1_000_000 + i as i64)]);
+        initial.push(vec![val!(id.as_str()), val!("a-note-owner"), val!(owner), Value::Int(1_000_000 + i as i64)]);
+    }
+    initial.sort_by(|a, b| a[0].cmp(&b[0]));
+
+    // 1. Forward 1-hop link (`notes -> owner`)
+    let q_fwd = val!({"notes": {"$": {"order": {"n": "desc"}, "limit": 10}, "owner": {}}});
+    let mut store_fwd = CompactStore::from_triples(&attrs, &initial, Some(true), None);
+    let mut kept_fwd = compact::IncrementalQuery::new();
+    let first = kept_fwd.refresh(&mut store_fwd, &mut attrs.clone(), None, &q_fwd).unwrap();
+    assert!(kept_fwd.is_kept());
+    assert_eq!(kept_fwd.whole_runs(), 1);
+    assert_same_answer(&first, &compact::query(&store_fwd, &mut attrs.clone(), None, &q_fwd), "fwd", "initial", "whole");
+
+    // Rename child (user-1 -> alice-2): patches all referencing visible parents without whole run!
+    store_fwd.apply_delta(
+        &attrs,
+        &compact::TriplesDelta {
+            base_version: 1,
+            added: vec![vec![val!("user-1"), val!("a-user-handle"), val!("alice-2"), Value::Int(2_000_001)]],
+            ..Default::default()
+        },
+    );
+    let after_child = kept_fwd.refresh(&mut store_fwd, &mut attrs.clone(), None, &q_fwd).expect("child changed");
+    assert_eq!(kept_fwd.whole_runs(), 1);
+    assert_same_answer(&after_child, &compact::query(&store_fwd, &mut attrs.clone(), None, &q_fwd), "fwd", "child rename", "whole");
+
+    // Reassign top note's owner from user-2 to user-1.
+    let top_note = note_id(39);
+    store_fwd.apply_delta(
+        &attrs,
+        &compact::TriplesDelta {
+            base_version: 2,
+            added: vec![vec![val!(top_note.as_str()), val!("a-note-owner"), val!("user-1"), Value::Int(2_000_002)]],
+            ..Default::default()
+        },
+    );
+    let after_relink = kept_fwd.refresh(&mut store_fwd, &mut attrs.clone(), None, &q_fwd).expect("relink changed");
+    assert_eq!(kept_fwd.whole_runs(), 1);
+    assert_same_answer(&after_relink, &compact::query(&store_fwd, &mut attrs.clone(), None, &q_fwd), "fwd", "relink", "whole");
+
+    // 2. Reverse 1-hop link (`users -> top 3 notes`)
+    let q_rev = val!({"users": {"$": {"order": {"handle": "asc"}}, "notes": {"$": {"order": {"n": "desc"}, "limit": 3}}}});
+    let mut store_rev = CompactStore::from_triples(&attrs, &initial, Some(true), None);
+    let mut kept_rev = compact::IncrementalQuery::new();
+    let first_rev = kept_rev.refresh(&mut store_rev, &mut attrs.clone(), None, &q_rev).unwrap();
+    assert!(kept_rev.is_kept());
+    assert_eq!(kept_rev.whole_runs(), 1);
+    assert_same_answer(&first_rev, &compact::query(&store_rev, &mut attrs.clone(), None, &q_rev), "rev", "initial", "whole");
+
+    // Update a note far below the top 3 of user-1 -> answer does NOT change (`None`) and `whole_runs` stays 1!
+    let low_note = note_id(0);
+    store_rev.apply_delta(
+        &attrs,
+        &compact::TriplesDelta {
+            base_version: 1,
+            added: vec![vec![val!(low_note.as_str()), val!("a-note-text"), val!("below fold"), Value::Int(2_000_003)]],
+            ..Default::default()
+        },
+    );
+    assert!(kept_rev.refresh(&mut store_rev, &mut attrs.clone(), None, &q_rev).is_none());
+    assert_eq!(kept_rev.whole_runs(), 1);
+
+    // Promote that note above every other note -> enters top 3 of user-1 incrementally!
+    store_rev.apply_delta(
+        &attrs,
+        &compact::TriplesDelta {
+            base_version: 2,
+            added: vec![vec![val!(low_note.as_str()), val!("a-note-n"), Value::Int(999), Value::Int(2_000_004)]],
+            ..Default::default()
+        },
+    );
+    let after_promote = kept_rev.refresh(&mut store_rev, &mut attrs.clone(), None, &q_rev).expect("promoted");
+    assert_eq!(kept_rev.whole_runs(), 1);
+    assert_same_answer(&after_promote, &compact::query(&store_rev, &mut attrs.clone(), None, &q_rev), "rev", "promote", "whole");
+
+    // 3. Bursts over N=10,000: following a change costs about what finding
+    //    one row whole does, so 100 and 300 changed entities are followed
+    //    (`whole_runs == 1`), and 6,000, more than half the rows kept, are
+    //    not (`whole_runs == 2`).
+    let post_attrs = world();
+    let mut big_store = CompactStore::from_triples(&post_attrs, &lines(10_000), None, None);
+    let q_big = val!({"posts": {"$": {"order": {"serverCreatedAt": "desc"}, "limit": 50}}});
+    let mut kept_big = compact::IncrementalQuery::new();
+    let _ = kept_big.refresh(&mut big_store, &mut post_attrs.clone(), None, &q_big).unwrap();
+    assert_eq!(kept_big.whole_runs(), 1);
+
+    let mut burst_100 = Vec::new();
+    for i in 10_000..10_100i64 {
+        let id = format!("9b9f87d9-71cf-4756-9f48-5b86{i:08x}");
+        burst_100.extend(line(&id, i, "adaptive burst line over twenty-two bytes"));
+    }
+    big_store.apply_delta(
+        &post_attrs,
+        &compact::TriplesDelta {
+            base_version: 1,
+            added: burst_100,
+            ..Default::default()
+        },
+    );
+    let after_100 = kept_big.refresh(&mut big_store, &mut post_attrs.clone(), None, &q_big).expect("100 burst");
+    assert_eq!(kept_big.whole_runs(), 1, "100 dirty entities on 10k store must stay incremental");
+    assert_same_answer(&after_100, &compact::query(&big_store, &mut post_attrs.clone(), None, &q_big), "adaptive", "100 burst", "whole");
+
+    let mut burst_300 = Vec::new();
+    for i in 10_100..10_400i64 {
+        let id = format!("9b9f87d9-71cf-4756-9f48-5b86{i:08x}");
+        burst_300.extend(line(&id, i, "large burst line over twenty-two bytes"));
+    }
+    big_store.apply_delta(
+        &post_attrs,
+        &compact::TriplesDelta {
+            base_version: 2,
+            added: burst_300,
+            ..Default::default()
+        },
+    );
+    let after_300 = kept_big.refresh(&mut big_store, &mut post_attrs.clone(), None, &q_big).expect("300 burst");
+    assert_eq!(kept_big.whole_runs(), 1, "300 changed entities over 10,400 rows are followed by their changes");
+    assert_same_answer(&after_300, &compact::query(&big_store, &mut post_attrs.clone(), None, &q_big), "adaptive", "300 burst", "whole");
+
+    let mut burst_6000 = Vec::new();
+    for i in 10_400..16_400i64 {
+        let id = format!("9b9f87d9-71cf-4756-9f48-5b86{i:08x}");
+        burst_6000.extend(line(&id, i, "a burst of more than half the rows kept"));
+    }
+    big_store.apply_delta(
+        &post_attrs,
+        &compact::TriplesDelta {
+            base_version: 3,
+            added: burst_6000,
+            ..Default::default()
+        },
+    );
+    let after_6000 = kept_big.refresh(&mut big_store, &mut post_attrs.clone(), None, &q_big).expect("6000 burst");
+    assert_eq!(kept_big.whole_runs(), 2, "more changes than half the rows kept: the query is run whole");
+    assert_same_answer(&after_6000, &compact::query(&big_store, &mut post_attrs.clone(), None, &q_big), "adaptive", "6000 burst", "whole");
 }

@@ -206,16 +206,36 @@ fn put_sval(out: &mut Vec<u8>, value: &SVal) {
 
 /// Entities of the device's own copy, as `IDR1`.
 pub fn encode_device_rows(rows: &instant_client::persist::device::Rows, out: &mut Vec<u8>) {
+    encode_device_rows_projected(rows, None, out);
+}
+
+/// Entities of the device's own copy, as `IDR1`, optionally projecting each
+/// entity's facts down to `allowed` (`namespace/label` names).
+pub fn encode_device_rows_projected(
+    rows: &instant_client::persist::device::Rows,
+    allowed: Option<&std::collections::HashSet<&str>>,
+    out: &mut Vec<u8>,
+) {
     let mut names: Vec<&str> = Vec::new();
     let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut body: Vec<u8> = Vec::new();
+    let est_facts: usize = rows.entities.iter().map(|(_, f)| f.len()).sum();
+    let mut body: Vec<u8> = Vec::with_capacity(16 + rows.entities.len() * 44 + est_facts * 24);
     put_u32(&mut body, rows.entities.len());
     for (id, facts) in &rows.entities {
         if id.with_str(|text| put_text16(&mut body, text)).is_none() {
             put_text16(&mut body, "");
         }
-        put_u32(&mut body, facts.len());
+        let fact_count = match allowed {
+            Some(allow) => facts.iter().filter(|f| allow.contains(&*f.attr)).count(),
+            None => facts.len(),
+        };
+        put_u32(&mut body, fact_count);
         for fact in facts {
+            if let Some(allow) = allowed {
+                if !allow.contains(&*fact.attr) {
+                    continue;
+                }
+            }
             let at = *index.entry(&fact.attr).or_insert_with(|| {
                 names.push(&fact.attr);
                 names.len() - 1
@@ -231,6 +251,7 @@ pub fn encode_device_rows(rows: &instant_client::persist::device::Rows, out: &mu
             put_text16(&mut body, "");
         }
     }
+    out.reserve(8 + names.iter().map(|n| 2 + n.len()).sum::<usize>() + body.len());
     out.extend_from_slice(&DEVICE_MAGIC);
     put_u32(out, names.len());
     for name in names {
@@ -283,8 +304,7 @@ struct RowWriter<'a> {
 }
 
 impl<'a> RowWriter<'a> {
-    fn put_row(&mut self, out: &mut Vec<u8>, rows: &'a Rows, at: usize) {
-        let row = &rows.rows[at];
+    fn put_row(&mut self, out: &mut Vec<u8>, rows: &'a Rows, row: &'a instant_core::compact::query::Row) {
         self.rows += 1;
         if row.id.with_str(|id| put_text16(out, id)).is_none() {
             // An id that is not a string: its JSON text names it.
@@ -293,7 +313,7 @@ impl<'a> RowWriter<'a> {
         }
         self.fields.clear();
         let (names, fields) = (&mut self.names, &mut self.fields);
-        rows.for_each_field(at, |name, value| {
+        rows.for_each_field_of(row, |name, value| {
             let index = names.index(name);
             match fields.iter_mut().find(|(held, _)| *held == index) {
                 Some(held) => held.1 = value,
@@ -311,7 +331,7 @@ impl<'a> RowWriter<'a> {
             out.extend_from_slice(&index.to_le_bytes());
             out.push(u8::from(child.singular));
             put_u32(out, child.rows.rows.len());
-            for nested in 0..child.rows.rows.len() {
+            for nested in &child.rows.rows {
                 self.put_row(out, &child.rows, nested);
             }
         }
@@ -352,8 +372,8 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
             RowsChange::Whole => {
                 out.push(1);
                 put_u32(out, rows.rows.len());
-                for at in 0..rows.rows.len() {
-                    writer.put_row(out, rows, at);
+                for row in &rows.rows {
+                    writer.put_row(out, rows, row);
                 }
             }
             RowsChange::Delta {
@@ -371,7 +391,7 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
                 }
                 for position in inserted.iter().chain(updated) {
                     out.extend_from_slice(&position.to_le_bytes());
-                    writer.put_row(out, rows, *position as usize);
+                    writer.put_row(out, rows, &rows.rows[*position as usize]);
                 }
             }
         }
@@ -1442,5 +1462,51 @@ mod tests {
                 bytes.len()
             );
         }
+    }
+
+    #[test]
+    fn encode_device_rows_projected_filters_unselected_attributes() {
+        use instant_client::persist::device::{eid, Fact, Rows};
+        use instant_core::compact::SVal;
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        let rows = Rows {
+            entities: vec![(
+                eid("e-1"),
+                vec![
+                    Fact {
+                        attr: Arc::from("recordings/id"),
+                        value: SVal::string("e-1"),
+                        time: 10,
+                    },
+                    Fact {
+                        attr: Arc::from("recordings/title"),
+                        value: SVal::string("Morning walk"),
+                        time: 10,
+                    },
+                    Fact {
+                        attr: Arc::from("recordings/segments"),
+                        value: SVal::string("seg-999"),
+                        time: 10,
+                    },
+                ],
+            )],
+            gone: vec![eid("e-gone")],
+        };
+
+        let allow: HashSet<&str> = ["recordings/id", "recordings/title"].into_iter().collect();
+        let mut full = Vec::new();
+        encode_device_rows(&rows, &mut full);
+        let mut proj = Vec::new();
+        encode_device_rows_projected(&rows, Some(&allow), &mut proj);
+
+        assert!(proj.len() < full.len());
+        let decoded = decode_device_rows(&proj).expect("decode projected IDR1");
+        assert_eq!(decoded.entities.len(), 1);
+        assert_eq!(decoded.entities[0].0, "e-1");
+        assert_eq!(decoded.entities[0].1.len(), 2);
+        assert!(decoded.entities[0].1.iter().all(|(a, _, _)| allow.contains(a.as_str())));
+        assert_eq!(decoded.gone, vec!["e-gone"]);
     }
 }

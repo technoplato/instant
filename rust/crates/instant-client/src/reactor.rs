@@ -82,6 +82,7 @@ use crate::connection::{
 };
 use crate::frames::{ResultFrame, ResultKind};
 use crate::error::{ClientError, Result};
+use crate::persist::device::Laying;
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::query_data::QueryData;
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
@@ -527,6 +528,11 @@ struct WriteFacts {
     /// The namespaces the steps touch ([`touch`]), under the catalog they
     /// were last read by (its identity): a new catalog reads them again.
     touches: std::sync::Mutex<Option<(usize, Arc<touch::Touched>)>>,
+    /// The write as a read of the device's rows lays it
+    /// ([`PendingMutation::laying`]), with the declared catalog its steps
+    /// were read by when the server's was not here (held, so that no other
+    /// can be taken for it).
+    laying: std::sync::Mutex<Option<(Option<Arc<HashMap<String, InstantDBAttr>>>, Option<Arc<Laying>>)>>,
 }
 
 impl PendingMutation {
@@ -536,6 +542,40 @@ impl PendingMutation {
             .facts
             .changes_attrs
             .get_or_init(|| self.tx_steps.iter().any(|step| store::step_changes_attrs(step)))
+    }
+
+    /// This write as a read of the device's rows lays it over them
+    /// ([`Laying`]): its steps as they stand, or, while the server's catalog
+    /// is not here, read by the one the host `declared`, which gives a write
+    /// that names attributes by what they are called their ids. `None`
+    /// when it names what `declared` lacks: it is not laid.
+    ///
+    /// Made once, and again only under another catalog or when the steps
+    /// are rewritten. Every read is handed the same one, and that is how a
+    /// read knows a write it has laid before.
+    fn laying(&self, declared: Option<&AttrsStore>) -> Option<Arc<Laying>> {
+        let mut kept = self.facts.laying.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((read_by, laying)) = &*kept {
+            let same = match (read_by, declared) {
+                (None, None) => true,
+                (Some(read_by), Some(declared)) => Arc::ptr_eq(read_by, &declared.attrs),
+                _ => false,
+            };
+            if same {
+                return laying.clone();
+            }
+        }
+        let steps = match declared {
+            None => Some(self.tx_steps.clone()),
+            Some(attrs) => match crate::named_attrs::resolve(&self.tx_steps_json, attrs) {
+                Ok(Some(named)) => Some(writes::core_steps(&named)),
+                Ok(None) => Some(self.tx_steps.clone()),
+                Err(_) => None,
+            },
+        };
+        let laying = steps.map(|steps| Arc::new(Laying::of(steps)));
+        *kept = Some((declared.map(|attrs| attrs.attrs.clone()), laying.clone()));
+        laying
     }
 
     /// The namespaces this write touches, read by `attrs`. Kept for the

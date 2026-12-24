@@ -33,14 +33,16 @@
 //! handed a page of a namespace and not the namespace.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use instant_core::attrs::AttrsStore;
-use instant_core::compact::{CompactDiff, CompactStore, Eid, SVal};
+use instant_core::attrs::{AttrsStore, InstantDBAttr};
+use instant_core::compact::{step_writes_one_entity, CompactDiff, CompactStore, Eid, SVal};
 use instant_core::value::Value;
 use rusqlite::params;
 
-use super::codec::{encode_eid, decode_eid, put_sval, put_varint, read_sval, unzigzag, zigzag, Reader};
+use super::codec::{
+    decode_eid, encode_eid, put_sval, put_varint, read_sval, skip_sval, unzigzag, zigzag, Reader,
+};
 use super::page::Page;
 use super::{Result, Tx};
 
@@ -92,6 +94,9 @@ pub struct Scope {
     pub follow: Vec<Follow>,
     /// Which of those entities to hand over, when not all.
     pub page: Option<Page>,
+    /// Optional column projection (`namespace/label` names) for root entities.
+    /// `None` hands over every fact held of each entity.
+    pub fields: Option<Vec<String>>,
     /// Hand over which entities the read reaches, and nothing they hold:
     /// for a host that holds the rows and asks which are in the scope now.
     pub only_ids: bool,
@@ -108,6 +113,18 @@ pub struct Follow {
     /// Which of the entities across the link to hand over for each entity
     /// one level up, when not all.
     pub page: Option<Page>,
+    /// Optional column projection (`namespace/label` names) for entities
+    /// reached across this link. `None` hands over every fact held.
+    pub fields: Option<Vec<String>>,
+}
+
+fn parse_fields(json: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    let arr = json?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        out.push(v.as_str()?.to_string());
+    }
+    Some(out)
 }
 
 impl Scope {
@@ -129,6 +146,12 @@ impl Scope {
     /// Hand over only what `page` keeps of them.
     pub fn paged(mut self, page: Page) -> Scope {
         self.page = Some(page);
+        self
+    }
+
+    /// Hand over only the facts named in `fields` (`namespace/label`).
+    pub fn selecting(mut self, fields: Vec<String>) -> Scope {
+        self.fields = Some(fields);
         self
     }
 
@@ -166,6 +189,7 @@ impl Scope {
             filter,
             follow: Follow::list(json.get("follow"))?,
             page: json.get("page").and_then(Page::from_json),
+            fields: parse_fields(json.get("fields")),
             only_ids: json.get("only").and_then(|only| only.as_str()) == Some("ids"),
         })
     }
@@ -192,6 +216,12 @@ impl Follow {
         self
     }
 
+    /// Hand over only the facts named in `fields` (`namespace/label`).
+    pub fn selecting(mut self, fields: Vec<String>) -> Follow {
+        self.fields = Some(fields);
+        self
+    }
+
     fn is_paged(&self) -> bool {
         self.page.is_some() || self.follow.iter().any(Follow::is_paged)
     }
@@ -207,6 +237,7 @@ impl Follow {
                     reverse: item.get("reverse").and_then(|r| r.as_bool()).unwrap_or(false),
                     follow: Follow::list(item.get("follow"))?,
                     page: item.get("page").and_then(Page::from_json),
+                    fields: parse_fields(item.get("fields")),
                 })
             })
             .collect()
@@ -372,12 +403,54 @@ pub(crate) struct Names {
     /// The attributes that have an index ([`super::page`]), each with the
     /// number it is kept under; `None` until they are read.
     pub(super) indexed: Option<Arc<Vec<(i64, Arc<str>)>>>,
+    /// The rows unanswered writes touch, with those writes laid over them,
+    /// as the last read left them ([`Laid`]). Let go when a row of the
+    /// device changes, and with the rest when a transaction is undone.
+    laid: Option<Box<Laid>>,
 }
 
 impl Names {
     pub(crate) fn forget(&mut self) {
         *self = Names::default();
     }
+}
+
+/// O(1) bit-lookup table for projected SQLite entity decoding:
+/// skips unprojected values without heap allocation while still tracking
+/// whether any fact belongs to the required namespace.
+pub(super) struct DecodeMask {
+    keep: Vec<bool>,
+    keep_names: HashSet<String>,
+    ns_match: Option<Vec<bool>>,
+    ns_name: Option<String>,
+}
+
+fn decode_projected(data: &[u8], local: bool, names: &Names, mask: &DecodeMask) -> Option<(Entity, bool)> {
+    let mut r = Reader::new(data);
+    if r.byte()? != FORMAT {
+        return None;
+    }
+    let n = r.count()?;
+    let mut facts = Vec::with_capacity(n.min(mask.keep_names.len().max(4)));
+    let mut matched_ns = mask.ns_match.is_none();
+    for _ in 0..n {
+        let id = r.varint()? as usize;
+        if let Some(ns_bits) = &mask.ns_match {
+            if id < ns_bits.len() && ns_bits[id] {
+                matched_ns = true;
+            }
+        }
+        if id < mask.keep.len() && mask.keep[id] {
+            let attr = names.by_id.get(&(id as i64))?.clone();
+            let value = read_sval(&mut r)?;
+            let time = unzigzag(r.varint()?);
+            facts.push(Fact { attr, value, time });
+        } else {
+            skip_sval(&mut r)?;
+            r.varint()?;
+        }
+    }
+    r.is_empty().then_some((Entity { facts, local }, matched_ns))
 }
 
 fn decode(data: &[u8], local: bool, names: &Names) -> Option<Entity> {
@@ -477,6 +550,8 @@ impl Tx<'_> {
     /// Write `new` under `key`, in place of `old` (what the device held, as
     /// just read), and bring what it is found by in step.
     fn device_put(&mut self, key: &[u8], id: &Eid, old: Option<&Entity>, new: &Entity) -> Result<()> {
+        // The waiting writes were laid over the row as it was.
+        self.names.laid = None;
         let mut data = Vec::with_capacity(8 + new.facts.len() * 24);
         data.push(FORMAT);
         put_varint(&mut data, new.facts.len() as u64);
@@ -535,6 +610,8 @@ impl Tx<'_> {
 
     /// Let go of the entity under `key`, which the device holds as `old`.
     fn device_drop(&mut self, key: &[u8], id: &Eid, old: Option<&Entity>) -> Result<()> {
+        // The waiting writes were laid over the row as it was.
+        self.names.laid = None;
         if let Some(old) = old {
             self.exec("DELETE FROM device_entities WHERE e = ?1", params![key])?;
             let (spaces, values) = found_by(id, old);
@@ -766,26 +843,7 @@ impl Tx<'_> {
                 held.push((id.clone(), entity));
             }
         }
-        {
-            let mut loader = store.load_entities(&*attrs);
-            for (id, entity) in held {
-                for fact in entity.facts {
-                    let known = fact
-                        .attr
-                        .split_once('/')
-                        .and_then(|(ns, label)| attrs.fwd_ident(ns, label))
-                        .map(|attr| attr.id.clone())
-                        .and_then(|attr| loader.attr(&attr));
-                    match known {
-                        Some(sym) => loader.triple(sym, fact.value, SVal::Int(fact.time)),
-                        // The catalog does not have it: no write can name
-                        // it, and it is carried beside the store.
-                        None => beside.entry(id.clone()).or_default().push(fact),
-                    }
-                }
-                loader.entity(id);
-            }
-        }
+        load_held(&mut store, &mut beside, attrs, held);
         for steps in writes {
             store.transact_in_place(attrs, steps);
         }
@@ -793,22 +851,7 @@ impl Tx<'_> {
         let mut names: HashMap<u32, Option<Arc<str>>> = HashMap::new();
         let mut states = Vec::with_capacity(touched.len());
         for id in touched {
-            let mut facts: Vec<Fact> = Vec::new();
-            if let Some(datoms) = store.entity(&id) {
-                for datom in datoms.iter() {
-                    let name = names
-                        .entry(datom.a)
-                        .or_insert_with(|| {
-                            attrs
-                                .get_attr(store.attr_id(datom.a))
-                                .map(|attr| Arc::from(format!("{}/{}", attr.fwd_etype(), attr.fwd_label())))
-                        })
-                        .clone();
-                    if let Some(attr) = name {
-                        facts.push(Fact { attr, value: datom.v.clone(), time: datom.time().unwrap_or(0) });
-                    }
-                }
-            }
+            let mut facts = facts_of(&store, &mut names, attrs, &id);
             if !deleted.contains(&id) || !facts.is_empty() {
                 facts.extend(beside.remove(&id).unwrap_or_default());
             }
@@ -817,6 +860,107 @@ impl Tx<'_> {
         }
         let at = states.iter().enumerate().map(|(at, (id, _))| (id.clone(), at)).collect();
         Ok(Over { states, at })
+    }
+
+    /// [`Tx::lay_over`] for a read, which is asked again after every write.
+    /// `writes` is every write that waits, oldest first, and `picked` says
+    /// of each whether this read asked for it: all of them for a page, and
+    /// for a read by ids those that name one of the ids, delete, or find
+    /// their entity by a value. Nothing picked: nothing is laid.
+    ///
+    /// What a read laid is kept ([`Laid`]), and a read that comes with the
+    /// same writes and some more lays only those: its cost follows the
+    /// writes made since the last read, not every write that waits.
+    ///
+    /// Kept only while every waiting write changes just the entities it
+    /// names by their ids ([`Laying::is_plain`]). Then what the writes
+    /// leave of an entity depends on no other entity, so:
+    ///
+    /// - an entity a later write is the first to name is still as the
+    ///   device holds it, and is read from its row when that write comes;
+    /// - the entities a read by ids asks for read the same under every
+    ///   waiting write as under the ones it picked, which are those that
+    ///   name them: one kept answer serves a page and a read by ids.
+    ///
+    /// With any other write waiting (a delete, a lookup by value, a step
+    /// with a mode, a change to the catalog) nothing is kept and the picked
+    /// writes are laid whole, as before.
+    pub(crate) fn lay_over_kept(
+        &mut self,
+        attrs: &mut AttrsStore,
+        writes: &[Arc<Laying>],
+        picked: &[bool],
+        also: &[Eid],
+    ) -> Result<Arc<Over>> {
+        if writes.is_empty() {
+            self.names.laid = None;
+        }
+        if !picked.contains(&true) {
+            return Ok(nothing_laid());
+        }
+        if !writes.iter().all(|write| write.plain) {
+            self.names.laid = None;
+            let picked: Vec<Vec<Vec<Value>>> = writes
+                .iter()
+                .zip(picked)
+                .filter(|(_, picked)| **picked)
+                .map(|(write, _)| write.steps.clone())
+                .collect();
+            return Ok(Arc::new(self.lay_over(attrs, &picked, also)?));
+        }
+
+        // Out of the transaction while the rows are read: an error on the
+        // way leaves nothing kept.
+        let mut laid = match self.names.laid.take() {
+            Some(laid) if laid.is_under(attrs, writes) => laid,
+            _ => Box::new(Laid::new(attrs)),
+        };
+        let new = &writes[laid.writes.len()..];
+        if !new.is_empty() {
+            let mut named: Vec<Eid> = Vec::new();
+            let mut seen: HashSet<Eid> = HashSet::new();
+            for step in new.iter().flat_map(|write| &write.steps) {
+                let Some(Value::String(id)) = step.get(1) else { continue };
+                let id = Eid::of(id);
+                if seen.insert(id.clone()) {
+                    named.push(id);
+                }
+            }
+            // One that no earlier write named is as the device holds it.
+            let mut held: Vec<(Eid, Entity)> = Vec::new();
+            for id in &named {
+                if laid.over.at.contains_key(id) {
+                    continue;
+                }
+                if let Some(entity) = self.device_entity(&key_of(id))? {
+                    held.push((id.clone(), entity));
+                }
+            }
+            load_held(&mut laid.store, &mut laid.beside, attrs, held);
+            for write in new {
+                laid.store.transact_in_place(attrs, &write.steps);
+                laid.writes.push(write.clone());
+            }
+            // No read holds the last answer by now, so this changes it in
+            // place; were one to, it would change a copy.
+            let over = Arc::make_mut(&mut laid.over);
+            for id in named {
+                let mut facts = facts_of(&laid.store, &mut laid.names, attrs, &id);
+                facts.extend(laid.beside.get(&id).cloned().unwrap_or_default());
+                sort(&mut facts);
+                let state = (!facts.is_empty()).then_some(facts);
+                match over.at.get(&id) {
+                    Some(at) => over.states[*at].1 = state,
+                    None => {
+                        over.at.insert(id.clone(), over.states.len());
+                        over.states.push((id, state));
+                    }
+                }
+            }
+        }
+        let over = laid.over.clone();
+        self.names.laid = Some(laid);
+        Ok(over)
     }
 
     /// What the deletes among `writes` reach in the device's rows beyond the
@@ -908,11 +1052,183 @@ impl Tx<'_> {
     // Reading
     // -----------------------------------------------------------------------
 
+    /// Build a `DecodeMask` from required attribute names and an optional
+    /// namespace check.
+    pub(super) fn build_decode_mask(&mut self, attrs: &[String], ns: Option<&str>) -> Result<DecodeMask> {
+        self.load_names()?;
+        let max_id = self
+            .names
+            .by_id
+            .keys()
+            .copied()
+            .filter(|&id| id >= 0)
+            .max()
+            .unwrap_or(0) as usize;
+        let mut keep = vec![false; max_id + 1];
+        let mut keep_names = HashSet::with_capacity(attrs.len());
+        for attr in attrs {
+            keep_names.insert(attr.clone());
+            if let Some(&id) = self.names.by_name.get(attr.as_str()) {
+                if id >= 0 {
+                    keep[id as usize] = true;
+                }
+            }
+        }
+        let ns_match = ns.map(|ns| {
+            let mut bits = vec![false; max_id + 1];
+            for (&id, name) in &self.names.by_id {
+                if id >= 0 && namespace_of(name) == ns {
+                    bits[id as usize] = true;
+                }
+            }
+            bits
+        });
+        Ok(DecodeMask {
+            keep,
+            keep_names,
+            ns_match,
+            ns_name: ns.map(str::to_string),
+        })
+    }
+
+    /// Decode mask for root entities of `scope`, or `None` when all facts must be decoded.
+    pub(super) fn root_decode_mask(&mut self, scope: &Scope) -> Result<Option<DecodeMask>> {
+        let base: &[String] = if scope.only_ids {
+            &[]
+        } else if let Some(fields) = &scope.fields {
+            fields.as_slice()
+        } else {
+            return Ok(None);
+        };
+        let mut needed: Vec<String> = base.to_vec();
+        if let Some((attr, _)) = &scope.filter {
+            needed.push(attr.clone());
+        }
+        if let Some(page) = &scope.page {
+            page.referenced_attrs(&mut needed);
+        }
+        for follow in &scope.follow {
+            if !follow.reverse {
+                needed.push(follow.attr.clone());
+            }
+        }
+        Ok(Some(self.build_decode_mask(&needed, Some(&scope.ns))?))
+    }
+
+    /// Decode mask for child entities reached via `follow`, or `None` when all facts must be decoded.
+    pub(super) fn follow_decode_mask(&mut self, follow: &Follow, only_ids: bool) -> Result<Option<DecodeMask>> {
+        let base: &[String] = if only_ids {
+            &[]
+        } else if let Some(fields) = &follow.fields {
+            fields.as_slice()
+        } else {
+            return Ok(None);
+        };
+        let mut needed: Vec<String> = base.to_vec();
+        if follow.reverse {
+            needed.push(follow.attr.clone());
+        }
+        if let Some(page) = &follow.page {
+            page.referenced_attrs(&mut needed);
+        }
+        for sub in &follow.follow {
+            if !sub.reverse {
+                needed.push(sub.attr.clone());
+            }
+        }
+        Ok(Some(self.build_decode_mask(&needed, None)?))
+    }
+
+    /// Like [`Tx::device_entity`], skipping unprojected attributes when `mask` is `Some`.
+    /// Returns `(facts, matched_ns)`.
+    pub(super) fn device_entity_projected(
+        &mut self,
+        key: &[u8],
+        mask: Option<&DecodeMask>,
+    ) -> Result<Option<(Vec<Fact>, bool)>> {
+        let Some(mask) = mask else {
+            return Ok(self.device_entity(key)?.map(|e| (e.facts, false)));
+        };
+        self.load_names()?;
+        let found = self.row("SELECT local, data FROM device_entities WHERE e = ?1", params![key], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        Ok(found.and_then(|(local, data)| {
+            decode_projected(&data, local != 0, self.names, mask).map(|(e, matched_ns)| (e.facts, matched_ns))
+        }))
+    }
+
     pub(super) fn state(&mut self, id: &Eid, over: &Over) -> Result<Option<Vec<Fact>>> {
         if let Some(state) = over.state(id) {
             return Ok(state.clone());
         }
         Ok(self.device_entity(&key_of(id))?.map(|entity| entity.facts))
+    }
+
+    /// Like [`Tx::state`], applying `mask` during SQLite decode (or filtering `over`)
+    /// and returning `(facts, matched_ns)`.
+    pub(super) fn state_projected(
+        &mut self,
+        id: &Eid,
+        over: &Over,
+        mask: Option<&DecodeMask>,
+    ) -> Result<Option<(Vec<Fact>, bool)>> {
+        if let Some(state) = over.state(id) {
+            let Some(facts) = state else { return Ok(None) };
+            let Some(mask) = mask else { return Ok(Some((facts.clone(), false))) };
+            let matched_ns = mask
+                .ns_name
+                .as_deref()
+                .is_none_or(|ns| facts.iter().any(|f| namespace_of(&f.attr) == ns));
+            let projected = facts
+                .iter()
+                .filter(|f| mask.keep_names.contains(&*f.attr))
+                .cloned()
+                .collect();
+            return Ok(Some((projected, matched_ns)));
+        }
+        self.device_entity_projected(&key_of(id), mask)
+    }
+
+    /// Record `(id, facts)` in `reading` with output projection `out_fields`.
+    /// If `id` was already visited by another branch with a narrower projection,
+    /// upgrades its held facts to cover the union (or whole entity if either is `None`).
+    pub(super) fn put_reading(
+        &mut self,
+        reading: &mut Reading,
+        id: Eid,
+        facts: Vec<Fact>,
+        out_fields: Option<&[String]>,
+        over: &Over,
+    ) -> Result<usize> {
+        if let Some(&at) = reading.at.get(&id) {
+            match (&mut reading.output_fields[at], out_fields) {
+                (None, _) => {
+                    // Already holds all facts of this entity.
+                }
+                (existing @ Some(_), None) => {
+                    // Upgrade from projected to whole.
+                    if let Some(whole) = self.state(&id, over)? {
+                        reading.entities[at].1 = whole;
+                    }
+                    *existing = None;
+                }
+                (Some(existing), Some(more)) => {
+                    for f in more {
+                        existing.insert(f.clone());
+                    }
+                    // Merge any newly decoded facts (including forward sub-follow link attrs)
+                    // into `reading.entities[at].1`; `reading.finish` trims to `output_fields`.
+                    if !facts.is_empty() {
+                        let held = &mut reading.entities[at].1;
+                        held.extend(facts);
+                        sort(held);
+                    }
+                }
+            }
+            return Ok(at);
+        }
+        Ok(reading.take_projected(id, facts, out_fields))
     }
 
     pub(super) fn ids(&mut self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Eid>> {
@@ -929,14 +1245,28 @@ impl Tx<'_> {
 
     /// The entities `ids` name, as the device holds them under `over`.
     pub(crate) fn device_entities(&mut self, ids: &[Eid], over: &Over) -> Result<Rows> {
+        self.device_entities_projected(ids, None, over)
+    }
+
+    /// The entities `ids` name, projected to `fields` (`namespace/label`) when `Some`.
+    pub(crate) fn device_entities_projected(
+        &mut self,
+        ids: &[Eid],
+        fields: Option<&[String]>,
+        over: &Over,
+    ) -> Result<Rows> {
+        let mask = match fields {
+            Some(fields) => Some(self.build_decode_mask(fields, None)?),
+            None => None,
+        };
         let mut rows = Rows::default();
         let mut seen: HashSet<&Eid> = HashSet::new();
         for id in ids {
             if !seen.insert(id) {
                 continue;
             }
-            match self.state(id, over)? {
-                Some(facts) => rows.entities.push((id.clone(), facts)),
+            match self.state_projected(id, over, mask.as_ref())? {
+                Some((facts, _)) => rows.entities.push((id.clone(), facts)),
                 None => rows.gone.push(id.clone()),
             }
         }
@@ -946,22 +1276,22 @@ impl Tx<'_> {
     /// The entities of `scope`, and those its links lead to, as the device
     /// holds them under `over`.
     pub(crate) fn device_read(&mut self, scope: &Scope, over: &Over) -> Result<Rows> {
-        let mut rows = if scope.is_paged() {
-            self.device_read_paged(scope, over)?
+        if scope.is_paged() {
+            self.device_read_paged(scope, over)
         } else {
-            self.device_read_whole(scope, over)?
-        };
-        if scope.only_ids {
-            for (_, facts) in &mut rows.entities {
-                *facts = Vec::new();
-            }
+            self.device_read_whole(scope, over)
         }
-        Ok(rows)
     }
 
     /// [`Tx::device_read`] of a scope with no page: every entity of it.
     fn device_read_whole(&mut self, scope: &Scope, over: &Over) -> Result<Rows> {
         let mut reading = Reading::default();
+        let root_mask = self.root_decode_mask(scope)?;
+        let root_out = if scope.only_ids {
+            Some(&[][..])
+        } else {
+            scope.fields.as_deref()
+        };
         // What the rows say is in the namespace, by the shortest way to it.
         let by_value = scope.filter.as_ref().and_then(|(attr, value)| match SVal::from_value(value) {
             SVal::Uuid(uuid) => Some((attr.as_str(), uuid)),
@@ -992,8 +1322,8 @@ impl Tx<'_> {
             if reading.at.contains_key(&id) {
                 continue;
             }
-            let Some(facts) = self.state(&id, over)? else { continue };
-            if !facts.iter().any(|fact| namespace_of(&fact.attr) == scope.ns) {
+            let Some((facts, matched_ns)) = self.state_projected(&id, over, root_mask.as_ref())? else { continue };
+            if !matched_ns && !facts.iter().any(|fact| namespace_of(&fact.attr) == scope.ns) {
                 continue;
             }
             if let Some((attr, value)) = &scope.filter {
@@ -1001,16 +1331,24 @@ impl Tx<'_> {
                     continue;
                 }
             }
-            roots.push(reading.take(id, facts));
+            roots.push(self.put_reading(&mut reading, id, facts, root_out, over)?);
         }
-        self.follow(&roots, &scope.follow, over, &mut reading)?;
+        self.follow(&roots, &scope.follow, scope.only_ids, over, &mut reading)?;
+        reading.finish(scope.only_ids);
         Ok(Rows { entities: reading.entities, gone: Vec::new() })
     }
 
-    fn follow(&mut self, parents: &[usize], follows: &[Follow], over: &Over, reading: &mut Reading) -> Result<()> {
+    fn follow(
+        &mut self,
+        parents: &[usize],
+        follows: &[Follow],
+        only_ids: bool,
+        over: &Over,
+        reading: &mut Reading,
+    ) -> Result<()> {
         for follow in follows {
-            let children = self.across(parents, follow, over, reading)?;
-            self.follow(&children, &follow.follow, over, reading)?;
+            let children = self.across(parents, follow, only_ids, over, reading)?;
+            self.follow(&children, &follow.follow, only_ids, over, reading)?;
         }
         Ok(())
     }
@@ -1021,9 +1359,16 @@ impl Tx<'_> {
         &mut self,
         parents: &[usize],
         follow: &Follow,
+        only_ids: bool,
         over: &Over,
         reading: &mut Reading,
     ) -> Result<Vec<usize>> {
+        let child_mask = self.follow_decode_mask(follow, only_ids)?;
+        let child_out = if only_ids {
+            Some(&[][..])
+        } else {
+            follow.fields.as_deref()
+        };
         let mut next: Vec<Eid> = Vec::new();
         let mut parent_ids: HashSet<Eid> = HashSet::new();
         if follow.reverse {
@@ -1055,24 +1400,35 @@ impl Tx<'_> {
                 }
             }
         }
+        let has_forward_subfollow = follow.follow.iter().any(|sub| !sub.reverse);
         let mut children = Vec::new();
         let mut seen: HashSet<Eid> = HashSet::new();
         for id in next {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            if let Some(at) = reading.at.get(&id) {
-                children.push(*at);
-                continue;
+            if let Some(&at) = reading.at.get(&id) {
+                // Already visited; upgrade if this branch needs more output fields or forward sub-follows.
+                let needs_upgrade = match (&reading.output_fields[at], child_out) {
+                    (None, _) => false,
+                    (Some(_), None) => true,
+                    (Some(existing), Some(more)) => {
+                        has_forward_subfollow || more.iter().any(|f| !existing.contains(f))
+                    }
+                };
+                if !needs_upgrade {
+                    children.push(at);
+                    continue;
+                }
             }
-            let Some(facts) = self.state(&id, over)? else { continue };
+            let Some((facts, _)) = self.state_projected(&id, over, child_mask.as_ref())? else { continue };
             // Under the writes, the entity may no longer link here.
             if follow.reverse
                 && !facts.iter().any(|fact| *fact.attr == *follow.attr && parent_ids.contains(&fact.value.to_eid()))
             {
                 continue;
             }
-            children.push(reading.take(id, facts));
+            children.push(self.put_reading(reading, id, facts, child_out, over)?);
         }
         Ok(children)
     }
@@ -1080,11 +1436,143 @@ impl Tx<'_> {
 
 /// The entities unanswered writes touch, as they are with the writes
 /// applied: `None` for one the writes leave nothing of.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Over {
     states: Vec<(Eid, Option<Vec<Fact>>)>,
     /// Where each entity's state is in `states`.
     at: HashMap<Eid, usize>,
+}
+
+/// One unanswered write as a read lays it over the device's rows: its steps,
+/// by the catalog the read uses, and whether each of them changes only the
+/// entity it names ([`step_writes_one_entity`]). Made once for a write and
+/// shared, so that a read knows a write it has laid before by where this is.
+#[derive(Debug)]
+pub(crate) struct Laying {
+    pub(crate) steps: Vec<Vec<Value>>,
+    /// Every step changes the entity it names by its id and nothing else.
+    plain: bool,
+}
+
+impl Laying {
+    pub(crate) fn of(steps: Vec<Vec<Value>>) -> Laying {
+        let plain = steps.iter().all(|step| step_writes_one_entity(step));
+        Laying { steps, plain }
+    }
+
+    /// Whether the write changes only the entities its steps name.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.plain
+    }
+}
+
+/// The entities the unanswered writes touch, with those writes laid over
+/// what the device holds of them, as the last read left them: the next read
+/// lays only the writes made since ([`Tx::lay_over_kept`]).
+///
+/// ```text
+///   read   writes [w1]        the row is read, w1 laid over it       kept
+///   read   writes [w1, w2]    w1 is the one laid before: w2 alone    kept
+///   read   writes [w2]        not what was laid and more             laid again from the rows
+///   a row of the device changes, or the catalog is another           let go
+/// ```
+///
+/// It holds each write it laid and the catalog it read them by, so that
+/// "the same one" is told by where they are: neither can be let go, and
+/// another put where it was, while this is kept.
+pub(crate) struct Laid {
+    catalog: Arc<HashMap<String, InstantDBAttr>>,
+    /// The writes laid, oldest first.
+    writes: Vec<Arc<Laying>>,
+    /// The entities they name, with the writes applied.
+    store: CompactStore,
+    /// Their facts of attributes the catalog does not have.
+    beside: HashMap<Eid, Vec<Fact>>,
+    /// What each attribute is called, by the store's number for it.
+    names: HashMap<u32, Option<Arc<str>>>,
+    /// The same entities as facts: what a read is given.
+    over: Arc<Over>,
+}
+
+impl Laid {
+    fn new(attrs: &AttrsStore) -> Laid {
+        Laid {
+            catalog: attrs.attrs.clone(),
+            writes: Vec::new(),
+            store: CompactStore::new(),
+            beside: HashMap::new(),
+            names: HashMap::new(),
+            over: Arc::new(Over::nothing()),
+        }
+    }
+
+    /// Whether `writes`, read by `attrs`, are the writes laid here and
+    /// then, perhaps, some more.
+    fn is_under(&self, attrs: &AttrsStore, writes: &[Arc<Laying>]) -> bool {
+        Arc::ptr_eq(&self.catalog, &attrs.attrs)
+            && self.writes.len() <= writes.len()
+            && self.writes.iter().zip(writes).all(|(laid, write)| Arc::ptr_eq(laid, write))
+    }
+}
+
+/// No write is laid: one answer for every read that finds none.
+fn nothing_laid() -> Arc<Over> {
+    static NOTHING: OnceLock<Arc<Over>> = OnceLock::new();
+    NOTHING.get_or_init(|| Arc::new(Over::nothing())).clone()
+}
+
+/// Put what the device holds of some entities into `store`, where the
+/// writes' own rule can read it. A fact of an attribute the catalog does
+/// not have can be named by no write: it is carried in `beside`.
+fn load_held(
+    store: &mut CompactStore,
+    beside: &mut HashMap<Eid, Vec<Fact>>,
+    attrs: &AttrsStore,
+    held: Vec<(Eid, Entity)>,
+) {
+    let mut loader = store.load_entities(attrs);
+    for (id, entity) in held {
+        for fact in entity.facts {
+            let known = fact
+                .attr
+                .split_once('/')
+                .and_then(|(ns, label)| attrs.fwd_ident(ns, label))
+                .map(|attr| attr.id.clone())
+                .and_then(|attr| loader.attr(&attr));
+            match known {
+                Some(sym) => loader.triple(sym, fact.value, SVal::Int(fact.time)),
+                None => beside.entry(id.clone()).or_default().push(fact),
+            }
+        }
+        loader.entity(id);
+    }
+}
+
+/// What `store` holds of `id`, as facts under what the attributes are
+/// called (`names` keeps that, by the store's number for each).
+fn facts_of(
+    store: &CompactStore,
+    names: &mut HashMap<u32, Option<Arc<str>>>,
+    attrs: &AttrsStore,
+    id: &Eid,
+) -> Vec<Fact> {
+    let mut facts: Vec<Fact> = Vec::new();
+    if let Some(datoms) = store.entity(id) {
+        for datom in datoms.iter() {
+            let name = names
+                .entry(datom.a)
+                .or_insert_with(|| {
+                    attrs
+                        .get_attr(store.attr_id(datom.a))
+                        .map(|attr| Arc::from(format!("{}/{}", attr.fwd_etype(), attr.fwd_label())))
+                })
+                .clone();
+            if let Some(attr) = name {
+                facts.push(Fact { attr, value: datom.v.clone(), time: datom.time().unwrap_or(0) });
+            }
+        }
+    }
+    facts
 }
 
 /// What deletes reach in the device's rows ([`Tx::reached_by_deletes`]).
@@ -1120,18 +1608,42 @@ impl Over {
 pub(super) struct Reading {
     pub(super) entities: Vec<(Eid, Vec<Fact>)>,
     pub(super) at: HashMap<Eid, usize>,
+    pub(super) output_fields: Vec<Option<HashSet<String>>>,
 }
 
 impl Reading {
-    pub(super) fn take(&mut self, id: Eid, facts: Vec<Fact>) -> usize {
+    pub(super) fn take_projected(&mut self, id: Eid, facts: Vec<Fact>, out_fields: Option<&[String]>) -> usize {
         let at = self.entities.len();
         self.at.insert(id.clone(), at);
         self.entities.push((id, facts));
+        self.output_fields
+            .push(out_fields.map(|fields| fields.iter().cloned().collect()));
         at
+    }
+
+    /// Apply final per-entity output projection (or clear all facts for `only_ids`).
+    pub(super) fn finish(&mut self, only_ids: bool) {
+        if only_ids {
+            for (_, facts) in &mut self.entities {
+                facts.clear();
+            }
+            return;
+        }
+        for ((_, facts), allow) in self.entities.iter_mut().zip(&self.output_fields) {
+            if let Some(allow) = allow {
+                facts.retain(|f| allow.contains(&*f.attr));
+            }
+        }
     }
 }
 
 impl super::Store {
+    /// Import entities directly into the device's copy (each written only if
+    /// not already held).
+    pub fn device_import(&mut self, entities: Vec<(Eid, Vec<Fact>)>) -> Result<u64> {
+        self.write(|tx| tx.device_import(entities))
+    }
+
     /// What the device holds of the entities `scope` names, as its rows
     /// say: no write is laid over them. A client's read
     /// ([`crate::Reactor::device_read`]) lays its unanswered writes over.
@@ -1390,3 +1902,7 @@ mod tests {
 #[cfg(test)]
 #[path = "device_page_tests.rs"]
 mod page_tests;
+
+#[cfg(test)]
+#[path = "device_laid_tests.rs"]
+mod laid_tests;

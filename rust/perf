@@ -24,8 +24,9 @@
 #   --memory-only             run only the in-memory lanes
 #   --out <dir>               where results go (default target/perf/runs/<time>)
 #   --save-reference <name>   also store this run's medians in perf-support/reference.json under <name>
-#   --no-check                print the table and skip the budget check
-#   --no-build                use the binary already in target/release
+#   --no-check                print the table and skip the budget checks
+#   --no-build                use the binaries already in target/release
+#   --no-kept-answer          skip the kept-answer steps (below)
 #
 # What it measures, per operation, through the real client (InstantAsync) on a loopback socket:
 #   wall time, instructions retired (whole process), heap allocations and bytes (the client's threads),
@@ -49,6 +50,13 @@
 # keep rows in a SQLite file and replay the same frames from a scripted server in their own process. That is
 # closer than memory against disk, and still not the end-to-end comparison (a real server over a real socket).
 #
+# Then the kept-answer steps (crates/instant-core/examples/bench_incremental.rs): one query's answer kept in
+# step over a store of 500 and of 10,000 rows, with no socket and no client around it. Appends and edits to a
+# list with and without a limit, rows with a nested row one link away, bursts, the first answer, and the same
+# with the last answer held as a subscriber holds it. Each is counted in instructions and held to its ceiling
+# in perf-support/budgets.json (lane `kept-answer`): a change that makes following one changed row cost more
+# fails this command by itself.
+#
 # Nothing here reaches off this machine. Builds go through the build queue (m5q) when it is installed.
 set -euo pipefail
 
@@ -68,6 +76,7 @@ swift="${INSTANT_SWIFT_BENCH:-}"
 save_reference=""
 check=1
 build=1
+kept_answer=1
 labels=()
 commands=()
 
@@ -86,7 +95,8 @@ while [[ $# -gt 0 ]]; do
     --save-reference) save_reference="$2"; shift 2 ;;
     --no-check) check=0; shift ;;
     --no-build) build=0; shift ;;
-    -h|--help) sed -n '2,52p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --no-kept-answer) kept_answer=0; shift ;;
+    -h|--help) sed -n '2,60p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "perf: unknown argument $1 (see rust/perf --help)" >&2; exit 64 ;;
   esac
 done
@@ -126,8 +136,16 @@ esac
 
 cd "$here"
 bin="$here/target/release/cross-sdk-core-benchmark"
+kept_bin="$here/target/release/examples/bench_incremental"
 if (( build )); then
   "${queue[@]+"${queue[@]}"}" cargo build --release -p cross-sdk-core-benchmark 2>&1 | grep -E "^(error|warning: unused)|Finished|Compiling instant" || true
+  if (( kept_answer )); then
+    "${queue[@]+"${queue[@]}"}" cargo build --release -p instant-core --example bench_incremental 2>&1 | grep -E "^(error|warning: unused)|Finished|Compiling instant" || true
+  fi
+fi
+if (( kept_answer )) && [[ ! -x "$kept_bin" ]]; then
+  echo "perf: $kept_bin is not built" >&2
+  exit 66
 fi
 if [[ ! -x "$bin" ]]; then
   echo "perf: $bin is not built" >&2
@@ -212,8 +230,19 @@ done
 args=("$out" --reference "$support/reference.json")
 (( check )) && args+=(--budgets "$support/budgets.json")
 [[ -n "$save_reference" ]] && args+=(--save-reference "$save_reference")
-node "$support/table.mjs" "${args[@]}"
-status=$?
-echo "results: $out (table.md, summary.json, raw/); $failed run(s) ended not ok" >&2
+status=0
+node "$support/table.mjs" "${args[@]}" || status=$?
+
+# One query's answer kept in step, counted in instructions and held to its ceilings.
+if (( kept_answer )); then
+  kept_args=()
+  (( check )) && kept_args=(--budgets "$support/budgets.json")
+  echo
+  if ! "$kept_bin" ${kept_args[@]+"${kept_args[@]}"} | tee "$out/kept-answer.txt"; then
+    status=1
+  fi
+fi
+
+echo "results: $out (table.md, summary.json, kept-answer.txt, raw/); $failed run(s) ended not ok" >&2
 (( failed == 0 )) || exit 1
 exit $status

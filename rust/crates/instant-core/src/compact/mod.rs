@@ -19,6 +19,8 @@
 pub mod query;
 pub mod raw;
 pub mod store;
+#[cfg(test)]
+mod store_links_tests;
 pub mod val;
 pub mod wire;
 
@@ -28,6 +30,7 @@ pub use raw::{RawE, RawT, RawTriple, RawV, TripleSource};
 /// value the reference store does.
 pub use crate::delta::TriplesDelta;
 pub use store::{
-    apply_catalog_step, ApplyStats, AttrSym, CompactDiff, CompactStore, Datom, Datoms, EntityLoader, CHANGES_KEPT,
+    apply_catalog_step, step_writes_one_entity, ApplyStats, AttrSym, CompactDiff, CompactStore, Datom, Datoms,
+    EntityLoader, CHANGES_KEPT,
 };
 pub use val::{Eid, EidRef, SVal, Uuid};
