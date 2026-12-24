@@ -122,7 +122,8 @@ pub fn counters() -> Counters {
     Counters {
         allocations: COUNT.load(Ordering::Relaxed),
         allocated_bytes: BYTES.load(Ordering::Relaxed),
-        instructions: process().instructions,
+        // Asked only where there is one: the question itself allocates on Linux, and would be counted.
+        instructions: if cfg!(target_os = "macos") { process().instructions } else { 0 },
     }
 }
 
@@ -169,9 +170,20 @@ pub fn process() -> ProcessStats {
     }
 }
 
+/// Linux charges no footprint: what is resident stands for it. It counts no instructions for a process.
 #[cfg(not(target_os = "macos"))]
 pub fn process() -> ProcessStats {
-    ProcessStats::default()
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let bytes = |name: &str| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        line.and_then(|rest| rest.trim_end_matches("kB").trim().parse::<u64>().ok()).unwrap_or(0) * 1024
+    };
+    ProcessStats {
+        footprint_bytes: bytes("VmRSS:"),
+        footprint_peak_bytes: bytes("VmHWM:"),
+        resident_peak_bytes: bytes("VmHWM:"),
+        instructions: 0,
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -198,7 +210,7 @@ pub fn machine() -> Machine {
     let got = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) };
     Machine {
         model: sysctl("hw.model"),
-        cores: sysctl("hw.ncpu").parse().unwrap_or(0),
+        cores: std::thread::available_parallelism().map_or(0, |cores| cores.get() as u64),
         os: sysctl("kern.osproductversion"),
         load_1m: if got == 1 { (load[0] * 100.0).round() / 100.0 } else { 0.0 },
     }
