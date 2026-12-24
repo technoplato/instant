@@ -1465,7 +1465,7 @@ impl FfiStore {
     }
 
     /// Tell the host the server's answer to `queued`, when it comes.
-    fn follow(&self, mutation_id: String, queued: QueuedWrite) {
+    fn tell_the_answer_to(&self, mutation_id: String, queued: QueuedWrite) {
         let signals = self.signals.clone();
         self.spawn(async move {
             let state = FfiMutationState::of(queued.confirmed().await);
@@ -1914,7 +1914,7 @@ impl FfiStore {
                 },
                 other => store_error(other),
             })?;
-        self.follow(mutation_id, queued);
+        self.tell_the_answer_to(mutation_id, queued);
         Ok(self.shown_since(&before))
     }
 
@@ -1969,7 +1969,7 @@ impl FfiStore {
                 created_at_ms,
             ))?
             .map_err(store_error)?;
-        self.follow(mutation_id, queued);
+        self.tell_the_answer_to(mutation_id, queued);
         Ok(self.shown_since(&before))
     }
 
@@ -2127,7 +2127,7 @@ impl FfiStore {
             .map_err(store_error)?;
         match resent {
             Some(queued) => {
-                self.follow(mutation_id, queued);
+                self.tell_the_answer_to(mutation_id, queued);
                 Ok(true)
             }
             None => Ok(false),

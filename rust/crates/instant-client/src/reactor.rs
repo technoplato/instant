@@ -7188,12 +7188,12 @@ mod tests {
             },
         )
         .await;
-        let text = serde_json::json!({
-            "op": "refresh-ok",
-            "processed-tx-id": 8,
-            "computations": delta_of_joes_handle(&attrs, 6, "from-version-6"),
-        })
-        .to_string();
+        // The query was asked for again, and this is said of that asking.
+        let mut changes = delta_of_joes_handle(&attrs, 6, "from-version-6");
+        let users = serde_json::json!({"users": {}});
+        changes[0]["instaql-query"] = reactor.state.read().await.askings.text(&hash, &users);
+        let text =
+            serde_json::json!({"op": "refresh-ok", "processed-tx-id": 8, "computations": changes}).to_string();
         let mut frames = crate::frames::read_text_frame(text);
         let Incoming::Results(frame) = frames.remove(0) else {
             panic!("a refresh-ok with computations is a frame of results");
