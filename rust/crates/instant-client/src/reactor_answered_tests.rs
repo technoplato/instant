@@ -16,7 +16,7 @@ use super::by_hand::{answer, board, by_place, catalog, is_board, number_of, numb
 use super::tests::{fact, hello, note, temp_dir};
 use super::*;
 use crate::persist::device::{Facts, Follow};
-use crate::persist::page::Page;
+use crate::persist::page::{Order, Page};
 use crate::protocol::ServerMessage;
 use crate::reactor::query_hash;
 use crate::reactor::tests::deliver;
@@ -295,7 +295,7 @@ async fn a_question_never_answered_shows_what_the_device_has_until_it_is() {
 /// An answer that is one page says nothing of what comes after it, and all
 /// there is to say of what stands before its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_may_lie_past_the_end_of_a_page_is_shown_and_what_lies_before_it_is_not() {
+async fn what_lies_past_the_end_of_a_page_is_shown_and_what_lies_before_it_is_not() {
     for descending in [false, true] {
         let order = if descending { "desc" } else { "asc" };
         let two = json!({"notes": {"$": {
@@ -328,26 +328,134 @@ async fn what_may_lie_past_the_end_of_a_page_is_shown_and_what_lies_before_it_is
         assert_eq!(device.read(list(9)).await, all);
         device.told().await;
 
-        // One that stands where the page ends may come after it.
-        let beside = json!([
-            ["add-triple", note(6), "notes/id", note(6)],
-            ["add-triple", note(6), "notes/owner", "me"],
-            ["add-triple", note(6), "notes/at", last],
-        ]);
-        device.writes(beside).await;
-        device.takes(Some(6)).await;
-        device.goes_on(vec![], 7).await;
-        device.told().await;
-        all.push(6);
-        assert_eq!(device.read(list(4)).await, all);
-        assert_eq!(device.by_id(&[1, 2, 3, 4, 5, 6], Some(&two)).await, all);
-
         // The same two are now all there is.
         device.goes_on(vec![(&two, answer(rows(), Some(page_info(false))))], 8).await;
-        assert_eq!(device.told().await, Some(vec![past, 6]));
-        assert_eq!(device.by_id(&[1, 2, 3, 4, 5, 6], Some(&two)).await, [2, 4]);
+        assert_eq!(device.told().await, Some(vec![past]));
+        assert_eq!(device.by_id(&[1, 2, 3, 4, 5], Some(&two)).await, [2, 4]);
         assert_eq!(device.read(list(3)).await, [2, 4]);
     }
+}
+
+/// A page of my notes, down or up, in the order the question states.
+struct End {
+    asks: Value,
+    /// As the host states it. `None`: the server's order of making, which a
+    /// host does not state.
+    order: Option<Order>,
+    /// The page: its notes as the server has them, and that more follow.
+    page: Value,
+}
+
+impl End {
+    /// `notes` are the page, each with where it stands: at that place, or
+    /// made at that time.
+    fn of(order: Option<Value>, notes: &[(u32, i64)]) -> End {
+        let by_place = order.as_ref().and_then(|order| order.get("at")).map(|way| super::by_hand::by_place(way == "desc"));
+        let mut options = json!({"where": {"owner": "me"}, "limit": notes.len(), "fields": ["at"]});
+        options.as_object_mut().expect("options").extend(order.map(|order| ("order".to_string(), order)));
+        let by = if by_place.is_some() { "notes/at" } else { "notes/id" };
+        let ends = |(n, stands): (u32, i64)| match by_place {
+            Some(_) => json!([note(n), by, stands, 1]),
+            None => json!([note(n), by, note(n), stands]),
+        };
+        let page_info = json!({
+            "start-cursor": ends(notes[0]), "end-cursor": ends(notes[notes.len() - 1]),
+            "has-next-page?": true, "has-previous-page?": false,
+        });
+        let rows = notes.iter().map(|note| a_note_at(*note)).collect();
+        End { asks: json!({"notes": {"$": options}}), order: by_place, page: answer(rows, Some(page_info)) }
+    }
+
+    fn list(&self) -> Scope {
+        let mine = Scope::of("notes").with("notes/owner", json!("me"));
+        mine.for_question(&query_hash(&self.asks), self.order.clone())
+    }
+}
+
+/// A note of mine that stands at this place, and was made at this time.
+fn a_note_at((n, stands): (u32, i64)) -> Vec<Value> {
+    let mut says = says(&note(n), vec![("notes/owner", json!("me")), ("notes/at", json!(stands))]);
+    says[0][3] = json!(stands);
+    says
+}
+
+/// Of two at one place the server puts the one of the lesser id first, and
+/// last in an order that goes down. So one that stands where a page ends
+/// lies past it or does not, and nobody has to guess.
+///
+/// ```text
+///   note    1    2    3    4    5       the device holds all five. The
+///   at     10   30   30   30   50       answer is a page, 3 its last row
+///
+///   up      1  [2]  3 │ 4    5          2 was given away: it is before the end
+///   down    5  [4]  3 │ 2    1          so is 4 in an order that goes down
+/// ```
+///
+/// The server's own order of making is no other: by when it made a row, and
+/// of two made at one moment by their ids. It is the order of a question
+/// that states none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_stands_where_a_page_ends_is_before_the_end_or_past_it_by_its_id() {
+    let notes = [(1, 10), (2, 30), (3, 30), (4, 30), (5, 50)];
+    let (up, down) = ([notes[0], notes[2]], [notes[4], notes[2]]);
+    let (up_to_3, down_to_3) = ([1, 3, 4, 5], [1, 2, 3, 5]);
+    let one = [notes[2]];
+    for (order, page, shown) in [
+        (Some(json!({"at": "asc"})), &up[..], &up_to_3[..]),
+        (Some(json!({"at": "desc"})), &down, &down_to_3),
+        (None, &up, &up_to_3),
+        (Some(json!({"serverCreatedAt": "asc"})), &up, &up_to_3),
+        (Some(json!({"serverCreatedAt": "desc"})), &down, &down_to_3),
+        // One row alone does not tell which way its page goes.
+        (Some(json!({"at": "desc"})), &one, &[1, 2, 3]),
+        (None, &one, &[3, 4, 5]),
+        (Some(json!({"serverCreatedAt": "desc"})), &one, &[1, 2, 3]),
+    ] {
+        let all = [1, 2, 3, 4, 5];
+        let end = End::of(order, page);
+        let gone: Vec<u32> = all.into_iter().filter(|n| !shown.contains(n)).collect();
+
+        // Read once the server has answered, whichever way.
+        let device = Device::new().await;
+        device.knows_all(notes.iter().copied().map(a_note_at).collect(), 5).await;
+        device.answered(&end.asks, end.page.clone(), 6).await;
+        assert_eq!(device.read(end.list()).await, shown, "{}", end.asks);
+        assert_eq!(device.by_id(&all, Some(&end.asks)).await, shown, "{}, by ids", end.asks);
+
+        // Read before it has, and told of those that go.
+        let device = Device::new().await;
+        device.knows_all(notes.iter().copied().map(a_note_at).collect(), 5).await;
+        assert_eq!(device.read(end.list()).await, all, "{}, not answered", end.asks);
+        device.answered(&end.asks, end.page.clone(), 6).await;
+        assert_eq!(device.told().await, Some(gone), "{}, told", end.asks);
+        assert_eq!(device.read(end.list()).await, shown, "{}, told", end.asks);
+    }
+}
+
+/// What stands beside the end of a page came after the answer was made, and
+/// is shown until the answer has passed it. Then it goes, for it is not in
+/// the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_made_beside_the_end_of_a_page_goes_when_the_answer_has_passed_it() {
+    let end = End::of(Some(json!({"at": "desc"})), &[(5, 50), (3, 30)]);
+    let device = Device::new().await;
+    device.answered(&end.asks, end.page.clone(), 5).await;
+    let beside = |n: u32| {
+        json!([
+            ["add-triple", note(n), "notes/id", note(n)],
+            ["add-triple", note(n), "notes/owner", "me"],
+            ["add-triple", note(n), "notes/at", 30],
+        ])
+    };
+    for (n, number) in [(2, 6), (4, 7)] {
+        device.writes(beside(n)).await;
+        device.takes(Some(number)).await;
+    }
+    assert_eq!(device.read(end.list()).await, [2, 3, 4, 5]);
+    device.told().await;
+    device.goes_on(vec![], 7).await;
+    assert_eq!(device.told().await, Some(vec![4]), "it stands before 3, and 2 after it");
+    assert_eq!(device.read(end.list()).await, [2, 3, 5]);
 }
 
 /// Boards with the notes that say they are on them.
@@ -741,6 +849,8 @@ struct World {
     /// Those of them that nobody here knows the name of: this device linked
     /// something to a board it has not met.
     nameless: BTreeSet<u32>,
+    /// The server's clock. Two of its transactions are often of one moment.
+    clock: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -749,6 +859,7 @@ struct Note {
     at: u32,
     text: u32,
     on: Option<u32>,
+    made: i64,
 }
 
 impl World {
@@ -769,11 +880,13 @@ impl World {
                 }
             } else {
                 let on: BTreeSet<u32> = linked("notes/board");
+                let own = facts.iter().find(|fact| &*fact.attr == "notes/id");
                 let note = Note {
                     mine: said("notes/owner") == Some(json!("me")),
                     at: number("notes/at"),
                     text: number("notes/text"),
                     on: on.first().copied(),
+                    made: own.map_or(0, |fact| fact.time),
                 };
                 world.notes.insert(number_of(id), note);
             }
@@ -805,7 +918,7 @@ impl Change {
             if on.is_some_and(|on| !world.boards.contains_key(&on)) {
                 return false;
             }
-            return world.notes.insert(n, Note { mine, at, text: 0, on }).is_none();
+            return world.notes.insert(n, Note { mine, at, text: 0, on, made: world.clock }).is_none();
         }
         match *self {
             Change::Make { .. } => true,
@@ -910,6 +1023,8 @@ enum Question {
     Mine,
     /// The first so many of them, or the last.
     Page { most: usize, last: bool },
+    /// The ones the server made first, or last.
+    Made { most: usize, last: bool },
     /// Every note, and all it says.
     Every,
     One(u32),
@@ -935,6 +1050,13 @@ impl Question {
                 "limit": most,
                 "fields": ["at"],
             }}}),
+            Question::Made { most, last } => {
+                let mut options = json!({"where": {"owner": "me"}, "limit": most, "fields": ["at"]});
+                if *last {
+                    options["order"] = json!({"serverCreatedAt": "desc"});
+                }
+                json!({"notes": {"$": options}})
+            }
             Question::Every => json!({"notes": {}}),
             Question::One(n) => json!({"notes": {"$": {"where": {"id": note(*n)}}}}),
             Question::OnBoards => boards(),
@@ -963,6 +1085,8 @@ impl Question {
                 let page = Page { order: Some(by_place(*last)), keep: Some(most + 1), ..Page::default() };
                 (my_notes().paged(page), Some(by_place(*last)))
             }
+            // A host states no order of making, and reads them all.
+            Question::Made { .. } => (my_notes(), None),
             Question::Every => (Scope::of("notes"), None),
             Question::One(n) => (Scope::of("notes").with("notes/id", json!(note(*n))), None),
             Question::OnBoards => (Scope::of("boards").following(Follow::reverse("notes/board")), None),
@@ -977,14 +1101,20 @@ impl Question {
         scope.for_question(&self.key(), order)
     }
 
+    /// Its answer is a page.
     fn is_bounded(&self) -> bool {
+        matches!(self, Question::Page { .. } | Question::Made { .. })
+    }
+
+    /// Its host has the store say what is in the page.
+    fn is_listed(&self) -> bool {
         matches!(self, Question::Page { .. })
     }
 
     /// The attributes of which its answer says all there is.
     fn says_all_of(&self) -> &'static [&'static str] {
         match self {
-            Question::Mine | Question::Page { .. } => &["notes/at"],
+            Question::Mine | Question::Page { .. } | Question::Made { .. } => &["notes/at"],
             Question::Every | Question::One(_) | Question::On(_) => {
                 &["notes/owner", "notes/at", "notes/text", "notes/board"]
             }
@@ -995,13 +1125,18 @@ impl Question {
         }
     }
 
-    /// The notes it is about, in its order, and whether more follow.
+    /// The notes it is about, in its order, and whether more follow. Of two
+    /// at one place the one of the lesser number comes first, whose id is
+    /// the lesser one too.
     fn notes(&self, world: &World) -> (Vec<u32>, bool) {
         let mut mine: Vec<u32> = world.notes.iter().filter(|(_, note)| note.mine).map(|(n, _)| *n).collect();
-        mine.sort_by_key(|n| world.notes[n].at);
+        mine.sort_by_key(|n| match self {
+            Question::Made { .. } => (world.notes[n].made, *n),
+            _ => (i64::from(world.notes[n].at), *n),
+        });
         match self {
             Question::Mine => (mine, false),
-            Question::Page { most, last } => {
+            Question::Page { most, last } | Question::Made { most, last } => {
                 if *last {
                     mine.reverse();
                 }
@@ -1045,7 +1180,7 @@ impl Question {
     /// What its screen shows of a world, line by line.
     fn shows(&self, world: &World) -> Vec<String> {
         match self {
-            Question::Mine | Question::Page { .. } => {
+            Question::Mine | Question::Page { .. } | Question::Made { .. } => {
                 self.notes(world).0.iter().map(|n| format!("note {n} at {}", world.notes[n].at)).collect()
             }
             Question::Every | Question::One(_) | Question::On(_) => {
@@ -1103,15 +1238,26 @@ impl Question {
     fn answer(&self, world: &World) -> Value {
         let whose = |n: &u32| ("notes/owner", json!(if world.notes[n].mine { "me" } else { "them" }));
         let at = |n: &u32| ("notes/at", json!(world.notes[n].at));
+        // The fact that says which note it is was made with the note.
+        let says = |n: &u32, facts: Vec<(&str, Value)>| {
+            let mut all = says(&note(*n), facts);
+            all[0][3] = json!(world.notes[n].made);
+            all
+        };
         match self {
-            Question::Mine | Question::Page { .. } => {
+            Question::Mine | Question::Page { .. } | Question::Made { .. } => {
                 let (notes, more) = self.notes(world);
-                let ends = |n: Option<&u32>| n.map(|n| json!([note(*n), "notes/at", world.notes[n].at, 1]));
+                let ends = |n: Option<&u32>| {
+                    n.map(|n| match self {
+                        Question::Made { .. } => json!([note(*n), "notes/id", note(*n), world.notes[n].made]),
+                        _ => json!([note(*n), "notes/at", world.notes[n].at, 1]),
+                    })
+                };
                 let info = json!({
                     "start-cursor": ends(notes.first()), "end-cursor": ends(notes.last()),
                     "has-next-page?": more, "has-previous-page?": false,
                 });
-                answer(notes.iter().map(|n| says(&note(*n), vec![whose(n), at(n)])).collect(), Some(info))
+                answer(notes.iter().map(|n| says(n, vec![whose(n), at(n)])).collect(), Some(info))
             }
             Question::Every | Question::One(_) | Question::On(_) => {
                 let all = |n: &u32| {
@@ -1119,7 +1265,7 @@ impl Question {
                     let mut facts = vec![whose(n), at(n), ("notes/text", json!(text))];
                     // What a row holds one of comes with it, a link too.
                     facts.extend(on.map(|on| ("notes/board", json!(board(on)))));
-                    says(&note(*n), facts)
+                    says(n, facts)
                 };
                 let mut rows: Vec<Vec<Value>> = self.notes(world).0.iter().map(all).collect();
                 if let (Question::On(on), false) = (self, rows.is_empty()) {
@@ -1139,12 +1285,12 @@ impl Question {
                         let (id, its_board) = (note(*n), world.notes[n].on);
                         match self {
                             Question::WithMine => rows.push(vec![json!([id, "notes/owner", "me", 1])]),
-                            Question::MyPins => rows.push(says(&id, vec![at(n), whose(n)])),
-                            Question::Pinned => rows.push(says(&id, vec![at(n)])),
+                            Question::MyPins => rows.push(says(n, vec![at(n), whose(n)])),
+                            Question::Pinned => rows.push(says(n, vec![at(n)])),
                             _ => {
                                 let mut facts = vec![at(n)];
                                 facts.extend(its_board.map(|on| ("notes/board", json!(board(on)))));
-                                rows.push(says(&id, facts));
+                                rows.push(says(n, facts));
                             }
                         }
                         if let (Question::Round(_), Some(on)) = (self, its_board) {
@@ -1191,6 +1337,7 @@ impl Server {
     /// One transaction. `false`: refused, and nothing is changed.
     fn takes(&mut self, change: &Change) -> bool {
         let mut world = self.worlds[self.now()].clone();
+        world.clock = number(self.now()) / 3;
         let taken = change.done(&mut world);
         if taken {
             self.worlds.push(world);
@@ -1261,7 +1408,7 @@ impl Screen {
         if told.is_empty() {
             return;
         }
-        if self.question.is_bounded() {
+        if self.question.is_listed() {
             // A page of rows is listed again: what is in it is for the store
             // to say. Rows are then read as they are.
             let listed = Scope { only_ids: true, ..self.question.scope() };
@@ -1354,10 +1501,10 @@ impl Story {
         format!("{what}\n{}", self.log.join("\n"))
     }
 
-    /// No two notes have the same. One has few, so that it is often moved
-    /// back to where it was.
+    /// Two notes in three share theirs with others. One has few, so that it
+    /// is often moved back to where it was.
     fn a_place(&mut self, n: u32) -> u32 {
-        self.rng.below(4) as u32 * 1_000 + n
+        self.rng.below(4) as u32 * 1_000 + if n % 3 == 0 { n } else { 0 }
     }
 
     fn a_change(&mut self) -> Change {
@@ -1482,16 +1629,17 @@ impl Story {
 
     async fn a_screen_opens(&mut self) {
         let board = self.rng.of(&self.boards).unwrap_or(1);
-        let question = match self.rng.below(12) {
+        let question = match self.rng.below(14) {
             0..=1 => Question::Mine,
             2..=3 => Question::Page { most: self.rng.below(3) as usize + 1, last: self.rng.one_in(2) },
-            4 => Question::Every,
-            5 => Question::OnBoards,
-            6 => Question::Pinned,
-            7 => Question::On(board),
-            8 => Question::WithMine,
-            9 => Question::MyPins,
-            10 => Question::Round(board),
+            4..=5 => Question::Made { most: self.rng.below(3) as usize + 1, last: self.rng.one_in(2) },
+            6 => Question::Every,
+            7 => Question::OnBoards,
+            8 => Question::Pinned,
+            9 => Question::On(board),
+            10 => Question::WithMine,
+            11 => Question::MyPins,
+            12 => Question::Round(board),
             _ => Question::One(self.rng.of(&self.notes).unwrap_or(1)),
         };
         if self.screens.iter().any(|screen| screen.question == question) {
@@ -1649,7 +1797,7 @@ impl Story {
         // Reading for several questions at once says of each what reading
         // for it alone does. A screen holds what was read for it.
         let ids: Vec<String> = self.notes.iter().map(|n| note(*n)).collect();
-        let asking = |screen: &&mut Screen| !screen.question.is_bounded();
+        let asking = |screen: &&mut Screen| !screen.question.is_listed();
         let keys: Vec<String> = self.screens.iter_mut().filter(asking).map(|screen| screen.question.key()).collect();
         let device = &self.device;
         let together = device.reads_by_id(ids.clone(), keys).await;

@@ -241,12 +241,15 @@ fn a_number(rng: &mut Rng) -> Json {
     }
 }
 
+/// Few, so that many items are made at one.
+const MOMENTS: u64 = 5;
+
 /// Item `n`, with whatever an item may hold or lack.
 fn an_item(rng: &mut Rng, n: u32) -> (Eid, Vec<Fact>) {
     let id = item(n);
     let mut facts = Vec::new();
     if !rng.one_in(8) {
-        facts.push(fact("items/id", json!(id), 7));
+        facts.push(fact("items/id", json!(id), rng.below(MOMENTS) as i64 + 1));
     }
     match rng.below(12) {
         0 => {}
@@ -558,14 +561,19 @@ struct Answer {
     ids: HashSet<String>,
     upto: i64,
     /// As the server states it: whether more rows lie on either side, and
-    /// the values the first and the last row stand at.
-    before: Option<Json>,
-    after: Option<Json>,
+    /// the first and the last row.
+    before: Option<End>,
+    after: Option<End>,
 }
+
+/// Which row it is, the value it stands at, and when it was made.
+type End = (String, Json, i64);
 
 /// A question, with what the rules about it go by.
 struct Question {
-    /// The order it states.
+    /// What the server was asked.
+    asks: Json,
+    /// The order a host states for it.
     order: Option<Json>,
     /// `None`: the server never answered it.
     answer: Option<Answer>,
@@ -599,16 +607,31 @@ impl Question {
             let held = Row { id: String::new(), facts: vec![(attr.to_string(), value.clone(), 1)] };
             place_of(&held, attr, true)
         };
-        let Some(order) = &self.order else { return answer.before.is_some() || answer.after.is_some() };
-        let one = order["one"] == json!(true);
-        let stands = place_of(row, order["attr"].as_str().expect("a name"), one);
-        let descending = order["desc"] == json!(true);
-        let past = |edge: &Option<Json>, beyond: std::cmp::Ordering| {
-            let Some(edge) = edge else { return false };
+        // Where a host states no order the question may be in the server's
+        // own: by when it made the rows, and up when it says no way.
+        let options = &self.asks["items"]["$"];
+        let made = match (&self.order, &options["order"]) {
+            (None, Json::Null) => Some("asc"),
+            (None, order) => order["serverCreatedAt"].as_str(),
+            _ => None,
+        };
+        let (stands, descending) = match &self.order {
+            Some(order) => {
+                let one = order["one"] == json!(true);
+                (place_of(row, order["attr"].as_str().expect("a name"), one), order["desc"] == json!(true))
+            }
+            None => {
+                let own = row.facts.iter().find(|fact| fact.0 == "items/id").filter(|_| made.is_some());
+                (own.map(|fact| (2, fact.2 as f64)), made == Some("desc"))
+            }
+        };
+        let past = |end: &Option<End>, beyond: std::cmp::Ordering| {
+            let Some((id, value, made)) = end else { return false };
+            let edge = if self.order.is_some() { place(value) } else { Some((2, *made as f64)) };
             // Whoever cannot say on which side it lies hands it over.
-            let (Some(stands), Some(edge)) = (stands, place(edge)) else { return true };
-            let side = stands.partial_cmp(&edge).expect("no number is not one");
-            side.is_eq() || side == if descending { beyond.reverse() } else { beyond }
+            let (Some(stands), Some(edge)) = (stands, edge) else { return true };
+            let side = stands.partial_cmp(&edge).expect("no number is not one").then_with(|| row.id.cmp(id));
+            side == if descending { beyond.reverse() } else { beyond }
         };
         past(&answer.before, std::cmp::Ordering::Less) || past(&answer.after, std::cmp::Ordering::Greater)
     }
@@ -805,7 +828,10 @@ fn a_question(rng: &mut Rng, store: &mut Store, items: u32) -> Question {
         json!({"attr": attr, "desc": rng.one_in(2), "one": !rng.one_in(5)})
     });
     let edge = |rng: &mut Rng, chance: u64| {
-        rng.one_in(chance).then(|| if rng.one_in(8) { json!("soon") } else { a_number(rng) })
+        rng.one_in(chance).then(|| {
+            let value = if rng.one_in(8) { json!("soon") } else { a_number(rng) };
+            (item(rng.below(u64::from(items)) as u32), value, rng.below(MOMENTS) as i64 + 1)
+        })
     };
     let answer = Answer {
         ids: (0..items).filter(|_| rng.one_in(3)).map(item).collect(),
@@ -813,21 +839,29 @@ fn a_question(rng: &mut Rng, store: &mut Store, items: u32) -> Question {
         before: edge(rng, 4),
         after: edge(rng, 2),
     };
-    answered(store, &answer);
+    let asks = match (&order, rng.below(4)) {
+        (Some(_), _) => json!({"items": {"$": {"order": {"at": "asc"}}}}),
+        (None, 0) => json!({"items": {}}),
+        (None, 1) => json!({"items": {"$": {"order": {"serverCreatedAt": "asc"}}}}),
+        (None, 2) => json!({"items": {"$": {"order": {"serverCreatedAt": "desc"}}}}),
+        // By a value that the host reads by rules of its own.
+        (None, _) => json!({"items": {"$": {"order": {"day": "asc"}}}}),
+    };
+    answered(store, &asks, &answer);
     let went_on = (!rng.one_in(3)).then(|| rng.below(NUMBERS) as i64);
     let (touched, given) = Default::default();
-    Question { order, answer: Some(answer), went_on, touched, given, numbers: HashMap::new() }
+    Question { asks, order, answer: Some(answer), went_on, touched, given, numbers: HashMap::new() }
 }
 
-/// The server's answer is this one from here on.
-fn answered(store: &mut Store, answer: &Answer) {
-    let ends = |edge: &Option<Json>| edge.as_ref().map(|value| json!([item(0), "a-at", value, 1]));
+/// The server's answer to what it `asks` is this one from here on.
+fn answered(store: &mut Store, asks: &Json, answer: &Answer) {
+    let ends = |end: &Option<End>| end.as_ref().map(|(id, value, made)| json!([id, "a-at", value, made]));
     let info = json!({"items": {
         "start-cursor": ends(&answer.before), "end-cursor": ends(&answer.after),
         "has-previous-page?": answer.before.is_some(), "has-next-page?": answer.after.is_some(),
     }});
     let meta = QueryMeta {
-        query: "{}".to_string(),
+        query: asks.to_string(),
         version: None,
         processed_tx_id: Some(answer.upto),
         page_info: Some(info.to_string()),
@@ -1022,6 +1056,7 @@ fn read_at_random(mut rng: Rng, for_a_question: bool) {
         let mut line: Vec<Wait> = Vec::new();
         // No answer has come in the first turn.
         let mut question = for_a_question.then(|| Question {
+            asks: json!({"items": {"$": {"order": {"at": "asc"}}}}),
             order: Some(json!({"attr": "items/at", "desc": false, "one": true})),
             answer: None,
             went_on: None,
@@ -1090,7 +1125,9 @@ fn an_item_a_link_led_to_is_looked_at_by_itself_too() {
     let rows = store.read(|tx| tx.device_read_for(&scope, &asking, &none)).expect("read");
     assert_eq!(rows.entities.len(), 2, "1, and 4 across the link");
 
-    answered(&mut store, &Answer { ids: [item(1)].into(), upto: 9, before: None, after: Some(json!(3)) });
+    let after = Some((item(3), json!(3), 7));
+    let asks = json!({"items": {"$": {"order": {"at": "asc"}}}});
+    answered(&mut store, &asks, &Answer { ids: [item(1)].into(), upto: 9, before: None, after });
     let ids = [1, 2, 4].map(|n| eid(&item(n)));
     let asked = [(KEY.to_string(), None)];
     for _ in 0..2 {
