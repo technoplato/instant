@@ -926,6 +926,70 @@ async fn a_room_is_joined_once_the_server_says_so_and_not_while_the_socket_is_do
     assert!(!reactor.room_joined("daemon", "mac").await, "a room that was left");
 }
 
+/// Every presence the server was sent in frames of its own, in their order.
+fn told(mock: &Mock) -> Vec<Value> {
+    mock.frames_with_op("set-presence").into_iter().map(|(_, frame)| frame["data"].clone()).collect()
+}
+
+/// A host says its presence as often as it likes. A frame that says nothing
+/// new would wake the radio, and every peer's, for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_presence_that_is_the_same_is_not_sent_again() {
+    let mock = Mock::start(Opts::default()).await;
+    let client = connect(&mock).await;
+    let _room = client.join_room("daemon", "mac").await;
+    let (on, off) = (json!({"status": "on", "n": 1}), json!({"status": "off", "n": 1}));
+    let says = async |said: &Value| client.publish_presence("daemon", "mac", said).await;
+    for said in [&on, &on, &on, &off, &off, &on] {
+        says(said).await;
+    }
+    let is_told = |expected: Vec<Value>| {
+        let mock = mock.clone();
+        async move { wait_until(2000, move || told(&mock) == expected).await.is_some() }
+    };
+    let mut expected = vec![on.clone(), off.clone(), on.clone()];
+    assert!(is_told(expected.clone()).await, "each change once: {:?}", told(&mock));
+
+    // The next connection's join says it.
+    mock.send(Ctl::DropAll);
+    let joins = mock.clone();
+    let joined = wait_until(2000, move || joins.frames_with_op("join-room").len() == 2).await;
+    assert!(joined.is_some(), "the room is joined again");
+    assert_eq!(mock.frames_with_op("join-room")[1].1["data"], on);
+    says(&on).await;
+    says(&off).await;
+    expected.push(off.clone());
+    assert!(is_told(expected.clone()).await, "{:?}", told(&mock));
+
+    // Whoever left is nobody there, and says it anew.
+    client.leave_room("daemon", "mac").await;
+    let _room = client.join_room("daemon", "mac").await;
+    says(&off).await;
+    expected.push(off);
+    assert!(is_told(expected.clone()).await, "{:?}", told(&mock));
+
+    // One that a second screen joins with is known here, and not to the
+    // server.
+    let _other = client.join_room("daemon", "watch").await;
+    let _second = client.join_room_with_presence("daemon", "watch", Some(on.clone())).await;
+    client.publish_presence("daemon", "watch", &on).await;
+    expected.push(on);
+    assert!(is_told(expected).await, "{:?}", told(&mock));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_presence_the_server_refused_is_sent_when_it_is_said_again() {
+    let mock = Mock::start(Opts { error_on_set_presence: true, ..Opts::default() }).await;
+    let client = connect(&mock).await;
+    let _room = client.join_room("daemon", "mac").await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+    while told(&mock).len() < 2 {
+        assert!(tokio::time::Instant::now() < until, "it was sent once, and refused");
+        client.publish_presence("daemon", "mac", &json!({"status": "on"})).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// The last user's connection is still open when the user changes. What the
 /// new user says to a room goes out over their own, never over that one.
 /// (On one thread the client finds the change and the message waiting
