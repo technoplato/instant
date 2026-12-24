@@ -776,8 +776,14 @@ mod tests {
         ] {
             let (new, old) = (read_text_frame(text.to_string()), parse_frames(text));
             assert_eq!(new.len(), old.len(), "{text}");
-            for (a, b) in new.iter().zip(&old) {
-                let same = match (a, b) {
+            for (mut a, mut b) in new.into_iter().zip(old) {
+                // When it was read is each reading's own.
+                for frame in [&mut a, &mut b] {
+                    if let Incoming::Message(message) = frame {
+                        message.came = SystemTime::UNIX_EPOCH;
+                    }
+                }
+                let same = match (&a, &b) {
                     // A syntax error is worded by whichever reader met it.
                     (Incoming::UnparsedFrame { op: None, keys: ka, .. }, Incoming::UnparsedFrame { op: None, keys: kb, .. }) => ka == kb,
                     _ => format!("{a:?}") == format!("{b:?}"),
