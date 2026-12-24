@@ -59,7 +59,7 @@ extension FfiStore {
 }
 
 extension QueryFailure.Meaning {
-  fileprivate init(_ why: FfiFailure) {
+  public init(_ why: FfiFailure) {
     self =
       switch why {
       case .permissionDenied: .permissionDenied
