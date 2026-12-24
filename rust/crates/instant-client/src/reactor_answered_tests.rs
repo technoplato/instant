@@ -458,6 +458,28 @@ async fn one_made_beside_the_end_of_a_page_goes_when_the_answer_has_passed_it() 
     assert_eq!(device.read(end.list()).await, [2, 3, 5]);
 }
 
+/// All this device knows of note 4 is that it gave the note to me. Nobody
+/// told it when the server made the note, so nobody here can say where it
+/// stands in a list by that. It is shown while it is newer than the answer,
+/// and no longer: wherever it lies, it is not in the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_nobody_knows_the_making_of_is_in_no_page_by_that() {
+    let newest_first = json!({"serverCreatedAt": "desc"});
+    for (order, page) in [(None, [(3, 30), (5, 50)]), (Some(newest_first), [(5, 50), (3, 30)])] {
+        let end = End::of(order, &page);
+        let device = Device::new().await;
+        device.answered(&end.asks, end.page.clone(), 5).await;
+        device.writes(json!([["add-triple", note(4), "notes/owner", "me"]])).await;
+        assert_eq!(device.read(end.list()).await, [3, 4, 5], "while it waits");
+        device.takes(Some(6)).await;
+        assert_eq!(device.read(end.list()).await, [3, 4, 5], "once the server has it");
+        device.told().await;
+        device.goes_on(vec![], 6).await;
+        assert_eq!(device.told().await, Some(vec![4]), "{}", end.asks);
+        assert_eq!(device.read(end.list()).await, [3, 5], "{}", end.asks);
+    }
+}
+
 /// Boards with the notes that say they are on them.
 fn boards() -> Value {
     json!({"boards": {"notes": {"$": {"fields": ["at"]}}}})
@@ -795,6 +817,26 @@ async fn what_a_write_taken_back_had_hidden_is_named() {
     }
 }
 
+/// Another question's answer brings a note that this question's is too old to
+/// hold, on a board the device has known all along. A host that reads both by
+/// their ids is handed the board with the note, whichever it names first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_new_row_leads_to_comes_with_it_whichever_is_named_first() {
+    let question = json!({"notes": {"board": {}}});
+    let across = Scope::of("notes").following(Follow::forward("notes/board"));
+    for named in [[note(2), board(9)], [board(9), note(2)]] {
+        let device = Device::new().await;
+        device.answered(&boards(), answer(vec![a_board(8, &[]), a_board(9, &[])], None), 4).await;
+        device.answered(&question, answer(vec![placed(1, 8), a_board(8, &[])], None), 5).await;
+        assert_eq!(device.read(across.clone().for_question(&query_hash(&question), None)).await, [1, 8]);
+        let newer = json!({"notes": {"$": {"where": {"id": note(2)}}}});
+        device.answered(&newer, answer(vec![placed(2, 9)], None), 7).await;
+        let asked = vec![query_hash(&question)];
+        let rows = device.reactor.device_entities(named.to_vec(), asked).await.expect("read by ids");
+        assert_eq!(rows.left_out, [Some(Vec::new())], "{named:?}");
+    }
+}
+
 /// A question that nobody had open is asked again, and its answer is what is
 /// kept of it. Another answer had taken a note off the board meanwhile, and a
 /// screen that opened then has read the board without it.
@@ -849,7 +891,8 @@ struct World {
     /// Those of them that nobody here knows the name of: this device linked
     /// something to a board it has not met.
     nameless: BTreeSet<u32>,
-    /// The server's clock. Two of its transactions are often of one moment.
+    /// The server's clock. Two of its transactions are often of one moment,
+    /// and none is of the moment 0, which stands for one that nobody knows.
     clock: i64,
 }
 
@@ -1310,8 +1353,8 @@ impl Question {
 struct Server {
     /// Its world after each transaction, the first an empty one.
     worlds: Vec<World>,
-    /// What each open question was last told, and as of which transaction.
-    open: BTreeMap<Question, (usize, Value)>,
+    /// What each open question was last told.
+    open: BTreeMap<Question, Answer>,
     /// The state every frame so far has reached.
     reached: usize,
     /// What it sent and the device has not had yet.
@@ -1319,9 +1362,20 @@ struct Server {
 }
 
 enum Frame {
-    Answers(Question, Value, usize, i64),
-    GoesOn(Vec<(Question, Value, usize)>, i64),
+    Answers(Answer, i64),
+    GoesOn(Vec<Answer>, i64),
     Takes(i64),
+}
+
+#[derive(Clone)]
+struct Answer {
+    question: Question,
+    /// What it was asked under. A question that was closed and is asked again
+    /// has another text, and what is on its way still names the one before.
+    text: Value,
+    /// The state it is of.
+    state: usize,
+    result: Value,
 }
 
 /// The number of the transaction that left the server's world in a state.
@@ -1337,7 +1391,7 @@ impl Server {
     /// One transaction. `false`: refused, and nothing is changed.
     fn takes(&mut self, change: &Change) -> bool {
         let mut world = self.worlds[self.now()].clone();
-        world.clock = number(self.now()) / 3;
+        world.clock = number(self.now()) / 3 + 1;
         let taken = change.done(&mut world);
         if taken {
             self.worlds.push(world);
@@ -1350,11 +1404,11 @@ impl Server {
     }
 
     /// The device asks something.
-    fn is_asked(&mut self, rng: &mut Rng, question: Question) {
+    fn is_asked(&mut self, rng: &mut Rng, question: Question, text: Value) {
         let state = self.some_state_since(rng, self.reached);
-        let result = question.answer(&self.worlds[state]);
-        self.wire.push_back(Frame::Answers(question, result.clone(), state, number(self.reached)));
-        self.open.insert(question, (state, result));
+        let answer = Answer { question, text, state, result: question.answer(&self.worlds[state]) };
+        self.wire.push_back(Frame::Answers(answer.clone(), number(self.reached)));
+        self.open.insert(question, answer);
     }
 
     /// It looks at every open question again, at the `last` state or at some
@@ -1362,14 +1416,13 @@ impl Server {
     fn looks(&mut self, rng: &mut Rng, last: bool) {
         self.reached = if last { self.now() } else { self.some_state_since(rng, self.reached) };
         let mut others = Vec::new();
-        for (question, mut told) in std::mem::take(&mut self.open) {
-            let state = self.some_state_since(rng, told.0.max(self.reached));
-            let result = question.answer(&self.worlds[state]);
-            if result != told.1 {
-                others.push((question, result.clone(), state));
+        for (question, told) in std::mem::take(&mut self.open) {
+            let state = self.some_state_since(rng, told.state.max(self.reached));
+            let answer = Answer { state, result: question.answer(&self.worlds[state]), ..told.clone() };
+            if answer.result != told.result {
+                others.push(answer.clone());
             }
-            told = (state, result);
-            self.open.insert(question, told);
+            self.open.insert(question, answer);
         }
         self.wire.push_back(Frame::GoesOn(others, number(self.reached)));
     }
@@ -1470,6 +1523,15 @@ struct Story {
     log: Vec<String>,
 }
 
+/// Whatever breaks in the middle of a story, the story is told.
+impl Drop for Story {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", self.log.join("\n"));
+        }
+    }
+}
+
 impl Story {
     async fn begins(seed: u64, dir: &Path) -> Story {
         let path = dir.join(format!("story-{seed}.sqlite"));
@@ -1495,10 +1557,6 @@ impl Story {
             story.another_device_changes_something();
         }
         story
-    }
-
-    fn says(&self, what: &str) -> String {
-        format!("{what}\n{}", self.log.join("\n"))
     }
 
     /// Two notes in three share theirs with others. One has few, so that it
@@ -1589,9 +1647,9 @@ impl Story {
         };
         let Some(frame) = self.server.wire.remove(at) else { return };
         match frame {
-            Frame::Answers(question, result, state, upto) => {
+            Frame::Answers(Answer { question, text: q, state, result }, upto) => {
                 self.log.push(format!("arrives: the answer to {question:?}, of {}, up to {upto}", number(state)));
-                let (q, processed_tx_id) = (question.asks(), Some(upto));
+                let processed_tx_id = Some(upto);
                 let message =
                     ServerMessage::AddQueryOk { q, result, processed_tx_id, version: None, processed_isn: None };
                 deliver(&self.device.reactor, message).await;
@@ -1601,16 +1659,14 @@ impl Story {
             }
             Frame::GoesOn(others, upto) => {
                 let named: Vec<String> =
-                    others.iter().map(|(question, _, state)| format!("{question:?} of {}", number(*state))).collect();
+                    others.iter().map(|other| format!("{:?} of {}", other.question, number(other.state))).collect();
                 self.log.push(format!("arrives: up to {upto}, others are {named:?}"));
-                for (question, _, state) in &others {
-                    if self.asked.contains(question) {
-                        self.had.insert(*question, *state);
+                for other in &others {
+                    if self.asked.contains(&other.question) {
+                        self.had.insert(other.question, other.state);
                     }
                 }
-                let asked: Vec<(Value, Value)> =
-                    others.into_iter().map(|(question, result, _)| (question.asks(), result)).collect();
-                self.device.goes_on(asked.iter().map(|(q, result)| (q, result.clone())).collect(), upto).await;
+                self.device.hears_of(others.into_iter().map(|other| (other.text, other.result)).collect(), upto).await;
             }
             Frame::Takes(tx) => {
                 self.log.push(format!("arrives: {tx} is this device's"));
@@ -1624,7 +1680,8 @@ impl Story {
     async fn is_asked(&mut self, question: Question) {
         self.device.reactor.subscribe(question.asks()).await;
         self.asked.insert(question);
-        self.server.is_asked(&mut self.rng, question);
+        let text = self.device.text(&question.asks()).await;
+        self.server.is_asked(&mut self.rng, question, text);
     }
 
     async fn a_screen_opens(&mut self) {
@@ -1726,7 +1783,7 @@ impl Story {
                 let said = question.shows(&self.server.worlds[*state]);
                 let here = question.shows(&by_its_facts);
                 for line in said.iter().filter(|line| here.contains(line)) {
-                    assert!(shown.contains(line), "{}", self.says(&format!("{question:?} lacks {line:?}: {shown:#?}")));
+                    assert!(shown.contains(line), "{question:?} lacks {line:?}: {shown:#?}");
                 }
             }
             // So is what this device did and nobody has answered.
@@ -1738,10 +1795,10 @@ impl Story {
                 let shows = |n: u32| shown.iter().any(|line| line.contains(&format!("note {n} ")));
                 match *change {
                     Change::Make { n, mine: true, .. } if question == Question::Mine => {
-                        assert!(shows(n), "{}", self.says(&format!("{question:?} lacks my note {n}: {shown:#?}")));
+                        assert!(shows(n), "{question:?} lacks my note {n}: {shown:#?}");
                     }
                     Change::Delete { n } => {
-                        assert!(!shows(n), "{}", self.says(&format!("{question:?} shows note {n}: {shown:#?}")));
+                        assert!(!shows(n), "{question:?} shows note {n}: {shown:#?}");
                     }
                     _ => {}
                 }
@@ -1790,8 +1847,7 @@ impl Story {
             let has: Vec<&String> = held.iter().filter(|line| !now.contains(line)).collect();
             assert!(
                 lacks.is_empty() && has.is_empty(),
-                "{}",
-                self.says(&format!("{question:?}: one that opens now shows {lacks:?} too, and not {has:?}"))
+                "{question:?}: one that opens now shows {lacks:?} too, and not {has:?}"
             );
         }
         // Reading for several questions at once says of each what reading
@@ -1809,7 +1865,7 @@ impl Story {
             apart.extend(rows.left_out.iter().cloned());
             screen.takes(rows, device).await;
         }
-        assert_eq!(together.left_out, apart, "{}", self.says("together, and apart"));
+        assert_eq!(together.left_out, apart, "together, and apart");
     }
 
     /// The server answers every write and says all it has to say. Each screen
@@ -1829,7 +1885,7 @@ impl Story {
             let right = question.shows(&self.server.worlds[self.server.now()]);
             let mut shown = screen.shows();
             shown.retain(|line| right.contains(line) || !question.may_keep(line, &right));
-            assert_eq!(shown, right, "{}", self.says(&format!("{question:?}: what is shown, and what is so")));
+            assert_eq!(shown, right, "{question:?}: what is shown, and what is so");
         }
         self.the_rows_are_right().await;
     }
@@ -1847,7 +1903,7 @@ impl Story {
         for question in &self.asked {
             for (id, said) in all_said(&question.answer(&self.server.worlds[self.server.now()])) {
                 let row = held.get(&id).unwrap_or(&nothing);
-                let wrong = |what: &str| self.says(&format!("{question:?} says {said:?} of {id}, {what} {row:?}"));
+                let wrong = |what: &str| format!("{question:?} says {said:?} of {id}, {what} {row:?}");
                 assert!(said.is_subset(row), "{}", wrong("and its row"));
                 for all_of in question.says_all_of() {
                     let of_it = |facts: &BTreeSet<(String, String)>| {
@@ -1864,7 +1920,7 @@ impl Story {
         for (question, state) in &self.had {
             for id in all_said(&question.answer(&self.server.worlds[*state])).into_keys() {
                 let is_here = held.contains_key(&id) || self.deleted.contains(&id);
-                assert!(is_here, "{}", self.says(&format!("what is kept of {question:?} has {id}, and the device has not")));
+                assert!(is_here, "what is kept of {question:?} has {id}, and the device has not");
             }
         }
     }

@@ -160,12 +160,18 @@ impl Device {
 
     /// The server goes on to `upto`, and says which answers are others now.
     pub async fn goes_on(&self, others: Vec<(&Value, Value)>, upto: i64) {
-        let mut computations = Vec::new();
+        let mut under_their_texts = Vec::new();
         for (question, result) in others {
-            computations.push(json!({"instaql-query": self.text(question).await, "instaql-result": result}));
+            under_their_texts.push((self.text(question).await, result));
         }
+        self.hears_of(under_their_texts, upto).await;
+    }
+
+    /// The same, of the texts that the questions were asked under then.
+    pub async fn hears_of(&self, others: Vec<(Value, Value)>, upto: i64) {
+        let said = |(text, result)| json!({"instaql-query": text, "instaql-result": result});
         let message = ServerMessage::RefreshOk {
-            computations: Some(Value::Array(computations)),
+            computations: Some(others.into_iter().map(said).collect()),
             attrs: None,
             attrs_hash: None,
             processed_tx_id: Some(upto),
