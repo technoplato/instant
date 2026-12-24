@@ -371,8 +371,7 @@ async fn a_list_holds_what_its_rows_link_to_beside_them() {
 }
 
 /// A row that leaves was deleted, or meets the list's conditions no more. It
-/// goes whole, with what this device wrote of it and no answer ever said:
-/// otherwise it stayed on other screens as it was.
+/// goes whole, with what this device wrote of it and no answer ever said.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_that_leaves_goes_with_what_was_written_here() {
     let mut kept = Kept::new().await;
@@ -385,6 +384,29 @@ async fn a_row_that_leaves_goes_with_what_was_written_here() {
     let said = kept.changes(&[(2, 8)]).await;
     assert_eq!(kept.joins(&said, &[2], &[1]).await, Joined::Here);
     assert_eq!(texts(&kept.shown), ["2 at 8"]);
+    assert_eq!(kept.server.device.row(&note(1)).await, BTreeMap::new());
+}
+
+/// This device changed something of the row that its last list does not show.
+/// That is no word of the list's, and no reason to stay once the list lets go
+/// of it: other screens would go on showing a row that is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_leaves_goes_though_this_device_changed_it_beside_the_list() {
+    let mut kept = Kept::new().await;
+    let times = json!({"notes": {"$": {"fields": ["at"]}}});
+    kept.reactor.follow(times.clone(), "at", false).await;
+    let at = says(&note(1), vec![("notes/at", json!(1))]);
+    kept.server.answers(&times, answer(vec![at], None)).await;
+    let said = kept.changes(&[(2, 8)]).await;
+    kept.joins(&said, &[], &[1]).await;
+
+    kept.server.device.writes(json!([["add-triple", note(1), "notes/text", "mine"]])).await;
+    kept.server.device.takes(Some(10)).await;
+    kept.is_done().await;
+    kept.goes_on(20).await;
+    assert_eq!(kept.waiting().await, 0, "both lists have gone past the save");
+    assert_eq!(kept.server.device.row(&note(1)).await["text"], [json!("mine")]);
+    kept.reactor.join(&query_hash(&times), &said, &[], &[note(1)], vec![]).await;
     assert_eq!(kept.server.device.row(&note(1)).await, BTreeMap::new());
 }
 
