@@ -21,6 +21,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -60,6 +61,13 @@ fn attrs_with(extra: &[Value]) -> Value {
         all.extend(extra.iter().cloned());
     }
     attrs
+}
+
+/// The name the server gives a catalog: another for another one.
+pub(crate) fn name_of(attrs: &Value) -> String {
+    let mut hasher = DefaultHasher::new();
+    attrs.to_string().hash(&mut hasher);
+    format!("catalog-{:x}", hasher.finish())
 }
 
 /// ns -> id -> fields (without "id")
@@ -146,12 +154,17 @@ pub(crate) struct Opts {
     /// Attributes `init-ok` names beside the fixed ones: a link, say, which
     /// the fixed catalog has none of.
     pub(crate) extra_attrs: Vec<Value>,
+    /// A server that gives its catalog no name, as they were at first: it
+    /// says the whole of it to everyone who comes.
+    pub(crate) names_no_catalog: bool,
 }
 
 pub(crate) struct MockState {
     pub(crate) db: Db,
     pub(crate) conns: Vec<ConnRecord>,
     pub(crate) tx_counter: i64,
+    /// How many hellos had the whole catalog in them.
+    pub(crate) catalogs_said: usize,
 }
 
 #[derive(Clone)]
@@ -196,6 +209,7 @@ impl Mock {
             db: Db::new(),
             conns: vec![],
             tx_counter: 100,
+            catalogs_said: 0,
         }));
         let (ctl, _) = broadcast::channel(1024);
         let mock = Mock { addr, state, ctl, accept: Arc::new(Mutex::new(None)) };
@@ -279,6 +293,11 @@ impl Mock {
         let _ = self.ctl.send(c);
     }
 
+    /// How many hellos had the whole catalog in them.
+    pub(crate) fn catalogs_said(&self) -> usize {
+        self.state.lock().unwrap().catalogs_said
+    }
+
     fn result_for(&self, q: &Value) -> Value {
         let s = self.state.lock().unwrap();
         result_for_db(&s.db, q)
@@ -346,14 +365,24 @@ impl Mock {
                                             // Leave the socket open and keep answering Pings,
                                             // never sending init-ok.
                                         } else {
-                                            let ok = with_event_id(
+                                            let mut ok = with_event_id(
                                                 json!({
                                                     "op": "init-ok", "session-id": sess_id, "client-id": "c",
-                                                    "attrs": attrs_with(&opts.extra_attrs),
                                                     "auth": {"user": opts.user.clone(), "admin?": opts.user.is_none(), "app": {"id": "app"}},
                                                 }),
                                                 &v,
                                             );
+                                            let attrs = attrs_with(&opts.extra_attrs);
+                                            let name = name_of(&attrs);
+                                            if !opts.names_no_catalog {
+                                                ok["attrs-hash"] = json!(name);
+                                            }
+                                            if !opts.names_no_catalog && v["attrs-hash"] == name.as_str() {
+                                                ok["attrs-unchanged?"] = json!(true);
+                                            } else {
+                                                ok["attrs"] = attrs;
+                                                self.state.lock().unwrap().catalogs_said += 1;
+                                            }
                                             if opts.init_delay.is_zero() {
                                                 authed = true;
                                                 replies.push(ok);
