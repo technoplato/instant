@@ -16,7 +16,7 @@ use instant_core::value::Value;
 use serde_json::{json, Value as Json};
 
 use super::*;
-use crate::persist::answered::{Asking, Spoken};
+use crate::persist::answered::{Asking, Link, Spoken};
 use crate::persist::codec::decode_eid;
 use crate::persist::device::{eid, key_of, part_tests, Rows};
 use crate::persist::found::tests::{in_step, opened_again};
@@ -681,6 +681,14 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
         let filters = scope["follow"].as_array().is_some_and(|links| links.iter().any(|link| link["filter"] == json!(true)));
         let spoken = if filters { Spoken::Perhaps } else { Spoken::Of };
         asking.spaces = Some(HashMap::from([("items".into(), spoken)]));
+        let links = scope["follow"].as_array().into_iter().flatten().filter(|link| link["filter"] != json!(true));
+        asking.links = links
+            .map(|link| Link {
+                name: link["attr"].as_str().expect("a link").into(),
+                reverse: link["reverse"] == json!(true),
+                to: "items".into(),
+            })
+            .collect();
         scope["asked"] = json!({"key": KEY, "order": question.order});
         asked = Some(&*question);
     }

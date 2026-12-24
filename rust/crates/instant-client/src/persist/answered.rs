@@ -44,6 +44,11 @@
 //! nobody can say which of its links are, and all are let in: until the
 //! answer has gone as far, which is a moment.
 //!
+//! By 5 and 6 an entity is shown for another one's sake, and that one has to
+//! be shown itself. A row that a write links to something leads there only a
+//! question that comes to the row; and what was shown for its sake goes with
+//! it.
+//!
 //! What came by 2 to 6 may have to go when the server says more, and no row
 //! of it changes then. So the store remembers what it handed over beside an
 //! answer, and why ([`Beside`]), looks at it again when the answer changes
@@ -58,7 +63,7 @@ use instant_core::compact::{CompactDiff, Eid, SVal};
 use instant_core::paging::{Cursor, PageInfo};
 use rusqlite::params;
 
-use super::device::{key_of, namespace_of, Asked, Fact, Facts};
+use super::device::{key_of, namespace_of, Fact, Facts, Scope};
 use super::laid::{Laid, Waiting};
 use super::page::{place, place_of, Order, Place};
 use super::peer::Pieces;
@@ -131,8 +136,8 @@ pub(super) enum Way {
     /// in the question's order ([`Question::stands`]). `None` when the store
     /// cannot say where.
     Itself(Option<Place>),
-    /// Across a link from these, each with whether the link lies in that
-    /// one's row. Empty when nobody knows from where.
+    /// Across a link from these, which are shown, each with whether the link
+    /// lies in that one's row. Empty when nobody knows from where.
     Links(Vec<(Eid, bool)>),
 }
 
@@ -147,9 +152,10 @@ struct Shown {
 
 /// A question reads were for.
 struct Question {
-    /// The namespace it asks for, and in what order, as the last read said.
-    /// One that said none may be in the order the server made the rows in.
-    root: String,
+    /// What it asks for by itself, without a link, and in what order, as the
+    /// last read said. One that said none may be in the order the server made
+    /// the rows in.
+    own: Scope,
     order: Option<Order>,
     spaces: Option<HashMap<Arc<str>, Spoken>>,
     links: Vec<Link>,
@@ -170,7 +176,7 @@ struct Question {
 impl Question {
     fn new() -> Question {
         Question {
-            root: String::new(),
+            own: Scope::default(),
             order: None,
             spaces: None,
             links: Vec::new(),
@@ -189,8 +195,14 @@ impl Question {
     fn stands(&self, id: &Eid, facts: &[Fact]) -> Way {
         Way::Itself(match &self.order {
             Some(order) => place(order, id, facts),
-            None => made(&self.root, facts),
+            None => made(&self.own.ns, facts),
         })
+    }
+
+    /// Remember that the entity is shown beside the answer.
+    fn keep(&mut self, id: Eid, until: i64, way: Way) {
+        self.least = self.least.min(until);
+        self.shown.insert(id, Shown { until, way });
     }
 
     /// Whether the answer speaks of an entity whose facts are of `spaces`.
@@ -527,8 +539,7 @@ impl Judged {
     fn remember(&mut self, id: &Eid, allowed: Allowed, way: Option<Way>) -> bool {
         let question = &mut self.question;
         if let (Allowed::Until(until), Some(way)) = (&allowed, way) {
-            question.least = question.least.min(*until);
-            question.shown.insert(id.clone(), Shown { until: *until, way });
+            question.keep(id.clone(), *until, way);
             self.now.insert(id.clone());
             return true;
         }
@@ -546,8 +557,9 @@ impl Judged {
         }
     }
 
-    /// The same of an entity read by its id, whose facts are of `spaces`, by
-    /// itself and by what a read of the question found it from.
+    /// The same of an entity read by its id, whose facts are of `spaces`, for
+    /// what is said of it alone: nobody says from where it was come to
+    /// ([`Judged::follow`]).
     fn judge_by_id(
         &mut self,
         tx: &mut Tx<'_>,
@@ -556,72 +568,131 @@ impl Judged {
         facts: &[Fact],
         spaces: &[&str],
     ) -> Result<bool> {
-        // How it was come to is what a read of the question said last. That
-        // way may be gone, and the entity stand there by itself.
-        let before = match self.question.shown.get(id) {
-            Some(Shown { way: Way::Links(from), .. }) if !from.is_empty() => Some(Way::Links(from.clone())),
-            _ => None,
-        };
-        let itself = spaces.contains(&&*self.question.root).then(|| self.question.stands(id, facts));
-        let ways = match before {
-            Some(links) => [Some(links), itself],
-            None => [itself.or(Some(Way::Links(Vec::new()))), None],
-        };
-        for way in ways.into_iter().flatten() {
-            if self.judge(tx, laid, id, |_| way)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.judge(tx, laid, id, |question| match spaces.contains(&&*question.own.ns) {
+            true => question.stands(id, facts),
+            false => Way::Links(Vec::new()),
+        })
     }
 
-    /// The same of one that is not let in so, by what leads to it now.
-    fn judge_by_links(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, id: &Eid, facts: &[Fact]) -> Result<bool> {
-        let from = self.newly_from(tx, laid, id, facts, &spaces_of(facts))?;
-        Ok(!from.is_empty() && self.judge(tx, laid, id, |_| Way::Links(from))?)
+    /// Whether the answer holds the entity.
+    fn is_held(&mut self, tx: &Tx<'_>, id: &Eid) -> Result<bool> {
+        self.answer.as_mut().map_or(Ok(false), |answer| answer.holds(tx, id))
     }
 
-    /// Where a link that is newer than the answer leads to `id` from, across
-    /// what the question asks for: what a read of its scopes would find.
-    fn newly_from(
+    /// Of `entities`, those at the places `left` were let in for nothing that
+    /// is said of them alone. One comes in all the same with whatever is
+    /// shown and leads to it, and others come in with it, in whatever order
+    /// they lie there. `left` keeps the rest.
+    fn follow(
         &mut self,
         tx: &mut Tx<'_>,
         laid: &mut Laid,
-        id: &Eid,
-        facts: &[Fact],
-        spaces: &[&str],
-    ) -> Result<Vec<(Eid, bool)>> {
-        let Judged { question: Question { links, shown, .. }, answer: Some(answer), .. } = self else {
-            return Ok(Vec::new());
-        };
-        let mut from = Vec::new();
-        for link in links.iter().filter(|link| spaces.contains(&&*link.to)) {
-            if link.reverse {
-                let parents = facts.iter().filter(|fact| fact.attr == link.name).map(|fact| fact.value.to_eid());
-                from.extend(parents.filter(|parent| shown.contains_key(parent)).map(|parent| (parent, false)));
-                continue;
-            }
-            let mut holders = tx.device_linking(&link.name, id)?;
-            holders.extend(laid.valued(id).cloned());
-            for holder in holders {
-                let is_newer = laid.gives(&holder, id)
-                    || shown.contains_key(&holder)
-                    || answer.holds(tx, &holder)? && tx.device_number(&holder)? > answer.upto;
-                if !is_newer || from.iter().any(|(other, _)| *other == holder) {
-                    continue;
+        entities: &[(Eid, Facts)],
+        left: &mut Vec<usize>,
+    ) -> Result<()> {
+        let mut before = usize::MAX;
+        while !left.is_empty() && left.len() < before {
+            before = left.len();
+            for at in std::mem::take(left) {
+                let (id, facts) = &entities[at];
+                let from = self.leading_to(tx, laid, id, facts)?;
+                if from.is_empty() || !self.judge(tx, laid, id, |_| Way::Links(from))? {
+                    left.push(at);
                 }
-                // Under the writes it may link there no longer, or by
-                // something else.
-                let leads = |fact: &Fact| fact.attr == link.name && fact.value.to_eid() == *id;
-                let stands = !laid.touches(&holder)
-                    || laid.state(tx, &holder)?.is_some_and(|facts| facts.iter().any(leads));
-                if stands {
-                    from.push((holder, true));
+            }
+        }
+        Ok(())
+    }
+
+    /// What is shown and leads to the entity `id` by a link that the answer
+    /// says nothing of: what a read of the question's scopes would find it
+    /// from.
+    ///
+    /// Of a link in the row of `id` itself to one that the answer holds, the
+    /// number of `id` says as much.
+    fn leading_to(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, id: &Eid, facts: &[Fact]) -> Result<Vec<(Eid, bool)>> {
+        let mut from: Vec<(Eid, bool)> = Vec::new();
+        for link in self.links_to(facts) {
+            for holder in holders(tx, laid, &link, id, facts)? {
+                let leads = match self.is_held(tx, &holder)? {
+                    true => {
+                        let upto = self.answer.as_ref().map_or(i64::MAX, |answer| answer.upto);
+                        !link.reverse && (laid.gives(&holder, id) || tx.device_number(&holder)? > upto)
+                    }
+                    false => self.is_beside(tx, laid, &holder, &mut HashSet::from([id.clone()]))?,
+                };
+                if leads && !from.iter().any(|(other, _)| *other == holder) && still_links(tx, laid, &link, &holder, id)? {
+                    from.push((holder, !link.reverse));
                 }
             }
         }
         Ok(from)
     }
+
+    /// The question's links that lead to an entity which holds `facts`.
+    fn links_to(&self, facts: &[Fact]) -> Vec<Link> {
+        let spaces = spaces_of(facts);
+        self.question.links.iter().filter(|link| spaces.contains(&&*link.to)).cloned().collect()
+    }
+
+    /// Whether the entity `id`, which the answer does not hold, is shown
+    /// beside it. `asked` are those that are being asked about already.
+    ///
+    /// What a write touches is handed over whether the question comes to it
+    /// or not, and is not remembered. So that is asked here.
+    fn is_beside(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, id: &Eid, asked: &mut HashSet<Eid>) -> Result<bool> {
+        if self.question.shown.contains_key(id) {
+            return Ok(true);
+        }
+        if !laid.touches(id) || !asked.insert(id.clone()) {
+            return Ok(false);
+        }
+        let Some(facts) = laid.state(tx, id)? else { return Ok(false) };
+        if self.question.own.names(id, &facts) {
+            return Ok(true);
+        }
+        for link in self.links_to(&facts) {
+            for holder in holders(tx, laid, &link, id, &facts)? {
+                let is_shown = self.is_held(tx, &holder)? || self.is_beside(tx, laid, &holder, asked)?;
+                if is_shown && still_links(tx, laid, &link, &holder, id)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Of those an entity was shown for the sake of, the ones that are shown
+    /// still.
+    fn still_shown(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, from: &[(Eid, bool)]) -> Result<Vec<(Eid, bool)>> {
+        let mut still = Vec::new();
+        for (parent, holds_the_link) in from {
+            if self.is_held(tx, parent)? || self.is_beside(tx, laid, parent, &mut HashSet::new())? {
+                still.push((parent.clone(), *holds_the_link));
+            }
+        }
+        Ok(still)
+    }
+}
+
+/// What may link to the entity `id`, which holds `facts`, by `link`.
+fn holders(tx: &mut Tx<'_>, laid: &Laid, link: &Link, id: &Eid, facts: &[Fact]) -> Result<Vec<Eid>> {
+    if link.reverse {
+        return Ok(facts.iter().filter(|fact| fact.attr == link.name).map(|fact| fact.value.to_eid()).collect());
+    }
+    let mut holders = tx.device_linking(&link.name, id)?;
+    holders.extend(laid.valued(id).cloned());
+    Ok(holders)
+}
+
+/// Whether `holder`, one of the [`holders`], links to `id` under the writes:
+/// it may do so no longer, or by something else.
+fn still_links(tx: &mut Tx<'_>, laid: &mut Laid, link: &Link, holder: &Eid, id: &Eid) -> Result<bool> {
+    if link.reverse || !laid.touches(holder) {
+        return Ok(true);
+    }
+    let leads = |fact: &Fact| fact.attr == link.name && fact.value.to_eid() == *id;
+    Ok(laid.state(tx, holder)?.is_some_and(|facts| facts.iter().any(leads)))
 }
 
 impl Tx<'_> {
@@ -630,7 +701,7 @@ impl Tx<'_> {
         let held = self.row(held, [key], |r| {
             let info = r.get_ref(2)?.as_str_or_null().unwrap_or_default();
             let asked = r.get_ref(3)?.as_str().unwrap_or_default();
-            let cut = info.and_then(|info| Cut::of(info, asked, &question.root, question.order.as_ref()));
+            let cut = info.and_then(|info| Cut::of(info, asked, &question.own.ns, question.order.as_ref()));
             Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, cut))
         })?;
         let Some((q_id, kept, cut)) = held else { return Ok(None) };
@@ -645,16 +716,16 @@ impl Tx<'_> {
         }))
     }
 
-    /// Who judges a read of the namespace `root` for the question `asked`.
-    /// It is given back once the read is over ([`Tx::judged`]).
-    pub(super) fn judge(&mut self, root: &str, asked: Option<&Asked>, asking: &Asking) -> Result<Judge> {
-        let Some(asked) = asked else { return Ok(Judge::default()) };
+    /// Who judges a read of `scope`, for the question it names. It is given
+    /// back once the read is over ([`Tx::judged`]).
+    pub(super) fn judge(&mut self, scope: &Scope, asking: &Asking) -> Result<Judge> {
+        let Some(asked) = &scope.asked else { return Ok(Judge::default()) };
         self.beside.reads += 1;
         // A read made once is judged by a question of its own.
         let key = (!asked.once).then(|| asked.key.clone());
         let known = key.as_ref().and_then(|key| self.beside.take(key));
         let mut question = known.unwrap_or_else(Question::new);
-        question.root = root.to_string();
+        question.own = Scope { filter: scope.filter.clone(), ..Scope::of(&scope.ns) };
         question.order = asked.order.clone();
         question.spaces = asking.spaces.clone();
         question.links = asking.links.clone();
@@ -779,7 +850,8 @@ impl Tx<'_> {
 
     /// Look again at what was handed over beside the answer to `question`:
     /// at all of it, or, when the answer stands and only its number moved to
-    /// `upto`, at what may have been shown until then.
+    /// `upto`, at what may have been shown until then, and at what was shown
+    /// for the sake of that. Returns what is to be read again.
     fn judge_again(
         &mut self,
         key: &str,
@@ -801,16 +873,37 @@ impl Tx<'_> {
         let taken = std::mem::replace(question, Question::new());
         let mut judged = Judged { key: None, question: taken, answer, now: HashSet::new() };
         judged.question.least = i64::MAX;
+        let is_due = |until: i64| upto.is_none_or(|upto| until <= upto);
         let told = self.under(waiting, |tx, laid| {
-            let mut gone = Vec::new();
+            let (mut gone, mut led_to) = (Vec::new(), Vec::new());
             for (id, Shown { until, way }) in shown {
-                if upto.is_some_and(|upto| until > upto) {
-                    judged.question.least = judged.question.least.min(until);
-                    judged.question.shown.insert(id, Shown { until, way });
-                } else if !judged.judge(tx, laid, &id, |_| way)? {
-                    gone.push(id);
+                match way {
+                    Way::Links(from) if !from.is_empty() => led_to.push((id, until, from)),
+                    way if !is_due(until) => judged.question.keep(id, until, way),
+                    way => {
+                        if !judged.judge(tx, laid, &id, |_| way)? {
+                            gone.push(id);
+                        }
+                    }
                 }
             }
+            // One that was shown for another's sake stays with that one, and
+            // others with it.
+            let mut before = usize::MAX;
+            while led_to.len() < before {
+                before = led_to.len();
+                for (id, until, from) in std::mem::take(&mut led_to) {
+                    let still = judged.still_shown(tx, laid, &from)?;
+                    if still.is_empty() {
+                        led_to.push((id, until, from));
+                    } else if !is_due(until) {
+                        judged.question.keep(id, until, Way::Links(still));
+                    } else if !judged.judge(tx, laid, &id, |_| Way::Links(still))? {
+                        gone.push(id);
+                    }
+                }
+            }
+            gone.extend(led_to.into_iter().map(|(id, ..)| id));
             Ok(gone)
         });
         *question = judged.question;
@@ -885,21 +978,20 @@ impl JudgesById {
         Ok(())
     }
 
+    /// The device holds nothing of `id`: no question shows it.
+    pub(super) fn gone(&mut self, id: &Eid) {
+        for judged in self.0.iter_mut().filter_map(|judge| judge.judged.as_mut()) {
+            judged.question.shown.remove(id);
+        }
+    }
+
     /// The read hands over all of `entities`. One that was left out comes
     /// with whatever is shown and leads to it, and others come with it: in
     /// whatever order the host named them.
     pub(super) fn follow(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, entities: &[(Eid, Facts)]) -> Result<()> {
         for JudgeById { judged, left_out, .. } in &mut self.0 {
-            let Some(judged) = judged else { continue };
-            let mut before = usize::MAX;
-            while !left_out.is_empty() && left_out.len() < before {
-                before = left_out.len();
-                for at in std::mem::take(left_out) {
-                    let (id, facts) = &entities[at];
-                    if !judged.judge_by_links(tx, laid, id, facts)? {
-                        left_out.push(at);
-                    }
-                }
+            if let Some(judged) = judged {
+                judged.follow(tx, laid, entities, left_out)?;
             }
         }
         Ok(())

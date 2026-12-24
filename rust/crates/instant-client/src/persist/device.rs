@@ -1508,7 +1508,10 @@ impl Tx<'_> {
                         judges.look(tx, laid, rows.entities.len(), id, &facts)?;
                         rows.entities.push((id.clone(), facts));
                     }
-                    None => rows.gone.push(id.clone()),
+                    None => {
+                        judges.gone(id);
+                        rows.gone.push(id.clone());
+                    }
                 }
             }
             judges.follow(tx, laid, &rows.entities)?;
@@ -1538,7 +1541,7 @@ impl Tx<'_> {
     /// holds them under the writes of `waiting`. `asking` is what the client
     /// knows of the question the scope is for.
     pub(crate) fn device_read_for(&mut self, scope: &Scope, asking: &Asking, waiting: &Arc<Waiting>) -> Result<Rows> {
-        let mut judge = self.judge(&scope.ns, scope.asked.as_ref(), asking)?;
+        let mut judge = self.judge(scope, asking)?;
         let read = self.under(waiting, |tx, laid| {
             let part = tx.part_of(scope)?;
             let reading = match scope.is_paged() {
