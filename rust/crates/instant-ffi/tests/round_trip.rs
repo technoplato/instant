@@ -43,7 +43,7 @@ use instant_ffi::{
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
@@ -62,13 +62,6 @@ enum Signal {
     HostOpen(u64, String),
     HostWake,
     Said(FfiLogLine),
-    /// What `flush` answered when called from inside a signal: was it
-    /// refused as unavailable.
-    FlushInsideASignal {
-        refused: bool,
-    },
-    /// What `pull_patch` returned when called from inside a signal.
-    PullInsideASignal(i64),
 }
 
 /// The signals a store sent, in order, and a way to wait for one.
@@ -76,11 +69,11 @@ enum Signal {
 struct Recorder {
     seen: Mutex<Vec<Signal>>,
     more: Condvar,
-    store: OnceLock<Weak<FfiStore>>,
     /// A host that owns the socket, when the test plays one.
     host: OnceLock<Arc<Host>>,
-    /// Call back into the store from inside `query_changed`.
-    call_back_inside: AtomicBool,
+    /// What the host does inside the next `query_changed`, given its
+    /// subscription.
+    inside: Mutex<Option<Box<dyn FnOnce(u64) + Send>>>,
 }
 
 impl Recorder {
@@ -91,6 +84,10 @@ impl Recorder {
 
     fn seen(&self) -> Vec<Signal> {
         self.seen.lock().unwrap().clone()
+    }
+
+    fn does_inside_the_next(&self, does: impl FnOnce(u64) + Send + 'static) {
+        *self.inside.lock().unwrap() = Some(Box::new(does));
     }
 
     /// Wait until `ready` answers, 10 seconds at the most. It is asked
@@ -122,17 +119,9 @@ impl Recorder {
 
 impl FfiSignals for Recorder {
     fn query_changed(&self, subscription: u64) {
-        if self.call_back_inside.swap(false, Ordering::SeqCst) {
-            if let Some(store) = self.store.get().and_then(Weak::upgrade) {
-                let refused = matches!(store.flush(), Err(FfiError::Unavailable { .. }));
-                self.note(Signal::FlushInsideASignal { refused });
-                self.note(Signal::PullInsideASignal(store.pull_patch(
-                    subscription,
-                    0,
-                    0,
-                    &mut [],
-                )));
-            }
+        let does = self.inside.lock().unwrap().take();
+        if let Some(does) = does {
+            does(subscription);
         }
         self.note(Signal::Query(subscription));
     }
@@ -477,7 +466,6 @@ fn options(path: &Path, url: &str, transport: FfiTransportMode) -> FfiOpenOption
 fn open(options: FfiOpenOptions) -> (Arc<FfiStore>, Arc<Recorder>) {
     let signals = Arc::new(Recorder::default());
     let store = FfiStore::open(options, signals.clone()).expect("open the store");
-    let _ = signals.store.set(Arc::downgrade(&store));
     (store, signals)
 }
 
@@ -1145,20 +1133,16 @@ fn a_blocking_call_from_inside_a_signal_is_refused_and_a_pull_is_not() {
     mock.put("todos", "t1", json!({"title": "one"}));
     let path = temp_store("inside-a-signal");
     let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
-    signals.call_back_inside.store(true, Ordering::SeqCst);
+    let (tell, told) = std::sync::mpsc::channel();
+    let host = Arc::downgrade(&store);
+    signals.does_inside_the_next(move |subscription| {
+        let store = host.upgrade().unwrap();
+        let refused = matches!(store.flush(), Err(FfiError::Unavailable { .. }));
+        tell.send((refused, store.pull_patch(subscription, 0, 0, &mut []))).unwrap();
+    });
     store.connect().unwrap();
     store.subscribe(json!({"todos": {}}).to_string()).unwrap();
-    let (refused, pulled) = signals.until("the calls made inside the signal", |seen| {
-        let refused = seen.iter().find_map(|signal| match signal {
-            Signal::FlushInsideASignal { refused } => Some(*refused),
-            _ => None,
-        })?;
-        let pulled = seen.iter().find_map(|signal| match signal {
-            Signal::PullInsideASignal(answer) => Some(*answer),
-            _ => None,
-        })?;
-        Some((refused, pulled))
-    });
+    let (refused, pulled) = told.recv_timeout(Duration::from_secs(60)).expect("the calls made inside the signal");
     assert!(
         refused,
         "flush waits on the client's runtime: from one of its threads it is refused, not hung"
@@ -4054,6 +4038,85 @@ fn whoever_waits_for_a_subscriptions_answer_finds_it_in_its_rows() {
     assert!(matches!(waits(subscription), Err(FfiError::BadInput { .. })));
     answers(4, "four", 43);
     assert!(matches!(hears(), FfiAnswer::Rows { .. }));
+    store.close();
+}
+
+/// A subscription's own task may come late to its question. Here the host
+/// opened it from inside the store's word about another, and is in there
+/// still: no other thread takes over what waits for that one. Whoever waits
+/// for the answer lets the subscription open its question first. One that
+/// asked for itself was gone again before that task came: the question was
+/// closed and asked anew, and what a new one shows before its answer, which
+/// may be nothing, took the place of the answer its reader was told of.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_subscription_that_opens_late_keeps_the_answer_its_reader_is_told_of() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts { drop_add_query_ok: true, ..Opts::default() }));
+    let path = temp_store("opens-late");
+    let (store, signals) = open(FfiOpenOptions {
+        local_answers: true,
+        ..options(&path, &mock.url(), FfiTransportMode::RustSocket)
+    });
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+
+    let q = json!({"todos": {}});
+    let (tell, opened) = std::sync::mpsc::channel();
+    let (go_on, may_go_on) = std::sync::mpsc::channel();
+    let (host, question) = (Arc::downgrade(&store), q.to_string());
+    signals.does_inside_the_next(move |_| {
+        let subscription = host.upgrade().unwrap().subscribe(question).unwrap();
+        tell.send(subscription).unwrap();
+        may_go_on.recv_timeout(Duration::from_secs(60)).unwrap();
+    });
+    let another = json!({"todos": {"$": {"limit": 1}}});
+    store.subscribe(another.to_string()).unwrap();
+    let late = opened.recv_timeout(Duration::from_secs(60)).expect("the host opens another");
+    let (tell, told) = std::sync::mpsc::channel();
+    store.when_answered(late, Arc::new(Asker(tell))).unwrap();
+
+    let answer = std::thread::scope(|scope| {
+        // The server answers the question once, whoever asks and whenever.
+        scope.spawn(|| {
+            let event = signals.until("the question", |_| {
+                mock.frames_with_op("add-query").get(1).map(|(_, frame)| frame["client-event-id"].clone())
+            });
+            let [id, title] = ["id", "title"].map(|field| fake_server::attr_id("todos", field));
+            mock.send(Ctl::SendRaw(json!({
+                "op": "add-query-ok",
+                "client-event-id": event,
+                "q": q,
+                "result": [{
+                    "data": {"datalog-result": {"join-rows": [[["t1", id, "t1", 1001], ["t1", title, "one", 1002]]]}},
+                    "child-nodes": [],
+                }],
+                "processed-tx-id": 40,
+            })));
+        });
+        let early = told.recv_timeout(Duration::from_millis(500));
+        let before = signals.seen().len();
+        go_on.send(()).unwrap();
+        signals.until("what its own task found", |seen| {
+            seen[before..].contains(&Signal::Query(late)).then_some(())
+        });
+        early.or_else(|_| told.recv_timeout(Duration::from_secs(60)))
+    });
+    assert!(matches!(answer, Ok(FfiAnswer::Rows { .. })), "{answer:?}");
+    let mut mirror = Mirror::default();
+    mirror.pull(&store, late);
+    assert_eq!(mirror.titles(), pairs(&[("t1", "one")]));
+
+    // The server has heard all that came before the next thing it hears.
+    let (tell, _told) = std::sync::mpsc::channel();
+    let next = json!({"todos": {"$": {"limit": 2}}});
+    store.answer_once(next.to_string(), Arc::new(Asker(tell))).unwrap();
+    let asked = signals.until("the next question", |_| {
+        let asked = Vec::from_iter(mock.frames_with_op("add-query").into_iter().map(|(_, frame)| frame["q"].clone()));
+        asked.contains(&next).then_some(asked)
+    });
+    assert_eq!(asked, [another, q, next], "each is asked once");
+    assert!(mock.frames_with_op("remove-query").is_empty(), "and nobody closed one");
     store.close();
 }
 
