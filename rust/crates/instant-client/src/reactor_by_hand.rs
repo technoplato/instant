@@ -99,9 +99,9 @@ pub(super) fn numbers<'a>(ids: impl Iterator<Item = &'a Eid>) -> Vec<u32> {
     all.into_iter().collect()
 }
 
-/// The notes of a read by ids that the question it was for shows. All that
-/// are here, when it was for none.
-fn shown(rows: &Rows) -> Vec<u32> {
+/// The notes and boards of a read by ids that the question it was for shows.
+/// All that are here, when it was for none.
+pub(super) fn shown(rows: &Rows) -> Vec<u32> {
     let left_out: &[usize] = match &rows.left_out[..] {
         [] => &[],
         [Some(left_out)] => left_out,
