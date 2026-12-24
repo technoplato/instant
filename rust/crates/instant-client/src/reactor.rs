@@ -1109,6 +1109,14 @@ fn extract_triples_inner(nodes: &[Value], acc: &mut Vec<Vec<Value>>) {
     }
 }
 
+/// The catalog a frame brings, and the server's name for it. One that was
+/// not all read here has none: the name stands for all of it.
+fn catalog_said(attrs: Option<&Value>, name: Option<String>) -> Option<(AttrsStore, Option<String>)> {
+    let read = parse_attrs(attrs?)?;
+    let is_whole = attrs.and_then(Value::as_array).is_some_and(|said| said.len() == read.attrs.len());
+    Some((read, name.filter(|_| is_whole)))
+}
+
 /// Parse the server's attrs array into an AttrsStore.
 ///
 /// The server sends attrs as `[{ id, forward-identity, value-type, ... }, ...]`.
@@ -1976,7 +1984,7 @@ impl Reactor {
         //
         // Release `cx.state.write()` BEFORE network I/O so a stalled socket
         // never blocks state readers/writers.
-        let init_id = {
+        let (init_id, attrs_hash) = {
             let mut s = cx.state.write().await;
             s.requests.clear();
             s.pending_leaves.clear();
@@ -1984,11 +1992,11 @@ impl Reactor {
 
             let init_id = new_event_id();
             s.requests.insert(init_id.clone(), Request::Init);
-            init_id
+            (init_id, s.catalogs.name().map(str::to_string))
         };
         let send_init = tokio::time::timeout(
             cx.options.connect_timeout,
-            transport.send_with_id(&init_id, config.init_message_with(&cx.options.features())),
+            transport.send_with_id(&init_id, config.init_message_with(&cx.options.features(), attrs_hash)),
         );
         let init_sent = tokio::select! {
             res = send_init => res,
@@ -3852,7 +3860,7 @@ impl Reactor {
     async fn on_refresh_ok(
         cx: &SessionCtx<'_>,
         comps: Vec<RefreshComputation<'_>>,
-        attrs: Option<Value>,
+        catalog: Option<(AttrsStore, Option<String>)>,
         processed_tx_id: Option<i64>,
         processed_isn: Option<String>,
     ) {
@@ -3862,10 +3870,12 @@ impl Reactor {
         Self::did_as_asked(cx, processed_tx_id);
 
         // Update attrs if the server sent new ones.
-        let said = attrs.as_ref().and_then(parse_attrs);
-        let reads_differently = said.is_some_and(|said| s.catalogs.server_says(said));
+        let reads_differently = catalog.is_some_and(|(attrs, name)| {
+            let are_others = s.catalogs.server_says(attrs, name);
+            writes::attributes_came(s, are_others);
+            are_others
+        });
         if reads_differently {
-            writes::attributes_came(s);
             device_rt::catalog_changed(s);
         }
 
@@ -4140,6 +4150,7 @@ impl Reactor {
             ResultKind::RefreshOk {
                 computations,
                 attrs,
+                attrs_hash,
                 processed_tx_id,
                 processed_isn,
             } => {
@@ -4154,7 +4165,8 @@ impl Reactor {
                         keys: c.keys.as_ref().map(|keys| keys.iter().map(String::as_str).collect()),
                     })
                     .collect();
-                Self::on_refresh_ok(cx, comps, attrs, processed_tx_id, processed_isn).await;
+                let catalog = catalog_said(attrs.as_ref(), attrs_hash);
+                Self::on_refresh_ok(cx, comps, catalog, processed_tx_id, processed_isn).await;
             }
         }
     }
@@ -4193,6 +4205,7 @@ impl Reactor {
                 user,
                 auth,
                 attrs,
+                attrs_hash,
             } => {
                 let user = user_from_init_ok(user, auth);
                 let Some(mut s) = cx.state_of_its_user().await else { return Handled::Continue };
@@ -4202,13 +4215,13 @@ impl Reactor {
                 s.user = user;
 
                 // The attributes this session is read by. One that says
-                // nothing of them leaves what was known, or none.
-                let said = attrs.as_ref().and_then(parse_attrs);
-                let said = said.or_else(|| {
-                    let none = || AttrsStore::new(HashMap::new(), None);
+                // nothing of them, as when it was told that they are known,
+                // leaves what was known, or none.
+                let said = catalog_said(attrs.as_ref(), attrs_hash).or_else(|| {
+                    let none = || (AttrsStore::new(HashMap::new(), None), None);
                     s.catalogs.server().is_none().then(none)
                 });
-                if said.is_some_and(|said| s.catalogs.server_says(said)) {
+                if said.is_some_and(|(attrs, name)| s.catalogs.server_says(attrs, name)) {
                     device_rt::catalog_changed(s);
                 }
 
@@ -4266,6 +4279,7 @@ impl Reactor {
             ServerMessage::RefreshOk {
                 computations,
                 attrs,
+                attrs_hash,
                 processed_tx_id,
                 processed_isn,
             } => {
@@ -4290,7 +4304,8 @@ impl Reactor {
                         keys: comp.as_object().map(|m| m.keys().map(String::as_str).collect()),
                     })
                     .collect();
-                Self::on_refresh_ok(cx, comps, attrs, processed_tx_id, processed_isn).await;
+                let catalog = catalog_said(attrs.as_ref(), attrs_hash);
+                Self::on_refresh_ok(cx, comps, catalog, processed_tx_id, processed_isn).await;
             }
 
             ServerMessage::TransactOk { tx_id, .. } => {
@@ -5036,7 +5051,7 @@ mod tests {
         let lines = serde_json::json!({"transcriptionSegments": {}});
         {
             let mut s = reactor.state.write().await;
-            s.catalogs.server_says(attrs);
+            s.catalogs.server_says(attrs, None);
             for ns in &namespaces {
                 let q = serde_json::json!({ns.as_str(): {}});
                 let (tx, _rx) = tokio::sync::watch::channel(QueryState::Loading);
@@ -5126,6 +5141,7 @@ mod tests {
                     "instaql-result": [],
                 }])),
                 attrs: None,
+                attrs_hash: None,
                 processed_tx_id: Some(101),
                 processed_isn: None,
             },
@@ -5795,7 +5811,7 @@ mod tests {
             refresh_token: None,
             admin_token: None,
         });
-        state.catalogs.server_says(attrs_store.clone());
+        state.catalogs.server_says(attrs_store.clone(), None);
 
         state.queries.insert(
             hash.clone(),
@@ -6276,7 +6292,7 @@ mod tests {
             refresh_token: None,
             admin_token: None,
         });
-        state.catalogs.server_says(attrs_store.clone());
+        state.catalogs.server_says(attrs_store.clone(), None);
 
         let q1 = serde_json::json!({"users": {}});
         let h1 = ReactorState::query_hash(&q1);
@@ -6349,7 +6365,7 @@ mod tests {
             refresh_token: None,
             admin_token: None,
         });
-        state.catalogs.server_says(attrs_store.clone());
+        state.catalogs.server_says(attrs_store.clone(), None);
 
         let q = serde_json::json!({"users": {}});
         let hash = ReactorState::query_hash(&q);
@@ -6784,6 +6800,7 @@ mod tests {
             user: None,
             auth: None,
             attrs: Some(serde_json::json!([text])),
+            attrs_hash: None,
         };
 
         let reactor = dummy_reactor();
@@ -6833,6 +6850,7 @@ mod tests {
             user: None,
             auth: None,
             attrs: Some(serde_json::json!([text])),
+            attrs_hash: None,
         };
         let reactor = dummy_reactor();
         let session = session_of(&reactor).await;
@@ -6862,6 +6880,7 @@ mod tests {
             user: Some(serde_json::json!({"id": user})),
             auth: None,
             attrs: Some(serde_json::json!([field("id"), field("text")])),
+            attrs_hash: None,
         };
         let note = |id: &str| serde_json::json!([["add-triple", id, "a-id", id], ["add-triple", id, "a-text", "said"]]);
         let refused = |what: &str, op: &str| ServerMessage::Error {
@@ -6905,6 +6924,7 @@ mod tests {
         let changed = ServerMessage::RefreshOk {
             computations: Some(serde_json::json!([{"instaql-query": q, "instaql-result": theirs}])),
             attrs: None,
+            attrs_hash: None,
             processed_tx_id: Some(9),
             processed_isn: None,
         };
@@ -7087,6 +7107,7 @@ mod tests {
                 "instaql-result": result,
             }])),
             attrs: None,
+            attrs_hash: None,
             processed_tx_id: Some(101),
             processed_isn: None,
         }
@@ -7131,6 +7152,7 @@ mod tests {
             ServerMessage::RefreshOk {
                 computations: Some(delta_of_joes_handle(&attrs, 1, "joe-by-message")),
                 attrs: None,
+                attrs_hash: None,
                 processed_tx_id: Some(7),
                 processed_isn: None,
             },
@@ -7184,6 +7206,7 @@ mod tests {
             ServerMessage::RefreshOk {
                 computations: Some(delta_of_joes_handle(&attrs, 5, "from-version-5")),
                 attrs: None,
+                attrs_hash: None,
                 processed_tx_id: Some(7),
                 processed_isn: None,
             },
@@ -7268,7 +7291,7 @@ mod tests {
         let reactor = dummy_reactor();
         {
             let mut s = reactor.state.write().await;
-            s.catalogs.server_says(attrs);
+            s.catalogs.server_says(attrs, None);
             s.queries.insert(
                 ReactorState::query_hash(&q),
                 QuerySub::new(q.clone(), result_tx),
@@ -7409,7 +7432,7 @@ mod tests {
         {
             let mut s = reactor.state.write().await;
             s.session_id = Some("a session".into());
-            s.catalogs.server_says(AttrsStore::new(HashMap::new(), None));
+            s.catalogs.server_says(AttrsStore::new(HashMap::new(), None), None);
         }
         let _ = reactor.status_tx.send(ConnectionStatus::Opened);
 

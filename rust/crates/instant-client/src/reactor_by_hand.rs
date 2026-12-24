@@ -167,6 +167,7 @@ impl Device {
         let message = ServerMessage::RefreshOk {
             computations: Some(Value::Array(computations)),
             attrs: None,
+            attrs_hash: None,
             processed_tx_id: Some(upto),
             processed_isn: None,
         };

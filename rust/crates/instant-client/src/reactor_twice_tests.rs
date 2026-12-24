@@ -142,7 +142,7 @@ fn places_follow_the_steps_that_are_kept() {
 async fn what_waits_is_read_once_however_many_writes_after_it_are_taken() {
     let reactor = Reactor::new(ConnectionConfig::anonymous("app").with_ws_uri("ws://127.0.0.1:9"));
     let mut s = reactor.state.write().await;
-    s.catalogs.server_says(catalog());
+    s.catalogs.server_says(catalog(), None);
     let titles = |number: u64, row: u64| {
         let steps = json!([["add-triple", format!("t{row}"), "a-title", format!("said by {number}")]]);
         PendingMutation {

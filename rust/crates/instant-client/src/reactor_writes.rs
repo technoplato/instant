@@ -65,9 +65,9 @@ pub(super) struct Writes {
     pub(super) durable: Option<Durable>,
     /// The event ids the disk holds as outbox rows.
     held: HashSet<String>,
-    /// The server's attributes last written (or read back at launch): a
-    /// session that says the same ones writes nothing.
-    saved_attrs: Option<super::Attributes>,
+    /// The server's attributes last written (or read back at launch), and
+    /// its name for them: a session that says the same ones writes nothing.
+    saved_attrs: Option<(super::Attributes, Option<String>)>,
     /// What is on the wire, and what the server's answers have taught about
     /// the writes still waiting ("Sending", below).
     line: Line,
@@ -577,17 +577,17 @@ impl Reactor {
                     if !tx.is_bound_to(&app_id, &origin)? {
                         return Ok(None);
                     }
-                    Ok(Some((tx.load_outbox()?, tx.load_attrs()?, tx.load_user()?)))
+                    Ok(Some((tx.load_outbox()?, (tx.load_attrs()?, tx.attrs_name()?), tx.load_user()?)))
                 })
                 .await?
         };
-        let (mut outbox, attrs, user) = match held {
+        let (mut outbox, (attrs, name), user) = match held {
             Some(held) => held,
             None => {
                 durable
                     .run(move |tx| {
                         tx.bind(&app_id, &origin)?;
-                        Ok((tx.load_outbox()?, tx.load_attrs()?, tx.load_user()?))
+                        Ok((tx.load_outbox()?, (tx.load_attrs()?, tx.attrs_name()?), tx.load_user()?))
                     })
                     .await?
             }
@@ -616,10 +616,11 @@ impl Reactor {
             let whole = catalog.len() == attrs.len();
             if !catalog.is_empty() {
                 let catalog = AttrsStore::new(catalog, None);
+                let name = name.filter(|_| whole);
                 if whole {
-                    s.writes.saved_attrs = Some(catalog.attrs.clone());
+                    s.writes.saved_attrs = Some((catalog.attrs.clone(), name.clone()));
                 }
-                s.catalogs.server_says(catalog);
+                s.catalogs.server_says(catalog, name);
             }
             s.writes.saved_user = Some(user.clone());
             s.writes.last_made = outbox.iter().map(|row| row.created_at_ms).max().unwrap_or(0);
@@ -2495,26 +2496,38 @@ fn catalog_rows(attrs: &AttrsStore) -> Vec<(String, String)> {
     rows
 }
 
-/// The server said other attributes than before, in an open session: they are
-/// kept, and a write that waited for one of them can go.
-pub(super) fn attributes_came(s: &mut ReactorState) {
+/// The server said its attributes in an open session: they are kept, and if
+/// they are `others` than before, a write that waited for one of them can go.
+pub(super) fn attributes_came(s: &mut ReactorState, others: bool) {
     save_attrs(s);
-    s.writes.line.wake();
+    if others {
+        s.writes.line.wake();
+    }
 }
 
-/// Keep the server's attributes, unless they are the ones already kept.
+/// Keep the server's attributes and its name for them, unless they are the
+/// ones already kept.
 fn save_attrs(s: &mut ReactorState) {
     let (Some(durable), Some(server)) = (&s.writes.durable, s.catalogs.server()) else {
         return;
     };
-    if s.writes.saved_attrs.as_ref().is_some_and(|saved| Arc::ptr_eq(saved, &server.attrs)) {
+    let now = (server.attrs.clone(), s.catalogs.name().map(str::to_string));
+    let kept = s.writes.saved_attrs.as_ref();
+    let has_rows = kept.is_some_and(|(attrs, _)| Arc::ptr_eq(attrs, &now.0));
+    if has_rows && kept.is_some_and(|(_, name)| *name == now.1) {
         return;
     }
-    let rows = catalog_rows(server);
-    s.writes.saved_attrs = Some(server.attrs.clone());
+    let rows = (!has_rows).then(|| catalog_rows(server));
+    let name = now.1.clone();
+    s.writes.saved_attrs = Some(now);
+    // One commit has both: a name beside other attributes would keep a device
+    // from ever hearing of the ones it lacks.
     durable.submit("keep the attribute catalog", move |tx| {
-        let pairs: Vec<(&str, &str)> = rows.iter().map(|(id, json)| (id.as_str(), json.as_str())).collect();
-        tx.save_attrs(&pairs)
+        if let Some(rows) = &rows {
+            let pairs: Vec<(&str, &str)> = rows.iter().map(|(id, json)| (id.as_str(), json.as_str())).collect();
+            tx.save_attrs(&pairs)?;
+        }
+        tx.name_attrs(name.as_deref())
     });
 }
 

@@ -94,6 +94,10 @@ pub enum ClientMessage {
         /// version implies. Left out when there is nothing to ask for.
         #[serde(skip_serializing_if = "Option::is_none")]
         features: Option<Vec<Feature>>,
+        /// The server's name for the catalog this client holds. A server
+        /// that has the same one still leaves it out of its `init-ok`.
+        #[serde(rename = "attrs-hash", skip_serializing_if = "Option::is_none")]
+        attrs_hash: Option<String>,
     },
 
     #[serde(rename = "add-query")]
@@ -244,9 +248,13 @@ pub enum ServerMessage {
         /// Instant sends `{ auth: { user, admin?, app } }` on init-ok, not a top-level `user`.
         #[serde(default)]
         auth: Option<Value>,
-        /// Attribute catalog sent by the server on connection init.
+        /// Attribute catalog sent by the server on connection init. Left out
+        /// (`attrs-unchanged?`) when `init` named the one the server has.
         #[serde(default)]
         attrs: Option<Value>,
+        /// The server's name for its catalog, when it gives it one.
+        #[serde(rename = "attrs-hash", default)]
+        attrs_hash: Option<String>,
     },
 
     #[serde(rename = "add-query-ok")]
@@ -274,6 +282,9 @@ pub enum ServerMessage {
         /// Updated attribute catalog (may be absent if unchanged).
         #[serde(default)]
         attrs: Option<Value>,
+        /// The server's name for that catalog, when it gives it one.
+        #[serde(rename = "attrs-hash", default)]
+        attrs_hash: Option<String>,
         #[serde(rename = "processed-tx-id", default)]
         processed_tx_id: Option<i64>,
         /// How far through the database's commit order these results reach.
@@ -652,6 +663,7 @@ impl std::fmt::Debug for ServerMessage {
                 user,
                 auth,
                 attrs,
+                attrs_hash,
             } => f
                 .debug_struct("InitOk")
                 .field("session_id", session_id)
@@ -659,6 +671,7 @@ impl std::fmt::Debug for ServerMessage {
                 .field("user", &user.as_ref().map(redact_json_secrets))
                 .field("auth", &auth.as_ref().map(redact_json_secrets))
                 .field("attrs", attrs)
+                .field("attrs_hash", attrs_hash)
                 .finish(),
             ServerMessage::AddQueryOk {
                 q,
@@ -677,12 +690,14 @@ impl std::fmt::Debug for ServerMessage {
             ServerMessage::RefreshOk {
                 computations,
                 attrs,
+                attrs_hash,
                 processed_tx_id,
                 processed_isn,
             } => f
                 .debug_struct("RefreshOk")
                 .field("computations", computations)
                 .field("attrs", attrs)
+                .field("attrs_hash", attrs_hash)
                 .field("processed_tx_id", processed_tx_id)
                 .field("processed_isn", processed_isn)
                 .finish(),
@@ -872,9 +887,11 @@ mod tests {
             admin_token: Some("tok-abc".into()),
             versions: Some(versions),
             features: None,
+            attrs_hash: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["op"], "init");
+        assert!(json.get("attrs-hash").is_none());
         assert_eq!(json["app-id"], "app-123");
         assert_eq!(json["__admin-token"], "tok-abc");
         assert_eq!(json["versions"]["@instantdb/core"], "v0.22.75");
@@ -1451,6 +1468,7 @@ mod tests {
             admin_token: Some("secret-admin-tok-888".into()),
             versions: None,
             features: None,
+            attrs_hash: None,
         };
         let init_dbg = format!("{init:?}");
         assert!(
@@ -1511,6 +1529,7 @@ mod tests {
             user: Some(serde_json::json!({"id": "u1", "refresh_token": "secret-user-ref-333"})),
             auth: Some(serde_json::json!({"user": {"refresh_token": "secret-auth-ref-222"}})),
             attrs: None,
+            attrs_hash: None,
         };
         let init_ok_dbg = format!("{init_ok:?}");
         assert!(

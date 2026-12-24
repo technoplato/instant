@@ -362,6 +362,7 @@ pub(super) fn hello(catalog: Vec<serde_json::Value>) -> ServerMessage {
         user: None,
         auth: None,
         attrs: Some(json!(catalog)),
+        attrs_hash: None,
     }
 }
 
@@ -687,6 +688,7 @@ async fn a_host_is_told_of_what_reads_differently_when_the_server_says_other_att
     let said_with_rows = ServerMessage::RefreshOk {
         computations: None,
         attrs: Some(json!(of_folders())),
+        attrs_hash: None,
         processed_tx_id: None,
         processed_isn: None,
     };
@@ -712,6 +714,7 @@ async fn a_list_of_no_attributes_takes_none_away() {
     let said_with_rows = ServerMessage::RefreshOk {
         computations: None,
         attrs: Some(json!([])),
+        attrs_hash: None,
         processed_tx_id: None,
         processed_isn: None,
     };

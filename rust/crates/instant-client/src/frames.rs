@@ -71,6 +71,8 @@ pub enum ResultKind {
     RefreshOk {
         computations: Vec<Computation>,
         attrs: Option<Value>,
+        /// `attrs-hash`: the server's name for that catalog.
+        attrs_hash: Option<String>,
         processed_tx_id: Option<i64>,
         processed_isn: Option<String>,
     },
@@ -216,7 +218,11 @@ fn optional_i64(rest: &Map<String, Value>, key: &str) -> Result<Option<i64>, ()>
 /// `processed-isn`, when it is text. Anything else is no ISN, as the old
 /// reader has it (`protocol::isn_text`).
 fn processed_isn(rest: &Map<String, Value>) -> Option<String> {
-    rest.get("processed-isn").and_then(Value::as_str).map(str::to_string)
+    optional_text(rest, "processed-isn")
+}
+
+fn optional_text(rest: &Map<String, Value>, key: &str) -> Option<String> {
+    rest.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
 impl FrameParts {
@@ -240,6 +246,7 @@ impl FrameParts {
                 computations: computations.unwrap_or_default(),
                 processed_tx_id: optional_i64(&self.rest, "processed-tx-id").ok()?,
                 processed_isn: processed_isn(&self.rest),
+                attrs_hash: optional_text(&self.rest, "attrs-hash"),
                 attrs: self.rest.remove("attrs").filter(|attrs| !attrs.is_null()),
             },
             (Some("add-query-ok"), None, Some(result)) => ResultKind::AddQueryOk {

@@ -11,6 +11,7 @@
 use super::codec::{decode_eid, read_datoms, triples_in, AttrId};
 use super::older_answers::IS_WHOLE;
 use super::{EntityRows, Error, KeptResults, Result, Tx};
+use instant_core::attrs::InstantDBAttr;
 use instant_core::compact::{Eid, SVal, Uuid};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
@@ -78,8 +79,10 @@ fn blob<'r>(row: &'r rusqlite::Row<'_>, column: usize) -> rusqlite::Result<&'r [
 impl Tx<'_> {
     // ----- the attribute catalog -------------------------------------------
 
-    /// Replace the catalog with these attributes, each `(id, json)`.
+    /// Replace the catalog with these attributes, each `(id, json)`. It has
+    /// no name until it is given one ([`Self::name_attrs`]).
     pub fn save_attrs(&mut self, attrs: &[(&str, &str)]) -> Result<()> {
+        self.name_attrs(None)?;
         self.exec("DELETE FROM attrs", ())?;
         let mut insert = self
             .tx
@@ -97,6 +100,29 @@ impl Tx<'_> {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Keep the server's name for the catalog as it is stored, or that it
+    /// has none.
+    pub fn name_attrs(&mut self, name: Option<&str>) -> Result<()> {
+        match name {
+            Some(name) => self.exec(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('attrs-hash', ?1)",
+                [format!("{} {name}", InstantDBAttr::READ_AS)],
+            )?,
+            None => self.exec("DELETE FROM meta WHERE key = 'attrs-hash'", ())?,
+        };
+        Ok(())
+    }
+
+    /// The server's name for the stored catalog. A build that reads more of
+    /// an attribute than the one that stored it lacks that part, and is told
+    /// all of it again.
+    pub fn attrs_name(&self) -> Result<Option<String>> {
+        let kept: Option<String> =
+            self.row("SELECT value FROM meta WHERE key = 'attrs-hash'", (), |r| r.get(0))?;
+        let read_alike = format!("{} ", InstantDBAttr::READ_AS);
+        Ok(kept.and_then(|kept| kept.strip_prefix(&read_alike).map(str::to_string)))
     }
 
     // ----- query results ---------------------------------------------------

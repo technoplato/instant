@@ -787,7 +787,7 @@ async fn the_host_is_told_when_the_last_answers_came() {
     was_at(kept.last_heard().await, minutes(100));
 
     let (computations, attrs, processed_tx_id, processed_isn) = (None, None, Some(30), None);
-    let message = ServerMessage::RefreshOk { computations, attrs, processed_tx_id, processed_isn };
+    let message = ServerMessage::RefreshOk { computations, attrs, attrs_hash: None, processed_tx_id, processed_isn };
     let came = SystemTime::now() - Duration::from_secs(300);
     let (session, socket) = (session_of(&kept.reactor).await, NativeTransport::never_connected());
     Reactor::handle_server_message(&session, &socket, true, ServerFrame { client_event_id: None, message, came }).await;

@@ -112,6 +112,36 @@ fn the_attribute_catalog_round_trips_and_a_save_replaces_it() {
     assert_eq!(attrs, vec![r#"{"id":"a2","x":1}"#, r#"{"id":"a3"}"#]);
 }
 
+/// The name is of the attributes it was given to, as this build reads them.
+#[test]
+fn the_name_of_a_catalog_goes_with_it() {
+    let path = std::env::temp_dir().join(format!("instant-client-named-catalog-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut store = Store::open(&path, OpenOptions::default()).unwrap();
+    let name = |store: &mut Store| store.read(|tx| tx.attrs_name()).unwrap();
+    let title = [("a1", r#"{"id":"a1"}"#)];
+    let named = |store: &mut Store| {
+        store
+            .write(|tx| {
+                tx.save_attrs(&title)?;
+                tx.name_attrs(Some("one"))
+            })
+            .unwrap()
+    };
+    assert_eq!(name(&mut store), None);
+    named(&mut store);
+    assert_eq!(name(&mut store).as_deref(), Some("one"));
+    store.write(|tx| tx.save_attrs(&title)).unwrap();
+    assert_eq!(name(&mut store), None, "whoever writes others need not know of the name");
+
+    // A build that read other parts of an attribute left this.
+    named(&mut store);
+    let other = rusqlite::Connection::open(&path).unwrap();
+    let left = "UPDATE meta SET value = '0' || substr(value, instr(value, ' ')) WHERE key = 'attrs-hash'";
+    assert_eq!(other.execute(left, ()).unwrap(), 1);
+    assert_eq!(name(&mut store), None);
+}
+
 #[test]
 fn a_query_result_round_trips_with_its_version() {
     let mut store = Store::open_in_memory().unwrap();

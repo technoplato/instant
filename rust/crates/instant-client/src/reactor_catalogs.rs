@@ -12,6 +12,11 @@
 //!
 //! What a device holds is so shown whatever the server said last, and
 //! whoever is signed in: the attributes are the app's, not the user's.
+//!
+//! A server may give what it says a name (`attrs-hash`). A client that names
+//! what it holds as it connects is not told all of it again, which is the
+//! longest thing a server says. So a name stands for exactly what the server
+//! said, or there is none.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -24,13 +29,15 @@ pub(super) type Attributes = Arc<HashMap<String, InstantDBAttr>>;
 
 pub(super) struct Catalogs {
     server: Option<AttrsStore>,
+    /// The server's name for exactly those.
+    name: Option<String>,
     declared: Option<AttrsStore>,
     all: AttrsStore,
 }
 
 impl Default for Catalogs {
     fn default() -> Self {
-        Catalogs { server: None, declared: None, all: AttrsStore::new(HashMap::new(), None) }
+        Catalogs { server: None, name: None, declared: None, all: AttrsStore::new(HashMap::new(), None) }
     }
 }
 
@@ -38,6 +45,11 @@ impl Catalogs {
     /// The server's. `None` until a session has said it, on this device.
     pub(super) fn server(&self) -> Option<&AttrsStore> {
         self.server.as_ref()
+    }
+
+    /// What the server calls [`Self::server`], to be named to it.
+    pub(super) fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 
     /// What the app has, as far as anyone said: the server, or the host
@@ -58,10 +70,11 @@ impl Catalogs {
         &mut self.all
     }
 
-    /// The server says its attributes. The ones it said before stay the same
-    /// object, so that nothing read by them is read again. Returns whether
-    /// they are others.
-    pub(super) fn server_says(&mut self, attrs: AttrsStore) -> bool {
+    /// The server says its attributes, and its name for them. The ones it
+    /// said before stay the same object, so that nothing read by them is read
+    /// again. Returns whether they are others.
+    pub(super) fn server_says(&mut self, attrs: AttrsStore, name: Option<String>) -> bool {
+        self.name = name;
         if self.server.as_ref().is_some_and(|held| held.attrs == attrs.attrs) {
             return false;
         }
@@ -83,6 +96,7 @@ impl Catalogs {
         super::absorb_add_attr_steps(server, steps);
         let learned = !Arc::ptr_eq(&before, &server.attrs);
         if learned {
+            self.name = None;
             self.put_together();
         }
         learned
@@ -197,12 +211,12 @@ mod tests {
                 attr("c", ["pages", "old"], None),
             ])
         };
-        assert!(catalogs.server_says(said()));
+        assert!(catalogs.server_says(said(), None));
         assert_eq!(ids(catalogs.all()), ["a", "b", "c", "pages/author", "pages/color"]);
         assert_eq!((ids(catalogs.server()), ids(catalogs.stated())), (ids(&said()), ids(&said())));
 
         let before = catalogs.all().attrs.clone();
-        assert!(!catalogs.server_says(said()), "the same said again");
+        assert!(!catalogs.server_says(said(), None), "the same said again");
         assert!(Arc::ptr_eq(&before, &catalogs.all().attrs), "changes nothing");
     }
 
@@ -210,7 +224,7 @@ mod tests {
     #[test]
     fn a_host_that_declares_what_the_server_has_adds_nothing() {
         let mut catalogs = Catalogs::default();
-        catalogs.server_says(catalog([attr("a", ["pages", "title"], None)]));
+        catalogs.server_says(catalog([attr("a", ["pages", "title"], None)]), Some("one".to_string()));
         catalogs.host_declares(catalog([attr("pages/title", ["pages", "title"], None)]));
         assert!(Arc::ptr_eq(&catalogs.all().attrs, &catalogs.server().expect("the server's").attrs));
 
@@ -219,7 +233,9 @@ mod tests {
             vec![CoreValue::from("add-attr"), super::super::json_to_core_value(made)]
         };
         assert!(!catalogs.learn(&[step("again", "title")]), "it has one of that name");
+        assert_eq!(catalogs.name(), Some("one"));
         assert!(catalogs.learn(&[step("d", "size")]));
+        assert_eq!(catalogs.name(), None, "no server gave those a name");
         assert_eq!(ids(catalogs.server()), ["a", "d"]);
         assert_eq!(ids(catalogs.all()), ["a", "d"]);
     }

@@ -1054,17 +1054,19 @@ impl ConnectionConfig {
 
     /// Build the init message for this connection, asking for no feature.
     pub fn init_message(&self) -> ClientMessage {
-        self.init_message_with(&[])
+        self.init_message_with(&[], None)
     }
 
-    /// Build the init message for this connection, asking for `features`.
-    pub fn init_message_with(&self, features: &[Feature]) -> ClientMessage {
+    /// Build the init message for this connection, asking for `features`, for
+    /// a client that holds the catalog its server calls `attrs_hash`.
+    pub fn init_message_with(&self, features: &[Feature], attrs_hash: Option<String>) -> ClientMessage {
         ClientMessage::Init {
             app_id: self.app_id.clone(),
             refresh_token: self.refresh_token.clone(),
             admin_token: self.admin_token.clone(),
             versions: Some(default_client_versions()),
             features: (!features.is_empty()).then(|| features.to_vec()),
+            attrs_hash,
         }
     }
 }

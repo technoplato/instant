@@ -145,7 +145,32 @@ pub struct InstantDBAttr {
     pub is_unsynced: Option<bool>,
 }
 
+/// A part more does not compile here: [`InstantDBAttr::READ_AS`] goes up with it.
+const _: fn(InstantDBAttr) = |InstantDBAttr {
+    id: _,
+    value_type: _,
+    cardinality: _,
+    forward_identity: _,
+    reverse_identity: _,
+    unique: _,
+    index: _,
+    required: _,
+    primary: _,
+    inferred_types: _,
+    catalog: _,
+    on_delete: _,
+    on_delete_reverse: _,
+    checked_data_type: _,
+    indexing: _,
+    setting_unique: _,
+    is_unsynced: _,
+}| {};
+
 impl InstantDBAttr {
+    /// Which parts of an attribute are read and written here. What a build
+    /// stored is all a server said only to builds that read the same parts.
+    pub const READ_AS: u32 = 1;
+
     /// True when the attribute stores a blob value (not a reference).
     pub fn is_blob(&self) -> bool {
         self.value_type == "blob"
