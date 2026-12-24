@@ -36,8 +36,9 @@ use instant_core::value::Value;
 use instant_ffi::wire::{self, DecodedChange, DecodedPage, DecodedPatch, DecodedRow, WriteBuffer};
 use instant_ffi::{
     FfiAnswer, FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiFailure,
-    FfiHeldFrame, FfiLogLevel, FfiLogLine, FfiMutationState, FfiOpenOptions, FfiPageInfo, FfiPageOrder,
-    FfiRefusal, FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode,
+    FfiHeldFrame, FfiJoined, FfiListWord, FfiLogLevel, FfiLogLine, FfiMutationState, FfiOpenOptions, FfiPageInfo,
+    FfiPageOrder, FfiRefusal, FfiSaid, FfiSavedRow, FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore,
+    FfiTransportMode,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -3997,6 +3998,140 @@ fn whoever_waits_for_a_subscriptions_answer_finds_it_in_its_rows() {
     answers(4, "four", 43);
     assert!(matches!(hears(), FfiAnswer::Rows { .. }));
     store.close();
+}
+
+/// Who keeps the lists of a store: each thing it is told, for the test to go
+/// about.
+struct Keeper(std::sync::mpsc::Sender<(u64, Vec<FfiListWord>)>);
+
+impl instant_ffi::FfiListKeeper for Keeper {
+    fn told(&self, number: u64, words: Vec<FfiListWord>) {
+        let _ = self.0.send((number, words));
+    }
+}
+
+/// A host keeps a list by a question beside it. The server is asked for the
+/// list once. When rows change the question tells of them, and the host joins
+/// them to the list, which shows them as it shows any.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_host_keeps_a_list_by_what_it_asks_beside_it() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let todo = |id: &str, title: &str, status: &str| mock.put("todos", id, json!({"title": title, "status": status}));
+    todo("t1", "one", "old");
+    todo("t2", "two", "old");
+    let path = temp_store("keeper");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let (tell, told) = std::sync::mpsc::channel();
+    let hears = || told.recv_timeout(Duration::from_secs(60)).expect("the keeper is told");
+    assert!(store.keep_lists(Arc::new(Keeper(tell.clone()))).unwrap());
+    assert!(!store.keep_lists(Arc::new(Keeper(tell))).unwrap(), "one keeper at a time");
+    store.connect().unwrap();
+    let (number, words) = hears();
+    let [FfiListWord::Opened { session, heard_at_ms: None }] = words[..] else { panic!("{words:?}") };
+    store.lists_heard(number);
+
+    // It is asked for whole at first, and its keeper hears when its rows are
+    // here.
+    let every = json!({"todos": {}});
+    let list = store.follow(every.to_string(), "title".into(), false).unwrap();
+    let mut mirror = Mirror::default();
+    let mut shows = |titles: &[(&str, &str)]| {
+        signals.until_true(&format!("the list shows {titles:?}"), || {
+            mirror.pull(&store, list);
+            mirror.titles() == pairs(titles)
+        });
+    };
+    let (number, words) = hears();
+    let is_the_list = |whole: &[u64], said: &[FfiSaid]| whole == [list] && said.is_empty();
+    assert!(matches!(&words[..], [FfiListWord::Answers { whole, said, .. }] if is_the_list(whole, said)), "{words:?}");
+    shows(&[("t1", "one"), ("t2", "two")]);
+    let held = |field: &str| {
+        let rows = store.held_rows(list, field.into()).unwrap().expect("it holds an answer");
+        let rows = wire::decode_device_rows(&rows).unwrap().entities;
+        let value = |(id, facts): (String, Vec<(String, Value, i64)>)| {
+            (id, facts.first().map(|(_, value, _)| value.as_str().unwrap_or_default().to_owned()))
+        };
+        let mut rows = Vec::from_iter(rows.into_iter().map(value));
+        rows.sort();
+        rows
+    };
+    let of = |id: &str, value: Option<&str>| (id.to_owned(), value.map(str::to_owned));
+    assert_eq!(held("title"), [of("t1", Some("one")), of("t2", Some("two"))]);
+    assert_eq!(held("a field that nobody wrote"), [of("t1", None), of("t2", None)]);
+
+    // It stands by, and is kept by a question for what is new.
+    let news = json!({"todos": {"$": {"where": {"status": "new"}}}});
+    store.ask_beside(list, "what is new".into(), news.to_string()).unwrap();
+    store.stand_by(list).unwrap();
+    store.lists_heard(number);
+    let its_answer = |words: Vec<FfiListWord>| match &words[..] {
+        [FfiListWord::Answers { whole, said, .. }] if whole.is_empty() && said.len() == 1 => {
+            assert_eq!(said[0].asked_as, ["what is new"]);
+            said[0].answer.clone()
+        }
+        _ => panic!("the question is answered: {words:?}"),
+    };
+    let (number, words) = hears();
+    assert!(device_titles(&its_answer(words).rows()).is_empty(), "nothing is new");
+    store.list_is_current(list, session).unwrap();
+    store.lists_heard(number);
+    let (tell_reader, read) = std::sync::mpsc::channel();
+    store.when_answered(list, Arc::new(Asker(tell_reader))).unwrap();
+    let answer = read.recv_timeout(Duration::from_secs(60)).expect("it is as the server has it");
+    assert!(matches!(answer, FfiAnswer::Rows { .. }), "{answer:?}");
+
+    // A row changes, and another comes.
+    todo("t1", "ONE", "new");
+    todo("t3", "three", "new");
+    mock.send(Ctl::RefreshWithTx { only: vec![], tx_id: 90 });
+    let (number, words) = hears();
+    let said = its_answer(words);
+    assert_eq!(device_titles(&said.rows()), pairs(&[("t1", "ONE"), ("t3", "three")]));
+    assert_eq!((said.processed_tx_id(), said.page_info("todos".into())), (Some(90), None));
+    shows(&[("t1", "one"), ("t2", "two")]);
+    let joined = store.join_list(list, said, vec!["t1".into(), "t3".into()], vec!["t2".into()]).unwrap();
+    assert_eq!(joined, FfiJoined::Here);
+    shows(&[("t1", "ONE"), ("t3", "three")]);
+    store.lists_heard(number);
+    // A question asked again has the number of its asking beside it.
+    let asked_for = |op: &str, query: &serde_json::Value| {
+        let is_it = |frame: &serde_json::Value| {
+            let mut asked = frame["q"].clone();
+            if let Some(asked) = asked.as_object_mut() {
+                asked.remove("$$ruleParams");
+            }
+            asked == *query
+        };
+        mock.frames_with_op(op).iter().filter(|(_, frame)| is_it(frame)).count()
+    };
+    assert_eq!(asked_for("add-query", &every), 1, "the server was asked for the list once");
+
+    // A write of this device's is told of when the server took it, by the
+    // rows it changed.
+    set_title(&store, &signals, &mock, "t3", 1);
+    let (number, words) = hears();
+    let row = FfiSavedRow { table: "todos".into(), id: "t3".into(), stamp: Some("\"a title\"".into()) };
+    assert!(matches!(&words[..], [FfiListWord::Saved { rows }] if *rows == [row.clone()]), "{words:?}");
+    store.lists_heard(number);
+
+    // A question that is let go of ends, and a list that nobody keeps is
+    // asked for whole.
+    store.let_go_of("what is new".into()).unwrap();
+    signals.until_true("the question ends", || asked_for("remove-query", &news) == 1);
+    todo("t3", "a title", "new");
+    store.unfollow(list).unwrap();
+    signals.until_true("the list is asked for", || asked_for("add-query", &every) == 2);
+    shows(&[("t1", "ONE"), ("t2", "two"), ("t3", "a title")]);
+
+    // What follows no list cannot be kept, nor what has ended.
+    let plain = store.subscribe(json!({"notes": {}}).to_string()).unwrap();
+    assert!(matches!(store.stand_by(plain), Err(FfiError::BadInput { .. })));
+    store.unsubscribe(list);
+    assert!(matches!(store.ask_whole(list), Err(FfiError::BadInput { .. })));
+    store.close();
+    assert!(matches!(store.follow(every.to_string(), "title".into(), true), Err(FfiError::Unavailable { .. })));
 }
 
 #[derive(Default)]
