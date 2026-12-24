@@ -15,7 +15,7 @@
 mod support;
 
 use instant_client::durable::{Durable, DurableOptions, PageLimit, RefusalKind};
-use instant_client::persist::migrate_from_swift_sqlite;
+use instant_client::persist::{migrate_from_swift_sqlite, WriteState};
 use instant_client::{ClientOptions, ConnectionConfig, Failure, Reactor};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -149,6 +149,7 @@ async fn stored_steps(durable: &Durable) -> Vec<(String, Value)> {
         .await
         .expect("read the outbox")
         .into_iter()
+        .filter(|row| row.state == WriteState::Pending)
         .map(|row| (row.event_id, serde_json::from_str(&row.steps).unwrap()))
         .collect()
 }
@@ -218,7 +219,7 @@ async fn writes_left_unsent_go_out_in_the_order_made_under_the_servers_ids() {
             ("m-c".to_string(), third),
         ]
     );
-    eventually("the outbox empties", async || stored_steps(&durable).await.is_empty()).await;
+    eventually("none waits any more", async || stored_steps(&durable).await.is_empty()).await;
     assert_eq!(reactor.refused_counts().await.unwrap().total, 0);
     reactor.stop().await;
 }
@@ -287,7 +288,7 @@ async fn a_link_that_points_at_nothing_is_refused_here_and_never_sent() {
     );
 
     // The write behind it is not held up.
-    eventually("the outbox empties", async || stored_steps(&durable).await.is_empty()).await;
+    eventually("none waits any more", async || stored_steps(&durable).await.is_empty()).await;
     let went = json!([["add-triple", "e2", attr_id("todos", "title"), "two"]]);
     assert_eq!(sent(&mock), [("m-fine".to_string(), went)]);
 
@@ -399,7 +400,7 @@ async fn a_link_named_from_its_far_end_and_a_lookup_are_sent_as_the_server_reads
     let (reactor, durable) = open(&dir, &mock.url(), one_at_a_time()).await;
 
     eventually("both writes are sent", async || sent(&mock).len() == 2).await;
-    eventually("the outbox empties", async || stored_steps(&durable).await.is_empty()).await;
+    eventually("none waits any more", async || stored_steps(&durable).await.is_empty()).await;
     let by_title = json!([attr_id("todos", "title"), "t"]);
     assert_eq!(
         sent(&mock),

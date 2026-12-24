@@ -292,10 +292,11 @@ async fn what_the_device_did_since_the_copy_is_handed_back_and_nothing_else() {
         connected(&reactor).await;
         // The write that waited is taken, and one is refused.
         settled(&reactor, 4).await;
+        // This server answers as of before that write: the screen shows it.
         let mut rows = todos(&reactor).await;
         shows(
             &mut rows,
-            &[("t1", "the server's newer title"), ("t7", "the server's own")],
+            &[("t1", "the server's newer title"), ("t2", "taken since"), ("t7", "the server's own")],
         )
         .await;
 

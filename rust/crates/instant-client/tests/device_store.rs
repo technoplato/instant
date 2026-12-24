@@ -25,6 +25,7 @@ mod line;
 
 use instant_client::durable::{Durable, DurableOptions};
 use instant_client::persist::device::{Rows, Scope};
+use instant_client::persist::WriteState;
 use instant_client::{ClientOptions, ConnectionConfig, QueryState, Reactor};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -246,9 +247,10 @@ async fn a_write_the_server_took_is_kept_with_no_query_open() {
     }
     mock.stop_listening().await;
     let (reactor, durable) = open(&path, &mock.url()).await;
+    let line = durable.run(|tx| tx.load_outbox()).await.expect("read the outbox");
     assert!(
-        durable.run(|tx| tx.load_outbox()).await.expect("read the outbox").is_empty(),
-        "the server took the write: the outbox holds nothing to lay over"
+        line.iter().all(|write| write.state == WriteState::Confirmed),
+        "the server took the write: none waits that would be laid over the rows"
     );
     let rows = reactor.device_read(Scope::of("todos")).await.expect("read after a relaunch");
     assert_eq!(titles(&rows), held(&[("t5", "written here")]));
@@ -393,7 +395,7 @@ async fn a_field_declared_since_the_last_session_is_shown_before_the_next() {
     let (reactor, _durable) = home.opened().await;
     reactor.declare_attrs(declared()).await;
     reactor.start().await.expect("start");
-    line::eventually("the write is taken", async || reactor.liveness().await.pending_writes == 0).await;
+    line::eventually("the write is taken", async || line::waiting(&reactor).await.is_empty()).await;
     let sent = &mock.frames_with_op("transact")[0].1["tx-steps"];
     assert_eq!(sent[2], json!(["add-triple", "t1", "a-todos-color", "red"]));
     let rows = reactor.device_read(Scope::of("todos")).await.expect("read");

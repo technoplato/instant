@@ -9,7 +9,7 @@
 mod support;
 
 use instant_client::durable::{Durable, DurableOptions, PageLimit, RefusalKind};
-use instant_client::persist::{NewWrite, Refusal, Slot};
+use instant_client::persist::{NewWrite, Refusal, Slot, WriteState};
 use instant_client::{
     ClientError, ClientOptions, ConnectionConfig, ConnectionStatus, Failure, QueryState, Reactor,
 };
@@ -58,12 +58,15 @@ fn title_of(id: &str, title: &str) -> Value {
     json!([["add-triple", id, attr_id("todos", "title"), title]])
 }
 
+/// The writes on disk that no server has taken yet. One that was taken stays
+/// beside them until every query has come to it.
 async fn outbox_ids(durable: &Durable) -> Vec<String> {
     durable
         .run(|tx| tx.load_outbox())
         .await
         .expect("read the outbox")
         .into_iter()
+        .filter(|row| row.state == WriteState::Pending)
         .map(|row| row.event_id)
         .collect()
 }
@@ -156,8 +159,16 @@ async fn a_write_made_with_no_server_is_held_and_sent_when_one_answers() {
     assert!(tx_id.is_some());
     assert_eq!(sent_transacts(&mock), vec![(0, event_id)]);
 
-    // Accepted, and with no query to wait for: it leaves the disk too.
-    eventually("the outbox empties", async || outbox_ids(&durable).await.is_empty()).await;
+    // Accepted: it waits no more. It leaves the disk once the answer of a
+    // query that is open has come to it.
+    eventually("none waits any more", async || outbox_ids(&durable).await.is_empty()).await;
+    let mut rows = reactor.subscribe(json!({"todos": {}})).await;
+    wait_for_rows(&mut rows, &[("t1", "made offline")]).await;
+    mock.send(Ctl::RefreshWithTx { only: vec![], tx_id: tx_id.unwrap() });
+    eventually("nothing is kept of it", async || {
+        durable.run(|tx| tx.load_outbox()).await.expect("read the outbox").is_empty()
+    })
+    .await;
     reactor.stop().await;
 }
 
@@ -185,7 +196,7 @@ async fn a_write_outlives_the_process_and_the_next_one_sends_it_under_the_same_i
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].1["client-event-id"], json!(event_id));
     assert_eq!(frames[0].1["tx-steps"], todo("t1", "before the restart"));
-    eventually("the outbox empties", async || outbox_ids(&durable).await.is_empty()).await;
+    eventually("none waits any more", async || outbox_ids(&durable).await.is_empty()).await;
     reactor.stop().await;
 }
 
@@ -600,7 +611,7 @@ async fn a_refused_write_can_be_sent_again() {
     eventually("it is sent a second time", async || sent_transacts(&mock).len() == 2).await;
     mock.send(Ctl::ReplyTransact { idx: 1, ok: true });
     assert!(again.confirmed().await.unwrap().is_some());
-    eventually("the outbox empties", async || outbox_ids(&durable).await.is_empty()).await;
+    eventually("none waits any more", async || outbox_ids(&durable).await.is_empty()).await;
     reactor.stop().await;
 }
 
@@ -656,7 +667,7 @@ async fn a_hundred_writes_made_offline_go_out_in_a_few_frames_not_a_hundred() {
     for write in queued {
         tx_ids.push(accepted(write).await);
     }
-    eventually("the outbox empties", async || outbox_ids(&durable).await.is_empty()).await;
+    eventually("none waits any more", async || outbox_ids(&durable).await.is_empty()).await;
 
     // Every write reached the server once, in the order it was made.
     let frames = frames_of_rows(&mock);
@@ -669,20 +680,39 @@ async fn a_hundred_writes_made_offline_go_out_in_a_few_frames_not_a_hundred() {
     tx_ids.dedup();
     assert_eq!(tx_ids.len(), frames.len(), "one transaction id a frame: {tx_ids:?}");
 
-    // On disk, one commit said of all of them that a server may be given them.
-    // Then a frame's writes were marked accepted in one, and left in one more.
-    let disk = durable.metrics().since(&before);
-    assert_eq!((disk.outbox_confirms, disk.outbox_removals), (100, 100));
+    // On disk, one commit kept the catalog this first session brought, and one
+    // said of all of them that a server may be given them. Then a frame's
+    // writes were marked accepted in one.
+    let marked = durable.metrics().since(&before);
+    assert_eq!((marked.outbox_confirms, marked.outbox_removals), (100, 0));
     assert!(
-        disk.commits <= 1 + 2 * frames.len() as u64,
+        marked.commits <= 2 + frames.len() as u64,
         "{} commits for {} frames",
-        disk.commits,
+        marked.commits,
         frames.len()
     );
+
+    // They leave the disk together, with the answer that has come to them.
+    let mut rows = reactor.subscribe(json!({"todos": {}})).await;
+    tokio::time::timeout(Duration::from_secs(5), rows.wait_for(|state| titles(state).len() == 100))
+        .await
+        .expect("each is shown over an answer from before it")
+        .unwrap();
+    durable.flush().await.expect("flush");
+    let before = durable.metrics();
+    mock.send(Ctl::RefreshWithTx { only: vec![], tx_id: tx_ids.last().unwrap().unwrap() });
+    eventually("nothing is kept of them", async || {
+        durable.run(|tx| tx.load_outbox()).await.expect("read the outbox").is_empty()
+    })
+    .await;
+    let left = durable.metrics().since(&before);
+    assert_eq!(left.outbox_removals, 100);
+    assert!(left.commits <= 2, "{} commits to let go of them", left.commits);
     println!(
-        "MEASURED offline drain: 100 writes in {} frames {sizes:?}, {} commits to mark and remove them",
+        "MEASURED offline drain: 100 writes in {} frames {sizes:?}, {} commits to mark and {} to remove them",
         frames.len(),
-        disk.commits
+        marked.commits,
+        left.commits
     );
     reactor.stop().await;
 }
@@ -782,7 +812,7 @@ async fn one_refused_write_among_twenty_is_found_and_the_other_nineteen_land() {
         let body: Value =
             serde_json::from_str(&reactor.refused_body(listed[0].id).await.unwrap().unwrap()).unwrap();
         assert_eq!(body, todo("bad", "one of twenty"));
-        eventually("the outbox empties", async || outbox_ids(&durable).await.is_empty()).await;
+        eventually("none waits any more", async || outbox_ids(&durable).await.is_empty()).await;
 
         // The server applied each of the other nineteen once, in order: the
         // frames it took are the ones without the refused write.
@@ -834,7 +864,7 @@ async fn fifty_refused_writes_cost_a_frame_each_and_the_write_behind_them_lands(
         assert!(write.confirmed().await.is_err());
     }
     assert_eq!(reactor.refused_counts().await.unwrap().total, 50);
-    eventually("the outbox empties", async || outbox_ids(&durable).await.is_empty()).await;
+    eventually("none waits any more", async || outbox_ids(&durable).await.is_empty()).await;
 
     // After two refused frames in a row the writes go one at a time. Each
     // refused write is then refused in a frame of its own, once, and not
@@ -1000,7 +1030,8 @@ async fn a_frame_the_server_never_answers_stops_holding_the_writes_behind_it() {
     assert_eq!(frames_of_rows(&mock), vec![vec![row(0)], vec![row(1)]]);
     mock.send(Ctl::ReplyTransact { idx: 1, ok: true });
     accepted(behind).await;
-    assert_eq!(reactor.liveness().await.pending_writes, 1, "the unanswered write is still held");
+    let waiting: Vec<String> = reactor.waiting(&[]).await.into_iter().map(|write| write.event_id).collect();
+    assert_eq!(waiting, [unanswered.event_id()], "the unanswered write is still held");
 
     // The answer comes late, and is still taken.
     mock.send(Ctl::ReplyTransact { idx: 0, ok: true });

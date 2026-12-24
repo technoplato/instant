@@ -3676,7 +3676,11 @@ impl Reactor {
     ///    least `confirmed_write_threshold` writes are held
     ///    (`_cleanupPendingMutationsTimeout`). Without this, a client whose
     ///    writes its own queries do not select would hold every write it
-    ///    ever made, since no refresh comes to move those queries on.
+    ///    ever made, since no refresh comes to move those queries on; and so
+    ///    would one with no query open.
+    ///
+    /// That no query is open does not make a write done: the one opened next
+    /// may be answered from before it.
     ///
     /// A write the server has not confirmed is never removed here.
     fn cleanup_confirmed_mutations(s: &mut ReactorState) -> Option<touch::Touched> {
@@ -3706,14 +3710,6 @@ impl Reactor {
             *s.pending_mutations = kept;
             gone.extend(left);
         };
-
-        // With no query subscribed there is nothing to show a write on: a
-        // confirmed one is done. (A client that only writes would otherwise
-        // keep every write it ever made.)
-        if s.queries.is_empty() {
-            leave_if(s, &|m| m.tx_id.is_some());
-            return gone;
-        }
 
         // Rule 1: the minimum processedTxId across all queries.
         let min_processed = s

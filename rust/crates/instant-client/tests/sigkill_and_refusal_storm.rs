@@ -16,6 +16,7 @@
 mod support;
 
 use instant_client::durable::{Durable, DurableOptions, PageLimit, RefusalKind};
+use instant_client::persist::WriteState;
 use instant_client::{ClientOptions, ConnectionConfig, Reactor};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -57,12 +58,15 @@ fn todo(id: &str, title: &str) -> Value {
     ])
 }
 
+/// The writes on disk that no server has taken yet. One that was taken stays
+/// beside them until every query has come to it.
 async fn outbox_ids(durable: &Durable) -> Vec<String> {
     durable
         .run(|tx| tx.load_outbox())
         .await
         .expect("read the outbox")
         .into_iter()
+        .filter(|row| row.state == WriteState::Pending)
         .map(|row| row.event_id)
         .collect()
 }
@@ -205,7 +209,7 @@ async fn writes_made_by_a_process_that_is_killed_are_sent_once_each_by_the_next(
         let reactor = Reactor::open(cfg, quick(), durable.clone()).await.expect("open the client");
         assert_eq!(reactor.liveness().await.pending_writes, writes);
         reactor.start().await.expect("start");
-        eventually(Duration::from_secs(10), "the outbox empties", async || {
+        eventually(Duration::from_secs(10), "none waits any more", async || {
             outbox_ids(&durable).await.is_empty()
         })
         .await;

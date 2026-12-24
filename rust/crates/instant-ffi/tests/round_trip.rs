@@ -3022,9 +3022,13 @@ fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
         [one(&plain), None, one(&waiting)]
     );
 
-    // Accepted and done with, nothing is kept of it.
+    // Accepted, and with the answer of an open list come to it: nothing is
+    // kept of it.
     store.connect().unwrap();
     signals.until_true("the outbox is answered", || store.pending_count() == 0);
+    store.subscribe(json!({"todos": {}}).to_string()).unwrap();
+    signals.until_true("the list is asked for", || !mock.frames_with_op("add-query").is_empty());
+    mock.send(Ctl::RefreshWithTx { only: vec![], tx_id: i64::MAX });
     signals.until_true("nothing is kept of a write that is done", || {
         store.flush().unwrap();
         outbox_on_disk(&path).is_empty()
