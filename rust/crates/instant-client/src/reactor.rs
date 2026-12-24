@@ -7167,6 +7167,8 @@ mod tests {
 
     /// A delta for a version the query does not hold is not applied, from
     /// either form: the rows stay as they were and the query is asked again.
+    /// The version it held is of the asking before, and no delta for that one
+    /// is taken from here on.
     #[tokio::test]
     async fn a_refresh_delta_for_another_version_is_refused_from_a_message_and_from_a_frame() {
         let (mut state, hash, attrs) = state_with_users_query();
@@ -7200,7 +7202,7 @@ mod tests {
 
         let s = reactor.state.read().await;
         assert_eq!(published_joe(&s, &hash)["handle"], before);
-        assert_eq!(s.queries[&hash].version, Some(1));
+        assert_eq!(s.queries[&hash].version, None);
         assert_eq!(
             reactor.link.lock().expect("link").counters.computations_without_result,
             2,

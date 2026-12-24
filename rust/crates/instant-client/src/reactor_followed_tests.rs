@@ -567,6 +567,7 @@ async fn the_host_is_told_which_rows_were_saved() {
 async fn a_read_waits_until_the_list_is_current_again() {
     let mut kept = Kept::new().await;
     assert_eq!(heard(kept.server.reads(&list())).await, [1, 2], "it is as the server has it");
+    assert_eq!(kept.sent(&list()).await, ["asked", "ended"], "it stands by");
 
     kept.server.opens_a_session().await;
     let read = kept.server.reads(&list());
