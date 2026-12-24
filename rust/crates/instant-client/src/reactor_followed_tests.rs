@@ -713,8 +713,8 @@ async fn a_save_stays_on_the_screen_until_its_row_is_joined() {
 }
 
 /// The rows of a save that lists may show, each with the stamp the save gave
-/// it last. A row that was deleted has none, nor has one whose stamp was
-/// left as it was.
+/// it last, written or merged. A row that was deleted has none, nor has one
+/// whose stamp was taken away or left as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_host_is_told_which_rows_were_saved() {
     let mut kept = Kept::new().await;
@@ -728,11 +728,14 @@ async fn the_host_is_told_which_rows_were_saved() {
         ["delete-entity", note(5), "notes"],
         ["add-triple", note(5), "notes/at", 9],
         ["add-triple", board(6), "boards/name", "no list of boards is followed"],
+        ["add-triple", note(7), "notes/at", 6],
+        ["deep-merge-triple", note(7), "notes/at", 10],
+        ["retract-triple", note(8), "notes/at", 3],
     ]);
     kept.server.device.writes(steps).await;
     assert!(kept.hears().is_empty(), "the server has yet to take it");
     kept.server.device.takes(Some(10)).await;
-    assert_eq!(kept.hears(), ["saved 1 at 7, 2, 3, 4, 5 at 9"]);
+    assert_eq!(kept.hears(), ["saved 1 at 7, 2, 3, 4, 5 at 9, 7 at 10, 8"]);
 }
 
 // ---------------------------------------------------------------------------
