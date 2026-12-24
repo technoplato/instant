@@ -1,0 +1,361 @@
+//! Lists that the host keeps by small questions, over the C ABI.
+//!
+//! The server restates a list whole when one row of it changes. A host that
+//! follows a list asks small questions beside it instead, such as which rows
+//! changed since, and joins to it the rows that their answers bring:
+//!
+//! ```text
+//!   the host's keeper                               this crate
+//!   ─────────────────                               ─────────────────────────
+//!   keep_lists(keeper)              ─────────────▶  every followed list's words
+//!   follow(query, stamp, stands_by) ─────────────▶  a subscription as any is:
+//!                                                   its rows are pulled
+//!   ask_beside(list, name, question) ────────────▶  the question, and no rows
+//!                                                   of it are kept
+//!   told(number, words)             ◀─────────────  all that one frame said
+//!   answer.rows()                   ─────────────▶  its rows, as `IDR1`
+//!   join_list(list, answer, …)      ─────────────▶  rows of it in the list
+//!   lists_heard(number)             ─────────────▶  the server's next frame
+//!                                                   is taken in from here on
+//! ```
+//!
+//! What to ask, and what an answer means for the list, is the keeper's. A
+//! list is named by its subscription, a question by a name of the keeper's.
+
+use std::sync::{Arc, Mutex};
+
+use instant_client::persist::device::{Fact, Rows};
+use instant_client::{Joined, ListWord, ListsTold, SavedRow, ServerAnswer};
+use instant_core::compact::SVal;
+use tokio::sync::watch;
+
+use crate::{lock, no_subscription, read_query, wire, FfiError, FfiFailure, FfiPageInfo, FfiStore, Shared};
+
+/// Who keeps the followed lists of a store ([`FfiStore::keep_lists`]).
+#[uniffi::export(foreign)]
+pub trait FfiListKeeper: Send + Sync {
+    /// Something happened: each word of it, in order. The call comes from one
+    /// of the client's threads and must return at once; the keeper goes about
+    /// it on a thread of its own.
+    ///
+    /// Once it is done with all of it, it says so ([`FfiStore::lists_heard`])
+    /// by this `number`. Until then nothing more is taken in of what the
+    /// server says.
+    fn told(&self, number: u64, words: Vec<FfiListWord>);
+}
+
+/// Something the keeper of the lists has to know.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiListWord {
+    /// A session opened. Every question beside a list is asked again over it,
+    /// and this comes before the first answer.
+    Opened {
+        session: u64,
+        /// When the server's last rows came at a time when it had answered
+        /// every question, in milliseconds since 1970: nothing it said until
+        /// then was missed. `None` when there was no such time.
+        heard_at_ms: Option<i64>,
+    },
+    /// What one frame answered, all of it.
+    Answers {
+        /// The followed lists it answered whole. Their rows are here by now.
+        whole: Vec<u64>,
+        /// What it answered of the questions beside lists.
+        said: Vec<FfiSaid>,
+        /// The newest transaction the server knew.
+        upto: Option<i64>,
+    },
+    /// The server took writes of this device's that change these rows.
+    Saved { rows: Vec<FfiSavedRow> },
+    /// The server failed a question beside lists.
+    Failed {
+        asked_as: Vec<String>,
+        why: FfiFailure,
+        message: String,
+        /// It is asked again by itself after a pause. Otherwise it is let go
+        /// of.
+        is_asked_again: bool,
+    },
+}
+
+/// What the server answered to one question.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSaid {
+    /// The names it was asked under: lists may ask the same.
+    pub asked_as: Vec<String>,
+    pub answer: Arc<FfiServerAnswer>,
+}
+
+/// A row that a write of this device's changed, of a table with a followed
+/// list.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSavedRow {
+    pub table: String,
+    pub id: String,
+    /// What was last said of its stamp, as JSON text. `None` when it was
+    /// deleted, or its stamp was left as it was.
+    pub stamp: Option<String>,
+}
+
+/// An answer of the server's to a question beside a list. The client keeps
+/// it for as long as the host holds this.
+#[derive(Debug, uniffi::Object)]
+pub struct FfiServerAnswer(ServerAnswer);
+
+#[uniffi::export]
+impl FfiServerAnswer {
+    /// Every entity it names, with all it says of it, as `IDR1` ([`wire`]).
+    pub fn rows(&self) -> Vec<u8> {
+        encoded(Rows { entities: self.0.entities(), ..Rows::default() })
+    }
+
+    /// Where the page of `key`'s rows starts and ends. `None` for a question
+    /// that is neither ordered nor paged.
+    pub fn page_info(&self, key: String) -> Option<FfiPageInfo> {
+        self.0.page_info(&key).map(Into::into)
+    }
+
+    /// The newest transaction it includes.
+    pub fn processed_tx_id(&self) -> Option<i64> {
+        self.0.processed_tx_id()
+    }
+}
+
+/// What came of [`FfiStore::join_list`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiJoined {
+    /// The list holds the rows as they were said, and shows them.
+    Here,
+    /// This device holds no answer of the list. Nothing was joined, and it
+    /// has to be asked for whole.
+    NothingHeld,
+    /// They were said to another user than the one there is now. Nothing was
+    /// joined.
+    ToAnotherUser,
+}
+
+impl From<Joined> for FfiJoined {
+    fn from(joined: Joined) -> FfiJoined {
+        match joined {
+            Joined::Here => FfiJoined::Here,
+            Joined::NothingHeld => FfiJoined::NothingHeld,
+            Joined::ToAnotherUser => FfiJoined::ToAnotherUser,
+        }
+    }
+}
+
+fn encoded(rows: Rows) -> Vec<u8> {
+    let mut out = Vec::new();
+    wire::encode_device_rows(&rows, &mut out);
+    out
+}
+
+/// A followed list, as its subscription knows it.
+#[derive(Clone)]
+pub(crate) struct Kept {
+    /// What the client keeps it under.
+    pub(crate) hash: String,
+    /// The client has opened it. It may read what the store held of it
+    /// first.
+    pub(crate) is_open: watch::Receiver<bool>,
+}
+
+impl Kept {
+    /// What the client keeps it under, once it has opened it: it knows of no
+    /// list before that.
+    pub(crate) async fn opened(mut self) -> String {
+        // Ended without a word: the store is closing, and nothing is open.
+        let _ = self.is_open.wait_for(|is_open| *is_open).await;
+        self.hash
+    }
+}
+
+impl FfiListWord {
+    fn of(word: ListWord, shared: &Mutex<Shared>) -> FfiListWord {
+        match word {
+            ListWord::Opened { session, heard_at_ms } => FfiListWord::Opened { session, heard_at_ms },
+            ListWord::Answers { whole, said, upto } => FfiListWord::Answers {
+                whole: lists_kept_under(&whole, shared),
+                said: said.into_iter().map(|(asked_as, answer)| FfiSaid::of(asked_as, answer)).collect(),
+                upto,
+            },
+            ListWord::Saved(rows) => FfiListWord::Saved { rows: rows.into_iter().map(Into::into).collect() },
+            ListWord::Failed { asked_as, why, is_asked_again } => {
+                FfiListWord::Failed { asked_as, why: why.means.into(), message: why.message.clone(), is_asked_again }
+            }
+        }
+    }
+}
+
+impl FfiSaid {
+    fn of(asked_as: Vec<String>, answer: ServerAnswer) -> FfiSaid {
+        FfiSaid { asked_as, answer: Arc::new(FfiServerAnswer(answer)) }
+    }
+}
+
+impl From<SavedRow> for FfiSavedRow {
+    fn from(row: SavedRow) -> FfiSavedRow {
+        FfiSavedRow { table: row.table, id: row.id, stamp: row.stamp.map(|stamp| stamp.to_string()) }
+    }
+}
+
+/// The subscriptions of these lists. One that has ended by now has none.
+fn lists_kept_under(hashes: &[String], shared: &Mutex<Shared>) -> Vec<u64> {
+    if hashes.is_empty() {
+        return Vec::new();
+    }
+    let is_one = |kept: &Kept| hashes.contains(&kept.hash);
+    let shared = lock(shared);
+    let mut lists = Vec::from_iter(
+        shared.subscriptions.iter().filter(|(_, held)| held.list.as_ref().is_some_and(is_one)).map(|(list, _)| *list),
+    );
+    lists.sort_unstable();
+    lists
+}
+
+impl FfiStore {
+    fn kept(&self, list: u64) -> Result<Kept, FfiError> {
+        let shared = lock(&self.shared);
+        let held = shared.subscriptions.get(&list).ok_or_else(|| no_subscription(list))?;
+        held.list
+            .clone()
+            .ok_or_else(|| FfiError::BadInput { message: format!("the subscription {list} follows no list") })
+    }
+}
+
+/// Every call that names a list is refused once its subscription has ended.
+#[uniffi::export]
+impl FfiStore {
+    /// Have `keeper` keep the lists that are followed from here on
+    /// ([`FfiStore::follow`]), until the store is closed. `false` when a
+    /// keeper is there already.
+    pub fn keep_lists(&self, keeper: Arc<dyn FfiListKeeper>) -> Result<bool, FfiError> {
+        self.called();
+        let Some(mut told) = self.block(self.reactor.listen_for_lists())? else {
+            return Ok(false);
+        };
+        let shared = self.shared.clone();
+        self.spawn(async move {
+            while let Some(ListsTold { number, words }) = told.recv().await {
+                keeper.told(number, words.into_iter().map(|word| FfiListWord::of(word, &shared)).collect());
+            }
+        });
+        Ok(true)
+    }
+
+    /// The keeper is done with all it was told up to this number.
+    pub fn lists_heard(&self, number: u64) {
+        self.called();
+        self.reactor.lists_heard(number);
+    }
+
+    /// Subscribe to a list that the keeper keeps, as [`FfiStore::subscribe`]
+    /// subscribes to a query: its rows are told of, pulled and ended the same
+    /// way.
+    ///
+    /// `stamp` is the field that every change of a row moves. A list that
+    /// `stands_by` from the start is not asked for: what the store held of it
+    /// is shown, with this device's writes over it, and the keeper asks beside
+    /// it what is new. Any other is asked for whole until it stands by.
+    ///
+    /// Without a keeper, and for a query of more than one table, it is a
+    /// subscription like any other.
+    pub fn follow(&self, query_json: String, stamp: String, stands_by: bool) -> Result<u64, FfiError> {
+        self.called();
+        self.show(
+            &query_json,
+            true,
+            move |reactor, query| async move { reactor.follow(query, &stamp, stands_by).await },
+        )
+    }
+
+    /// Nobody keeps this list any more. Its questions are asked no more, and
+    /// its rows are the server's whole answers from here on.
+    pub fn unfollow(&self, list: u64) -> Result<(), FfiError> {
+        self.called();
+        let kept = self.kept(list)?;
+        self.block(async { self.reactor.unfollow(&kept.opened().await).await })
+    }
+
+    /// Ask a question beside a list, in InstaQL as JSON text, over this
+    /// session and each one to come, until it is let go of. Its answers are
+    /// told under `name`, which is no other question's. The first holds all
+    /// there is to it, and each one after it too.
+    pub fn ask_beside(&self, list: u64, name: String, question_json: String) -> Result<(), FfiError> {
+        self.called();
+        let (question, _) = read_query(&question_json)?;
+        let kept = self.kept(list)?;
+        self.block(async { self.reactor.ask_beside(&kept.opened().await, &name, question).await })
+    }
+
+    /// The question of this name is asked no more. An answer of it may be on
+    /// its way to the keeper still.
+    pub fn let_go_of(&self, name: String) -> Result<(), FfiError> {
+        self.called();
+        self.block(self.reactor.let_go(&name))
+    }
+
+    /// The server is asked for this list no more.
+    pub fn stand_by(&self, list: u64) -> Result<(), FfiError> {
+        self.called();
+        let kept = self.kept(list)?;
+        self.block(async { self.reactor.stand_by(&kept.opened().await).await })
+    }
+
+    /// The server is asked for the whole list, over this session and each one
+    /// to come, until it stands by. One that is open already is answered whole
+    /// again.
+    pub fn ask_whole(&self, list: u64) -> Result<(), FfiError> {
+        self.called();
+        let kept = self.kept(list)?;
+        self.block(async { self.reactor.ask_whole(&kept.opened().await).await })
+    }
+
+    /// This list, which stands by, is as the server has it over this session
+    /// ([`FfiListWord::Opened`]). Whoever waits for its answer
+    /// ([`FfiStore::when_answered`]) is told, and so is whoever comes before
+    /// the session ends.
+    pub fn list_is_current(&self, list: u64, session: u64) -> Result<(), FfiError> {
+        self.called();
+        let kept = self.kept(list)?;
+        self.block(async { self.reactor.is_current(&kept.opened().await, session).await })
+    }
+
+    /// Have a list hold the rows `rows` as `said` says them, each whole in the
+    /// place of what it held of it, and hold those of `leaving` no more. A row
+    /// of `rows` that is not in the answer is held no more either. The list's
+    /// other rows stay as they are, whatever is said of them.
+    ///
+    /// The answer has to say of a row all that the list shows of it.
+    pub fn join_list(
+        &self,
+        list: u64,
+        said: Arc<FfiServerAnswer>,
+        rows: Vec<String>,
+        leaving: Vec<String>,
+    ) -> Result<FfiJoined, FfiError> {
+        self.called();
+        let kept = self.kept(list)?;
+        let joined = self.block(async { self.reactor.join(&kept.opened().await, &said.0, &rows, &leaving).await })?;
+        Ok(joined.into())
+    }
+
+    /// Every row this device holds of a list, with the value of one of its
+    /// fields alone, as `IDR1` ([`wire`]): an entity without a fact is a row
+    /// without a value. This device's own writes are not in it.
+    ///
+    /// `None` when it holds no answer of the list.
+    pub fn held_rows(&self, list: u64, field: String) -> Result<Option<Vec<u8>>, FfiError> {
+        self.called();
+        let kept = self.kept(list)?;
+        let held = self.block(async { self.reactor.held_rows(&kept.opened().await, &field).await })?;
+        let attr: Arc<str> = field.into();
+        let facts = |value: Option<SVal>| {
+            Arc::new(Vec::from_iter(value.map(|value| Fact { attr: attr.clone(), value, time: 0 })))
+        };
+        Ok(held.map(|held| {
+            let entities = held.into_iter().map(|(id, value)| (id, facts(value))).collect();
+            encoded(Rows { entities, ..Rows::default() })
+        }))
+    }
+}

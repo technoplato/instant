@@ -33,10 +33,12 @@
 
 uniffi::setup_scaffolding!();
 
+mod followed;
 mod hand_back;
 mod log;
 pub mod wire;
 
+pub use followed::*;
 pub use hand_back::*;
 pub use log::{FfiLogLevel, FfiLogLine};
 
@@ -1102,6 +1104,8 @@ struct Subscription {
     /// The query's first top-level name: whose page the server's page info
     /// is read for ([`FfiStore::page_info`]).
     key: Option<String>,
+    /// Of a list that the host's keeper keeps ([`FfiStore::follow`]).
+    list: Option<followed::Kept>,
 }
 
 impl Subscription {
@@ -1242,6 +1246,79 @@ impl FfiStore {
         if let Some(runtime) = runtime.as_ref() {
             runtime.spawn(work);
         }
+    }
+
+    /// Open a query, or a list that is followed, the way `opens` has the
+    /// client do it, and tell the host each time there is news of it.
+    fn show<Opening>(
+        &self,
+        query_json: &str,
+        is_followed: bool,
+        opens: impl FnOnce(Arc<Reactor>, serde_json::Value) -> Opening + Send + 'static,
+    ) -> Result<u64, FfiError>
+    where
+        Opening: Future<Output = watch::Receiver<QueryState>> + Send + 'static,
+    {
+        self.alive()?;
+        let (query, key) = read_query(query_json)?;
+        let (stop, mut stopped) = oneshot::channel();
+        let (opened, is_open) = watch::channel(false);
+        let list = is_followed.then(|| followed::Kept { hash: instant_client::query_hash(&query), is_open });
+        let subscription = {
+            let mut shared = lock(&self.shared);
+            shared.next_subscription += 1;
+            let subscription = shared.next_subscription;
+            shared.subscriptions.insert(
+                subscription,
+                Subscription {
+                    log: if self.whole_only {
+                        PatchLog::whole_only()
+                    } else {
+                        PatchLog::new()
+                    },
+                    held: None,
+                    stop: Some(stop),
+                    results: None,
+                    query: query.clone(),
+                    key,
+                    list,
+                },
+            );
+            subscription
+        };
+        let (reactor, shared, signals) = (
+            self.reactor.clone(),
+            self.shared.clone(),
+            self.signals.clone(),
+        );
+        self.spawn(async move {
+            let mut results = opens(reactor.clone(), query.clone()).await;
+            if let Some(held) = lock(&shared).subscriptions.get_mut(&subscription) {
+                held.results = Some(results.clone());
+            }
+            opened.send_replace(true);
+            loop {
+                // What comes after this is another change.
+                results.mark_unchanged();
+                let changed = match lock(&shared).subscriptions.get_mut(&subscription) {
+                    Some(held) => held.look(),
+                    None => break,
+                };
+                if changed {
+                    signals.out().query_changed(subscription);
+                }
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    more = results.changed() => {
+                        if more.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            reactor.unsubscribe(&query).await;
+        });
+        Ok(subscription)
     }
 
     /// Keep `reader` until it is told, and start `work`, which tells it. It is
@@ -1719,62 +1796,7 @@ impl FfiStore {
     /// and reads it with [`FfiStore::pull_patch`].
     pub fn subscribe(&self, query_json: String) -> Result<u64, FfiError> {
         self.called();
-        self.alive()?;
-        let (query, key) = read_query(&query_json)?;
-        let (stop, mut stopped) = oneshot::channel();
-        let subscription = {
-            let mut shared = lock(&self.shared);
-            shared.next_subscription += 1;
-            let subscription = shared.next_subscription;
-            shared.subscriptions.insert(
-                subscription,
-                Subscription {
-                    log: if self.whole_only {
-                        PatchLog::whole_only()
-                    } else {
-                        PatchLog::new()
-                    },
-                    held: None,
-                    stop: Some(stop),
-                    results: None,
-                    query: query.clone(),
-                    key,
-                },
-            );
-            subscription
-        };
-        let (reactor, shared, signals) = (
-            self.reactor.clone(),
-            self.shared.clone(),
-            self.signals.clone(),
-        );
-        self.spawn(async move {
-            let mut results = reactor.subscribe(query.clone()).await;
-            if let Some(held) = lock(&shared).subscriptions.get_mut(&subscription) {
-                held.results = Some(results.clone());
-            }
-            loop {
-                // What comes after this is another change.
-                results.mark_unchanged();
-                let changed = match lock(&shared).subscriptions.get_mut(&subscription) {
-                    Some(held) => held.look(),
-                    None => break,
-                };
-                if changed {
-                    signals.out().query_changed(subscription);
-                }
-                tokio::select! {
-                    _ = &mut stopped => break,
-                    more = results.changed() => {
-                        if more.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            reactor.unsubscribe(&query).await;
-        });
-        Ok(subscription)
+        self.show(&query_json, false, |reactor, query| async move { reactor.subscribe(query).await })
     }
 
     /// End a subscription. Its number is not used again.
@@ -1829,13 +1851,17 @@ impl FfiStore {
     pub fn when_answered(&self, subscription: u64, reader: Arc<dyn FfiAnswerReader>) -> Result<u64, FfiError> {
         self.called();
         self.alive()?;
-        let (query, key) = lock(&self.shared)
+        let (query, key, list) = lock(&self.shared)
             .subscriptions
             .get(&subscription)
-            .map(|held| (held.query.clone(), held.key.clone()))
+            .map(|held| (held.query.clone(), held.key.clone(), held.list.clone()))
             .ok_or_else(|| no_subscription(subscription))?;
         let (reactor, shared, signals) = (self.reactor.clone(), self.shared.clone(), self.signals.clone());
         self.ask(reader, move |question, given_up| async move {
+            // A list that is followed is opened as one.
+            if let Some(list) = list {
+                list.opened().await;
+            }
             // The subscription's own task may have yet to open the query, and
             // may end it meanwhile. It is open for as long as this waits.
             let results = reactor.subscribe(query.clone()).await;
