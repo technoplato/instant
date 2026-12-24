@@ -696,7 +696,7 @@ fn check_in_part(
     store: &mut Store,
     all: &[Row],
     scope: &Json,
-    asked: Option<&Question>,
+    question: Option<&Question>,
     asking: &Asking,
     waiting: &Arc<Waiting>,
     got: &Rows,
@@ -721,18 +721,26 @@ fn check_in_part(
         name(follow);
     }
 
-    let uncut = reached(all, &scope, asked).into_iter().filter(|(_, is_whole)| *is_whole).map(|(id, _)| id).collect();
+    let uncut = reached(all, &scope, question).into_iter().filter(|(_, is_whole)| *is_whole).map(|(id, _)| id).collect();
     let named_scope = Scope::from_json(&scope).expect("a scope");
     let part = store.read(|tx| tx.device_read_for(&named_scope, asking, waiting)).expect("read in part");
     part_tests::hold(got, &named, &uncut, &part, || format!("{when}: {scope}"));
 
     let ids: Vec<Eid> = all.iter().map(|row| eid(&row.id)).chain([eid(&item(9_999))]).collect();
-    let asked: Vec<(String, Option<i64>)> = asked.iter().map(|_| (KEY.to_string(), asking.upto)).collect();
+    let asked: Vec<(String, Option<i64>)> = question.iter().map(|_| (KEY.to_string(), asking.upto)).collect();
     let mut by_ids = |fields: Option<&[String]>| {
         store.read(|tx| tx.device_entities_for(&ids, fields, &asked, waiting)).expect("read by ids")
     };
     let (whole, part) = (by_ids(None), by_ids(Some(&named)));
     part_tests::hold(&whole, &named, &BTreeSet::new(), &part, || format!("{when}, by ids: {scope}"));
+    // An item that stands in the question by itself is never left out,
+    // however a read came to it before.
+    let Some(question) = question else { return };
+    for at in whole.left_out.iter().flatten().flatten() {
+        let id = whole.entities[*at].0.to_text().expect("an id");
+        let row = all.iter().find(|row| row.id == id).expect("one of them");
+        assert!(!question.lets_in(row), "{when}, by ids: {scope}: left out {row:?}");
+    }
 }
 
 /// What a host may name of an item, and what no item has.
@@ -800,6 +808,14 @@ fn a_question(rng: &mut Rng, store: &mut Store, items: u32) -> Question {
         before: edge(rng, 4),
         after: edge(rng, 2),
     };
+    answered(store, &answer);
+    let went_on = (!rng.one_in(3)).then(|| rng.below(NUMBERS) as i64);
+    let (touched, given) = Default::default();
+    Question { order, answer: Some(answer), went_on, touched, given, numbers: HashMap::new() }
+}
+
+/// The server's answer is this one from here on.
+fn answered(store: &mut Store, answer: &Answer) {
     let ends = |edge: &Option<Json>| edge.as_ref().map(|value| json!([item(0), "a-at", value, 1]));
     let info = json!({"items": {
         "start-cursor": ends(&answer.before), "end-cursor": ends(&answer.after),
@@ -815,9 +831,6 @@ fn a_question(rng: &mut Rng, store: &mut Store, items: u32) -> Question {
     let keys: Vec<Vec<u8>> = answer.ids.iter().map(|id| key_of(&eid(id))).collect();
     let rows = keys.iter().map(|key| (key.as_slice(), &b"some facts"[..]));
     store.write(|tx| tx.save_query(KEY, &meta, rows)).expect("an answer");
-    let went_on = (!rng.one_in(3)).then(|| rng.below(NUMBERS) as i64);
-    let (touched, given) = Default::default();
-    Question { order, answer: Some(answer), went_on, touched, given, numbers: HashMap::new() }
 }
 
 /// The server's transactions the rows and the answers of a world are of.
@@ -1043,6 +1056,41 @@ fn read_at_random(mut rng: Rng, for_a_question: bool) {
                 question = Some(a_question(&mut rng, &mut store, items));
             }
         }
+    }
+}
+
+/// Item 4 is under item 1, and a read comes to it that way while the server
+/// has not answered.
+///
+/// ```text
+///   the answer     1 | more rows lie past 3
+///   by the link    1 is in it, and so is its word of what is under 1: not 4
+///   by itself      4 lies past the end of the page, and may be shown
+/// ```
+#[test]
+fn an_item_a_link_led_to_is_looked_at_by_itself_too() {
+    let mut store = many(6);
+    let under = writes(&[json!(["add-triple", item(4), "a-under", item(1)])]);
+    store.write(|tx| tx.device_apply(&Waiting::of(&catalog(), &under), 0)).expect("apply");
+    let scope = Scope::from_json(&json!({
+        "ns": "items",
+        "where": ["items/id", item(1)],
+        "follow": [{"attr": "items/under", "reverse": true}],
+        "asked": {"key": KEY, "order": {"attr": "items/at", "one": true}},
+    }))
+    .expect("a scope");
+    let spaces = Some(HashMap::from([("items".into(), Spoken::Of)]));
+    let asking = Asking { spaces, ..Asking::default() };
+    let none = Waiting::none();
+    let rows = store.read(|tx| tx.device_read_for(&scope, &asking, &none)).expect("read");
+    assert_eq!(rows.entities.len(), 2, "1, and 4 across the link");
+
+    answered(&mut store, &Answer { ids: [item(1)].into(), upto: 9, before: None, after: Some(json!(3)) });
+    let ids = [1, 2, 4].map(|n| eid(&item(n)));
+    let asked = [(KEY.to_string(), None)];
+    for _ in 0..2 {
+        let rows = store.read(|tx| tx.device_entities_for(&ids, None, &asked, &none)).expect("read by ids");
+        assert_eq!(rows.left_out, [Some(vec![1])], "2 alone, which stands before the end");
     }
 }
 

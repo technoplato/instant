@@ -498,16 +498,22 @@ impl Judged {
         facts: &[Fact],
         spaces: &[&str],
     ) -> Result<bool> {
-        let way = match self.question.shown.get(id) {
-            // How it was come to is what a read of the question said last.
-            Some(Shown { way: Way::Links(from), .. }) if !from.is_empty() => Way::Links(from.clone()),
-            _ if spaces.contains(&&*self.question.root) => self.question.stands(id, facts),
-            _ => Way::Links(Vec::new()),
+        // How it was come to is what a read of the question said last. That
+        // way may be gone, and the entity stand there by itself.
+        let before = match self.question.shown.get(id) {
+            Some(Shown { way: Way::Links(from), .. }) if !from.is_empty() => Some(Way::Links(from.clone())),
+            _ => None,
         };
-        if self.judge(tx, laid, id, |_| way)? {
-            return Ok(true);
+        let itself = spaces.contains(&&*self.question.root).then(|| self.question.stands(id, facts));
+        let ways = match before {
+            Some(links) => [Some(links), itself],
+            None => [itself.or(Some(Way::Links(Vec::new()))), None],
+        };
+        for way in ways.into_iter().flatten() {
+            if self.judge(tx, laid, id, |_| way)? {
+                return Ok(true);
+            }
         }
-        // Not by itself, nor by the way it was come to before.
         let from = self.newly_from(tx, laid, id, facts, spaces)?;
         Ok(!from.is_empty() && self.judge(tx, laid, id, |_| Way::Links(from))?)
     }
