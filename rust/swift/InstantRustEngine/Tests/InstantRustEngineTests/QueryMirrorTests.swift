@@ -172,65 +172,16 @@ import Testing
   }
 
   @Test func aLongListThatGrowsAndShrinksInTheMiddleMatchesARebuild() throws {
-    // The rebuild path: more than eight rows leave and arrive at once. Built by hand here, since it needs only
-    // positions: the patch's layout is the reader's test.
-    var bytes = Data()
-    func header(kind: UInt8, base: UInt64, version: UInt64) {
-      bytes = Data([0x49, 0x51, 0x50, 0x33, kind, 1, 1, 0])
-      for word in [UInt64(9), base, version] { withUnsafeBytes(of: word.littleEndian) { bytes.append(contentsOf: $0) } }
-      bytes.append(contentsOf: [0, 0, 0, 0])
-    }
-    func u16(_ n: Int) { withUnsafeBytes(of: UInt16(n).littleEndian) { bytes.append(contentsOf: $0) } }
-    func u32(_ n: Int) { withUnsafeBytes(of: UInt32(n).littleEndian) { bytes.append(contentsOf: $0) } }
-    func text16(_ text: String) {
-      u16(text.utf8.count)
-      bytes.append(contentsOf: Array(text.utf8))
-    }
-    func row(_ id: String) {
-      text16(id)
-      u16(0)
-      u16(0)
-    }
-    func finish() {
-      let names = UInt32(bytes.count)
-      withUnsafeBytes(of: names.littleEndian) { bytes.replaceSubrange(32..<36, with: $0) }
-      u16(0)
-    }
-
-    let old = (0..<40).map { "old-\($0)" }
-    header(kind: 1, base: 0, version: 1)
-    text16("lines")
-    bytes.append(1)
-    u32(old.count)
-    bytes.append(1)
-    old.forEach(row)
-    finish()
+    // The rebuild path: more than eight rows leave and arrive at once.
+    var list = IDList(ids: (0..<40).map { "old-\($0)" })
     var mirror = QueryMirror<Line>()
-    #expect(try mirror.apply(bytes, with: LineBuilder()) == .applied)
+    #expect(try mirror.apply(list.whole, with: LineBuilder()) == .applied)
 
     // Every fourth row goes; a new row arrives at every third place of what is left.
-    let removed = stride(from: 0, to: 40, by: 4).map { $0 }
-    var expected = old.enumerated().filter { !removed.contains($0.offset) }.map(\.element)
-    var inserted: [(Int, String)] = []
-    for position in stride(from: 0, to: 39, by: 3) {
-      expected.insert("new-\(position)", at: position)
-      inserted.append((position, "new-\(position)"))
-    }
-    header(kind: 2, base: 1, version: 2)
-    text16("lines")
-    bytes.append(2)
-    u32(expected.count)
-    bytes.append(0)
-    u32(removed.count)
-    u32(inserted.count)
-    u32(0)
-    removed.forEach(u32)
-    for (position, id) in inserted {
-      u32(position)
-      row(id)
-    }
-    finish()
-    #expect(try mirror.apply(bytes, with: LineBuilder()) == .applied)
-    #expect(mirror.rows.map(\.id) == expected)
+    let patch = list.change(
+      removing: Array(stride(from: 0, to: 40, by: 4)),
+      inserting: stride(from: 0, to: 39, by: 3).map { ($0, "new-\($0)") })
+    #expect(try mirror.apply(patch, with: LineBuilder()) == .applied)
+    #expect(mirror.rows.map(\.id) == list.ids)
   }
 }

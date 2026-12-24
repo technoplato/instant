@@ -5,8 +5,11 @@ import Testing
 /// Patches written by hand for rows that are an id and nothing else: these tests hold the mirror against positions,
 /// and the patch's layout is the reader's test.
 enum IDPatch {
+  /// The name and the number of the format, as a patch of the client's own begins.
+  private static let format = try! fixture("whole-v1.iqp").prefix(4)
+
   private static func header(kind: UInt8, base: UInt64, version: UInt64) -> Data {
-    var bytes = Data([0x49, 0x51, 0x50, 0x33, kind, 1, 1, 0])
+    var bytes = format + [kind, 1, 1, 0]
     for word in [UInt64(9), base, version] { withUnsafeBytes(of: word.littleEndian) { bytes.append(contentsOf: $0) } }
     bytes.append(contentsOf: [0, 0, 0, 0])
     return bytes
