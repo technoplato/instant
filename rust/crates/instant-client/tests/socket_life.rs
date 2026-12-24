@@ -265,6 +265,87 @@ async fn a_hung_peer_is_noticed_by_silence_and_the_status_says_so() {
     assert_eq!(mock.conn_count(), 2);
 }
 
+/// A fake server on a thread of its own: it goes on while the test's own
+/// thread stands still.
+fn server_on_its_own_thread(opts: Opts) -> Mock {
+    let (told, mock) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            told.send(Mock::start(opts).await).unwrap();
+            std::future::pending::<()>().await
+        })
+    });
+    mock.recv().expect("the fake server started")
+}
+
+/// The whole program stands still for longer than a silent server is waited
+/// for: an app in the background, or one with a long piece of work to do. The
+/// server answered all the while, and what it said waits unread. That is no
+/// silence of the server's: the connection is kept.
+#[tokio::test]
+async fn a_client_that_stood_still_keeps_a_server_that_did_not() {
+    let mock = server_on_its_own_thread(Opts::default());
+    mock.put("todos", "t1", json!({"title": "a"}));
+    let client = connect_fast(&mock).await;
+    let mut s = client.subscribe(&json!({"todos": {}})).await;
+    next_within(&mut s, 5000).await.expect("first result");
+    // Which of several things that are due it does first is chance: more than
+    // one try.
+    for time in 1..=12 {
+        std::thread::sleep(ms(600));
+        tokio::time::sleep(ms(60)).await;
+        assert_eq!(
+            mock.conn_count(),
+            1,
+            "given up after the client stood still for the {time}. time: {:?}",
+            client.connection_status()
+        );
+    }
+    // And it is the connection the lists hear from.
+    mock.put("todos", "t2", json!({"title": "b"}));
+    mock.send(Ctl::Refresh { only: vec![] });
+    let after = next_within(&mut s, 5000).await.expect("a refresh over the connection it kept");
+    assert_eq!(row_ids(&after, "todos"), vec!["t1", "t2"]);
+}
+
+/// The same while the server's answer to the hello is on its way.
+#[tokio::test]
+async fn a_client_that_stood_still_after_its_hello_takes_the_answer() {
+    for time in 1..=12 {
+        let mock = server_on_its_own_thread(Opts::default());
+        let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
+        // As long as a connect may take, the answer to the hello may.
+        let options = ClientOptions { connect_timeout: ms(400), ..fast() };
+        let reactor = Reactor::with_options(cfg, options);
+        let mut status = reactor.subscribe_connection_status();
+        reactor.start().await.expect("start");
+        let opened = statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Opened).await;
+        assert_eq!(opened.last(), Some(&ConnectionStatus::Opened), "{opened:?}");
+        std::thread::sleep(ms(600));
+        let then = statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Authenticated).await;
+        assert_eq!(then.last(), Some(&ConnectionStatus::Authenticated), "{then:?}");
+        assert_eq!(mock.conn_count(), 1, "the {time}. client went to it again: {then:?}");
+    }
+}
+
+/// A server that went silent while the client stood still is given up soon
+/// after the client goes on: it is asked, and has one ping interval to answer.
+#[tokio::test]
+async fn a_server_that_hung_while_the_client_stood_still_is_noticed_at_once() {
+    let mock = server_on_its_own_thread(Opts::default());
+    let client = connect_fast(&mock).await;
+    let mut status = client.subscribe_connection_status();
+    mock.send(Ctl::HangAll);
+    std::thread::sleep(ms(600));
+    let goes_on = Instant::now();
+    let seen = statuses_until(&mut status, 5000, |s| matches!(s, ConnectionStatus::Errored(_))).await;
+    let noticed_after = goes_on.elapsed();
+    println!("MEASURED hung while the client stood still for 600 ms: noticed {noticed_after:?} after it went on");
+    assert!(matches!(seen.last(), Some(ConnectionStatus::Errored(_))), "{seen:?}");
+    assert!(noticed_after < ms(400), "it waited for the whole silence again: {noticed_after:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_client_pings_and_a_quiet_but_live_server_stays_connected() {
     let mock = Mock::start(Opts::default()).await;
