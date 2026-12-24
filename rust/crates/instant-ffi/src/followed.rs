@@ -28,9 +28,10 @@ use std::sync::{Arc, Mutex};
 use instant_client::persist::device::{Fact, Rows};
 use instant_client::{Joined, ListWord, ListsTold, SavedRow, ServerAnswer};
 use instant_core::compact::SVal;
-use tokio::sync::watch;
 
-use crate::{lock, no_subscription, read_query, wire, FfiError, FfiPageInfo, FfiQueryFailure, FfiStore, Shared};
+use crate::{
+    lock, no_subscription, read_query, wire, FfiError, FfiPageInfo, FfiQueryFailure, FfiStore, Opening, Shared,
+};
 
 /// Who keeps the followed lists of a store ([`FfiStore::keep_lists`]).
 #[uniffi::export(foreign)]
@@ -160,21 +161,17 @@ fn encoded(rows: Rows) -> Vec<u8> {
 }
 
 /// A followed list, as its subscription knows it.
-#[derive(Clone)]
-pub(crate) struct Kept {
+struct Kept {
     /// What the client keeps it under.
-    pub(crate) hash: String,
-    /// The client has opened it. It may read what the store held of it
-    /// first.
-    pub(crate) is_open: watch::Receiver<bool>,
+    hash: String,
+    opening: Opening,
 }
 
 impl Kept {
     /// What the client keeps it under, once it has opened it: it knows of no
     /// list before that.
-    pub(crate) async fn opened(mut self) -> String {
-        // Ended without a word: the store is closing, and nothing is open.
-        let _ = self.is_open.wait_for(|is_open| *is_open).await;
+    async fn opened(self) -> String {
+        self.opening.is_over().await;
         self.hash
     }
 }
@@ -213,7 +210,7 @@ fn lists_kept_under(hashes: &[String], shared: &Mutex<Shared>) -> Vec<u64> {
     if hashes.is_empty() {
         return Vec::new();
     }
-    let is_one = |kept: &Kept| hashes.contains(&kept.hash);
+    let is_one = |hash: &String| hashes.contains(hash);
     let shared = lock(shared);
     let mut lists = Vec::from_iter(
         shared.subscriptions.iter().filter(|(_, held)| held.list.as_ref().is_some_and(is_one)).map(|(list, _)| *list),
@@ -226,9 +223,8 @@ impl FfiStore {
     fn kept(&self, list: u64) -> Result<Kept, FfiError> {
         let shared = lock(&self.shared);
         let held = shared.subscriptions.get(&list).ok_or_else(|| no_subscription(list))?;
-        held.list
-            .clone()
-            .ok_or_else(|| FfiError::BadInput { message: format!("the subscription {list} follows no list") })
+        let follows_none = || FfiError::BadInput { message: format!("the subscription {list} follows no list") };
+        Ok(Kept { hash: held.list.clone().ok_or_else(follows_none)?, opening: held.opening.clone() })
     }
 }
 

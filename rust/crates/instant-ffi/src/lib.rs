@@ -1131,8 +1131,22 @@ struct Subscription {
     /// The query's first top-level name: whose page the server's page info
     /// is read for ([`FfiStore::page_info`]).
     key: Option<String>,
-    /// Of a list that the host's keeper keeps ([`FfiStore::follow`]).
-    list: Option<followed::Kept>,
+    /// What the client keeps it under, of a list that the host's keeper keeps
+    /// ([`FfiStore::follow`]).
+    list: Option<String>,
+    opening: Opening,
+}
+
+/// A subscription's own task opens its question in the client. It may come to
+/// that late, and it may read what the store held of it first.
+#[derive(Clone)]
+struct Opening(watch::Receiver<bool>);
+
+impl Opening {
+    async fn is_over(mut self) {
+        // Ended without a word: the store is closing, and nothing is open.
+        let _ = self.0.wait_for(|is_open| *is_open).await;
+    }
 }
 
 impl Subscription {
@@ -1290,7 +1304,6 @@ impl FfiStore {
         let (query, key) = read_query(query_json)?;
         let (stop, mut stopped) = oneshot::channel();
         let (opened, is_open) = watch::channel(false);
-        let list = is_followed.then(|| followed::Kept { hash: instant_client::query_hash(&query), is_open });
         let subscription = {
             let mut shared = lock(&self.shared);
             shared.next_subscription += 1;
@@ -1308,7 +1321,8 @@ impl FfiStore {
                     results: None,
                     query: query.clone(),
                     key,
-                    list,
+                    list: is_followed.then(|| instant_client::query_hash(&query)),
+                    opening: Opening(is_open),
                 },
             );
             subscription
@@ -1878,25 +1892,23 @@ impl FfiStore {
     pub fn when_answered(&self, subscription: u64, reader: Arc<dyn FfiAnswerReader>) -> Result<u64, FfiError> {
         self.called();
         self.alive()?;
-        let (query, key, list) = lock(&self.shared)
+        let (query, key, opening) = lock(&self.shared)
             .subscriptions
             .get(&subscription)
-            .map(|held| (held.query.clone(), held.key.clone(), held.list.clone()))
+            .map(|held| (held.query.clone(), held.key.clone(), held.opening.clone()))
             .ok_or_else(|| no_subscription(subscription))?;
         let (reactor, shared, signals) = (self.reactor.clone(), self.shared.clone(), self.signals.clone());
         self.ask(reader, move |question, given_up| async move {
-            // A list that is followed is opened as one.
-            if let Some(list) = list {
-                list.opened().await;
-            }
-            // The subscription's own task may have yet to open the query, and
-            // may end it meanwhile. It is open for as long as this waits.
-            let results = reactor.subscribe(query.clone()).await;
+            // The answer is the subscription's when it is the one that asks.
+            // Were the question opened here first, it would be closed here
+            // too, and asked anew when the subscription comes to it: what a
+            // question shows before its answer would cover this one.
+            opening.is_over().await;
+            // The subscription may end meanwhile. It is open for as long as
+            // this waits.
+            reactor.subscribe(query.clone()).await;
             let answered = reactor.answer_once(&query, over(given_up)).await;
-            let is_news = lock(&shared).subscriptions.get_mut(&subscription).is_some_and(|held| {
-                held.results.get_or_insert(results);
-                held.look()
-            });
+            let is_news = lock(&shared).subscriptions.get_mut(&subscription).is_some_and(Subscription::look);
             if is_news {
                 signals.out().query_changed(subscription);
             }
