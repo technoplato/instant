@@ -2274,7 +2274,7 @@ impl Reactor {
                         }
                     }
                     if is_message {
-                        followed::frame_is_over(cx).await;
+                        followed::lists_go_on(cx).await;
                         unheard += 1;
                     }
                     if !cx.ear.is_owed() {
@@ -3800,12 +3800,11 @@ impl Reactor {
                 return;
             }
             let said = s.is_answered_beside(&hash, result, version, processed_tx_id);
-            let whole = s.followed.is_answered_whole(&hash);
-            s.followed.is_answered(whole, said.into_iter().collect(), processed_tx_id);
+            s.followed.is_answered(s.followed.whole(&hash), said, processed_tx_id);
         }
         s.followed.rows_came();
-        // One that stands by is not what was answered.
-        if s.followed.stands_by(&hash) {
+        // All the rest is for who shows its rows.
+        if !s.is_shown(&hash) {
             return;
         }
 
@@ -3896,10 +3895,6 @@ impl Reactor {
             };
             let is_last = named.as_ref().is_none_or(|named| named.is_last);
             let hash = named.map(|named| named.hash);
-            // The server was told to say no more of one that stands by.
-            if hash.as_ref().is_some_and(|hash| s.followed.stands_by(hash) && !s.is_open(hash)) {
-                continue;
-            }
             // A delta for the version this query holds patches its store in
             // place. Any other delta falls through to the branch below,
             // which asks for the query again. So does one for a question
@@ -3911,7 +3906,7 @@ impl Reactor {
                     l.counters.deltas_applied += 1;
                 }
                 if let Some(h) = hash {
-                    whole.extend(s.followed.is_answered_whole(&h));
+                    whole.extend(s.followed.whole(&h));
                     updated.push(h);
                 }
                 continue;
@@ -3965,9 +3960,10 @@ impl Reactor {
                 // Whatever a refresh before this one lost is in it.
                 s.asked_for(&hash).for_each(|sub| sub.given_up = None);
                 said.extend(s.is_answered_beside(&hash, result, version, processed_tx_id));
-                whole.extend(s.followed.is_answered_whole(&hash));
+                whole.extend(s.followed.whole(&hash));
             }
-            if s.followed.stands_by(&hash) {
+            // All the rest is for who shows its rows.
+            if !s.is_shown(&hash) {
                 continue;
             }
             if let Some(attrs_store) = s.catalogs.server() {
@@ -6728,7 +6724,7 @@ mod tests {
             message,
         };
         Reactor::handle_server_message(cx, &transport, true, frame).await;
-        followed::frame_is_over(cx).await;
+        followed::lists_go_on(cx).await;
     }
 
     /// A session opened now.

@@ -1,0 +1,638 @@
+//! A list that its host keeps by small questions. The test is the host here,
+//! and the server too, which follows questions by their texts.
+//!
+//! That nothing newer is taken in while the host is at something is the
+//! session loop's, and is tested over a socket (`tests/followed.rs`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::watch;
+
+use super::askings_tests::{heard, list, Server};
+use super::by_hand::{answer, board, catalog, number_of, numbers, says, Device};
+use super::tests::{hello, note, temp_dir};
+use crate::connection::ClientOptions;
+use crate::persist::now_ms;
+use crate::protocol::ServerMessage;
+use crate::reactor::followed::{self, Joined, ListWord, ListsTold, SavedRow};
+use crate::reactor::tests::{deliver, session_of};
+use crate::reactor::{query_hash, send, QueryState, Reactor, ServerAnswer};
+
+/// What the list of every note is kept under.
+fn notes() -> String {
+    query_hash(&list())
+}
+
+/// The notes that changed after a time.
+fn since(at: i64) -> Value {
+    json!({"notes": {"$": {"where": {"at": {"$gt": at}}}}})
+}
+
+fn one(n: u32) -> Value {
+    json!({"notes": {"$": {"where": {"id": note(n)}}}})
+}
+
+/// Notes, and when each last changed.
+fn are(notes: &[(u32, i64)]) -> Value {
+    let row = |(n, at): &(u32, i64)| {
+        says(&note(*n), vec![("notes/at", json!(at)), ("notes/text", json!(format!("{n} at {at}")))])
+    };
+    answer(notes.iter().map(row).collect(), None)
+}
+
+/// The texts a screen shows.
+fn texts(shown: &watch::Receiver<QueryState>) -> Vec<String> {
+    let state = shown.borrow();
+    let rows = state.data().and_then(|data| data.get("notes")?.as_array().cloned()).unwrap_or_default();
+    let mut texts: Vec<String> = rows.iter().map(|row| row["text"].as_str().unwrap_or("none").to_owned()).collect();
+    texts.sort();
+    texts
+}
+
+/// A word to the host in brief: a row by its number, an answer by the names
+/// it was asked under and the notes it speaks of.
+fn brief(word: &ListWord) -> String {
+    match word {
+        ListWord::Opened { session, .. } => format!("session {session}"),
+        ListWord::Answers { whole, said, .. } => {
+            let whole = whole.iter().map(|list| if *list == notes() { "the list".to_owned() } else { list.clone() });
+            let said = said.iter().map(|(names, said)| {
+                let entities = said.entities();
+                format!("{}: {:?}", names.join(" and "), numbers(entities.iter().map(|(id, _)| id)))
+            });
+            whole.chain(said).collect::<Vec<String>>().join(", ")
+        }
+        ListWord::Saved(rows) => {
+            let row = |SavedRow { id, stamp, .. }: &SavedRow| match stamp {
+                Some(stamp) => format!("{} at {stamp}", number_of(id)),
+                None => number_of(id).to_string(),
+            };
+            format!("saved {}", rows.iter().map(row).collect::<Vec<String>>().join(", "))
+        }
+        ListWord::Failed { asked_as, is_asked_again, .. } => {
+            let then = if *is_asked_again { "asked again" } else { "let go of" };
+            format!("{} failed, {then}", asked_as.join(" and "))
+        }
+    }
+}
+
+impl Server {
+    /// A connection opens, as the client's own loop has it. Its server has
+    /// heard of no question, and what waited to be sent is dropped.
+    async fn opens_a_session(&mut self) {
+        let reactor = self.device.reactor.clone();
+        {
+            let mut queue = reactor.outgoing_rx.lock().await;
+            let queue = queue.as_mut().expect("no connection takes from it");
+            while queue.try_recv().is_ok() {}
+        }
+        self.follows.clear();
+        deliver(&reactor, hello(catalog())).await;
+        let session = session_of(&reactor).await;
+        {
+            let mut s = reactor.state.write().await;
+            let frames = s.asks_all();
+            send(&reactor.outgoing_tx, frames);
+            followed::session_opened(&session, &mut s);
+        }
+        followed::lists_go_on(&session).await;
+        self.hears().await;
+    }
+
+    /// It fails the last asking of a question.
+    async fn fails(&mut self, question: &Value, kind: &str, status: i64) {
+        self.hears().await;
+        let (text, id) = self.asking(question);
+        let error = ServerMessage::Error {
+            message: Some(format!("it is {kind}")),
+            hint: None,
+            original_event: Some(json!({"op": "add-query", "q": text, "client-event-id": id})),
+            status: Some(status),
+            kind: Some(kind.to_owned()),
+            trace_id: None,
+        };
+        self.says(Some(&id), error).await;
+    }
+}
+
+/// A device whose host keeps the list of every note, and the server of both.
+struct Kept {
+    server: Server,
+    reactor: Arc<Reactor>,
+    /// What the host is told.
+    told: UnboundedReceiver<ListsTold>,
+    /// The number of what it looked at last.
+    number: u64,
+    shown: watch::Receiver<QueryState>,
+}
+
+impl Kept {
+    /// A host comes, and opens the list.
+    async fn opens(server: Server, stands_by: bool) -> Kept {
+        let reactor = server.device.reactor.clone();
+        let told = reactor.listen_for_lists().await.expect("there is no other host");
+        let shown = reactor.follow(list(), "at", stands_by).await;
+        Kept { server, reactor, told, number: 0, shown }
+    }
+
+    /// The list was answered whole: notes 1 and 2, as of time 1. Since then
+    /// it stands by, beside the question of what changed.
+    async fn on(device: Device) -> Kept {
+        let mut server = Server::of(device);
+        server.opens_a_session().await;
+        let mut kept = Kept::opens(server, false).await;
+        kept.server.answers(&list(), are(&[(1, 1), (2, 1)])).await;
+        kept.asks("changes", &since(1)).await;
+        kept.server.answers(&since(1), are(&[])).await;
+        assert_eq!(kept.hears(), ["session 1", "the list", "changes: []"]);
+        kept.is_current(1).await;
+        kept.is_done().await;
+        kept
+    }
+
+    async fn new() -> Kept {
+        Kept::on(Device::new().await).await
+    }
+
+    // The host
+
+    /// Looks at all it was told since the last time.
+    fn looks(&mut self) -> Vec<ListWord> {
+        let mut words = Vec::new();
+        while let Ok(told) = self.told.try_recv() {
+            self.number = told.number;
+            words.extend(told.words);
+        }
+        words
+    }
+
+    /// The same, in brief.
+    fn hears(&mut self) -> Vec<String> {
+        self.looks().iter().map(brief).collect()
+    }
+
+    /// The first answer that it was told last.
+    fn said(&mut self) -> ServerAnswer {
+        let answers = self.looks().into_iter().rev().find_map(|word| match word {
+            ListWord::Answers { said, .. } => said.into_iter().next(),
+            _ => None,
+        });
+        answers.expect("an answer").1
+    }
+
+    /// It is done with everything it was told, and the client goes on.
+    async fn is_done(&mut self) {
+        self.looks();
+        self.reactor.lists_heard(self.number);
+        followed::lists_go_on(&session_of(&self.reactor).await).await;
+    }
+
+    async fn asks(&self, name: &str, question: &Value) {
+        self.reactor.ask_beside(&notes(), name, question.clone()).await;
+    }
+
+    async fn is_current(&self, session: u64) {
+        self.reactor.stand_by(&notes()).await;
+        self.reactor.is_current(&notes(), session).await;
+    }
+
+    async fn joins(&self, said: &ServerAnswer, rows: &[u32], leaving: &[u32]) -> Joined {
+        let ids = |notes: &[u32]| notes.iter().map(|n| note(*n)).collect::<Vec<String>>();
+        self.reactor.join(&notes(), said, &ids(rows), &ids(leaving)).await
+    }
+
+    /// The rows it is told that the device holds, each with its stamp.
+    async fn holds(&self) -> Vec<(u32, Option<Value>)> {
+        let held = self.reactor.held_rows(&notes(), "at").await.expect("an answer of the list");
+        let number = |id: &instant_core::compact::Eid| number_of(&id.to_text().expect("an id made here"));
+        let mut held: Vec<(u32, Option<Value>)> =
+            held.iter().map(|(id, stamp)| (number(id), stamp.as_ref().map(|stamp| stamp.to_json()))).collect();
+        held.sort_by_key(|(n, _)| *n);
+        held
+    }
+
+    // The server
+
+    /// What changed since is these notes, as of these times. This is its
+    /// answer, as the host was told it.
+    async fn changes(&mut self, notes: &[(u32, i64)]) -> ServerAnswer {
+        assert!(self.server.restates(&since(1), &are(notes)).await, "the server follows the question");
+        self.said()
+    }
+
+    /// The server goes on to this transaction, and every answer stands.
+    async fn goes_on(&mut self, upto: i64) {
+        self.server.upto = upto - 1;
+        self.server.refreshes(vec![]).await;
+    }
+
+    async fn sent(&mut self, question: &Value) -> Vec<&'static str> {
+        self.server.hears().await;
+        self.server.sent(question)
+    }
+
+    // The client
+
+    /// The transaction the list has come to.
+    async fn upto(&self) -> Option<i64> {
+        self.reactor.state.read().await.queries[&notes()].processed_tx_id
+    }
+
+    /// The writes that are still laid over the lists that need them.
+    async fn waiting(&self) -> usize {
+        self.reactor.state.read().await.pending_mutations.len()
+    }
+
+    /// Note 1 is changed here at time 7.
+    async fn saves(&self) {
+        let steps = json!([["add-triple", note(1), "notes/at", 7], ["add-triple", note(1), "notes/text", "mine"]]);
+        self.server.device.writes(steps).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A list that stands by
+// ---------------------------------------------------------------------------
+
+/// The server is asked for a list once. After that its host brings it what
+/// changed: rows in the place of what it held of them, new ones, and those
+/// that left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_stands_by_shows_what_is_joined_to_it() {
+    let mut kept = Kept::new().await;
+    let said = kept.changes(&[(1, 5), (3, 6)]).await;
+    assert_eq!(texts(&kept.shown), ["1 at 1", "2 at 1"], "what a question brings is its host's to join");
+    assert_eq!(kept.joins(&said, &[1, 3], &[2]).await, Joined::Here);
+    assert_eq!(texts(&kept.shown), ["1 at 5", "3 at 6"]);
+    kept.is_done().await;
+    assert_eq!(kept.upto().await, Some(kept.server.upto), "it holds what its question was answered up to");
+    assert_eq!(kept.sent(&list()).await, ["asked", "ended"], "the server is not asked for all of it again");
+}
+
+/// A row is the device's for as long as an answer holds it, whoever brought
+/// it. One that is held as it is said is news to nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_joined_row_is_the_devices_row() {
+    let mut kept = Kept::new().await;
+    let said = kept.changes(&[(1, 5)]).await;
+    kept.joins(&said, &[1], &[2]).await;
+    let of_the_first = kept.server.device.row(&note(1)).await;
+    assert_eq!(of_the_first["text"], [json!("1 at 5")]);
+    assert!(kept.server.device.row(&note(2)).await.is_empty(), "no answer holds it any more");
+
+    kept.server.device.told().await;
+    kept.shown.mark_unchanged();
+    assert_eq!(kept.joins(&said, &[1], &[2]).await, Joined::Here);
+    assert_eq!(kept.server.device.told().await, Some(vec![]));
+    assert!(!kept.shown.has_changed().expect("the list is open"));
+}
+
+/// At a launch without a network a list is what was joined to it before. The
+/// server that comes is asked the questions, and not the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_joined_is_there_at_the_next_launch() {
+    let dir = temp_dir("followed-at-a-launch");
+    let path = dir.join("store.sqlite");
+    let mut kept = Kept::on(Device::online(&path).await).await;
+    let said = kept.changes(&[(1, 5), (3, 6)]).await;
+    kept.joins(&said, &[1, 3], &[2]).await;
+    kept.server.device.durable.close().await;
+
+    let mut server = Server::of(Device::offline(&path).await);
+    server.upto = 10;
+    let mut kept = Kept::opens(server, true).await;
+    assert_eq!(texts(&kept.shown), ["1 at 5", "3 at 6"]);
+    assert_eq!(kept.holds().await, [(1, Some(json!(5))), (3, Some(json!(6)))]);
+    kept.asks("changes", &since(6)).await;
+    assert!(kept.hears().is_empty(), "there is no session");
+    kept.server.opens_a_session().await;
+    assert_eq!(kept.hears(), ["session 1"]);
+    kept.server.answers(&since(6), are(&[(3, 9)])).await;
+    let said = kept.said();
+    kept.joins(&said, &[3], &[]).await;
+    assert_eq!(texts(&kept.shown), ["1 at 5", "3 at 9"]);
+    assert_eq!((kept.sent(&list()).await.len(), kept.sent(&since(6)).await), (0, vec!["asked"]));
+    kept.server.device.durable.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A list can be asked for whole again and stand by again. One answer that
+/// is on its way serves whoever wants it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_is_asked_for_whole_and_stands_by_again() {
+    let mut kept = Kept::new().await;
+    for _ in 0..2 {
+        kept.reactor.ask_whole(&notes()).await;
+    }
+    assert_eq!(kept.sent(&list()).await, ["asked", "ended", "asked"]);
+    kept.server.answers(&list(), are(&[(1, 5)])).await;
+    assert_eq!(kept.hears(), ["the list"]);
+    assert_eq!(kept.holds().await, [(1, Some(json!(5)))]);
+
+    kept.reactor.ask_whole(&notes()).await;
+    assert_eq!(kept.sent(&list()).await[3..], ["ended", "asked"], "it was open, and is answered whole again");
+    kept.server.answers(&list(), are(&[(1, 5), (2, 6)])).await;
+    assert_eq!(texts(&kept.shown), ["1 at 5", "2 at 6"]);
+    kept.is_current(1).await;
+    assert_eq!(kept.sent(&list()).await[5..], ["ended"]);
+}
+
+/// Another screen shows the list too, and the host stops keeping it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_nobody_keeps_any_more_is_asked_for_whole() {
+    let mut kept = Kept::new().await;
+    let another = kept.reactor.subscribe(list()).await;
+    assert_eq!(texts(&another), ["1 at 1", "2 at 1"]);
+    assert_eq!(kept.sent(&list()).await, ["asked", "ended"], "what is held is shown");
+    kept.reactor.unfollow(&notes()).await;
+    assert_eq!(kept.sent(&list()).await, ["asked", "ended", "asked"]);
+    assert_eq!(kept.sent(&since(1)).await, ["asked", "ended"]);
+    kept.server.answers(&list(), are(&[(1, 5)])).await;
+    assert_eq!(texts(&another), ["1 at 5"]);
+}
+
+/// The host goes without a word. So does everything that waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_whose_host_has_gone_is_a_query_like_any_other() {
+    let mut kept = Kept::new().await;
+    kept.changes(&[(1, 5)]).await;
+    kept.told = unbounded_channel().1;
+    kept.server.refreshes(vec![]).await;
+    assert_eq!(kept.sent(&since(1)).await, ["asked", "ended"]);
+    assert_eq!(kept.sent(&list()).await, ["asked", "ended", "asked"]);
+    kept.server.answers(&list(), are(&[(1, 5)])).await;
+    assert!(kept.server.restates(&list(), &are(&[(1, 5), (2, 6)])).await);
+    assert_eq!(texts(&kept.shown), ["1 at 5", "2 at 6"]);
+
+    // With nobody to hear of it, a list does not stand by.
+    let of_mine = json!({"notes": {"$": {"where": {"owner": "me"}}}});
+    kept.reactor.follow(of_mine.clone(), "at", true).await;
+    assert_eq!(kept.sent(&of_mine).await, ["asked"]);
+    assert!(kept.reactor.listen_for_lists().await.is_some(), "another host can come");
+}
+
+/// Of a query that reads two tables, no one stamp says what changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_of_two_tables_does_not_stand_by() {
+    let mut kept = Kept::new().await;
+    let both = json!({"notes": {}, "boards": {}});
+    kept.reactor.follow(both.clone(), "at", true).await;
+    assert_eq!(kept.sent(&both).await, ["asked"]);
+    kept.reactor.ask_beside(&query_hash(&both), "of both", one(1)).await;
+    assert!(kept.sent(&one(1)).await.is_empty(), "it is not followed, and nothing is asked beside it");
+}
+
+/// Its last screen closes: nobody wants an answer to its questions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_questions_of_a_list_end_with_it() {
+    let mut kept = Kept::new().await;
+    kept.server.closes(&list()).await;
+    assert_eq!(kept.sent(&since(1)).await, ["asked", "ended"]);
+    assert_eq!(kept.sent(&list()).await, ["asked", "ended"], "it was not asked for when it closed");
+    let shown = kept.server.opens(&list(), are(&[(1, 5)])).await;
+    assert_eq!(texts(&shown), ["1 at 5"]);
+}
+
+// ---------------------------------------------------------------------------
+// Questions beside a list
+// ---------------------------------------------------------------------------
+
+/// All that one frame holds is one state of the server, and the host hears
+/// it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_one_frame_answers_is_told_as_one_word() {
+    let mut kept = Kept::new().await;
+    kept.asks("note 1", &one(1)).await;
+    kept.server.answers(&one(1), are(&[(1, 1)])).await;
+    assert_eq!(kept.hears(), ["note 1: [1]"]);
+    let restated = |text: Value| json!({"instaql-query": text, "instaql-result": are(&[(1, 5)]), "version": 2});
+    let both = [&since(1), &one(1)].map(|question| restated(kept.server.asking(question).0));
+    kept.server.refreshes(both.into()).await;
+    kept.server.refreshes(vec![]).await;
+    assert_eq!(kept.hears(), ["changes: [1], note 1: [1]"]);
+}
+
+/// A question that two ask is one to the server. Whoever asks it later hears
+/// all there is to it, and it ends with the last of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_that_several_ask_is_asked_until_all_let_go() {
+    let mut kept = Kept::new().await;
+    kept.asks("a", &one(1)).await;
+    kept.asks("b", &one(1)).await;
+    kept.server.answers(&one(1), are(&[(1, 1)])).await;
+    assert_eq!(kept.hears(), ["a and b: [1]"]);
+    kept.asks("c", &one(1)).await;
+    kept.server.answers(&one(1), are(&[(1, 1)])).await;
+    assert_eq!(kept.hears(), ["a and b and c: [1]"]);
+    kept.reactor.let_go("a").await;
+    kept.reactor.let_go("b").await;
+    assert_eq!(kept.sent(&one(1)).await, ["asked", "ended", "asked"], "somebody asks it still");
+    kept.reactor.let_go("c").await;
+    assert_eq!(kept.sent(&one(1)).await, ["asked", "ended", "asked", "ended"]);
+}
+
+/// The question is open on a screen, too. Each has its own, and one asking
+/// serves both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_that_a_screen_shows_too_goes_on_for_either() {
+    let mut kept = Kept::new().await;
+    let shown = kept.server.opens(&one(1), are(&[(1, 1)])).await;
+    kept.asks("note 1", &one(1)).await;
+    kept.server.answers(&one(1), are(&[(1, 5)])).await;
+    assert_eq!((kept.hears(), texts(&shown)), (vec!["note 1: [1]".to_owned()], vec!["1 at 5".to_owned()]));
+    kept.reactor.let_go("note 1").await;
+    assert!(kept.server.restates(&one(1), &are(&[(1, 6)])).await);
+    assert_eq!((kept.hears().len(), texts(&shown)), (0, vec!["1 at 6".to_owned()]));
+    kept.asks("note 1", &one(1)).await;
+    kept.server.answers(&one(1), are(&[(1, 6)])).await;
+    kept.server.closes(&one(1)).await;
+    assert!(kept.server.restates(&one(1), &are(&[(1, 7)])).await, "the host asks it still");
+    assert_eq!(kept.hears(), ["note 1: [1]", "note 1: [1]"]);
+}
+
+/// A refresh can come before the first answer, which is the older then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_a_refresh_overtook_is_not_told() {
+    let mut kept = Kept::new().await;
+    kept.asks("note 1", &one(1)).await;
+    assert!(kept.server.restates(&one(1), &are(&[(1, 5)])).await);
+    assert_eq!(kept.hears(), ["note 1: [1]"]);
+    kept.server.answers(&one(1), are(&[(1, 1)])).await;
+    assert!(kept.hears().is_empty());
+}
+
+/// A question that may yet be answered is asked again by itself. One that
+/// the server will not answer is asked no more, over no session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_is_told_what_the_server_does_not_answer() {
+    let mut kept = Kept::new().await;
+    kept.server.options = ClientOptions::default().with_retry(Duration::from_millis(5), Duration::from_millis(5));
+    kept.asks("note 1", &one(1)).await;
+    kept.server.fails(&one(1), "operation-timed-out", 500).await;
+    assert_eq!(kept.hears(), ["note 1 failed, asked again"]);
+    kept.server.is_asked().await;
+    kept.server.answers(&one(1), are(&[(1, 1)])).await;
+    assert_eq!(kept.hears(), ["note 1: [1]"]);
+
+    kept.asks("note 2", &one(2)).await;
+    kept.server.fails(&one(2), "validation-failed", 400).await;
+    assert_eq!(kept.hears(), ["note 2 failed, let go of"]);
+    kept.server.opens_a_session().await;
+    assert_eq!(kept.sent(&one(2)).await, ["asked"]);
+    assert_eq!(kept.sent(&one(1)).await.last(), Some(&"asked"));
+}
+
+/// The server gave up on a refresh of a question. What that was to bring is
+/// asked for again, and until it comes the list holds no more than it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_does_not_go_on_past_what_the_server_gave_up_on() {
+    let mut kept = Kept::new().await;
+    let before = kept.upto().await;
+    kept.server.gives_up(&[&since(1), &list()]).await;
+    assert_eq!(kept.sent(&since(1)).await, ["asked", "ended", "asked"]);
+    assert_eq!(kept.sent(&list()).await, ["asked", "ended"], "nobody waits for an answer to the list");
+    kept.goes_on(20).await;
+    assert_eq!(kept.upto().await, before);
+    kept.server.answers(&since(1), are(&[])).await;
+    assert_eq!(kept.hears(), ["changes: []"]);
+    kept.is_done().await;
+    assert_eq!(kept.upto().await, Some(21));
+}
+
+// ---------------------------------------------------------------------------
+// What is saved here
+// ---------------------------------------------------------------------------
+
+/// What this device saves is shown until the list has the row from the
+/// server. The questions do not all speak of it: none did here, and the list
+/// had gone past the save by their word before the server said it took it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_stays_on_the_screen_until_its_row_is_joined() {
+    let mut kept = Kept::new().await;
+    kept.saves().await;
+    kept.goes_on(20).await;
+    assert_eq!(kept.upto().await, Some(20));
+    kept.server.device.takes(Some(10)).await;
+    assert_eq!(kept.hears(), ["saved 1 at 7"]);
+    kept.asks("what was saved", &one(1)).await;
+    kept.is_done().await;
+    kept.goes_on(30).await;
+    assert_eq!(texts(&kept.shown), ["2 at 1", "mine"]);
+    assert_eq!((kept.upto().await, kept.waiting().await), (Some(9), 1), "the list has to be looked at first");
+
+    // Another device changed the row since.
+    kept.server.answers(&one(1), are(&[(1, 8)])).await;
+    let said = kept.said();
+    kept.joins(&said, &[1], &[]).await;
+    assert_eq!(texts(&kept.shown), ["2 at 1", "mine"], "the list has not gone on yet");
+    kept.is_done().await;
+    assert_eq!(texts(&kept.shown), ["1 at 8", "2 at 1"]);
+    assert_eq!((kept.upto().await, kept.waiting().await), (Some(30), 0));
+}
+
+/// The rows of a save that lists may show, each with the stamp the save gave
+/// it last. A row that was deleted has none, nor has one whose stamp was
+/// left as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_is_told_which_rows_were_saved() {
+    let mut kept = Kept::new().await;
+    let steps = json!([
+        ["add-triple", note(1), "notes/at", 6],
+        ["add-triple", note(1), "notes/at", 7],
+        ["add-triple", note(2), "notes/text", "without its stamp"],
+        ["delete-entity", note(3), "notes"],
+        ["add-triple", note(4), "notes/at", 8],
+        ["delete-entity", note(4), "notes"],
+        ["delete-entity", note(5), "notes"],
+        ["add-triple", note(5), "notes/at", 9],
+        ["add-triple", board(6), "boards/name", "no list of boards is followed"],
+    ]);
+    kept.server.device.writes(steps).await;
+    assert!(kept.hears().is_empty(), "the server has yet to take it");
+    kept.server.device.takes(Some(10)).await;
+    assert_eq!(kept.hears(), ["saved 1 at 7, 2, 3, 4, 5 at 9"]);
+}
+
+// ---------------------------------------------------------------------------
+// Sessions and users
+// ---------------------------------------------------------------------------
+
+/// A new session is asked the questions again, and the host hears of it
+/// before it hears their answers. The list is as it was, and nobody knows
+/// that it is current until its host says so of this session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_waits_until_the_list_is_current_again() {
+    let mut kept = Kept::new().await;
+    assert_eq!(heard(kept.server.reads(&list())).await, [1, 2], "it is as the server has it");
+
+    kept.server.opens_a_session().await;
+    let read = kept.server.reads(&list());
+    let is_there = async {
+        while kept.reactor.state.read().await.readers(&notes()) == 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), is_there).await.expect("the read comes in time");
+    kept.server.answers(&since(1), are(&[(3, 5)])).await;
+    assert_eq!(kept.hears(), ["session 2", "changes: [3]"]);
+    // Late word on the session before.
+    kept.reactor.is_current(&notes(), 1).await;
+    assert!(!kept.reactor.state.read().await.queries[&notes()].served);
+    assert!(kept.server.restates(&since(1), &are(&[(3, 6)])).await);
+    let said = kept.said();
+    kept.joins(&said, &[3], &[]).await;
+    assert!(!read.is_finished(), "it is not known whether that is all");
+    kept.reactor.is_current(&notes(), 2).await;
+    assert_eq!(heard(read).await, [1, 2, 3]);
+    assert_eq!(kept.sent(&list()).await, ["asked", "ended"], "nobody asked the server for the list");
+}
+
+/// A frame that came while the server had answered every question proves that
+/// nothing was missed until then. One that came while an answer was still to
+/// come proves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_is_told_until_when_nothing_was_missed() {
+    let mut kept = Kept::new().await;
+    let before = now_ms();
+    kept.goes_on(20).await;
+    let after = now_ms();
+    kept.asks("note 1", &one(1)).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    kept.goes_on(21).await;
+    kept.server.opens_a_session().await;
+    let words = kept.looks();
+    let [ListWord::Opened { session: 2, heard_at_ms: Some(heard_at_ms) }] = words[..] else { panic!("{words:?}") };
+    assert!((before..=after).contains(&heard_at_ms), "{before} {heard_at_ms} {after}");
+}
+
+/// The user changes. What was said to the last one is not the next one's to
+/// see, and nothing was heard for them yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_said_to_one_user_is_not_joined_for_the_next() {
+    let mut kept = Kept::new().await;
+    let said = kept.changes(&[(1, 5)]).await;
+    kept.reactor.change_current_user(Some("the next".to_owned())).await;
+    assert_eq!(kept.joins(&said, &[1], &[]).await, Joined::ToAnotherUser);
+    assert_eq!(texts(&kept.shown), ["1 at 1", "2 at 1"]);
+    kept.reactor.is_current(&notes(), 1).await;
+    kept.server.opens_a_session().await;
+    let words = kept.looks();
+    assert!(matches!(words[..], [ListWord::Opened { session: 2, heard_at_ms: None }]), "{words:?}");
+}
+
+/// Rows can be joined to an answer, and this device holds none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_joined_to_a_list_that_is_not_held() {
+    let mut kept = Kept::new().await;
+    let said = kept.changes(&[(1, 5)]).await;
+    let of_mine = json!({"notes": {"$": {"where": {"owner": "me"}}}});
+    let shown = kept.reactor.follow(of_mine.clone(), "at", true).await;
+    let list = query_hash(&of_mine);
+    assert_eq!(kept.reactor.held_rows(&list, "at").await.map(|rows| rows.len()), None);
+    assert_eq!(kept.reactor.join(&list, &said, &[note(1)], &[]).await, Joined::NothingHeld);
+    assert!(texts(&shown).is_empty());
+    assert!(kept.sent(&of_mine).await.is_empty(), "it is its host's to have it asked for whole");
+}

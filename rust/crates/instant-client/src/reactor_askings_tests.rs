@@ -19,11 +19,11 @@ use crate::reactor::tests::{deliver_over, session_of};
 use crate::reactor::{Answered, Clock, ConnectionStatus, Outgoing, QueryState, SessionCtx};
 
 /// Every note.
-fn list() -> Value {
+pub(super) fn list() -> Value {
     json!({"notes": {}})
 }
 
-fn mine() -> Value {
+pub(super) fn mine() -> Value {
     json!({"notes": {"$": {"where": {"owner": "me"}}}})
 }
 
@@ -53,10 +53,10 @@ fn notes(shown: &watch::Receiver<QueryState>) -> Vec<u32> {
     notes
 }
 
-type Read = JoinHandle<Option<Answered>>;
+pub(super) type Read = JoinHandle<Option<Answered>>;
 
 /// The notes a read was told of.
-async fn heard(read: Read) -> Vec<u32> {
+pub(super) async fn heard(read: Read) -> Vec<u32> {
     let answered = tokio::time::timeout(Duration::from_secs(20), read).await.expect("it is told in time");
     let answered = answered.expect("the read").expect("nobody gave it up").expect("it is answered");
     let of = |id: &instant_core::compact::Eid| number_of(&id.to_text().expect("an id made here"));
@@ -77,25 +77,28 @@ fn asks(text: &Value, question: &Value) -> bool {
 }
 
 /// A question as it went to the server: its text, and the id it came with.
-type Asking = (Value, String);
+pub(super) type Asking = (Value, String);
 
 /// The server of one device.
-struct Server {
-    device: Device,
+pub(super) struct Server {
+    pub device: Device,
     /// What the device goes by when it is to try again.
-    options: ClientOptions,
+    pub options: ClientOptions,
     /// The texts it follows.
-    follows: Vec<Value>,
+    pub follows: Vec<Value>,
     /// Every frame about a question, and whether it was asked with it.
     frames: Vec<(bool, Asking)>,
-    upto: i64,
+    pub upto: i64,
 }
 
 impl Server {
     /// The device waits for longer than any test before it tries again,
     /// unless the test says otherwise.
-    async fn new() -> Server {
-        let device = Device::new().await;
+    pub async fn new() -> Server {
+        Server::of(Device::new().await)
+    }
+
+    pub fn of(device: Device) -> Server {
         let _ = device.reactor.status_tx.send(ConnectionStatus::Authenticated);
         let an_hour = Duration::from_secs(3_600);
         let options = ClientOptions::default().with_retry(an_hour, an_hour);
@@ -135,7 +138,7 @@ impl Server {
     }
 
     /// Takes in what has come.
-    async fn hears(&mut self) {
+    pub async fn hears(&mut self) {
         let mut come = Vec::new();
         {
             let mut queue = self.device.reactor.outgoing_rx.lock().await;
@@ -148,7 +151,7 @@ impl Server {
     }
 
     /// Waits until it is asked something more.
-    async fn is_asked(&mut self) {
+    pub async fn is_asked(&mut self) {
         let asked = async {
             let mut queue = self.device.reactor.outgoing_rx.lock().await;
             let queue = queue.as_mut().expect("no connection takes from it");
@@ -165,13 +168,13 @@ impl Server {
     }
 
     /// The frames about a question, whatever its text.
-    fn sent(&self, question: &Value) -> Vec<&'static str> {
+    pub fn sent(&self, question: &Value) -> Vec<&'static str> {
         let about = self.frames.iter().filter(|(_, (text, _))| asks(text, question));
         about.map(|(is_asked, _)| if *is_asked { "asked" } else { "ended" }).collect()
     }
 
     /// The last asking of a question.
-    fn asking(&self, question: &Value) -> Asking {
+    pub fn asking(&self, question: &Value) -> Asking {
         let mut askings = self.frames.iter().rev().filter(|(is_asked, _)| *is_asked).map(|(_, asking)| asking);
         askings.find(|(text, _)| asks(text, question)).expect("it was asked").clone()
     }
@@ -183,20 +186,20 @@ impl Server {
 
     // What the server says
 
-    async fn says(&self, to: Option<&str>, message: ServerMessage) {
+    pub async fn says(&self, to: Option<&str>, message: ServerMessage) {
         let session = SessionCtx { options: &self.options, ..session_of(&self.device.reactor).await };
         deliver_over(&session, to, message).await;
     }
 
     /// It answers a question as it was asked last.
-    async fn answers(&mut self, question: &Value, result: Value) {
+    pub async fn answers(&mut self, question: &Value, result: Value) {
         self.hears().await;
         let asking = self.asking(question);
         self.answers_asking(&asking, result).await;
     }
 
     /// Each answer is the first version of what its asking brings.
-    async fn answers_asking(&mut self, (text, id): &Asking, result: Value) {
+    pub async fn answers_asking(&mut self, (text, id): &Asking, result: Value) {
         self.upto += 1;
         let (q, processed_tx_id) = (text.clone(), Some(self.upto));
         let message = ServerMessage::AddQueryOk { q, result, processed_tx_id, version: Some(1), processed_isn: None };
@@ -204,18 +207,18 @@ impl Server {
     }
 
     /// The device opens a screen that asks this, and it is answered.
-    async fn opens(&mut self, question: &Value, result: Value) -> watch::Receiver<QueryState> {
+    pub async fn opens(&mut self, question: &Value, result: Value) -> watch::Receiver<QueryState> {
         let shown = self.device.reactor.subscribe(question.clone()).await;
         self.answers(question, result).await;
         shown
     }
 
-    async fn closes(&mut self, question: &Value) {
+    pub async fn closes(&mut self, question: &Value) {
         self.device.closes(question).await;
         self.hears().await;
     }
 
-    async fn refreshes(&mut self, computations: Vec<Value>) {
+    pub async fn refreshes(&mut self, computations: Vec<Value>) {
         self.upto += 1;
         let message = ServerMessage::RefreshOk {
             computations: Some(Value::Array(computations)),
@@ -229,7 +232,7 @@ impl Server {
 
     /// A question has other rows now. The server restates it under each text
     /// it follows it by. Says whether there was one.
-    async fn restates(&mut self, question: &Value, result: &Value) -> bool {
+    pub async fn restates(&mut self, question: &Value, result: &Value) -> bool {
         self.hears().await;
         let texts = self.texts(question);
         let restated = texts.iter().map(|text| json!({"instaql-query": text, "instaql-result": result, "version": 2}));
@@ -238,7 +241,7 @@ impl Server {
     }
 
     /// It gave up on a refresh of these questions, and says so.
-    async fn gives_up(&mut self, questions: &[&Value]) {
+    pub async fn gives_up(&mut self, questions: &[&Value]) {
         self.hears().await;
         let text = |question: &&Value| self.texts(question).pop().unwrap_or_else(|| (*question).clone());
         let named: Vec<Value> = questions.iter().map(text).collect();
@@ -263,7 +266,7 @@ impl Server {
     }
 
     /// Someone on the device reads a question once.
-    fn reads(&self, question: &Value) -> Read {
+    pub fn reads(&self, question: &Value) -> Read {
         let (reactor, question) = (self.device.reactor.clone(), question.clone());
         tokio::spawn(async move { reactor.answer_once(&question, pending()).await })
     }

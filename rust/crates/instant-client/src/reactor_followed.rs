@@ -141,8 +141,7 @@ pub(super) struct Followed {
     sessions: u64,
     /// [`ListWord::Opened`].
     heard_at_ms: Option<i64>,
-    /// What the host is to be told when the frame is over, or the next one
-    /// where it was said outside of any.
+    /// What the host is to be told when the frame is over ([`lists_go_on`]).
     words: Vec<ListWord>,
     /// Says that stores which were out being computed are back.
     given_back: Arc<Notify>,
@@ -206,9 +205,9 @@ impl Ear {
     }
 }
 
-/// All of a frame is taken in. The host is told what is in it for its lists;
-/// when that is nothing, they go on.
-pub(super) async fn frame_is_over(cx: &SessionCtx<'_>) {
+/// All of a frame is taken in, or the host is done with all it was told. It
+/// is told what there is for its lists now; when that is nothing, they go on.
+pub(super) async fn lists_go_on(cx: &SessionCtx<'_>) {
     if !cx.ear.listener.had_one() {
         return;
     }
@@ -222,11 +221,6 @@ pub(super) async fn frame_is_over(cx: &SessionCtx<'_>) {
     } else if !cx.ear.is_owed() {
         go_on(cx, &mut s);
     }
-}
-
-/// The host is done with all it was told.
-pub(super) async fn lists_go_on(cx: &SessionCtx<'_>) {
-    go_on(cx, &mut cx.state.write().await);
 }
 
 /// Each list that stands by, and is as the server had it, now holds all that
@@ -333,15 +327,20 @@ impl Followed {
         }
     }
 
-    /// This followed list, when an answer to it is what the server says of
-    /// it whole.
-    pub(super) fn is_answered_whole(&self, hash: &str) -> Vec<String> {
-        let its = self.lists.get_key_value(hash).filter(|(_, list)| !list.stands_by);
-        its.map(|(hash, _)| hash.clone()).into_iter().collect()
+    /// What a followed list is kept under, when its host is to hear that the
+    /// server answered it whole.
+    pub(super) fn whole(&self, hash: &str) -> Option<String> {
+        (self.is_followed(hash) && !self.stands_by(hash)).then(|| hash.to_owned())
     }
 
     /// The host is to be told of what one frame answered.
-    pub(super) fn is_answered(&mut self, whole: Vec<String>, said: Vec<(Vec<String>, ServerAnswer)>, upto: Option<i64>) {
+    pub(super) fn is_answered(
+        &mut self,
+        whole: impl IntoIterator<Item = String>,
+        said: impl IntoIterator<Item = (Vec<String>, ServerAnswer)>,
+        upto: Option<i64>,
+    ) {
+        let (whole, said) = (Vec::from_iter(whole), Vec::from_iter(said));
         if !whole.is_empty() || !said.is_empty() {
             self.words.push(ListWord::Answers { whole, said, upto });
         }
@@ -377,10 +376,15 @@ impl Followed {
 }
 
 impl ReactorState {
-    /// Somebody goes on with the answers to this question: it is open here
-    /// and does not stand by, or it is asked beside a list.
+    /// The rows of this question are shown here as the server says them.
+    pub(super) fn is_shown(&self, hash: &str) -> bool {
+        self.queries.contains_key(hash) && !self.followed.stands_by(hash)
+    }
+
+    /// The server is asked this question for more than one answer: to show
+    /// its rows, or beside a list.
     pub(super) fn is_open(&self, hash: &str) -> bool {
-        self.queries.contains_key(hash) && !self.followed.stands_by(hash) || self.followed.question(hash).is_some()
+        self.is_shown(hash) || self.followed.question(hash).is_some()
     }
 
     /// Whoever goes on with the answers to this question.
