@@ -587,7 +587,7 @@ pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>
             let Some((table, stamp)) = stamps.get_key_value(attr.fwd_etype()) else { continue };
             let said = rows.entry((*table, id.to_owned())).or_default();
             if attr.fwd_label() == *stamp {
-                *said = step.get(3).filter(|_| kind == "add-triple").map(core_value_to_json);
+                *said = step.get(3).filter(|_| kind != "retract-triple").map(core_value_to_json);
             }
         }
     }
