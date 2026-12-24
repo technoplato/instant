@@ -21,7 +21,7 @@ public protocol RustEngineHostSocket: AnyObject, Sendable {
 /// It owns the `FfiStore`, hears its signals, and, when the host owns the socket, carries it on URLSession. What a
 /// signal means is the host's business: each is handed to a closure that must return at once (it runs on one of the
 /// client's own threads) and do its work elsewhere.
-public final class RustEngine: @unchecked Sendable {
+public final class RustEngine: Sendable {
   public enum Transport: Sendable, Hashable {
     /// The client opens its own socket, and asks the server to compress each message (`Options.socketCompression`).
     /// A message of megabytes is read into one block and inflated once.
@@ -168,8 +168,7 @@ public final class RustEngine: @unchecked Sendable {
   }
 }
 
-private final class Signals: FfiSignals, @unchecked Sendable {
-  // SAFETY: immutable after init.
+private final class Signals: FfiSignals, Sendable {
   private let events: RustEngine.Events
   private let socket: (any RustEngineHostSocket)?
 

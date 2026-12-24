@@ -12,9 +12,9 @@ import Foundation
 ///                             ▲                                                          │
 ///                             └───────────────── freed when nothing reads it ◀───────────┘
 /// ```
+// SAFETY: nothing changes after `init`, so nothing needs a lock. `string` is immutable: its bytes may be read from any
+// thread, and they stay where they are until it is released.
 public final class HeldText: FfiHeldFrame, @unchecked Sendable {
-  // SAFETY: nothing changes after `init`. `string` is immutable, so its bytes may be read from any thread, and
-  // they stay where they are until it is released.
   #if canImport(ObjectiveC)
     private let string: CFString
   #endif

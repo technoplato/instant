@@ -18,9 +18,9 @@ import Foundation
 /// It is what a Watch app has to do (a Watch may not open a BSD socket), and on every Apple platform it gives the
 /// connection URLSession's compression (permessage-deflate), the device's certificates and its route policy.
 /// Everything is sent from one serial queue, in the order the client queued it.
+// SAFETY: `lock` guards `tasks`, `connections` and `store`; `queue` runs every drain, the only place `drainBuffer` is
+// touched. URLSession calls the delegate on its own serial queue.
 public final class URLSessionHostSocket: NSObject, RustEngineHostSocket, URLSessionWebSocketDelegate, @unchecked Sendable {
-  // SAFETY: `lock` guards `tasks` and `store`; `queue` runs every drain. URLSession calls the delegate on its own
-  // serial queue.
   private let lock = NSLock()
   private var tasks: [UInt64: URLSessionWebSocketTask] = [:]
   private var connections: [Int: UInt64] = [:]

@@ -387,8 +387,7 @@ extension RustEngine {
   }
 }
 
-private final class DeviceListener: FfiDeviceListener, @unchecked Sendable {
-  // SAFETY: immutable after init.
+private final class DeviceListener: FfiDeviceListener, Sendable {
   private let changed: @Sendable () -> Void
 
   init(_ changed: @escaping @Sendable () -> Void) {

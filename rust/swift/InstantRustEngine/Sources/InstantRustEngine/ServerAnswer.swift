@@ -71,8 +71,8 @@ extension QueryFailure.Meaning {
 }
 
 /// Hears one answer, for one caller.
+// SAFETY: `store` is immutable, and all else is read and changed under `lock`.
 private final class AnswerReader: FfiAnswerReader, @unchecked Sendable {
-  // SAFETY: `store` is immutable, and all else is read and changed under `lock`.
   private let store: FfiStore
   private let lock = NSLock()
   private var caller: CheckedContinuation<FfiAnswer, any Error>?
