@@ -19,6 +19,17 @@ pub(super) fn board(n: u32) -> String {
     format!("00000000-0000-4000-a000-{n:012}")
 }
 
+/// The question a text asks: the text without the number of its asking.
+pub(super) fn question_in(mut text: Value) -> Value {
+    let parts = text.as_object_mut().expect("a question");
+    if let Some(rules) = parts.get_mut("$$ruleParams").and_then(Value::as_object_mut) {
+        if rules.remove("askedAgain").is_some() && rules.is_empty() {
+            parts.remove("$$ruleParams");
+        }
+    }
+    text
+}
+
 /// The number of a note, or of a board, by its id.
 pub(super) fn number_of(id: &str) -> u32 {
     id[24..].parse().expect("an id made here")
@@ -134,21 +145,26 @@ impl Device {
         self.answers(question, result, upto).await;
     }
 
+    /// The text a question was asked under last.
+    pub async fn text(&self, question: &Value) -> Value {
+        self.reactor.state.read().await.askings.text(&query_hash(question), question)
+    }
+
     /// The server answers a question it was asked.
     pub async fn answers(&self, question: &Value, result: Value, upto: i64) {
-        let (q, processed_tx_id) = (question.clone(), Some(upto));
+        let (q, processed_tx_id) = (self.text(question).await, Some(upto));
         let message = ServerMessage::AddQueryOk { q, result, processed_tx_id, version: None, processed_isn: None };
         deliver(&self.reactor, message).await;
     }
 
     /// The server goes on to `upto`, and says which answers are others now.
     pub async fn goes_on(&self, others: Vec<(&Value, Value)>, upto: i64) {
-        let others: Vec<Value> = others
-            .into_iter()
-            .map(|(question, result)| json!({"instaql-query": question, "instaql-result": result}))
-            .collect();
+        let mut computations = Vec::new();
+        for (question, result) in others {
+            computations.push(json!({"instaql-query": self.text(question).await, "instaql-result": result}));
+        }
         let message = ServerMessage::RefreshOk {
-            computations: Some(json!(others)),
+            computations: Some(Value::Array(computations)),
             attrs: None,
             processed_tx_id: Some(upto),
             processed_isn: None,

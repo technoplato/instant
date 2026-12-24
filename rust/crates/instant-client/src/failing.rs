@@ -254,7 +254,19 @@ pub(crate) fn doubled(base: Duration, times: u32, longest: Duration) -> Duration
 /// up to half of it at random, so that clients that failed together do not
 /// all come back together. Never less than until the time the server gave.
 pub(crate) fn pause(options: &ClientOptions, failures: u32, retry_at_ms: Option<i64>, now_ms: i64) -> Duration {
-    let longest = doubled(options.retry_base, failures.saturating_sub(1), options.retry_max);
+    pause_up_to(options.retry_max, options, failures, retry_at_ms, now_ms)
+}
+
+/// The same, with a longest pause of the caller's. After no failure there is
+/// none but the one the server asked for.
+pub(crate) fn pause_up_to(
+    longest: Duration,
+    options: &ClientOptions,
+    failures: u32,
+    retry_at_ms: Option<i64>,
+    now_ms: i64,
+) -> Duration {
+    let longest = failures.checked_sub(1).map_or(Duration::ZERO, |more| doubled(options.retry_base, more, longest));
     // The keys a hash map takes for itself are random, and differ each time.
     let random = RandomState::new().build_hasher().finish() as f64 / u64::MAX as f64;
     longest
@@ -439,6 +451,11 @@ mod tests {
             }
         }
         assert_eq!(pause(&options, 1, Some(61_000), 1_000), Duration::from_secs(60));
+        assert_eq!(pause(&options, 0, None, 1_000), Duration::ZERO, "nothing has failed");
+        assert_eq!(pause(&options, 0, Some(61_000), 1_000), Duration::from_secs(60));
+        let a_minute = Duration::from_secs(60);
+        let longer = pause_up_to(a_minute, &options, 9, None, 0);
+        assert!((a_minute / 2..=a_minute).contains(&longer), "{longer:?} with a longest of its own");
         assert!(pause(&options, 6, Some(1_001), 1_000) >= Duration::from_millis(2_500), "a time already near");
         assert!(pause(&options, 1, Some(0), 1_000) <= Duration::from_millis(250), "a time gone by");
         let several: std::collections::HashSet<Duration> = (0..20).map(|_| pause(&options, 6, None, 0)).collect();

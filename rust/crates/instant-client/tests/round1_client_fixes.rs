@@ -322,9 +322,10 @@ async fn mf4_session_exit_unblocks_pending_leave_waiters_immediately() {
 }
 
 /// MF5: refresh-ok carrying `"instaql-result": null` must NOT wipe existing rows,
-/// and back-to-back resultless refreshes must deduplicate & cap resubscribes.
+/// and of back-to-back resultless refreshes only the first asks for them again:
+/// the others speak of the asking that is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mf5_null_instaql_result_does_not_wipe_rows_and_storm_is_capped() {
+async fn mf5_null_instaql_result_does_not_wipe_rows_and_a_storm_asks_once() {
     let mock = Mock::start(Opts::default()).await;
     mock.put("todos", "t1", json!({"title": "keep-me"}));
     let cfg = ConnectionConfig::admin("app", "tok").with_ws_uri(&mock.url());
@@ -353,24 +354,32 @@ async fn mf5_null_instaql_result_does_not_wipe_rows_and_storm_is_capped() {
     );
     assert_eq!(client.liveness().await.counters.computations_without_result, 1);
 
-    // Now fire a storm of 15 back-to-back resultless refresh-ok frames.
+    // Now fire a storm of 15 back-to-back resultless refresh-ok frames, for the
+    // text the server follows the query under by now.
+    mock.put("todos", "t3", json!({"title": "added in the storm"}));
+    let asked = mock.frames_with_op("add-query");
+    assert_eq!(asked.len(), 2);
     for i in 0..15 {
         mock.send(Ctl::SendRaw(json!({
             "op": "refresh-ok",
             "processed-tx-id": 10 + i,
             "computations": [{
-                "instaql-query": {"todos": {}},
+                "instaql-query": asked[1].1["q"],
                 "instaql-result": null
             }]
         })));
     }
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    let next = next_within(&mut sub, 5000).await.expect("asked for again");
+    assert_eq!(row_ids(&next, "todos"), vec!["t1", "t2", "t3"]);
+
+    // What the server says next comes behind all of them.
+    mock.put("todos", "t4", json!({"title": "added after it"}));
+    mock.send(Ctl::Refresh { only: vec![] });
+    let next = next_within(&mut sub, 5000).await.expect("followed on");
+    assert_eq!(row_ids(&next, "todos"), vec!["t1", "t2", "t3", "t4"]);
 
     let removes = mock.frames_with_op("remove-query").len();
-    assert!(
-        removes <= 6,
-        "back-to-back resultless refresh storm must be deduplicated/capped (saw {removes} remove-query frames)"
-    );
+    assert_eq!(removes, 2, "one for the first refresh without rows, one for the whole storm");
     client.close().await;
 }
 

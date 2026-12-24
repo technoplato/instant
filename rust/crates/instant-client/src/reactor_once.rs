@@ -128,7 +128,7 @@ impl Readers {
 
 /// A question nobody has open, asked for its readers alone.
 pub(super) struct Once {
-    query: Value,
+    pub(super) query: Value,
     readers: Readers,
 }
 
@@ -155,11 +155,6 @@ impl Once {
     pub(super) fn has_failed(mut self, why: &Arc<QueryFailure>) {
         self.readers.fail(why);
     }
-}
-
-/// The server need not go on with this question.
-pub(super) fn over(query: &Value) -> Outgoing {
-    Outgoing { id: new_event_id(), msg: ClientMessage::RemoveQuery { q: query.clone() } }
 }
 
 impl QuerySub {
@@ -216,16 +211,6 @@ impl ReactorState {
     /// The query is opened while its readers wait: one answer serves both.
     pub(super) fn readers_of(&mut self, hash: &str) -> Readers {
         self.once.remove(hash).map(|once| once.readers).unwrap_or_default()
-    }
-
-    /// The server holds this question already, and says no more to it for
-    /// now. Whoever still waits for an answer has none on its way: the
-    /// question is to be ended there, and asked anew.
-    pub(super) fn ask_anew(&mut self, hash: &str) -> Option<[Outgoing; 2]> {
-        if self.queries.get(hash).is_some_and(|sub| sub.served) {
-            return None;
-        }
-        Some([over(self.question(hash)?), self.ask_for(hash)?])
     }
 
     #[cfg(test)]
@@ -295,7 +280,7 @@ impl Reactor {
         let Some(once) = s.once.get_mut(hash) else { return };
         once.readers.let_go();
         if once.readers.is_empty() {
-            let _ = self.outgoing_tx.send(over(&once.query));
+            send(&self.outgoing_tx, [s.askings.ends(hash, &once.query)]);
             s.once.remove(hash);
             s.is_not_asked(hash);
         }
@@ -304,8 +289,6 @@ impl Reactor {
     /// Send the server the question with this hash. Queued under the state
     /// lock (see `run_session`).
     pub(super) fn ask(&self, s: &mut ReactorState, hash: &str) {
-        if let Some(question) = s.ask_for(hash) {
-            let _ = self.outgoing_tx.send(question);
-        }
+        send(&self.outgoing_tx, s.asks(hash));
     }
 }

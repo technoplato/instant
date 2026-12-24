@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::by_hand::{answer, numbers, says, Device};
+use super::by_hand::{answer, numbers, question_in, says, Device};
 use super::tests::note;
 use super::*;
 use crate::failing::Failure;
@@ -85,7 +85,8 @@ async fn hears(read: impl Future<Output = Option<Answered>>) -> Answered {
     answered.expect("the read is told in time").expect("nobody gave it up")
 }
 
-/// What went to the server about a question, and under which id.
+/// What went to the server about a question, whatever its text, and under
+/// which id.
 #[derive(Debug, Clone, PartialEq)]
 enum Sent {
     Asked(Value, String),
@@ -143,8 +144,8 @@ impl Device {
         let queue = queue.as_mut().expect("no connection takes from it");
         std::iter::from_fn(|| queue.try_recv().ok())
             .filter_map(|out| match out.msg {
-                ClientMessage::AddQuery { q, .. } => Some(Sent::Asked(q, out.id)),
-                ClientMessage::RemoveQuery { q } => Some(Sent::Ended(q)),
+                ClientMessage::AddQuery { q, .. } => Some(Sent::Asked(question_in(q), out.id)),
+                ClientMessage::RemoveQuery { q } => Some(Sent::Ended(question_in(q))),
                 _ => None,
             })
             .collect()
@@ -179,7 +180,7 @@ impl Device {
         let error = ServerMessage::Error {
             message: Some(message.into()),
             hint: Some(json!({"retry-after": 600})),
-            original_event: Some(json!({"op": "add-query", "q": question})),
+            original_event: Some(json!({"op": "add-query", "q": self.text(question).await})),
             status: Some(status),
             kind: Some(kind.into()),
             trace_id: None,
@@ -449,7 +450,8 @@ async fn a_question_the_server_holds_already_is_asked_anew() {
     assert!(shown.borrow().query_data().is_some_and(|data| data.from_server()));
 
     // One that is answered has nothing to wait for.
-    let id = device.reactor.state.write().await.ask_for(&query_hash(&every())).expect("it is open").id;
+    let id = new_event_id();
+    device.reactor.state.write().await.requests.insert(id.clone(), Request::AddQuery(query_hash(&every())));
     deliver_over(&session, Some(id.as_str()), ServerMessage::AddQueryExists { client_event_id: Some(id.clone()) }).await;
     device.sent_nothing("it is answered").await;
 }

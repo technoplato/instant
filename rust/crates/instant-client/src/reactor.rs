@@ -133,6 +133,12 @@ mod writes;
 mod device_rt;
 pub use device_rt::DeviceChanged;
 
+/// The texts the server is asked under, and what is asked again. In its own
+/// file.
+#[path = "reactor_askings.rs"]
+mod askings;
+use askings::{asks_later, send, Askings, GivenUp, Named};
+
 /// A question asked for one answer. In its own file.
 #[path = "reactor_once.rs"]
 mod once;
@@ -283,6 +289,7 @@ struct QuerySub {
     server_store: Option<CompactStore>,
     /// The version the server gave that result, if it numbers them. A refresh
     /// delta names the version it applies to, so the two are kept together.
+    /// `None` from when the query is asked for: they begin at one then.
     version: Option<i64>,
     /// Where that result's pages start and end, as the server said it
     /// (`{"<etype>": {"start-cursor": .., ..}}`). The engine needs it to show
@@ -303,20 +310,15 @@ struct QuerySub {
     /// Number of active subscribers sharing this query. The query is removed
     /// and `remove-query` sent only when this drops to 0.
     ref_count: usize,
-    /// Whether a missing-result recovery resubscribe (`remove-query` + `add-query`)
-    /// is currently awaiting `add-query-ok` for this query.
-    resubscribe_in_flight: bool,
-    /// Consecutive missing-result recovery resubscribes without an intervening
-    /// valid `refresh-ok` (capped to avoid unbounded storms).
-    resubscribe_attempts: u32,
-    /// When the last missing-result recovery resubscribe was sent.
-    last_resubscribe_at: Option<Instant>,
     /// The server has answered this query over the connection that is open,
     /// and so sends its rows again whenever they change. Only then does what
     /// it says of the whole session hold for these rows too.
     served: bool,
     /// The server has failed or refused it since it last answered it.
     failing: Option<Failing>,
+    /// The server gave up on a refresh of it, and none has gone through since
+    /// (`reactor_askings.rs`).
+    given_up: Option<GivenUp>,
     /// What the store on disk holds of this query's result
     /// (`reactor_writes.rs`).
     on_disk: writes::OnDisk,
@@ -390,14 +392,6 @@ fn apply_result<S: compact::TripleSource + ?Sized>(
     }
 }
 
-/// Cap on consecutive missing-result recovery resubscribes per query without an
-/// intervening valid `refresh-ok` (or reconnect).
-const MAX_RESUBSCRIBE_ATTEMPTS: u32 = 5;
-
-/// Base backoff between repeated missing-result recovery resubscribes after the
-/// first immediate recovery attempt.
-const RESUBSCRIBE_BACKOFF_BASE: Duration = Duration::from_millis(200);
-
 impl QuerySub {
     fn new(query: Value, result: watch::Sender<QueryState>) -> Self {
         Self {
@@ -414,11 +408,9 @@ impl QuerySub {
             last_refresh_at: None,
             refreshes: 0,
             ref_count: 1,
-            resubscribe_in_flight: false,
-            resubscribe_attempts: 0,
-            last_resubscribe_at: None,
             served: false,
             failing: None,
+            given_up: None,
             on_disk: writes::OnDisk::default(),
             answer: compact::IncrementalQuery::new(),
             local_only: false,
@@ -467,6 +459,32 @@ impl QuerySub {
         processed_tx_id: Option<i64>,
         want_diff: bool,
     ) -> Option<CompactDiff> {
+        let diff = self.takes_rows(attrs_store, result, want_diff);
+        self.version = version;
+        self.mark_refreshed(processed_tx_id);
+        diff
+    }
+
+    /// The same for the rows of an asking before the last, while there are
+    /// none of the last. They are shown, and answer nobody.
+    fn takes_earlier(
+        &mut self,
+        attrs_store: &AttrsStore,
+        result: ResultSource<'_>,
+        processed_tx_id: Option<i64>,
+        want_diff: bool,
+    ) -> Option<CompactDiff> {
+        let diff = self.takes_rows(attrs_store, result, want_diff);
+        self.comes_to(processed_tx_id);
+        diff
+    }
+
+    fn takes_rows(
+        &mut self,
+        attrs_store: &AttrsStore,
+        result: ResultSource<'_>,
+        want_diff: bool,
+    ) -> Option<CompactDiff> {
         self.drop_local();
         let store = self.server_store.get_or_insert_with(CompactStore::new);
         store.drop_pending();
@@ -480,9 +498,7 @@ impl QuerySub {
                 apply_result(store, attrs_store, &triples, want_diff)
             }
         };
-        self.version = version;
         self.take_beside(&result);
-        self.mark_refreshed(processed_tx_id);
         diff
     }
 
@@ -522,29 +538,24 @@ impl QuerySub {
         !self.served && self.failing.as_ref().is_none_or(|failing| failing.why.means == Failure::Transient)
     }
 
-    /// It is asked for over a new connection, on which nothing of the last
-    /// one's is still to come.
-    fn asked_anew(&mut self) {
-        self.served = false;
-        if let Some(failing) = &mut self.failing {
-            failing.again = None;
-        }
-        self.resubscribe_in_flight = false;
-        self.resubscribe_attempts = 0;
-        self.last_resubscribe_at = None;
-    }
-
     /// Record that the server just sent a result for this query.
     fn mark_refreshed(&mut self, processed_tx_id: Option<i64>) {
-        self.served = true;
+        // An answer that was on its way when the server gave up on a refresh
+        // may be from before what that was to bring.
+        self.served = !self.is_behind();
         self.failing = None;
+        self.comes_to(processed_tx_id);
+        self.refreshes += 1;
+    }
+
+    /// The server's rows hold everything up to this transaction now.
+    fn comes_to(&mut self, processed_tx_id: Option<i64>) {
         if let Some(ptx) = processed_tx_id {
             if self.processed_tx_id.is_none_or(|cur| ptx > cur) {
                 self.processed_tx_id = Some(ptx);
             }
         }
         self.last_refresh_at = Some(Instant::now());
-        self.refreshes += 1;
     }
 }
 
@@ -803,6 +814,9 @@ pub struct ReactorState {
     /// Requests of this connection whose reply needs routing, by the
     /// `client-event-id` they were sent with. Cleared on each new connection.
     requests: HashMap<String, Request>,
+    /// Under which texts this connection's server was asked
+    /// (`reactor_askings.rs`).
+    askings: Askings,
     rooms: HashMap<String, RoomState>,
     /// Callers waiting for `leave-room-ok` before closing or continuing.
     pending_leaves: Vec<PendingRoomAck>,
@@ -920,6 +934,7 @@ impl ReactorState {
             once: HashMap::new(),
             pending_txs: HashMap::new(),
             requests: HashMap::new(),
+            askings: Askings::default(),
             rooms: HashMap::new(),
             pending_leaves: Vec::new(),
             pending_presence_acks: Vec::new(),
@@ -937,17 +952,6 @@ impl ReactorState {
             beneath: beneath::Beneath::default(),
             streams: stream_rt::StreamState::default(),
         }
-    }
-
-    /// The question to send for the query with this hash, so that its answer,
-    /// or its refusal, comes back to it. An older one it still waits for is
-    /// nobody's from here.
-    fn ask_for(&mut self, hash: &str) -> Option<Outgoing> {
-        let q = self.question(hash)?.clone();
-        self.is_not_asked(hash);
-        let id = new_event_id();
-        self.requests.insert(id.clone(), Request::AddQuery(hash.to_owned()));
-        Some(Outgoing { id, msg: ClientMessage::AddQuery { q, return_type: None } })
     }
 
     fn query_hash(q: &Value) -> String {
@@ -2138,13 +2142,16 @@ impl Reactor {
                                             queued.push(out);
                                         }
                                         let mut frames: Vec<Outgoing> = Vec::new();
+                                        // Its server has heard of no question yet, and
+                                        // gave up on nothing.
+                                        s.askings = Askings::default();
                                         let hashes: Vec<String> =
                                             s.queries.keys().chain(s.once.keys()).cloned().collect();
                                         for hash in &hashes {
                                             if let Some(sub) = s.queries.get_mut(hash) {
-                                                sub.asked_anew();
+                                                sub.given_up = None;
                                             }
-                                            frames.extend(s.ask_for(hash));
+                                            frames.extend(s.asks(hash));
                                         }
                                         for room in s.rooms.values() {
                                             frames.push(Outgoing {
@@ -2529,7 +2536,7 @@ impl Reactor {
         let hash = ReactorState::query_hash(&query);
         {
             let mut s = self.state.write().await;
-            if let Some(rx) = Self::join_query(&mut s, &hash) {
+            if let Some(rx) = self.join_query(&mut s, &hash) {
                 return rx;
             }
             if !s.writes.keeps_results() {
@@ -2541,7 +2548,7 @@ impl Reactor {
         let stored = writes::read_stored(&self.state, &hash).await;
         let mut s = self.state.write().await;
         // Someone else may have subscribed to it meanwhile.
-        if let Some(rx) = Self::join_query(&mut s, &hash) {
+        if let Some(rx) = self.join_query(&mut s, &hash) {
             return rx;
         }
         self.add_query(&mut s, hash, query, stored)
@@ -2549,7 +2556,7 @@ impl Reactor {
 
     /// One more subscriber for a query the reactor already holds. `None`
     /// when it does not hold it.
-    fn join_query(s: &mut ReactorState, hash: &str) -> Option<watch::Receiver<QueryState>> {
+    fn join_query(&self, s: &mut ReactorState, hash: &str) -> Option<watch::Receiver<QueryState>> {
         let sub = s.queries.get_mut(hash)?;
         sub.ref_count += 1;
         // A later subscriber to the same query gets what it already
@@ -2557,6 +2564,10 @@ impl Reactor {
         let mut rx = sub.result.subscribe();
         if *rx.borrow() != QueryState::Loading {
             rx.mark_changed();
+        }
+        // Somebody asks for it now, so it waits no longer.
+        if sub.is_behind() {
+            self.ask(s, hash);
         }
         Some(rx)
     }
@@ -2608,7 +2619,7 @@ impl Reactor {
             // other is nobody's, and a reader of none asks for itself.
             if left.is_none() || !s.is_asked(&hash) {
                 s.is_not_asked(&hash);
-                let _ = self.outgoing_tx.send(once::over(query));
+                send(&self.outgoing_tx, [s.askings.ends(&hash, query)]);
             }
             if let Some(left) = left {
                 s.once.insert(hash.clone(), left);
@@ -3714,18 +3725,26 @@ impl Reactor {
             });
         // Not one to a request that was dropped since.
         let is_awaited = requested_hash.is_some() || client_event_id.is_none();
-        let hash = requested_hash
-            .filter(|h| s.question(h).is_some())
-            .unwrap_or_else(|| ReactorState::query_hash(q));
-        if is_awaited {
+        let asked = requested_hash.filter(|h| s.question(h).is_some()).map(|hash| Named { hash, is_last: true });
+        let Some(Named { hash, is_last }) = asked.or_else(|| s.rows_for(q, processed_tx_id)) else { return };
+        if is_awaited && is_last {
             s.is_not_asked(&hash);
             if let Some(once) = s.once.remove(&hash) {
                 // Nobody has it open: its readers are told with the lock
                 // free, and nothing else here is any the wiser.
-                let _ = cx.outgoing_tx.send(once::over(q));
+                send(cx.outgoing_tx, [s.askings.ends(&hash, &once.query)]);
                 let attrs = s.catalogs.server().cloned();
                 drop(guard);
                 return once.is_answered(attrs.as_ref(), result, processed_tx_id);
+            }
+        }
+        if is_last {
+            s.askings.is_answered(&hash);
+            // A refresh can overtake the first answer, which the server works
+            // out beside it. What is held is the newer then.
+            let held = s.queries.get(&hash).and_then(|sub| sub.version);
+            if held.zip(version).is_some_and(|(held, said)| said < held) {
+                return;
             }
         }
 
@@ -3738,9 +3757,12 @@ impl Reactor {
                 // the disk holds rows they change: a first answer is
                 // written whole, and gathers nothing.
                 let want_diff = want_diff && sub.on_disk.wants_changes();
-                diff = sub.set_server_result(attrs_store, result, version, processed_tx_id, want_diff);
+                diff = if is_last {
+                    sub.set_server_result(attrs_store, result, version, processed_tx_id, want_diff)
+                } else {
+                    sub.takes_earlier(attrs_store, result, processed_tx_id, want_diff)
+                };
                 sub.note_isn(processed_isn.as_ref());
-                sub.resubscribe_in_flight = false;
             }
             writes::base_changed(s, &hash, diff, true);
             writes::twice::query_answered(cx, s, &hash);
@@ -3760,10 +3782,9 @@ impl Reactor {
             };
         } else {
             // No attrs yet — pass raw result as fallback.
-            if let Some(sub) = s.queries.get_mut(&hash) {
+            if let Some(sub) = s.queries.get_mut(&hash).filter(|_| is_last) {
                 sub.mark_refreshed(processed_tx_id);
                 sub.note_isn(processed_isn.as_ref());
-                sub.resubscribe_in_flight = false;
                 sub.publish(QueryData::from_json(raw_result()));
             }
         }
@@ -3780,12 +3801,7 @@ impl Reactor {
         processed_tx_id: Option<i64>,
         processed_isn: Option<String>,
     ) {
-        let SessionCtx {
-            state,
-            outgoing_tx,
-            link,
-            ..
-        } = cx;
+        let SessionCtx { state, link, .. } = cx;
         let Some(mut guard) = cx.state_of_its_user().await else { return };
         let s = &mut *guard;
         Self::did_as_asked(cx, processed_tx_id);
@@ -3801,19 +3817,25 @@ impl Reactor {
         // Each computation is one query's new result: it brings that
         // query's store in step, and only that query is recomputed.
         let mut updated: Vec<String> = Vec::new();
-        let mut resubscribe: Vec<(String, Value)> = Vec::new();
-        let now = Instant::now();
         for comp in &comps {
             let query = comp.query;
-            let hash = match (comp.key, query) {
-                (Some(k), _) if s.queries.contains_key(k) => Some(k.to_string()),
-                (_, Some(q)) => Some(ReactorState::query_hash(q)),
+            let named = match (comp.key, query) {
+                (Some(k), _) if s.queries.contains_key(k) => Some(Named { hash: k.to_string(), is_last: true }),
+                (_, Some(q)) => {
+                    // Of an asking before the last, whole rows are all that
+                    // can still be of use, and not for long.
+                    let of_use = |named: &Named| named.is_last || comp.result.is_some();
+                    let Some(named) = s.rows_for(q, processed_tx_id).filter(of_use) else { continue };
+                    Some(named)
+                }
                 _ => None,
             };
+            let is_last = named.as_ref().is_none_or(|named| named.is_last);
+            let hash = named.map(|named| named.hash);
             // A delta for the version this query holds patches its store in
             // place. Any other delta falls through to the branch below,
             // which asks for the query again.
-            if refresh_delta::apply(s, hash.as_deref(), comp.delta, comp.version, processed_tx_id) {
+            if is_last && refresh_delta::apply(s, hash.as_deref(), comp.delta, comp.version, processed_tx_id) {
                 if let Ok(mut l) = link.lock() {
                     l.counters.deltas_applied += 1;
                 }
@@ -3829,54 +3851,15 @@ impl Reactor {
                         l.counters.computations_without_result += 1;
                     }
                     if let Some(h) = hash {
-                        if let Some(sub) = s.queries.get_mut(&h) {
-                            // Its rows changed, and not here.
-                            sub.served = false;
-                            let should_resub = if sub.resubscribe_in_flight {
-                                tracing::debug!(
-                                    query = %sub.query,
-                                    "instant-client: refresh-ok computation carried no array instaql-result; resubscribe already in flight"
-                                );
-                                false
-                            } else if sub.resubscribe_attempts >= MAX_RESUBSCRIBE_ATTEMPTS {
-                                tracing::warn!(
-                                    query = %sub.query,
-                                    attempts = sub.resubscribe_attempts,
-                                    "instant-client: missing-result resubscribe cap reached; skipping resubscribe"
-                                );
-                                false
-                            } else if sub.resubscribe_attempts > 0 {
-                                let backoff = failing::doubled(
-                                    RESUBSCRIBE_BACKOFF_BASE,
-                                    sub.resubscribe_attempts - 1,
-                                    Duration::MAX,
-                                );
-                                let ready = sub
-                                    .last_resubscribe_at
-                                    .is_none_or(|t| now.saturating_duration_since(t) >= backoff);
-                                if !ready {
-                                    tracing::debug!(
-                                        query = %sub.query,
-                                        attempts = sub.resubscribe_attempts,
-                                        "instant-client: backing off missing-result resubscribe"
-                                    );
-                                }
-                                ready
-                            } else {
-                                true
-                            };
-                            if should_resub {
-                                tracing::warn!(
-                                    query = %sub.query,
-                                    attempt = sub.resubscribe_attempts + 1,
-                                    "instant-client: refresh-ok computation carried no array instaql-result; resubscribing query"
-                                );
-                                sub.resubscribe_in_flight = true;
-                                sub.resubscribe_attempts =
-                                    sub.resubscribe_attempts.saturating_add(1);
-                                sub.last_resubscribe_at = Some(now);
-                                resubscribe.push((h, sub.query.clone()));
-                            }
+                        if let Some(sub) = s.queries.get(&h) {
+                            // Its rows changed, and not here. They are asked
+                            // for whole, once: what else the server says of
+                            // it now is of the asking that is over.
+                            tracing::warn!(
+                                query = %sub.query,
+                                "instant-client: refresh-ok computation carried no array instaql-result; resubscribing query"
+                            );
+                            send(cx.outgoing_tx, s.asks_anew(&h));
                         } else {
                             tracing::warn!(
                                 query = query.map(tracing::field::display),
@@ -3908,10 +3891,14 @@ impl Reactor {
             if let Some(attrs_store) = s.catalogs.server() {
                 if let Some(sub) = s.queries.get_mut(&hash) {
                     let want_diff = want_diff && sub.on_disk.wants_changes();
-                    diff = sub.set_server_result(attrs_store, result, version, processed_tx_id, want_diff);
-                    sub.resubscribe_in_flight = false;
-                    sub.resubscribe_attempts = 0;
-                    sub.last_resubscribe_at = None;
+                    diff = if is_last {
+                        // Whatever a refresh before this one lost is in it.
+                        sub.given_up = None;
+                        s.askings.is_answered(&hash);
+                        sub.set_server_result(attrs_store, result, version, processed_tx_id, want_diff)
+                    } else {
+                        sub.takes_earlier(attrs_store, result, processed_tx_id, want_diff)
+                    };
                     updated.push(hash.clone());
                 }
             }
@@ -3964,16 +3951,6 @@ impl Reactor {
             device_rt::went_on(s, &updated[..named], ptx);
         }
 
-        for (hash, q) in resubscribe {
-            let _ = outgoing_tx.send(Outgoing {
-                id: new_event_id(),
-                msg: ClientMessage::RemoveQuery { q },
-            });
-            if let Some(question) = s.ask_for(&hash) {
-                let _ = outgoing_tx.send(question);
-            }
-        }
-
         writes::twice::the_rows_came(cx, s);
 
         // Clean up confirmed mutations and recompute what changed: the
@@ -4018,6 +3995,10 @@ impl Reactor {
         let means = error.of_a_query();
         let why = Arc::new(QueryFailure { means, message: error.message.clone() });
         s.is_not_asked(hash);
+        // What is asked too often the server does not look at.
+        if !error.is_rate_limit() {
+            s.askings.has_failed(hash);
+        }
         if let Some(once) = s.once.remove(hash) {
             return once.has_failed(&why);
         }
@@ -4030,19 +4011,8 @@ impl Reactor {
             "instant-client: the server failed a query: {}",
             error.message
         );
-        let again = (means == Failure::Transient).then(|| {
-            let (state, outgoing_tx, hash) = (Arc::downgrade(cx.state), cx.outgoing_tx.clone(), hash.to_owned());
-            Later(tokio::spawn(async move {
-                tokio::time::sleep(pause).await;
-                let Some(state) = state.upgrade() else { return };
-                let question = state.write().await.ask_for(&hash);
-                if let Some(question) = question {
-                    let _ = outgoing_tx.send(question);
-                }
-            }))
-        });
+        let again = (means == Failure::Transient).then(|| asks_later(cx, hash, pause));
         sub.served = false;
-        sub.resubscribe_in_flight = false;
         sub.failing = Some(Failing { why: why.clone(), times, again });
         sub.fail_readers(&why);
         sub.publish_failure(why);
@@ -4339,8 +4309,9 @@ impl Reactor {
                 let mut s = state.write().await;
                 let asked = client_event_id.and_then(|id| s.requests.remove(&id));
                 if let Some(Request::AddQuery(hash)) = asked {
-                    for message in s.ask_anew(&hash).into_iter().flatten() {
-                        let _ = cx.outgoing_tx.send(message);
+                    // One that is answered has nothing to wait for.
+                    if !s.queries.get(&hash).is_some_and(|sub| sub.served) {
+                        send(cx.outgoing_tx, s.asks_anew(&hash));
                     }
                 }
             }
@@ -4521,18 +4492,28 @@ impl Reactor {
                     }
                 }
 
-                // 3. A query: its subscribers are told.
+                // 3. A query: its subscribers are told. That an asking
+                //    before the last failed is nobody's concern.
                 let query_hash = match request {
                     Some(Request::AddQuery(hash)) => Some(hash),
                     _ if original_op.as_deref() == Some("add-query") => original_event
                         .as_ref()
-                        .and_then(|e| e.get("q"))
-                        .map(ReactorState::query_hash),
+                        .and_then(|e| s.askings.named(e.get("q")?))
+                        .filter(|named| named.is_last)
+                        .map(|named| named.hash),
                     _ => None,
                 };
                 if let Some(hash) = query_hash.filter(|hash| s.question(hash).is_some()) {
                     if !is_over {
                         Self::query_failed(cx, s, &hash, &error);
+                    }
+                    return Handled::Continue;
+                }
+                // A refresh, which the server began by itself.
+                if original_op.as_deref() == Some("refresh") {
+                    let named = original_event.as_ref().and_then(|e| e.get("instaql-queries")).and_then(Value::as_array);
+                    if let Some(named) = named.filter(|_| !is_over) {
+                        Self::refresh_given_up(cx, s, named, &error);
                     }
                     return Handled::Continue;
                 }

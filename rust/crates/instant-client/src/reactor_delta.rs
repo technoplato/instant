@@ -77,10 +77,9 @@ pub(super) fn apply(
     // query without one, so the next delta is refused and a whole result is
     // asked for: a base the client cannot name is not one to patch.
     sub.version = version;
+    // Whatever a refresh before this one lost is in it.
+    sub.given_up = None;
     sub.mark_refreshed(processed_tx_id);
-    sub.resubscribe_in_flight = false;
-    sub.resubscribe_attempts = 0;
-    sub.last_resubscribe_at = None;
 
     // The same entities on disk, when the client has a store.
     super::writes::base_changed(state, hash, diff, false);
