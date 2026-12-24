@@ -1504,15 +1504,16 @@ impl Tx<'_> {
             let mut seen: HashSet<&Eid> = HashSet::new();
             for id in ids.iter().filter(|id| seen.insert(*id)) {
                 match laid.state_part(tx, id, part.as_ref())? {
-                    Some(mut facts) => {
+                    Some(facts) => {
                         judges.look(tx, laid, rows.entities.len(), id, &facts)?;
-                        if let Some(part) = &part {
-                            part.cut(&mut facts);
-                        }
                         rows.entities.push((id.clone(), facts));
                     }
                     None => rows.gone.push(id.clone()),
                 }
+            }
+            judges.follow(tx, laid, &rows.entities)?;
+            if let Some(part) = &part {
+                rows.entities.iter_mut().for_each(|(_, facts)| part.cut(facts));
             }
             Ok(rows)
         });

@@ -26,8 +26,9 @@
 //!
 //! Where an entity lies is told as the server tells it: by the value the
 //! question orders by, or by when the server made the entity, and of two at
-//! one place by their ids ([`Cut`]). One that nobody here can place, a text
-//! say, may lie past the cut and is handed over.
+//! one place by their ids ([`Cut`]). One that only the host can place, by a
+//! text say, may lie past the cut and is handed over. One that nobody was
+//! told the making of has no place in a list by that, and 4 lets none in.
 //!
 //! An entity across a link is held to the same, and handed over besides when
 //! the answer says nothing of its link:
@@ -57,7 +58,7 @@ use instant_core::compact::{CompactDiff, Eid, SVal};
 use instant_core::paging::{Cursor, PageInfo};
 use rusqlite::params;
 
-use super::device::{key_of, namespace_of, Asked, Fact};
+use super::device::{key_of, namespace_of, Asked, Fact, Facts};
 use super::laid::{Laid, Waiting};
 use super::page::{place, place_of, Order, Place};
 use super::peer::Pieces;
@@ -387,6 +388,8 @@ struct Cut {
     before: Option<Option<(Place, Eid)>>,
     after: Option<Option<(Place, Eid)>>,
     descending: bool,
+    /// The rows stand by when the server made them, and not by a value.
+    by_making: bool,
 }
 
 /// Whether a row lies where a cut hides it.
@@ -418,12 +421,13 @@ impl Cut {
             before: info.has_previous_page.then(|| stands(&info.start_cursor)),
             after: info.has_next_page.then(|| stands(&info.end_cursor)),
             descending: descending.unwrap_or(false),
+            by_making: order.is_none() && descending.is_some(),
         })
     }
 
     /// Whether the entity `id`, which stands at `place`, lies past an end.
     fn hides(&self, id: &Eid, place: Option<Place>) -> Past {
-        let Some(place) = place else { return Past::Unsaid };
+        let Some(place) = place else { return if self.by_making { Past::No } else { Past::Unsaid } };
         let (first, last) = match self.descending {
             true => (&self.after, &self.before),
             false => (&self.before, &self.after),
@@ -542,11 +546,12 @@ impl Judged {
         }
     }
 
-    /// The same of an entity read by its id, whose facts are of `spaces`.
+    /// The same of an entity read by its id, whose facts are of `spaces`, by
+    /// itself and by what a read of the question found it from.
     fn judge_by_id(
         &mut self,
         tx: &mut Tx<'_>,
-        laid: &mut Laid,
+        laid: &Laid,
         id: &Eid,
         facts: &[Fact],
         spaces: &[&str],
@@ -567,7 +572,12 @@ impl Judged {
                 return Ok(true);
             }
         }
-        let from = self.newly_from(tx, laid, id, facts, spaces)?;
+        Ok(false)
+    }
+
+    /// The same of one that is not let in so, by what leads to it now.
+    fn judge_by_links(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, id: &Eid, facts: &[Fact]) -> Result<bool> {
+        let from = self.newly_from(tx, laid, id, facts, &spaces_of(facts))?;
         Ok(!from.is_empty() && self.judge(tx, laid, id, |_| Way::Links(from))?)
     }
 
@@ -840,11 +850,12 @@ impl JudgesById {
     }
 
     /// The read hands over the entity `id`, which holds `facts` under the
-    /// writes, `at` this place. Notes which questions leave it out.
+    /// writes, `at` this place. Notes which questions leave it out, for all
+    /// that is said of it without the others ([`JudgesById::follow`]).
     pub(super) fn look(
         &mut self,
         tx: &mut Tx<'_>,
-        laid: &mut Laid,
+        laid: &Laid,
         at: usize,
         id: &Eid,
         facts: &[Fact],
@@ -869,6 +880,26 @@ impl JudgesById {
             }
             if !judged.judge_by_id(tx, laid, id, facts, &spaces)? {
                 left_out.push(at);
+            }
+        }
+        Ok(())
+    }
+
+    /// The read hands over all of `entities`. One that was left out comes
+    /// with whatever is shown and leads to it, and others come with it: in
+    /// whatever order the host named them.
+    pub(super) fn follow(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, entities: &[(Eid, Facts)]) -> Result<()> {
+        for JudgeById { judged, left_out, .. } in &mut self.0 {
+            let Some(judged) = judged else { continue };
+            let mut before = usize::MAX;
+            while !left_out.is_empty() && left_out.len() < before {
+                before = left_out.len();
+                for at in std::mem::take(left_out) {
+                    let (id, facts) = &entities[at];
+                    if !judged.judge_by_links(tx, laid, id, facts)? {
+                        left_out.push(at);
+                    }
+                }
             }
         }
         Ok(())

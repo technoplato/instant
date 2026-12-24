@@ -625,6 +625,11 @@ impl Question {
                 (own.map(|fact| (2, fact.2 as f64)), made == Some("desc"))
             }
         };
+        // Nobody was told when the server made it, the host as little as
+        // the device: it lies past no end that goes by that.
+        if made.is_some() && stands.is_none() {
+            return false;
+        }
         let past = |end: &Option<End>, beyond: std::cmp::Ordering| {
             let Some((id, value, made)) = end else { return false };
             let edge = if self.order.is_some() { place(value) } else { Some((2, *made as f64)) };
