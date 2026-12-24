@@ -46,7 +46,20 @@ test tests::a_row_goes ... FAILED
 test tests::a_page_is_right - should panic ... FAILED
 
 failures:
+
+---- tests::a_row_goes stdout ----
+
+thread 'tests::a_row_goes' (7) panicked at crates/a/src/lib.rs:41:9:
+assertion `left == right` failed: the row is still there
+  left: 1
+ right: 0
+
+---- tests::a_page_is_right stdout ----
+note: test did not panic as expected
+
+failures:
     tests::a_row_goes
+    tests::a_page_is_right
 
 test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
 """
@@ -174,6 +187,9 @@ class OnLinux(unittest.TestCase):
         self.assertRegex(said, r"(?m)^ffi +ok ")
         self.assertIn("core: tests::a_row_goes\n", said)
         self.assertIn("core: tests::a_page_is_right - should panic\n", said)
+        # Why, too: the machine it ran on is gone by the time somebody reads this.
+        self.assertIn("    assertion `left == right` failed: the row is still there\n      left: 1\n", said)
+        self.assertIn("    note: test did not panic as expected\n", said)
 
     def test_code_that_does_not_build_says_where_and_is_not_run(self):
         errors = "error[E0308]: mismatched types\n   --> crates/a/src/lib.rs:7:5\nerror: could not compile `a`"
@@ -200,6 +216,21 @@ class OnLinux(unittest.TestCase):
         self.assertIn("a_test_that_waits_for_ever has been running", said)
 
     # That a test finds what it is there to find.
+
+    def test_a_suites_memory_is_what_its_own_processes_hold(self):
+        def process(pid, name, session, **holds):
+            folder = self.at / "proc" / str(pid)
+            folder.mkdir(parents=True)
+            (folder / "stat").write_text(f"{pid} ({name}) S 1 {pid} {session} 0 -1 4194560 1 2 3")
+            (folder / "status").write_text("".join(f"{key}:\t {kb} kB\n" for key, kb in holds.items()))
+
+        process(41, "cargo", 41, VmHWM=900, RssAnon=100, RssFile=700, RssShmem=0)
+        process(42, "a (test) 1 2", 41, VmHWM=5000, RssAnon=2000, RssFile=3000, RssShmem=50)
+        process(43, "somebody else's", 7, VmHWM=9000, RssAnon=8000, RssFile=0, RssShmem=0)
+        process(44, "a kernel's", 41)
+        (self.at / "proc" / "uptime").write_text("1")
+        self.assertEqual(linux.held_by(41, self.at / "proc"), 2150 * 1024)
+        self.assertEqual(linux.held_by(41, self.at / "no such folder"), 0)
 
     def test_a_fault_put_in_on_purpose_has_to_be_found(self):
         patch = self.at / "plant.patch"
@@ -270,6 +301,14 @@ class OnLinux(unittest.TestCase):
         self.assertEqual(code, 0, said)
         self.assertIn("cargo test --locked --no-fail-fast -p instant-core", said)
         self.assertFalse(self.work.exists())
+
+    def test_the_plan_names_what_has_to_fail_as_well(self):
+        patch = self.at / "plant.patch"
+        patch.write_text("plant core 1 2 -- -p a --lib\n\ndiff --git a/x b/x\n")
+        code, said = self.run_script("core", "--plan", "--plant", str(patch), "--red", f"{self.first} -p a -- b")
+        self.assertEqual(code, 0, said)
+        self.assertIn("core, each of the faults 1 2 found:\n    cargo test --locked --no-fail-fast -p a --lib\n", said)
+        self.assertIn(f"every test fails at {self.first[:9]}:\n    cargo test --locked --no-fail-fast -p a -- b", said)
 
     def test_a_suite_nobody_knows_is_refused_with_the_names_there_are(self):
         code, said = self.run_script("cores")

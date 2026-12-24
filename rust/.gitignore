@@ -3,3 +3,4 @@
 .trinity/state.json
 .env
 rust-instantdb-tui-app.json
+__pycache__/
