@@ -237,18 +237,33 @@ struct Layer {
     reads_the_store: bool,
 }
 
-/// How many changed entities a store notes between two readings of
-/// [`CompactStore::take_changes`]. A change of more is not one to patch an
-/// answer from: the query is run whole, which costs about the same.
+/// The fewest changed entities a store notes between two readings of
+/// [`CompactStore::take_changes`]: a small store notes this many whatever
+/// its size.
 pub const CHANGES_KEPT: usize = 64;
+
+/// How many changed entities a store of `entity_count` entities notes
+/// between two readings of [`CompactStore::take_changes`]: half of them,
+/// and never fewer than [`CHANGES_KEPT`]. Past that the store stops noting,
+/// and a kept answer is found whole.
+///
+/// The note of a change is the entity's triples as they were, shared, not
+/// copied: a store that notes half its entities holds no more than half of
+/// itself twice. Whether a burst the store did note is worth following is
+/// for the kept answer to say, which knows how many rows it keeps
+/// (`IncrementalQuery`).
+#[inline]
+pub fn adaptive_change_cap(entity_count: usize) -> usize {
+    (entity_count / 2).max(CHANGES_KEPT)
+}
 
 /// The entities that changed since a kept answer was last brought in step.
 #[derive(Default)]
 struct Changes {
     /// Each changed entity's triples as they were then (`None`: it had none).
     before: HashMap<Eid, Option<Datoms>>,
-    /// More than [`CHANGES_KEPT`] entities changed, or the store was rebuilt:
-    /// which ones is no longer known.
+    /// More than the adaptive cap of entities changed, or the store was
+    /// rebuilt: which ones is no longer known.
     lost: bool,
 }
 
@@ -261,11 +276,11 @@ impl Changes {
     }
 
     #[inline]
-    fn note(&mut self, id: &Eid, old: &Option<Datoms>) {
+    fn note(&mut self, id: &Eid, old: &Option<Datoms>, entity_count: usize) {
         if self.lost || self.before.contains_key(id) {
             return;
         }
-        if self.before.len() >= CHANGES_KEPT {
+        if self.before.len() >= adaptive_change_cap(entity_count) {
             self.lost = true;
             self.before.clear();
             return;
@@ -792,8 +807,9 @@ impl CompactStore {
                 recording.insert(id.clone(), old.clone());
             }
         }
+        let entity_count = self.entities.len();
         if let Some(changes) = &mut self.changes {
-            changes.note(id, &old);
+            changes.note(id, &old, entity_count);
         }
         self.relink(id, old.as_deref().unwrap_or(&[]), new.as_deref().unwrap_or(&[]));
         old
@@ -1497,7 +1513,7 @@ impl CompactStore {
     /// ([`super::query::IncrementalQuery`]), at the cost of what changed.
     ///
     /// Noting costs one lookup for an entity that changes, and stops by
-    /// itself past [`CHANGES_KEPT`] entities.
+    /// itself past [`adaptive_change_cap`] entities.
     pub fn watch_changes(&mut self) {
         self.changes = Some(Changes::default());
     }
@@ -1512,8 +1528,8 @@ impl CompactStore {
     /// (`None`: it had none). An entity that changed and changed back is
     /// named too; its triples now say so.
     ///
-    /// `None` when nothing was being noted, when more than [`CHANGES_KEPT`]
-    /// entities changed, or when the store was rebuilt: the caller reads the
+    /// `None` when nothing was being noted, when more entities changed than
+    /// [`adaptive_change_cap`] allows, or when the store was rebuilt: the caller reads the
     /// store whole and calls [`Self::watch_changes`] again.
     pub fn take_changes(&mut self) -> Option<Vec<(Eid, Option<Datoms>)>> {
         let changes = self.changes.as_mut()?;

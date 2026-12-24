@@ -341,8 +341,7 @@ struct RowWriter<'a> {
 }
 
 impl<'a> RowWriter<'a> {
-    fn put_row(&mut self, out: &mut Vec<u8>, rows: &'a Rows, at: usize) {
-        let row = &rows.rows[at];
+    fn put_row(&mut self, out: &mut Vec<u8>, rows: &'a Rows, row: &'a instant_core::compact::query::Row) {
         self.rows += 1;
         if row.id.with_str(|id| put_text16(out, id)).is_none() {
             // An id that is not a string: its JSON text names it.
@@ -351,7 +350,7 @@ impl<'a> RowWriter<'a> {
         }
         self.fields.clear();
         let (names, fields) = (&mut self.names, &mut self.fields);
-        rows.for_each_field(at, |name, value| {
+        rows.for_each_field_of(row, |name, value| {
             let index = names.index(name);
             match fields.iter_mut().find(|(held, _)| *held == index) {
                 Some(held) => held.1 = value,
@@ -369,7 +368,7 @@ impl<'a> RowWriter<'a> {
             out.extend_from_slice(&index.to_le_bytes());
             out.push(u8::from(child.singular));
             put_u32(out, child.rows.rows.len());
-            for nested in 0..child.rows.rows.len() {
+            for nested in &child.rows.rows {
                 self.put_row(out, &child.rows, nested);
             }
         }
@@ -452,8 +451,8 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
                 out.push(1);
                 put_u32(out, rows.rows.len());
                 put_page(out, result, collection);
-                for at in 0..rows.rows.len() {
-                    writer.put_row(out, rows, at);
+                for row in &rows.rows {
+                    writer.put_row(out, rows, row);
                 }
             }
             RowsChange::Delta {
@@ -472,7 +471,7 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
                 }
                 for position in inserted.iter().chain(updated) {
                     out.extend_from_slice(&position.to_le_bytes());
-                    writer.put_row(out, rows, *position as usize);
+                    writer.put_row(out, rows, &rows.rows[*position as usize]);
                 }
             }
         }

@@ -172,14 +172,25 @@ pub fn diff_rows(base: &Rows, new: &Rows) -> RowsChange {
     let mut inserted: Vec<u32> = Vec::new();
     let mut updated: Vec<u32> = Vec::new();
 
-    let mut prefix = 0;
-    while prefix < shared && base.rows[prefix].id == new.rows[prefix].id {
+    // Two answers of one kept query share every piece of rows no change
+    // touched. The rows of the pieces these two share from the start and
+    // from the end are the same rows: no row of them is read, so a change
+    // to one row of a long list costs the piece it is in, not the list.
+    let (same_start, same_end) = if same_fields {
+        let start = base.rows.shared_prefix(&new.rows);
+        (start, base.rows.shared_suffix(&new.rows).min(shared - start))
+    } else {
+        (0, 0)
+    };
+
+    let mut prefix = same_start;
+    while prefix < shared - same_end && base.rows[prefix].id == new.rows[prefix].id {
         if !new.row_shows_same(prefix, base, prefix, same_fields) {
             updated.push(prefix as u32);
         }
         prefix += 1;
     }
-    let mut suffix = 0;
+    let mut suffix = same_end;
     while suffix < shared - prefix
         && base.rows[base_len - 1 - suffix].id == new.rows[new_len - 1 - suffix].id
     {
@@ -245,7 +256,8 @@ pub fn diff_rows(base: &Rows, new: &Rows) -> RowsChange {
         );
     }
 
-    for k in 0..suffix {
+    // The rows of the suffix that are not in a shared piece.
+    for k in 0..suffix - same_end {
         if !new.row_shows_same(new_end + k, base, base_end + k, same_fields) {
             updated.push((new_end + k) as u32);
         }
