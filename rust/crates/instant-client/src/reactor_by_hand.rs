@@ -210,11 +210,24 @@ impl Device {
     /// What a host is handed of `scope`. One that uses a part of it is
     /// handed that part of the same ([`part_tests`]).
     pub async fn reads_scope(&self, scope: Scope) -> Rows {
-        let whole = self.reactor.device_read(scope.clone()).await.expect("read");
-        let fields = part_tests::a_choice(&whole);
+        let read = || async { self.reactor.device_read(scope.clone()).await.expect("read") };
+        let whole = read().await;
+        // A read that goes on from rows that are shown may come to one that
+        // leads to another of the rows it was given, which is shown from then
+        // on: the same read starts at that one too.
+        let mut stands = whole.clone();
+        while scope.asked.as_ref().is_some_and(|asked| asked.shown) {
+            let again = read().await;
+            let is_all = again.entities.len() == stands.entities.len();
+            stands = again;
+            if is_all {
+                break;
+            }
+        }
+        let fields = part_tests::a_choice(&stands);
         let named = part_tests::naming(&scope, &mut || Some(fields.clone()));
         let part = self.reactor.device_read(named).await.expect("read in part");
-        part_tests::hold(&whole, &fields, &BTreeSet::new(), &part, || format!("{scope:?}"));
+        part_tests::hold(&stands, &fields, &BTreeSet::new(), &part, || format!("{scope:?}"));
         whole
     }
 

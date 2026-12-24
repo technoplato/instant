@@ -507,6 +507,18 @@ fn expected<'a>(rows: &[&'a Row], page: &Json) -> Vec<&'a Row> {
     out
 }
 
+/// The rows a scope of the items finds by themselves, and must hand over of
+/// `all`, when it is read for a question.
+fn found_by_themselves<'r>(all: &'r [Row], scope: &Json, question: Option<&Question>) -> Vec<&'r Row> {
+    let of_it = |row: &&Row| match scope.get("where") {
+        Some(pair) => values_of(row, pair[0].as_str().expect("a name"), false).contains(&pair[1]),
+        None => true,
+    };
+    let let_in = |row: &&Row| question.is_none_or(|question| question.lets_in(row));
+    let roots: Vec<&Row> = all.iter().filter(of_it).filter(let_in).collect();
+    expected(&roots, &scope["page"])
+}
+
 /// The ids a scope of the items, and its links, must hand over of `all`,
 /// when it is read for a question: of the rows that question lets through.
 /// Each with whether a place of the scope leads to it that names no fields.
@@ -542,14 +554,8 @@ fn reached(all: &[Row], scope: &Json, question: Option<&Question>) -> BTreeMap<S
             }
         }
     }
-    let of_it = |row: &&Row| match scope.get("where") {
-        Some(pair) => values_of(row, pair[0].as_str().expect("a name"), false).contains(&pair[1]),
-        None => true,
-    };
-    let let_in = |row: &&Row| question.is_none_or(|question| question.lets_in(row));
-    let roots: Vec<&Row> = all.iter().filter(of_it).filter(let_in).collect();
     let mut into = BTreeMap::new();
-    across(all, &expected(&roots, &scope["page"]), scope, question, &mut into);
+    across(all, &found_by_themselves(all, scope, question), scope, question, &mut into);
     into
 }
 
@@ -699,16 +705,33 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
     assert!(paged.page.is_some(), "{scope}");
     let got = store.read(|tx| tx.device_read_for(&paged, &asking, waiting)).expect("read");
     let have: BTreeSet<String> = got.entities.iter().filter_map(|(id, _)| id.to_text()).collect();
-    if asked.is_some() {
+    if let Some(question) = asked {
         // What a read of the question handed over, one by its ids does too,
         // if it can tell. Of no entity it can.
         let can_tell = asking.spaces.as_ref().is_some_and(|spaces| spaces["items"] == Spoken::Of);
         let leaves_out = (can_tell || got.entities.is_empty()).then(Vec::new);
         let ids: Vec<Eid> = got.entities.iter().map(|(id, _)| id.clone()).collect();
-        let asked = [(KEY.to_string(), asking.upto)];
-        let again = store.read(|tx| tx.device_entities_for(&ids, None, &asked, waiting)).expect("read by ids");
+        let by_ids = [(KEY.to_string(), asking.upto)];
+        let again = store.read(|tx| tx.device_entities_for(&ids, None, &by_ids, waiting)).expect("read by ids");
         assert_eq!((again.gone, again.left_out), (Vec::new(), vec![leaves_out]), "{when}: {scope}");
         assert_eq!(again.entities, got.entities, "{when}: {scope}");
+        // And what the rows it found by themselves lead to, for a host that
+        // shows those: together all of it, and one of them no more.
+        let found: Vec<&str> = found_by_themselves(&all, scope, Some(question)).iter().map(|row| &*row.id).collect();
+        let mut leads_to = |these: &[&str]| -> BTreeSet<String> {
+            let mut part = scope.clone();
+            part["page"] = json!({"pred": {"in": "items/id", "vs": these, "one": true}});
+            part["asked"] = json!({"key": KEY, "shown": true});
+            let part = Scope::from_json(&part).expect("a scope");
+            let asking = Asking { upto: asking.upto, ..Asking::default() };
+            let read = store.read(|tx| tx.device_read_for(&part, &asking, waiting)).expect("read from what is shown");
+            read.entities.iter().filter_map(|(id, _)| id.to_text()).collect()
+        };
+        assert_eq!(leads_to(&found), have, "{when}, from {found:?}: {scope}");
+        if let Some(one) = found.first() {
+            let of_one = leads_to(&[*one]);
+            assert!(of_one.contains(*one) && of_one.is_subset(&have), "{when}, from {one}: {of_one:?}: {scope}");
+        }
     }
     if have != want {
         let in_one = |row: &&Row| have.contains(&row.id) != want.contains(&row.id);

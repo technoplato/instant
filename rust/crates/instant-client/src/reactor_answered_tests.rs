@@ -17,8 +17,8 @@ use super::by_hand::{
 };
 use super::tests::{fact, hello, note, temp_dir};
 use super::*;
-use crate::persist::device::{Facts, Follow};
-use crate::persist::page::{Order, Page, Pred, Scalar};
+use crate::persist::device::{namespace_of, Facts, Follow};
+use crate::persist::page::{Order, Page};
 use crate::protocol::ServerMessage;
 use crate::reactor::query_hash;
 use crate::reactor::tests::deliver;
@@ -855,6 +855,9 @@ async fn a_note_that_the_question_never_comes_to_leads_it_nowhere() {
     let rows = device.reads_by_id(vec![board(1)], vec![question.key()]).await;
     assert_eq!(shown(&rows), Vec::<u32>::new());
     assert_eq!(device.read(question.scope()).await, Vec::<u32>::new());
+    // Not even for a host that asks what the note leads to.
+    let its_board = what_these_lead_to("notes", &[note(7)], &[Follow::forward("notes/board")], &question.asks());
+    assert_eq!(device.read(its_board).await, Vec::<u32>::new());
 }
 
 /// A note is made here, on a board that the device knows from before, and is
@@ -921,6 +924,179 @@ async fn what_the_same_answer_links_to_again_is_named() {
     // Somebody has pinned it there again.
     device.answered(&pinned(), pins_are(&[1, 2]), 9).await;
     assert_eq!(device.told().await, Some(vec![2, 9]));
+}
+
+/// A board, the notes pinned to it, and the board each of those is on. Note 5
+/// is pinned to the board it is on: each leads to the other. The server's
+/// next answer holds neither. A write that pins note 2 to the board keeps the
+/// board, and note 5 with it, until it is taken back. The host is told of
+/// what the write touched, reads that again, and finds nothing there for the
+/// other's sake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_that_lead_to_each_other_do_not_keep_each_other() {
+    let question = Question::Round(1);
+    let both = || answer(vec![a_board(1, &[5]), placed(5, 1)], None);
+    let device = Device::new().await;
+    device.answered(&boards(), both(), 4).await;
+    device.answered(&question.asks(), both(), 5).await;
+    assert_eq!(device.read(question.scope()).await, [1, 5]);
+    let write = device.writes(json!([["add-triple", board(1), "boards/pins", note(2)]])).await;
+    device.answered(&question.asks(), answer(Vec::new(), None), 7).await;
+    let reads = |ids| device.reads_by_id(ids, vec![question.key()]);
+    assert_eq!(shown(&reads(vec![board(1), note(5)]).await), [1, 5]);
+    device.reactor.discard_waiting(&[write]).await.expect("taken back");
+    assert_eq!(shown(&reads(vec![board(1), note(2)]).await), Vec::<u32>::new());
+    assert_eq!(shown(&reads(vec![note(5)]).await), Vec::<u32>::new());
+    assert_eq!(device.read(question.scope()).await, Vec::<u32>::new());
+}
+
+/// Note 5 is shown for the sake of the board it was pinned to, and the board
+/// it is on for the note's. Then another device takes the pin off: the board
+/// it was pinned to is shown still, and leads to neither any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_is_led_to_no_longer_leads_nowhere() {
+    let question = Question::Round(1);
+    let called_the_same = || says(&board(3), vec![("boards/name", json!(1))]);
+    let all = |pins: &[u32]| answer(vec![a_board(1, pins), placed(5, 3), called_the_same()], None);
+    let device = Device::new().await;
+    device.answered(&boards(), all(&[5]), 4).await;
+    device.answered(&question.asks(), all(&[5]), 5).await;
+    assert_eq!(device.read(question.scope()).await, [1, 3, 5]);
+    device.writes(json!([["add-triple", board(1), "boards/pins", note(2)]])).await;
+    device.answered(&question.asks(), answer(Vec::new(), None), 7).await;
+    let reads = |ids| device.reads_by_id(ids, vec![question.key()]);
+    assert_eq!(shown(&reads(vec![board(1), board(3), note(5)]).await), [1, 3, 5]);
+    device.answered(&boards(), all(&[]), 8).await;
+    assert_eq!(shown(&reads(vec![board(3)]).await), Vec::<u32>::new());
+    assert_eq!(shown(&reads(vec![board(1), board(3), note(5)]).await), [1]);
+}
+
+// ---------------------------------------------------------------------------
+// Beyond the row a link leads to
+// ---------------------------------------------------------------------------
+
+/// Links as a host says them.
+fn said(follow: &[Follow]) -> Value {
+    let link = |link: &Follow| {
+        json!({"attr": link.attr, "reverse": link.reverse, "filter": link.for_filter, "follow": said(&link.follow)})
+    };
+    follow.iter().map(link).collect()
+}
+
+/// What the rows `ids` of `space` lead to by `follow`, for a host that shows
+/// those rows for the question already.
+fn what_these_lead_to(space: &str, ids: &[String], follow: &[Follow], question: &Value) -> Scope {
+    let these = json!({"in": format!("{space}/id"), "vs": ids, "one": true});
+    let asked = json!({"key": query_hash(question), "shown": true});
+    let scope = json!({"ns": space, "follow": said(follow), "page": {"pred": these}, "asked": asked});
+    Scope::from_json(&scope).expect("a scope")
+}
+
+/// My notes, the board of each, and what is pinned to that. A note of mine is
+/// put on a board that has lain here all along with its pins. The write names
+/// the note and the board. Nobody names the pins, of which nothing changed:
+/// the host reads them for the board it is handed, and for no board that the
+/// question does not come to. What it knew of the question it knows still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_lies_beyond_a_new_link_is_read_for_the_row_it_leads_to() {
+    let question = json!({"notes": {"$": {"where": {"owner": "me"}}, "board": {"pins": {"$": {"fields": ["at"]}}}}});
+    let its_pins = [Follow::forward("boards/pins")];
+    let to_its_pins = Follow::forward("notes/board").then(its_pins[0].clone());
+    let mine = Scope::of("notes").with("notes/owner", json!("me")).following(to_its_pins);
+    let device = Device::new().await;
+    device.answered(&pinned(), pins_are(&[7]), 4).await;
+    device.answered(&question, answer(vec![of_mine(1)], None), 5).await;
+    assert_eq!(device.read(mine.for_question(&query_hash(&question), None)).await, [1]);
+    let pins = || device.read(what_these_lead_to("boards", &[board(9)], &its_pins, &question));
+    assert_eq!(pins().await, Vec::<u32>::new());
+    device.told().await;
+
+    let write = device.writes(json!([["add-triple", note(1), "notes/board", board(9)]])).await;
+    assert_eq!(device.told().await, Some(vec![1, 9]));
+    let reads = |ids: Vec<String>| device.reads_by_id(ids, vec![query_hash(&question)]);
+    assert_eq!(shown(&reads(vec![note(1), board(9)]).await), [1, 9]);
+    assert_eq!(pins().await, [7, 9]);
+    let all = || reads(vec![note(7), board(9), note(1)]);
+    assert_eq!(shown(&all().await), [1, 7, 9]);
+    device.reactor.discard_waiting(&[write]).await.expect("taken back");
+    assert_eq!(shown(&all().await), [1]);
+}
+
+/// A host reads by its id what a note of mine leads to. That does not say
+/// which notes the question asks for: a note of another's, put on a board
+/// here, brings no board into a list of mine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_of_what_a_row_leads_to_does_not_say_what_is_asked_for() {
+    let question = json!({"notes": {"$": {"where": {"owner": "me"}}, "board": {}}});
+    let its_board = [Follow::forward("notes/board")];
+    let mine = Scope::of("notes").with("notes/owner", json!("me")).following(its_board[0].clone());
+    let on = |n: u32, owner: &str, on: Option<u32>| {
+        let mut facts = vec![("notes/owner", json!(owner))];
+        facts.extend(on.map(|on| ("notes/board", json!(board(on)))));
+        says(&note(n), facts)
+    };
+    let device = Device::new().await;
+    device.knows_all(vec![on(5, "them", None)], 3).await;
+    device.answered(&boards(), answer(vec![a_board(8, &[]), a_board(9, &[])], None), 4).await;
+    device.answered(&question, answer(vec![on(1, "me", Some(8)), a_board(8, &[])], None), 5).await;
+    assert_eq!(device.read(mine.for_question(&query_hash(&question), None)).await, [1, 8]);
+    assert_eq!(device.read(what_these_lead_to("notes", &[note(1)], &its_board, &question)).await, [1, 8]);
+    device.writes(json!([["add-triple", note(5), "notes/board", board(9)]])).await;
+    let rows = device.reads_by_id(vec![board(9)], vec![query_hash(&question)]).await;
+    assert_eq!(shown(&rows), Vec::<u32>::new());
+}
+
+/// My notes and hers, each with its board. A host reads them by whose they
+/// are, mine first. The question asks for both, and a board comes with a note
+/// made here, whosever that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_that_is_read_by_several_values_asks_for_the_rows_of_each() {
+    let question = json!({"notes": {"$": {"where": {"owner": {"$in": ["me", "her"]}}}, "board": {}}});
+    let whose = |owner: &str| {
+        let notes = Scope::of("notes").with("notes/owner", json!(owner)).following(Follow::forward("notes/board"));
+        notes.for_question(&query_hash(&question), None)
+    };
+    for owner in ["me", "her"] {
+        let device = Device::new().await;
+        device.answered(&boards(), answer(vec![a_board(9, &[])], None), 4).await;
+        device.answered(&question, answer(Vec::new(), None), 5).await;
+        assert_eq!(device.read(whose("me")).await, Vec::<u32>::new());
+        assert_eq!(device.read(whose("her")).await, Vec::<u32>::new());
+        let made = json!([
+            ["add-triple", note(1), "notes/id", note(1)],
+            ["add-triple", note(1), "notes/owner", owner],
+            ["add-triple", note(1), "notes/board", board(9)],
+        ]);
+        device.writes(made).await;
+        let rows = device.reads_by_id(vec![note(1), board(9)], vec![query_hash(&question)]).await;
+        assert_eq!(shown(&rows), [1, 9], "the note is for {owner}");
+    }
+}
+
+/// My first note by its text, with its board. Where a text stands is for the
+/// host to say, so a note of mine that the answer does not hold may lie past
+/// the end of it, and is shown. Its board is shown with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_may_lie_past_the_end_leads_to_what_it_links_to() {
+    let question = json!({"notes": {
+        "$": {"where": {"owner": "me"}, "order": {"text": "asc"}, "limit": 1},
+        "board": {},
+    }});
+    let by_its_text = Order { attr: "notes/text".to_string(), descending: false, one: true };
+    let mine = Scope::of("notes").with("notes/owner", json!("me")).following(Follow::forward("notes/board"));
+    let on = |n: u32, on: u32| {
+        let text = json!(format!("note {n}"));
+        says(&note(n), vec![("notes/owner", json!("me")), ("notes/text", text), ("notes/board", json!(board(on)))])
+    };
+    let device = Device::new().await;
+    device.answered(&boards(), answer(vec![a_board(8, &[]), a_board(9, &[])], None), 3).await;
+    device.knows_all(vec![on(1, 8), on(2, 9)], 4).await;
+    let end = json!([note(1), "notes/text", "note 1", 1]);
+    let page = json!({"start-cursor": end, "end-cursor": end, "has-next-page?": true, "has-previous-page?": false});
+    device.answered(&question, answer(vec![on(1, 8), a_board(8, &[])], Some(page)), 5).await;
+    assert_eq!(device.read(mine.for_question(&query_hash(&question), Some(by_its_text))).await, [1, 2, 8, 9]);
+    let rows = device.reads_by_id(vec![board(9), note(2)], vec![query_hash(&question)]).await;
+    assert_eq!(shown(&rows), [2, 9]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1147,6 +1323,8 @@ enum Question {
     MyPins,
     /// A board, the notes pinned to it, and the board each of those is on.
     Round(u32),
+    /// A board, the notes on it, and the boards each of those is pinned to.
+    Elsewhere(u32),
 }
 
 impl Question {
@@ -1177,6 +1355,10 @@ impl Question {
                 "$": {"where": {"name": n}},
                 "pins": {"$": {"fields": ["at"]}, "board": {}},
             }}),
+            Question::Elsewhere(n) => json!({"boards": {
+                "$": {"where": {"name": n}},
+                "notes": {"$": {"fields": ["at"]}, "pinnedTo": {}},
+            }}),
         }
     }
 
@@ -1206,17 +1388,12 @@ impl Question {
                 let called = Scope::of("boards").with("boards/name", json!(n));
                 (called.following(its_pins.then(its_board)), None)
             }
+            Question::Elsewhere(n) => {
+                let called = Scope::of("boards").with("boards/name", json!(n));
+                (called.following(Follow::reverse("notes/board").then(Follow::reverse("boards/pins"))), None)
+            }
         };
         scope.for_question(&self.key(), order)
-    }
-
-    /// Whether it asks for the entity by itself, going by what it holds.
-    fn asks_for(&self, id: &str, facts: &Facts) -> bool {
-        let scope = self.scope();
-        let holds = |attr: &str, value: &instant_core::value::Value| {
-            facts.iter().any(|fact| &*fact.attr == attr && fact.value.eq_value(value))
-        };
-        is_board(id) == (scope.ns == "boards") && scope.filter.is_none_or(|(attr, value)| holds(&attr, &value))
     }
 
     /// Its answer is a page.
@@ -1239,7 +1416,7 @@ impl Question {
             Question::Pinned => &["boards/name", "boards/pins", "notes/at"],
             Question::OnBoards | Question::MyPins => &["boards/name", "notes/at"],
             Question::WithMine => &["boards/name"],
-            Question::Round(_) => &["boards/name", "notes/at", "notes/board"],
+            Question::Round(_) | Question::Elsewhere(_) => &["boards/name", "notes/at", "notes/board"],
         }
     }
 
@@ -1275,7 +1452,9 @@ impl Question {
     fn boards(&self, world: &World) -> Vec<u32> {
         let boards = world.boards.keys().copied();
         match self {
-            Question::Round(n) => boards.filter(|board| board == n && !world.nameless.contains(board)).collect(),
+            Question::Round(n) | Question::Elsewhere(n) => {
+                boards.filter(|board| board == n && !world.nameless.contains(board)).collect()
+            }
             Question::WithMine => boards.filter(|board| !self.across(world, *board).is_empty()).collect(),
             _ => boards.collect(),
         }
@@ -1284,7 +1463,7 @@ impl Question {
     /// The notes across a board's link.
     fn across(&self, world: &World, board: u32) -> Vec<u32> {
         match self {
-            Question::OnBoards => {
+            Question::OnBoards | Question::Elsewhere(_) => {
                 world.notes.iter().filter(|(_, note)| note.on == Some(board)).map(|(n, _)| *n).collect()
             }
             _ => {
@@ -1308,7 +1487,12 @@ impl Question {
                 };
                 self.notes(world).0.iter().map(line).collect()
             }
-            Question::OnBoards | Question::Pinned | Question::WithMine | Question::MyPins | Question::Round(_) => {
+            Question::OnBoards
+            | Question::Pinned
+            | Question::WithMine
+            | Question::MyPins
+            | Question::Round(_)
+            | Question::Elsewhere(_) => {
                 let mut lines = Vec::new();
                 for board in self.boards(world) {
                     lines.push(format!("board {board}"));
@@ -1317,6 +1501,9 @@ impl Question {
                         lines.push(format!("board {board}: note {n} at {at}"));
                         let on = on.filter(|on| matches!(self, Question::Round(_)) && world.boards.contains_key(on));
                         lines.extend(on.map(|on| format!("board {board}: note {n} is on board {on}")));
+                        let pinned = world.boards.iter().filter(|(_, pins)| pins.contains(&n));
+                        let pinned = pinned.filter(|_| matches!(self, Question::Elsewhere(_)));
+                        lines.extend(pinned.map(|(to, _)| format!("board {board}: note {n} is pinned to board {to}")));
                     }
                 }
                 lines
@@ -1336,11 +1523,24 @@ impl Question {
     /// is among those: the board's row keeps it, as an earlier answer or a
     /// write of this device's said it, until an answer says all of the
     /// board's links. The note across it is shown only where the answer holds
-    /// that note for another board's sake.
+    /// that note for another board's sake. So it is when the link is read from
+    /// the note's side: of the board's links the answer says those that lead
+    /// to the notes it holds, and shown is a board that it holds.
     fn may_keep(&self, line: &str, right: &[String]) -> bool {
-        let Some((board, note)) = line.split_once(": ").filter(|_| *self == Question::MyPins) else { return false };
-        let elsewhere = |right: &String| right.split_once(": ").is_some_and(|(_, there)| there == note);
-        right.iter().any(|right| right == board) && right.iter().any(elsewhere)
+        let Some((board, there)) = line.split_once(": ") else { return false };
+        match self {
+            Question::MyPins => {
+                let elsewhere = |right: &String| right.split_once(": ").is_some_and(|(_, other)| other == there);
+                right.iter().any(|right| right == board) && right.iter().any(elsewhere)
+            }
+            Question::Elsewhere(_) => {
+                let Some((note, to)) = there.split_once(" is pinned to ") else { return false };
+                let is_on_it = |right: &String| right.starts_with(&format!("{board}: {note} at "));
+                let is_held = |right: &String| right == to || right.ends_with(&format!(" is pinned to {to}"));
+                right.iter().any(is_on_it) && right.iter().any(is_held)
+            }
+            _ => false,
+        }
     }
 
     /// The server's answer to it.
@@ -1383,13 +1583,19 @@ impl Question {
                 }
                 answer(rows, None)
             }
-            Question::OnBoards | Question::Pinned | Question::WithMine | Question::MyPins | Question::Round(_) => {
+            Question::OnBoards
+            | Question::Pinned
+            | Question::WithMine
+            | Question::MyPins
+            | Question::Round(_)
+            | Question::Elsewhere(_) => {
                 let mut rows = Vec::new();
                 for on in self.boards(world) {
                     let there = self.across(world, on);
                     // Where the link is held at the board, it says those it
                     // was followed to, and no others.
-                    rows.push(a_board(on, if *self == Question::OnBoards { &[] } else { &there }));
+                    let says_no_pins = matches!(self, Question::OnBoards | Question::Elsewhere(_));
+                    rows.push(a_board(on, if says_no_pins { &[] } else { &there }));
                     for n in &there {
                         let (id, its_board) = (note(*n), world.notes[n].on);
                         match self {
@@ -1404,6 +1610,10 @@ impl Question {
                         }
                         if let (Question::Round(_), Some(on)) = (self, its_board) {
                             rows.push(a_board(on, &[]));
+                        }
+                        if let Question::Elsewhere(_) = self {
+                            let pinned = world.boards.iter().filter(|(_, pins)| pins.contains(n));
+                            rows.extend(pinned.map(|(to, _)| a_board(*to, &[*n])));
                         }
                     }
                 }
@@ -1494,18 +1704,53 @@ impl Server {
     }
 }
 
+/// Where a question comes to rows of a namespace, and by which links it goes
+/// on from there.
+struct Place {
+    space: String,
+    follow: Vec<Follow>,
+}
+
+/// Every such place: that of the rows it asks for by themselves, and the far
+/// end of each link.
+fn places(scope: &Scope) -> Vec<Place> {
+    fn across(follow: &[Follow], all: &mut Vec<Place>) {
+        for link in follow {
+            let space = match (&*link.attr, link.reverse) {
+                ("notes/board", false) => "boards",
+                ("boards/pins", false) => "notes",
+                (attr, _) => namespace_of(attr),
+            };
+            all.push(Place { space: space.to_string(), follow: link.follow.clone() });
+            across(&link.follow, all);
+        }
+    }
+    let mut all = vec![Place { space: scope.ns.clone(), follow: scope.follow.clone() }];
+    across(&scope.follow, &mut all);
+    all
+}
+
+fn space_of(id: &str) -> &'static str {
+    if is_board(id) {
+        "boards"
+    } else {
+        "notes"
+    }
+}
+
 /// A screen: it reads the device's rows for its question when it opens, and
 /// from then on what it is told to read again. It holds what those reads
 /// handed over, and draws from that.
 ///
-/// A row that comes into its list may link to rows that did not change, and
-/// it alone is named then. So a host reads what a row links to, once, when
-/// the row comes.
+/// A row that comes to a screen may link to rows that did not change, and it
+/// alone is named then. So a host reads what a row leads to, once, when the
+/// row comes: a row that the question asks for, or one across a link that
+/// other links go on from.
 struct Screen {
     question: Question,
     held: BTreeMap<String, Facts>,
-    /// The rows the question asks for by themselves that were read with what
-    /// they link to.
+    /// The rows that were read with what they lead to, from every place at
+    /// which the question may come to them.
     followed: BTreeSet<String>,
 }
 
@@ -1525,22 +1770,23 @@ impl Screen {
         Screen::of(question, by_text(rows))
     }
 
-    fn of(question: Question, held: BTreeMap<String, Facts>) -> Screen {
-        let mut screen = Screen { question, followed: BTreeSet::new(), held };
-        screen.followed = screen.not_followed(screen.held.iter()).into_iter().collect();
+    fn of(question: Question, read: BTreeMap<String, Facts>) -> Screen {
+        let mut screen = Screen { question, followed: BTreeSet::new(), held: BTreeMap::new() };
+        screen.holds(read);
         screen
     }
 
-    /// Of these rows, the ones the question asks for by themselves and that
-    /// were not read with what they link to. When its links lead back to its
-    /// own rows, nobody can say how one was come to: each is read again.
-    fn not_followed<'r>(&self, rows: impl Iterator<Item = (&'r String, &'r Facts)>) -> Vec<String> {
-        if self.question.scope().follow.is_empty() {
-            return Vec::new();
-        }
-        let comes_back = matches!(self.question, Question::Round(_));
-        let own = rows.filter(|(id, facts)| self.question.asks_for(id, facts));
-        own.map(|(id, _)| id.clone()).filter(|id| comes_back || !self.followed.contains(id)).collect()
+    /// A read went on from each of these rows, from the place it came to it
+    /// at. When the question comes to such rows at several, and does not go on
+    /// from each alike, nobody can say from which it did.
+    fn holds(&mut self, read: BTreeMap<String, Facts>) {
+        let places = places(&self.question.scope());
+        let is_alike = |id: &&String| {
+            let mut there = places.iter().filter(|place| place.space == space_of(id)).map(|place| &place.follow);
+            there.next().is_none_or(|first| there.all(|other| other == first))
+        };
+        self.followed.extend(read.keys().filter(is_alike).cloned());
+        self.held.extend(read);
     }
 
     async fn hears(&mut self, changed: &DeviceChanged, device: &Device) {
@@ -1584,16 +1830,15 @@ impl Screen {
             self.held.remove(id);
             self.followed.remove(id);
         }
-        let new = self.not_followed(rows.iter());
+        let new: Vec<String> = rows.keys().filter(|id| !self.followed.contains(*id)).cloned().collect();
         self.held.extend(rows);
-        if new.is_empty() {
-            return;
+        for Place { space, follow } in places(&self.question.scope()) {
+            let there: Vec<String> = new.iter().filter(|id| space_of(id) == space).cloned().collect();
+            if !follow.is_empty() && !there.is_empty() {
+                let led_to = what_these_lead_to(&space, &there, &follow, &self.question.asks());
+                self.holds(by_text(device.reads_scope(led_to).await));
+            }
         }
-        let scope = self.question.scope();
-        let attr = format!("{}/id", scope.ns);
-        let these = Pred::In { attr, values: new.iter().cloned().map(Scalar::Text).collect(), one: true };
-        let read = device.reads_scope(scope.paged(Page { pred: Some(these), ..Page::default() })).await;
-        self.held.extend(by_text(read));
         self.followed.extend(new);
     }
 
@@ -1790,7 +2035,7 @@ impl Story {
 
     async fn a_screen_opens(&mut self) {
         let board = self.rng.of(&self.boards).unwrap_or(1);
-        let question = match self.rng.below(14) {
+        let question = match self.rng.below(15) {
             0..=1 => Question::Mine,
             2..=3 => Question::Page { most: self.rng.below(3) as usize + 1, last: self.rng.one_in(2) },
             4..=5 => Question::Made { most: self.rng.below(3) as usize + 1, last: self.rng.one_in(2) },
@@ -1801,6 +2046,7 @@ impl Story {
             10 => Question::WithMine,
             11 => Question::MyPins,
             12 => Question::Round(board),
+            13 => Question::Elsewhere(board),
             _ => Question::One(self.rng.of(&self.notes).unwrap_or(1)),
         };
         if self.screens.iter().any(|screen| screen.question == question) {

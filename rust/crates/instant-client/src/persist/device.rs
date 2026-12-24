@@ -155,6 +155,22 @@ pub struct Asked {
     pub order: Option<Order>,
     /// Nobody goes on from what the read hands over ([`Scope::once`]).
     pub once: bool,
+    /// The host shows the rows the scope itself names already, and reads what
+    /// they lead to: a row that a read by its id said to be shown may link to
+    /// rows that did not change, and it alone is named then.
+    ///
+    /// ```text
+    ///   {notes: {board: {pins: {}}}}     note 1 is put on board 9
+    ///
+    ///   named, and read by their ids     note 1, board 9
+    ///   read of board 9, and shown       what is pinned to it
+    /// ```
+    ///
+    /// Such rows may be of any place of the question. So the scope says
+    /// neither what the question asks for by itself nor by which links it
+    /// goes on, and one of them that the question does not show after all
+    /// leads nowhere.
+    pub shown: bool,
 }
 
 /// A link to read across, from the entities one level up.
@@ -215,7 +231,16 @@ impl Scope {
 
     /// Read for the question kept under `key`, which orders by `order`.
     pub fn for_question(mut self, key: &str, order: Option<Order>) -> Scope {
-        self.asked = Some(Asked { key: key.to_string(), order, once: false });
+        self.asked = Some(Asked { key: key.to_string(), order, once: false, shown: false });
+        self
+    }
+
+    /// The host shows the rows the scope itself names, and reads what they
+    /// lead to ([`Asked::shown`]).
+    pub fn of_shown(mut self) -> Scope {
+        if let Some(asked) = &mut self.asked {
+            asked.shown = true;
+        }
         self
     }
 
@@ -252,8 +277,10 @@ impl Scope {
     /// ([`Scope::fields`]); with `"only": "ids"` the read hands over which
     /// entities, and no fact of them. `"asked": {"key": .., "order":
     /// ..}` is the question it is for, with the order the question states,
-    /// if any; a read made once says `"once": true` there ([`Scope::once`]).
-    /// A link read only to filter by says `"filter": true`.
+    /// if any; a read made once says `"once": true` there ([`Scope::once`]),
+    /// and one of what rows that are shown lead to `"shown": true`
+    /// ([`Asked::shown`]). A link read only to filter by says `"filter":
+    /// true`.
     pub fn from_json(json: &serde_json::Value) -> Option<Scope> {
         let filter = match json.get("where") {
             None | Some(serde_json::Value::Null) => None,
@@ -270,10 +297,12 @@ impl Scope {
             fields: fields_of(json),
             only_ids: json.get("only").and_then(|only| only.as_str()) == Some("ids"),
             asked: json.get("asked").and_then(|asked| {
+                let says = |what: &str| asked.get(what).and_then(|says| says.as_bool()).unwrap_or(false);
                 Some(Asked {
                     key: asked.get("key")?.as_str()?.to_string(),
                     order: asked.get("order").and_then(Order::from_json),
-                    once: asked.get("once").and_then(|once| once.as_bool()).unwrap_or(false),
+                    once: says("once"),
+                    shown: says("shown"),
                 })
             }),
         })
