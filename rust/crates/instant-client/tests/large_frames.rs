@@ -72,8 +72,17 @@ async fn a_message_over_the_limit_is_counted_and_stays_the_last_error_across_rec
     // The answer is refused; the client connects again and is refused again.
     let mut live = client.liveness().await;
     for _ in 0..200 {
-        if live.counters.messages_over_limit >= 2 && live.status == ConnectionStatus::Authenticated
-        {
+        if live.counters.messages_over_limit >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        live = client.liveness().await;
+    }
+    // From here the answer is a small one, so the next session stays up. One
+    // that is refused again lasts less than a look can be sure to meet.
+    mock.put("todos", "big", json!({"title": "small"}));
+    for _ in 0..200 {
+        if live.status == ConnectionStatus::Authenticated {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;

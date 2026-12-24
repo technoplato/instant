@@ -285,6 +285,9 @@ impl Mock {
     }
 
     async fn serve_conn(&self, tcp: tokio::net::TcpStream, opts: Opts) {
+        // Before the handshake is answered: a test that sees its client
+        // connected may send an order at once.
+        let mut ctl_rx = self.ctl.subscribe();
         let ws = match tokio_tungstenite::accept_async(tcp).await {
             Ok(ws) => ws,
             Err(_) => return,
@@ -302,7 +305,6 @@ impl Mock {
             s.conns.len() - 1
         };
         let (mut write, mut read) = ws.split();
-        let mut ctl_rx = self.ctl.subscribe();
         let (delayed_tx, mut delayed_rx) = tokio::sync::mpsc::unbounded_channel::<(bool, Value)>();
         let mut authed = opts.init_delay.is_zero() && !opts.drop_init_ok;
         let mut subs: Vec<Value> = vec![];
