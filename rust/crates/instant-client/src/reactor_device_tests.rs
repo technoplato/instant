@@ -453,6 +453,32 @@ async fn a_new_write_is_laid_once_whatever_waits_and_however_many_scopes_are_rea
     );
 }
 
+/// A board whose count changes with every note while nothing is sent: the
+/// sixtieth change is read for no more than the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_one_row_costs_the_same_however_many_of_its_changes_wait() {
+    const LINKS: u32 = 600;
+    let (reactor, durable) = with_no_server(of_boards_and_drafts()).await;
+    let mut board = vec![fact("boards/id", json!(BOARD)), fact("boards/count", json!(0))];
+    board.extend((0..LINKS).map(|n| fact("boards/notes", json!(note(n)))));
+    reactor.take_rows(vec![(Eid::of(BOARD), board)]).await.expect("the device's rows");
+
+    let mut cost = Vec::new();
+    for n in 1..=60 {
+        let change = json!([["add-triple", BOARD, "boards/count", n]]);
+        reactor.enqueue_write(change).await.expect("a write that waits");
+        let (named, _, read) = read_after(&reactor, &durable, &[BOARD.to_string()]).await;
+        let facts = &named.entities[0].1;
+        let count = facts.iter().find(|fact| &*fact.attr == "boards/count").expect("a count");
+        assert_eq!(count.value.to_json(), json!(n), "the newest change is the one read");
+        assert_eq!(count_of(&named, "boards/notes") as u32, LINKS);
+        cost.push(read);
+    }
+    let twenty = |from: usize| cost[from..from + 20].iter().sum::<u64>();
+    let (first, last) = (twenty(0), twenty(40));
+    assert!(last * 10 <= first * 11, "twenty changes cost {first} triples, and twenty behind forty more cost {last}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_that_leaves_is_taken_off_what_it_named_and_nothing_else() {
     let (reactor, durable, waiting) = with_many_waiting().await;
