@@ -56,8 +56,8 @@ use instant_client::persist::{
 use instant_client::{
     Answered, Cause, ClientOptions, ConnectionConfig, ConnectionEvent, ConnectionStatus, Durability, Durable,
     DurableOptions, Failure, HostCommand, HostSocketDriver, HostSockets, Interruption, MutationError, PageInfo,
-    PageLimit, PatchLog, QueryData, QueryState, QueuedWrite, Reactor, RefusedSummary, Retention, ServerAnswer,
-    WhenFull,
+    PageLimit, PatchLog, QueryData, QueryFailure, QueryState, QueuedWrite, Reactor, RefusedSummary, Retention,
+    ServerAnswer, WhenFull,
 };
 use instant_core::compact::Eid;
 use tokio::runtime::Runtime;
@@ -312,9 +312,36 @@ pub enum FfiAnswer {
     },
     /// It failed or refused the question. The client does not ask again for
     /// this reader.
-    Failed { why: FfiFailure, message: String },
+    Failed { why: FfiQueryFailure },
     /// The store was closed first.
     Closed,
+}
+
+/// Why the server did not answer a question, in all its words.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiQueryFailure {
+    pub means: FfiFailure,
+    pub message: String,
+    pub status: Option<i64>,
+    /// Its `type`: `permission-denied`, `validation-failed`…
+    pub server_type: Option<String>,
+    /// What it says of the cause, as JSON.
+    pub hint: Option<String>,
+    /// What the server's own records name its answer by.
+    pub trace_id: Option<String>,
+}
+
+impl From<&QueryFailure> for FfiQueryFailure {
+    fn from(why: &QueryFailure) -> FfiQueryFailure {
+        FfiQueryFailure {
+            means: why.means.into(),
+            message: why.message.clone(),
+            status: why.status,
+            server_type: why.server_type.clone(),
+            hint: why.hint.as_ref().map(|hint| hint.to_string()),
+            trace_id: why.trace_id.clone(),
+        }
+    }
 }
 
 /// What the server's word on a question it did not answer means.
@@ -356,7 +383,7 @@ impl FfiAnswer {
                 wire::encode_device_rows(&entities, &mut rows);
                 FfiAnswer::Rows { rows, page_info: key.and_then(|key| answer.page_info(key)).map(Into::into) }
             }
-            Some(Err(why)) => FfiAnswer::Failed { why: why.means.into(), message: why.message.clone() },
+            Some(Err(why)) => FfiAnswer::Failed { why: (&*why).into() },
             None => FfiAnswer::Closed,
         }
     }

@@ -52,9 +52,17 @@ extension FfiStore {
     }
     switch answer {
     case let .rows(rows, pageInfo): return try ServerAnswer(rows: DeviceRows(decoding: rows), pageInfo: pageInfo)
-    case let .failed(why, message): throw QueryFailure(QueryFailure.Meaning(why), message: message)
+    case let .failed(why): throw QueryFailure(why)
     case .closed: throw FfiError.Unavailable(message: "the store was closed")
     }
+  }
+}
+
+extension QueryFailure {
+  public init(_ why: FfiQueryFailure) {
+    self.init(
+      Meaning(why.means), message: why.message, status: why.status, serverType: why.serverType, hint: why.hint,
+      traceID: why.traceId)
   }
 }
 

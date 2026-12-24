@@ -69,7 +69,11 @@ import Testing
     // Before there were any: there is nothing to show beside it.
     let first = try readPatch(try fixture("failed-v1.iqp"))
     #expect((first.kind, first.epoch, first.version) == (.whole, 8, 1))
-    #expect(first.failure == QueryFailure(.permissionDenied, message: "Permission denied: not perms-pass?"))
+    #expect(
+      first.failure
+        == QueryFailure(
+          .permissionDenied, message: "Permission denied: not perms-pass?", status: 400,
+          serverType: "permission-denied", hint: #"{"expected":"perms-pass?"}"#, traceID: "a-trace"))
     #expect(first.collections.isEmpty)
   }
 

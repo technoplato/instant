@@ -697,10 +697,7 @@ mod tests {
 
     #[test]
     fn a_failure_is_a_version_of_its_own_and_changes_no_row() {
-        let why = Arc::new(QueryFailure {
-            means: Failure::Transient,
-            message: "the database is restarting".into(),
-        });
+        let why = Arc::new(QueryFailure::new(Failure::Transient, "the database is restarting"));
         let mut world = World::new();
         let mut log = PatchLog::new();
         // Failed before there was anything to show.

@@ -16,10 +16,10 @@
 //!   text16 := u16 length, UTF-8
 //! ```
 //!
-//! **A patch** (`IQP3`): how a query's rows changed since a version.
+//! **A patch** (`IQP4`): how a query's rows changed since a version.
 //!
 //! ```text
-//!   u32 "IQP3"
+//!   u32 "IQP4"
 //!   u8  kind         1 every row, 2 a delta
 //!   u8  flags        bit 0: the server sent these rows in this session
 //!                    bit 1: no server ever answered the query: the rows are
@@ -35,7 +35,9 @@
 //!   with bit 2: u8 what the failure means (1 a permission rule refused the
 //!               query, 2 the query is not valid, 3 refused for another
 //!               reason, 4 it passes and the query is asked again), then
-//!               text16 the server's words
+//!               text16 the server's words, then four values, each null where
+//!               it said none: its status, its type, its hint as JSON text, and
+//!               what its own records name the answer by
 //!   then each collection:
 //!     text16 key
 //!     u8  change     0 unchanged, 1 every row, 2 a delta
@@ -111,7 +113,7 @@ use instant_core::value::{OrderedFloat, Value};
 
 use crate::FfiPageInfo;
 
-pub const PATCH_MAGIC: [u8; 4] = *b"IQP3";
+pub const PATCH_MAGIC: [u8; 4] = *b"IQP4";
 pub const WRITE_MAGIC: [u8; 4] = *b"ITX1";
 pub const DEVICE_MAGIC: [u8; 4] = *b"IDR1";
 
@@ -426,6 +428,14 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
         let means = FAILURES.iter().position(|failure| *failure == why.means);
         out.push(means.expect("every failure is listed") as u8 + 1);
         put_text16(out, &why.message);
+        put_value(out, &why.status.map_or(Value::Null, Value::Int));
+        let hint = why.hint.as_ref().map(|hint| hint.to_string());
+        for said in [&why.server_type, &hint, &why.trace_id] {
+            match said {
+                Some(said) => put_string(out, said),
+                None => out.push(TAG_NULL),
+            }
+        }
     }
 
     let mut writer = RowWriter {
@@ -642,6 +652,14 @@ impl<'a> Reader<'a> {
         self.text(len)
     }
 
+    fn text_or_null(&mut self) -> Read<Option<String>> {
+        match self.value()? {
+            Value::Null => Ok(None),
+            Value::String(text) => Ok(Some(text.to_string())),
+            other => Err(format!("a text was due, not {other:?}")),
+        }
+    }
+
     pub fn value(&mut self) -> Read<Value> {
         self.value_at_depth(0)
     }
@@ -851,7 +869,7 @@ fn read_page(reader: &mut Reader<'_>) -> Read<DecodedPage> {
 pub fn decode_patch(bytes: &[u8]) -> Read<DecodedPatch> {
     let mut reader = Reader::new(bytes);
     if reader.take(4)? != PATCH_MAGIC {
-        return Err("not a patch: it does not start with IQP3".to_owned());
+        return Err("not a patch: it does not start with IQP4".to_owned());
     }
     let kind = reader.u8()?;
     let flags = reader.u8()?;
@@ -872,6 +890,17 @@ pub fn decode_patch(bytes: &[u8]) -> Read<DecodedPatch> {
                 .get(usize::from(means).wrapping_sub(1))
                 .ok_or_else(|| format!("unknown failure {means}"))?,
             message: reader.text16()?.to_owned(),
+            status: match reader.value()? {
+                Value::Null => None,
+                Value::Int(status) => Some(status),
+                other => return Err(format!("a status is a whole number, not {other:?}")),
+            },
+            server_type: reader.text_or_null()?,
+            hint: match reader.text_or_null()? {
+                None => None,
+                Some(json) => Some(serde_json::from_str(&json).map_err(|e| format!("the hint is not JSON: {e}"))?),
+            },
+            trace_id: reader.text_or_null()?,
         })
     };
     let mut patch = DecodedPatch {
@@ -1391,7 +1420,12 @@ mod tests {
         let rows = world.show(&[(1, "one")]);
         let mut bytes = Vec::new();
         for means in FAILURES {
-            let why = QueryFailure { means, message: "in the server's words".to_owned() };
+            let why = QueryFailure {
+                status: Some(400),
+                server_type: Some("validation-failed".to_owned()),
+                hint: Some(json!({"input": ["notes", {"limit": 0.5}]})),
+                ..QueryFailure::new(means, "in the server's words")
+            };
 
             // Before there was anything to show.
             let none = QueryData::failed(Arc::new(why.clone()));
@@ -1562,13 +1596,13 @@ mod tests {
         let last = paged(&edited, (1, 3), false);
         let edited = paged(&edited, (1, 3), true);
         let moved = paged(&world.show(&[(2, "TWO"), (3, "three"), (4, "four")]), (2, 4), true);
-        let passes = QueryFailure {
-            means: Failure::Transient,
-            message: "the database is restarting".to_owned(),
-        };
+        let passes = QueryFailure::new(Failure::Transient, "the database is restarting");
         let refused = QueryFailure {
-            means: Failure::PermissionDenied,
-            message: "Permission denied: not perms-pass?".to_owned(),
+            status: Some(400),
+            server_type: Some("permission-denied".to_owned()),
+            hint: Some(json!({"expected": "perms-pass?"})),
+            trace_id: Some("a-trace".to_owned()),
+            ..QueryFailure::new(Failure::PermissionDenied, "Permission denied: not perms-pass?")
         };
 
         let mut object = BTreeMap::new();

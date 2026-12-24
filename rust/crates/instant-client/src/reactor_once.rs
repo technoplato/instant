@@ -152,8 +152,8 @@ impl Once {
         processed_tx_id: Option<i64>,
     ) {
         let Some(attrs) = attrs else {
-            let message = "the server has yet to say its attributes".to_owned();
-            return self.has_failed(&Arc::new(QueryFailure { means: Failure::Transient, message }));
+            let why = QueryFailure::new(Failure::Transient, "the server has yet to say its attributes");
+            return self.has_failed(&Arc::new(why));
         };
         let (results, _) = watch::channel(QueryState::Loading);
         let mut sub = QuerySub::new(self.query, results);

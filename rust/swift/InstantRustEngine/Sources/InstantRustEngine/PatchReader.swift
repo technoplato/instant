@@ -31,14 +31,28 @@ public struct QueryFailure: Sendable, Hashable {
   public var meaning: Meaning
   /// The server's words.
   public var message: String
+  public var status: Int64?
+  /// Its `type`: `permission-denied`, `validation-failed`…
+  public var serverType: String?
+  /// What it says of the cause, as JSON.
+  public var hint: String?
+  /// What the server's own records name its answer by.
+  public var traceID: String?
 
-  public init(_ meaning: Meaning, message: String) {
+  public init(
+    _ meaning: Meaning, message: String, status: Int64? = nil, serverType: String? = nil, hint: String? = nil,
+    traceID: String? = nil
+  ) {
     self.meaning = meaning
     self.message = message
+    self.status = status
+    self.serverType = serverType
+    self.hint = hint
+    self.traceID = traceID
   }
 }
 
-/// How a query's rows changed since the version the host named (`IQP3`, rust/crates/instant-ffi/src/wire.rs).
+/// How a query's rows changed since the version the host named (`IQP4`, rust/crates/instant-ffi/src/wire.rs).
 public struct QueryPatch<Row> {
   public enum Kind: UInt8, Sendable {
     /// Every row.
@@ -90,7 +104,7 @@ public struct QueryPatch<Row> {
 }
 
 public enum PatchReader {
-  static let magic: UInt32 = 0x3350_5149  // "IQP3", little-endian
+  static let magic: UInt32 = 0x3450_5149  // "IQP4", little-endian
 
   /// Reads one patch from the bytes `pull_patch` wrote.
   public static func read<Builder: PatchRowBuilder>(
@@ -99,7 +113,7 @@ public enum PatchReader {
   ) throws -> QueryPatch<Builder.Row> {
     var reader = ByteReader(bytes)
     guard try reader.u32() == magic else {
-      throw EngineFormatError("not a patch: it does not start with IQP3")
+      throw EngineFormatError("not a patch: it does not start with IQP4")
     }
     let rawKind = try reader.u8()
     guard let kind = QueryPatch<Builder.Row>.Kind(rawValue: rawKind) else {
@@ -116,13 +130,7 @@ public enum PatchReader {
       baseVersion: baseVersion, version: version,
       failure: nil, collections: [], rowsBuilt: 0
     )
-    if flags & 4 == 4 {
-      let rawMeaning = try reader.u8()
-      guard let meaning = QueryFailure.Meaning(rawValue: rawMeaning) else {
-        throw EngineFormatError("unknown failure \(rawMeaning)")
-      }
-      patch.failure = QueryFailure(meaning, message: try reader.text16())
-    }
+    if flags & 4 == 4 { patch.failure = try reader.failure() }
 
     // The names table sits after the rows; each row names its fields by index.
     let bodyOffset = reader.offset
@@ -163,6 +171,33 @@ public enum PatchReader {
     }
     patch.rowsBuilt = rows.built
     return patch
+  }
+}
+
+extension ByteReader {
+  fileprivate mutating func failure() throws -> QueryFailure {
+    let rawMeaning = try u8()
+    guard let meaning = QueryFailure.Meaning(rawValue: rawMeaning) else {
+      throw EngineFormatError("unknown failure \(rawMeaning)")
+    }
+    var failure = QueryFailure(meaning, message: try text16())
+    switch try value() {
+    case .null: break
+    case let .integer(status): failure.status = status
+    case let other: throw EngineFormatError("a status is a whole number, not \(other)")
+    }
+    failure.serverType = try textOrNull()
+    failure.hint = try textOrNull()
+    failure.traceID = try textOrNull()
+    return failure
+  }
+
+  private mutating func textOrNull() throws -> String? {
+    switch try value() {
+    case .null: nil
+    case let .string(text): text
+    case let other: throw EngineFormatError("a text was due, not \(other)")
+    }
   }
 }
 

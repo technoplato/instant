@@ -37,8 +37,8 @@ use instant_ffi::wire::{self, DecodedChange, DecodedPage, DecodedPatch, DecodedR
 use instant_ffi::{
     FfiAnswer, FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiFailure,
     FfiHeldFrame, FfiJoined, FfiListWord, FfiLogLevel, FfiLogLine, FfiMutationState, FfiOpenOptions, FfiPageInfo,
-    FfiPageOrder, FfiRefusal, FfiSaid, FfiSavedRow, FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore,
-    FfiTransportMode,
+    FfiPageOrder, FfiQueryFailure, FfiRefusal, FfiSaid, FfiSavedRow, FfiSignals, FfiSocketFailure,
+    FfiSocketTotals, FfiStore, FfiTransportMode,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -1008,7 +1008,11 @@ fn a_query_the_server_refuses_is_told_once() {
     });
     assert_eq!(
         mirror.failure,
-        Some(QueryFailure { means: Failure::Invalid, message: "bad query on notes".to_owned() })
+        Some(QueryFailure {
+            status: Some(400),
+            server_type: Some("validation-failed".to_owned()),
+            ..QueryFailure::new(Failure::Invalid, "bad query on notes")
+        })
     );
     assert_eq!(
         store.pull_patch(refused, mirror.epoch, mirror.version, &mut [0u8; 512]),
@@ -1046,6 +1050,7 @@ fn a_query_the_server_fails_keeps_its_rows_and_says_so_until_it_is_answered() {
     let (_, asked) = mock.frames_with_op("add-query").remove(0);
     mock.send(Ctl::SendRaw(json!({
         "op": "error", "status": 503, "type": "sql-exception", "message": "the database is restarting",
+        "hint": {"sql-state": "57P03"}, "trace-id": "a-trace",
         "client-event-id": asked["client-event-id"], "original-event": asked,
     })));
     signals.until_true("the failure", || {
@@ -1054,7 +1059,13 @@ fn a_query_the_server_fails_keeps_its_rows_and_says_so_until_it_is_answered() {
     });
     assert_eq!(
         mirror.failure,
-        Some(QueryFailure { means: Failure::Transient, message: "the database is restarting".to_owned() })
+        Some(QueryFailure {
+            status: Some(503),
+            server_type: Some("sql-exception".to_owned()),
+            hint: Some(json!({"sql-state": "57P03"})),
+            trace_id: Some("a-trace".to_owned()),
+            ..QueryFailure::new(Failure::Transient, "the database is restarting")
+        })
     );
     assert_eq!(mirror.titles(), pairs(&[("t1", "one")]));
     let told = mirror.patches.last().unwrap();
@@ -3910,9 +3921,21 @@ fn a_question_asked_once_is_answered_to_its_reader_and_nothing_of_it_is_kept() {
         "status": 403,
         "type": "permission-denied",
         "message": "not yours",
+        "hint": {"input": "todos"},
+        "trace-id": "a-trace",
     })));
     match hears() {
-        FfiAnswer::Failed { why: FfiFailure::PermissionDenied, message } => assert_eq!(message, "not yours"),
+        FfiAnswer::Failed { why } => assert_eq!(
+            why,
+            FfiQueryFailure {
+                means: FfiFailure::PermissionDenied,
+                message: "not yours".to_owned(),
+                status: Some(403),
+                server_type: Some("permission-denied".to_owned()),
+                hint: Some(json!({"input": "todos"}).to_string()),
+                trace_id: Some("a-trace".to_owned()),
+            }
+        ),
         other => panic!("the server refused it: {other:?}"),
     }
 
@@ -3997,7 +4020,10 @@ fn whoever_waits_for_a_subscriptions_answer_finds_it_in_its_rows() {
         "message": "Operation timed out",
     })));
     match hears() {
-        FfiAnswer::Failed { why: FfiFailure::Transient, message } => assert_eq!(message, "Operation timed out"),
+        FfiAnswer::Failed { why } => {
+            assert_eq!((why.means, why.status), (FfiFailure::Transient, Some(500)));
+            assert_eq!(why.message, "Operation timed out");
+        }
         other => panic!("the server failed it: {other:?}"),
     }
 

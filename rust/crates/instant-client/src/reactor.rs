@@ -4107,8 +4107,8 @@ impl Reactor {
     /// as it takes. One refused for good waits for the next connection, whose
     /// user or rules may be others.
     fn query_failed(cx: &SessionCtx<'_>, s: &mut ReactorState, hash: &str, error: &ServerError) {
-        let means = error.of_a_query();
-        let why = Arc::new(QueryFailure { means, message: error.message.clone() });
+        let why = Arc::new(QueryFailure::from(error));
+        let means = why.means;
         s.is_not_asked(hash);
         // What is asked too often the server does not look at.
         if !error.is_rate_limit() {

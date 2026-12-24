@@ -62,6 +62,26 @@ pub struct QueryFailure {
     pub means: Failure,
     /// The server's words.
     pub message: String,
+    pub status: Option<i64>,
+    /// Its `type`: `permission-denied`, `validation-failed`…
+    pub server_type: Option<String>,
+    /// What it says of the cause.
+    pub hint: Option<Value>,
+    /// What the server's own records name its answer by.
+    pub trace_id: Option<String>,
+}
+
+impl QueryFailure {
+    /// One in this client's words: the server said no more.
+    pub fn new(means: Failure, message: impl Into<String>) -> QueryFailure {
+        QueryFailure { means, message: message.into(), status: None, server_type: None, hint: None, trace_id: None }
+    }
+}
+
+impl From<&ServerError> for QueryFailure {
+    fn from(error: &ServerError) -> QueryFailure {
+        QueryFailure::new(error.of_a_query(), error.message.clone())
+    }
 }
 
 impl fmt::Display for QueryFailure {

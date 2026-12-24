@@ -30,7 +30,7 @@ use instant_client::{Joined, ListWord, ListsTold, SavedRow, ServerAnswer};
 use instant_core::compact::SVal;
 use tokio::sync::watch;
 
-use crate::{lock, no_subscription, read_query, wire, FfiError, FfiFailure, FfiPageInfo, FfiStore, Shared};
+use crate::{lock, no_subscription, read_query, wire, FfiError, FfiPageInfo, FfiQueryFailure, FfiStore, Shared};
 
 /// Who keeps the followed lists of a store ([`FfiStore::keep_lists`]).
 #[uniffi::export(foreign)]
@@ -77,8 +77,7 @@ pub enum FfiListWord {
     /// The server failed a question beside lists.
     Failed {
         asked_as: Vec<String>,
-        why: FfiFailure,
-        message: String,
+        why: FfiQueryFailure,
         /// It is asked again by itself after a pause. Otherwise it is let go
         /// of.
         is_asked_again: bool,
@@ -191,7 +190,7 @@ impl FfiListWord {
             },
             ListWord::Saved(rows) => FfiListWord::Saved { rows: rows.into_iter().map(Into::into).collect() },
             ListWord::Failed { asked_as, why, is_asked_again } => {
-                FfiListWord::Failed { asked_as, why: why.means.into(), message: why.message.clone(), is_asked_again }
+                FfiListWord::Failed { asked_as, why: (&*why).into(), is_asked_again }
             }
         }
     }
