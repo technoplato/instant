@@ -4,6 +4,7 @@
 //! That nothing newer is taken in while the host is at something is the
 //! session loop's, and is tested over a socket (`tests/followed.rs`).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -314,6 +315,94 @@ async fn a_joined_row_is_the_devices_row() {
     assert_eq!(kept.joins(&said, &[1], &[2]).await, Joined::NothingNew);
     assert_eq!(kept.server.device.told().await, Some(vec![]));
     assert!(!kept.shown.has_changed().expect("the list is open"));
+}
+
+/// A list shows the board of each note. The boards lie in its answer beside
+/// the notes, and its host tells the two apart: it counts the notes, and asks
+/// for each board by its id. One that is renamed, or a new one that a note
+/// moved to, joins the list as a note does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_holds_what_its_rows_link_to_beside_them() {
+    let mut kept = Kept::new().await;
+    let with_boards = json!({"notes": {"board": {}}});
+    let list = query_hash(&with_boards);
+    let on =
+        |n: u32, at: i64, on: u32| says(&note(n), vec![("notes/at", json!(at)), ("notes/board", json!(board(on)))]);
+    let named = |n: u32, name: &str| says(&board(n), vec![("boards/name", json!(name))]);
+    let shown = kept.reactor.follow(with_boards.clone(), "at", false).await;
+    kept.server.answers(&with_boards, answer(vec![on(1, 1, 1), on(2, 1, 1), named(1, "old")], None)).await;
+    let boards = || {
+        let state = shown.borrow();
+        let rows = state.data().and_then(|data| data["notes"].as_array().cloned()).unwrap_or_default();
+        let name = |row: &Value| row["board"].pointer("/0/name").or(row["board"].get("name")).cloned();
+        let mut boards: Vec<(u32, Option<Value>)> =
+            rows.iter().map(|row| (number_of(row["id"].as_str().expect("an id")), name(row))).collect();
+        boards.sort_by_key(|(n, _)| *n);
+        boards
+    };
+    assert_eq!(boards(), [(1, Some(json!("old"))), (2, Some(json!("old")))]);
+    let held = kept.reactor.held_rows(&list, "at").await.expect("an answer of the list");
+    assert_eq!(numbers(held.iter().map(|(id, _)| id)), [1, 2], "the board is no note");
+    assert!(held.iter().all(|(_, at)| at.is_some()), "{held:?}");
+
+    let board_one = json!({"boards": {"$": {"where": {"id": board(1)}}}});
+    kept.reactor.ask_beside(&list, "the boards", board_one.clone()).await;
+    kept.reactor.ask_beside(&list, "changes", since(1)).await;
+    kept.reactor.stand_by(&list).await;
+    kept.is_done().await;
+    let ids = |ids: &[String]| ids.to_vec();
+    kept.server.answers(&board_one, answer(vec![named(1, "renamed")], None)).await;
+    let said = kept.said();
+    assert_eq!(kept.reactor.join(&list, &said, &ids(&[board(1)]), &[], vec![]).await, Joined::Here);
+    assert_eq!(boards(), [(1, Some(json!("renamed"))), (2, Some(json!("renamed")))]);
+
+    kept.server.restates(&since(1), &answer(vec![on(2, 5, 2), named(2, "new")], None)).await;
+    let said = kept.said();
+    assert_eq!(kept.reactor.join(&list, &said, &ids(&[note(2), board(2)]), &[], vec![]).await, Joined::Here);
+    assert_eq!(boards(), [(1, Some(json!("renamed"))), (2, Some(json!("new")))]);
+
+    kept.server.restates(&board_one, &answer(vec![], None)).await;
+    let said = kept.said();
+    assert_eq!(kept.reactor.join(&list, &said, &[], &ids(&[board(1)]), vec![]).await, Joined::Here);
+    assert_eq!(boards(), [(1, None), (2, Some(json!("new")))]);
+}
+
+/// A row that leaves was deleted, or meets the list's conditions no more. It
+/// goes whole, with what this device wrote of it and no answer ever said:
+/// otherwise it stayed on other screens as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_leaves_goes_with_what_was_written_here() {
+    let mut kept = Kept::new().await;
+    let steps = json!([["add-triple", note(1), "notes/at", 7], ["add-triple", note(1), "notes/board", board(1)]]);
+    kept.server.device.writes(steps).await;
+    kept.server.device.takes(Some(10)).await;
+    kept.is_done().await;
+    kept.goes_on(20).await;
+    assert_eq!(kept.waiting().await, 0, "the list has gone past the save");
+    let said = kept.changes(&[(2, 8)]).await;
+    assert_eq!(kept.joins(&said, &[2], &[1]).await, Joined::Here);
+    assert_eq!(texts(&kept.shown), ["2 at 8"]);
+    assert_eq!(kept.server.device.row(&note(1)).await, BTreeMap::new());
+}
+
+/// A row stays whole while another list holds it, with what only the first
+/// one showed of it. It goes with the last of them, whichever that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_goes_with_the_last_list_that_holds_it() {
+    let times = json!({"notes": {"$": {"fields": ["at"]}}});
+    let at = |n: u32| says(&note(n), vec![("notes/at", json!(1))]);
+    for [first, last] in [[list(), times.clone()], [times.clone(), list()]] {
+        let mut kept = Kept::new().await;
+        kept.reactor.follow(times.clone(), "at", false).await;
+        kept.server.answers(&times, answer(vec![at(1), at(2)], None)).await;
+        let said = kept.changes(&[(2, 8)]).await;
+        let whole = kept.server.device.row(&note(1)).await;
+        assert_eq!(whole["text"], [json!("1 at 1")]);
+        kept.reactor.join(&query_hash(&first), &said, &[], &[note(1)], vec![]).await;
+        assert_eq!(kept.server.device.row(&note(1)).await, whole, "{last} holds it");
+        kept.reactor.join(&query_hash(&last), &said, &[], &[note(1)], vec![]).await;
+        assert_eq!(kept.server.device.row(&note(1)).await, BTreeMap::new(), "{last} let go of it");
+    }
 }
 
 /// What a host notes of a list goes to disk with the rows it speaks of, and
