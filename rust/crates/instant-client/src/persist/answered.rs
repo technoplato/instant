@@ -12,7 +12,7 @@
 //!
 //! ```text
 //!   1  the answer holds it
-//!   2  a write the server has not answered touches it
+//!   2  a write of this device's touches it that the question has not heard of
 //!   3  what brings it in is newer than the answer
 //!   4  the answer was cut, and it lies past the cut
 //!   5  another open question tells of it
@@ -24,6 +24,13 @@
 //! first said it as it is. An answer that an older client kept, and the rows
 //! it held, have numbers from before the server's first
 //! ([`super::older_answers`]).
+//!
+//! By 2 it is shown whatever the write says, for as long as that waits. When
+//! the server takes the write, the question has yet to hear of it: another
+//! one's answer can cover it first. What was written may decide nothing here,
+//! and an entity that comes with each write and goes as that is taken comes
+//! and goes under the hand that writes. So it stays until the answer has come
+//! as far as the write ([`Beside::saved_since`]).
 //!
 //! What brings an entity in is what the question asks for
 //! ([`super::deciding`]). An answer has two numbers to hold that to:
@@ -128,6 +135,10 @@ const REMEMBERED: usize = 50_000;
 /// The most questions remembered. The ones that nothing was handed over
 /// beside go first, those not read for longest before others.
 const QUESTIONS: usize = 1_024;
+
+/// The most entities remembered as saved here. Past it the half that the
+/// server took first is not: those go by what they say.
+const SAVED: usize = 4_096;
 
 /// What the client knows of the question a read is for, and the store does
 /// not.
@@ -408,6 +419,12 @@ impl Question {
         Ok(decides)
     }
 
+    /// The number of the word by which the entity left the answer, when that
+    /// is known.
+    fn left_at(&self, id: &Eid) -> i64 {
+        self.outside.get(id).copied().unwrap_or(i64::MIN)
+    }
+
     /// There was nothing newer than this to say for one that is left out.
     fn leaves_out(&mut self, newest: i64) {
         self.left_out_to = self.left_out_to.max(newest);
@@ -476,6 +493,9 @@ pub(crate) struct Beside {
     /// What the server said of single entities, that they are in the answer
     /// to a question: as of when, for the ones it was no later than.
     joined: HashMap<Arc<str>, HashMap<Eid, i64>>,
+    /// The entities that this device's writes touched, each with the server's
+    /// transaction that the last of those was taken as.
+    saved: HashMap<Eid, i64>,
     reads: u64,
     pub(super) beyond: Beyond,
 }
@@ -499,6 +519,27 @@ impl Beside {
         for question in self.questions.values_mut() {
             question.unsure = true;
         }
+    }
+
+    /// The server took a write of this device's that touches these, as this
+    /// transaction.
+    pub(super) fn are_saved(&mut self, touched: &[Eid], taken: i64) {
+        for id in touched {
+            let last = self.saved.entry(id.clone()).or_insert(taken);
+            *last = taken.max(*last);
+        }
+        if self.saved.len() > SAVED {
+            let mut all: Vec<i64> = self.saved.values().copied().collect();
+            all.sort_unstable();
+            let middle = all[all.len() / 2];
+            self.saved.retain(|_, taken| *taken > middle);
+        }
+    }
+
+    /// As which transaction the server took the last of this device's writes
+    /// that touch the entity, when a word up to `number` is not as new.
+    pub(crate) fn saved_since(&self, id: &Eid, number: i64) -> Option<i64> {
+        self.saved.get(id).copied().filter(|taken| *taken > number)
     }
 
     fn take(&mut self, key: &str) -> Option<Question> {
@@ -630,9 +671,14 @@ impl Answer {
                     Past::Unsaid => return Ok(Allowed::WhileCut),
                     Past::No => {}
                 }
-                let decides = question.decides(tx, laid.attrs(), self.members.q_id)?;
-                let left = question.outside.get(id).copied().unwrap_or(i64::MIN);
-                self.decided_since(tx, laid, question, id, &decides.itself, self.last_word().or(left))?
+                let last = self.last_word().or(question.left_at(id));
+                match tx.beside.saved_since(id, last.said) {
+                    Some(taken) => Some(Until::Says(taken)),
+                    None => {
+                        let decides = question.decides(tx, laid.attrs(), self.members.q_id)?;
+                        self.decided_since(tx, laid, question, id, &decides.itself, last)?
+                    }
+                }
             }
             Way::Links(from) => {
                 let mut until = None;
@@ -683,6 +729,9 @@ impl Answer {
         via: &Via,
         last: LastWord,
     ) -> Result<Option<Until>> {
+        if let Some(taken) = tx.beside.saved_since(id, last.stands) {
+            return Ok(Some(Until::Stands(taken)));
+        }
         let (holder, to) = if via.reverse { (id, &via.from) } else { (&via.from, id) };
         let mut newest = tx.device_number(holder)?;
         if laid.gives(holder, to) {
@@ -1098,14 +1147,16 @@ impl Judged {
     /// One that was shown for another's sake is while something shown leads
     /// to it, and nobody may have been told since that nothing does. What a
     /// write touches is handed over whether the question comes to it or not,
-    /// and is not remembered. So both are asked here. Nor is each of those
-    /// remembered that nobody here can place ([`Question::unplaced`]).
+    /// and is not remembered, nor yet when the server has just taken it. So
+    /// both are asked here. Nor is each of those remembered that nobody here
+    /// can place ([`Question::unplaced`]).
     fn is_beside(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, id: &Eid, asked: &mut HashSet<Eid>) -> Result<bool> {
         // More may be shown than is remembered, and this be one of those.
         if self.now.contains(id) || self.question.unsure {
             return Ok(true);
         }
-        let is_touched = laid.touches(id);
+        let heard = self.said().max(self.question.left_at(id));
+        let is_touched = laid.touches(id) || tx.beside.saved_since(id, heard).is_some();
         let by_a_link = match self.question.shown.get(id).map(|shown| &shown.way) {
             Some(Way::Links(_)) => true,
             Some(Way::Itself(_)) => return Ok(true),
@@ -1555,4 +1606,46 @@ pub(crate) enum Told {
     These(Vec<Eid>),
     /// Everything it holds.
     Any,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entity(n: usize) -> Eid {
+        Eid::of(&format!("note-{n}"))
+    }
+
+    #[test]
+    fn what_was_saved_here_is_known_by_the_last_write_that_touched_it() {
+        let mut beside = Beside::default();
+        beside.are_saved(&[entity(1), entity(2)], 7);
+        beside.are_saved(&[entity(2)], 9);
+        // The disk can hear of an earlier write after a later one.
+        beside.are_saved(&[entity(2)], 8);
+        for (n, heard, taken) in [
+            (1, 6, Some(7)),
+            (1, 7, None),
+            (2, 7, Some(9)),
+            (2, 8, Some(9)),
+            (2, 9, None),
+            (3, i64::MIN, None),
+        ] {
+            assert_eq!(beside.saved_since(&entity(n), heard), taken, "note {n}, heard {heard}");
+        }
+    }
+
+    #[test]
+    fn of_very_many_that_were_saved_here_the_later_half_is_remembered() {
+        let mut beside = Beside::default();
+        for n in 0..SAVED {
+            beside.are_saved(&[entity(n)], n as i64);
+        }
+        assert_eq!(beside.saved.len(), SAVED);
+        beside.are_saved(&[entity(SAVED)], SAVED as i64);
+        assert_eq!(beside.saved.len(), SAVED / 2);
+        for (n, is_remembered) in [(0, false), (SAVED / 2, false), (SAVED / 2 + 1, true), (SAVED, true)] {
+            assert_eq!(beside.saved_since(&entity(n), i64::MIN).is_some(), is_remembered, "note {n}");
+        }
+    }
 }

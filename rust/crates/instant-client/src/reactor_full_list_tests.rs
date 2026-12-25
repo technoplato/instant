@@ -217,6 +217,35 @@ async fn what_was_saved_of_a_row_since_it_made_room_is_news_to_the_list() {
     }
 }
 
+/// So it is whatever was saved of the row. The names lack notes 2 and 3 as of
+/// 11, and one of the two rows that took their places is here, so there is
+/// room for one. This device wrote to note 3 since the names were given, and
+/// it stays: until the names have come as far, by whichever word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_was_written_to_since_it_made_room_stays_while_there_is_room() {
+    for as_of_the_names in [true, false] {
+        let mut kept = Kept::of_the_newest_two().await;
+        kept.server.upto = 10;
+        kept.names([(4, 50), (5, 40)]).await;
+        kept.has_saved(json!([["add-triple", note(3), "notes/owner", "me"]]), 12).await;
+        kept.server.upto = 13;
+        let said = kept.row_of((4, 50)).await;
+        let upto = if as_of_the_names { 11 } else { 14 };
+        let change = ListChange { rows: ids(&[4]), passed: as_of(&[(2, upto), (3, upto)]), ..Default::default() };
+        assert_eq!(kept.is_changed(&said, change).await, Joined::Here);
+        assert_eq!(kept.shows().await, if as_of_the_names { vec![3, 4] } else { vec![4] }, "as of {upto}");
+        assert_eq!(kept.has(&[2, 3]).await, [3], "nothing was saved of note 2");
+
+        kept.is_done().await;
+        kept.goes_on(20).await;
+        kept.server.device.told().await;
+        kept.reactor.is_counted(&key(), 20).await;
+        let told: &[u32] = if as_of_the_names { &[3] } else { &[] };
+        assert_eq!(kept.server.device.told().await.as_deref(), Some(told), "as of {upto}");
+        assert_eq!(kept.shows().await, [4], "it was counted since");
+    }
+}
+
 /// The page ends where the names say, and the store has that with the rows.
 /// The answer says nothing of what lies past its end: when the newest note is
 /// deleted here, the one that made room for it is shown again.

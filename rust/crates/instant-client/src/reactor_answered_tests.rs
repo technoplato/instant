@@ -290,6 +290,38 @@ async fn a_write_of_this_devices_is_in_its_list_until_the_answer_has_passed_it()
     }
 }
 
+/// The answer has let go of note 2, and it is shown here all the same once this
+/// device writes to it, though what it writes brings the note into no list. It
+/// stays when the server has taken the write, however far the frames about
+/// others have come: with each write it would come, and go as that is taken.
+/// It goes by a word of the question's own that is as new as the last write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_is_written_to_here_is_in_its_list_until_the_question_has_heard_of_it() {
+    let (device, mine) = (Device::new().await, mine());
+    device.knows(&[1, 2], 4).await;
+    device.answered(&mine, mine_are(&[1, 2]), 5).await;
+    device.goes_on(vec![(&mine, mine_are(&[1]))], 6).await;
+    device.lists(&my_list(), &mine, &[1], "at first").await;
+    device.told().await;
+
+    for (text, taken_as) in [(7, 8), (8, 10)] {
+        device.writes(json!([["add-triple", note(2), "notes/text", text]])).await;
+        assert_eq!(device.told().await, Some(vec![2]));
+        device.lists(&my_list(), &mine, &[1, 2], "while it waits").await;
+        device.takes(Some(taken_as)).await;
+        device.told().await;
+        device.lists(&my_list(), &mine, &[1, 2], "once the server has it").await;
+    }
+    for (others, upto) in [(vec![], 9), (vec![(&mine, mine_are(&[1]))], 9), (vec![], 12)] {
+        device.goes_on(others, upto).await;
+        assert_eq!(device.told().await, Some(vec![]), "up to {upto}");
+        device.lists(&my_list(), &mine, &[1, 2], "until the question has heard of it").await;
+    }
+    device.goes_on(vec![(&mine, mine_are(&[1]))], 13).await;
+    assert_eq!(device.told().await, Some(vec![2]));
+    device.lists(&my_list(), &mine, &[1], "once it has").await;
+}
+
 /// A question nobody asked before shows what the device has for it, and the
 /// server's first answer has the last word.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1032,14 +1064,56 @@ async fn a_link_that_is_taken_away_here_leads_nowhere() {
     assert_eq!(device.read(question.scope()).await, [1]);
 }
 
-/// The boards that are called 1, my notes pinned to them, and the boards
-/// those are on. Note 5 is pinned to board 1 by what the device knows from
-/// before, and the answer has left it out. A write that says something of the
-/// note shows it, and the board it is on with it. So does one that pins it
-/// there again. When either is taken back, the note leads there no more, also
-/// for a host that reads the other board alone.
+/// A write that says something of the note shows it, and the board it is on
+/// with it. So does one that pins it there again. When either is taken back,
+/// the note leads there no more, also for a host that reads the other board
+/// alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_that_the_answer_left_out_leads_on_while_a_write_shows_it() {
+    let (device, question, scope) = with_a_note_left_out().await;
+    let reads = |ids: Vec<String>| device.reads_by_id(ids, vec![query_hash(&question)]);
+    for steps in [
+        json!([["add-triple", note(5), "notes/text", 1]]),
+        json!([["add-triple", board(1), "boards/pins", note(5)]]),
+    ] {
+        let write = device.writes(steps.clone()).await;
+        assert_eq!(device.read(scope.clone()).await, [1, 3, 5], "{steps}");
+        assert_eq!(shown(&reads(vec![board(3), note(5), board(1)]).await), [1, 3, 5], "{steps}");
+        device.reactor.discard_waiting(&[write]).await.expect("taken back");
+        assert_eq!(shown(&reads(vec![board(3)]).await), Vec::<u32>::new(), "{steps}");
+        assert_eq!(device.read(scope.clone()).await, [1], "{steps}");
+    }
+}
+
+/// The server takes the write. It tells each link of a row that it answered
+/// with, so the first frame that is as new as the write is a word on the note
+/// too. Until then the note is shown, and the board it is on with it, also to
+/// a host that reads that board alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_is_written_to_here_is_shown_under_a_row_until_a_frame_is_as_new() {
+    let (device, question, scope) = with_a_note_left_out().await;
+    let reads = |ids: Vec<String>| device.reads_by_id(ids, vec![query_hash(&question)]);
+    device.writes(json!([["add-triple", note(5), "notes/text", 1]])).await;
+    assert_eq!(device.read(scope.clone()).await, [1, 3, 5], "while it waits");
+    device.takes(Some(8)).await;
+    device.settles().await;
+    assert_eq!(shown(&reads(vec![board(3)]).await), [3], "though nobody has read the note again");
+    device.told().await;
+    for upto in [7, 8] {
+        assert_eq!(device.read(scope.clone()).await, [1, 3, 5], "before a frame up to {upto}");
+        assert_eq!(shown(&reads(vec![board(3), note(5), board(1)]).await), [1, 3, 5]);
+        device.goes_on(vec![], upto).await;
+        assert_eq!(device.told().await, Some(if upto == 8 { vec![3, 5] } else { vec![] }));
+    }
+    assert_eq!(shown(&reads(vec![board(3), note(5), board(1)]).await), [1]);
+    assert_eq!(device.read(scope).await, [1], "the frame is as new as the write");
+}
+
+/// A question for the boards that are called 1, my notes pinned to them, and
+/// the boards those are on, and how a host reads it. Note 5, on board 3, is
+/// pinned to board 1 by what the device knows from before, and the answer has
+/// left it out.
+async fn with_a_note_left_out() -> (Device, Value, Scope) {
     let question = json!({"boards": {
         "$": {"where": {"name": 1}},
         "pins": {"$": {"where": {"owner": "me"}}, "board": {}},
@@ -1055,19 +1129,8 @@ async fn one_that_the_answer_left_out_leads_on_while_a_write_shows_it() {
     device.closes(&every).await;
     device.answered(&question, answer(vec![a_board(1, &[])], None), 5).await;
     assert_eq!(device.read(scope.clone()).await, [1]);
-
-    let reads = |ids: Vec<String>| device.reads_by_id(ids, vec![query_hash(&question)]);
-    for steps in [
-        json!([["add-triple", note(5), "notes/text", 1]]),
-        json!([["add-triple", board(1), "boards/pins", note(5)]]),
-    ] {
-        let write = device.writes(steps.clone()).await;
-        assert_eq!(device.read(scope.clone()).await, [1, 3, 5], "{steps}");
-        assert_eq!(shown(&reads(vec![board(3), note(5), board(1)]).await), [1, 3, 5], "{steps}");
-        device.reactor.discard_waiting(&[write]).await.expect("taken back");
-        assert_eq!(shown(&reads(vec![board(3)]).await), Vec::<u32>::new(), "{steps}");
-        assert_eq!(device.read(scope.clone()).await, [1], "{steps}");
-    }
+    device.told().await;
+    (device, question, scope)
 }
 
 /// Note 4 is on board 1 by what the device knows from before, and the answer
@@ -2270,6 +2333,9 @@ struct Story {
     /// This device's writes that it has heard nothing of, oldest first, each
     /// with whether the server took it.
     line: VecDeque<(String, Change, bool)>,
+    /// The rows that this device's other writes named, with the number the
+    /// server took the last of those as.
+    saved: BTreeMap<String, i64>,
     /// Every note and board there ever was, by whoever made it.
     notes: Vec<u32>,
     boards: Vec<u32>,
@@ -2312,6 +2378,7 @@ impl Story {
             heard: BTreeSet::new(),
             told: BTreeMap::new(),
             line: VecDeque::new(),
+            saved: BTreeMap::new(),
             notes: Vec::new(),
             boards: Vec::new(),
             deleted: BTreeSet::new(),
@@ -2439,8 +2506,11 @@ impl Story {
             Frame::Takes(tx) => {
                 self.log.push(format!("arrives: {tx} is this device's"));
                 self.device.takes(Some(tx)).await;
-                let first = self.line.pop_front().expect("a write the server took");
-                assert!(first.2);
+                let (_, change, is_taken) = self.line.pop_front().expect("a write the server took");
+                assert!(is_taken);
+                for step in change.steps().as_array().expect("its steps") {
+                    self.saved.insert(step[1].as_str().expect("an id").to_string(), tx);
+                }
             }
         }
         self.notes_what_is_told();
@@ -2559,6 +2629,7 @@ impl Story {
         self.asked.clear();
         self.heard.clear();
         self.told.clear();
+        self.saved.clear();
         self.device.durable.close().await;
         self.device = Device::offline(&self.path).await;
         let questions: Vec<Question> = std::mem::take(&mut self.screens).iter().map(|screen| screen.question).collect();
@@ -2594,6 +2665,13 @@ impl Story {
                 let (here, told) = (question.shows(&by_its_facts), self.told_now(question));
                 for line in here.iter().filter(|line| !is_across_a_link(line) && told.contains(&row_of(line))) {
                     assert!(shown.contains(line), "{question:?} is told of {line:?}: {shown:#?}");
+                }
+            }
+            // So is what this device wrote to since the last word on it.
+            if let Some(said) = self.said.get(&question).filter(|_| !question.is_bounded()) {
+                let is_newer = |line: &str| self.saved.get(&row_of(line)).is_some_and(|taken| taken > said);
+                for line in question.shows(&by_its_facts).iter().filter(|line| !is_across_a_link(line)) {
+                    assert!(!is_newer(line) || shown.contains(line), "{question:?} lacks {line:?}: {shown:#?}");
                 }
             }
             // So is what this device did and nobody has answered.
@@ -2679,15 +2757,21 @@ impl Story {
     }
 
     /// Whether something that brings the row of a line in is newer on the
-    /// device than the last word on the question: the row is shown until the
-    /// next one, whether it is so or not. Under another row it comes by a link
-    /// too, but each of those the server tells.
+    /// device than the last word on the question, or this device wrote to the
+    /// row since: it is shown until the next one, whether it is so or not.
+    /// Under another row it comes by a link too, but each of those the server
+    /// tells.
     async fn is_newer(&self, question: Question, line: &str) -> bool {
         if let Some((_, there)) = line.split_once(": ").filter(|_| is_across_a_link(line)) {
             let newest = self.newest(&row_of(there), question.decides_there()).await;
             return !there.contains(" is ") && newest > self.said[&question];
         }
-        let root = row_of(line);
+        let (root, said) = (row_of(line), self.said[&question]);
+        let saved = Eid::of(&root);
+        let saved = self.device.durable.read(move |tx| Ok(tx.beside.saved_since(&saved, said))).await;
+        if saved.expect("what was saved").is_some() {
+            return true;
+        }
         let (own, across) = question.decides();
         let mut newest = self.newest(&root, own).await;
         if let Some((link, there)) = across {
@@ -2696,7 +2780,7 @@ impl Story {
                 newest = newest.max(self.newest(&fact.value.to_eid().to_text().expect("an id made here"), there).await);
             }
         }
-        newest > self.said[&question]
+        newest > said
     }
 
     /// The newest that told the device something of these attributes of a row.

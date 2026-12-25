@@ -582,6 +582,10 @@ type End = (String, Json, i64);
 /// The facts of each row, by its id.
 type ById = HashMap<String, Vec<(String, Json, i64)>>;
 
+/// The rows that this device's writes touched, each with the transaction that
+/// the server took the last of those as.
+type Saved = HashMap<String, i64>;
+
 /// What brings an item in, by the fields a question names.
 #[derive(Clone, Debug, Default)]
 struct Decides {
@@ -609,6 +613,7 @@ struct Question {
     /// What the client knows of how far the server went on since.
     stands: Stands,
     touched: HashSet<String>,
+    saved: Saved,
     /// Which row a write that waits gives which value.
     given: HashSet<(String, String)>,
     /// Since when the device has it that a row lies under another.
@@ -657,6 +662,11 @@ impl Question {
     fn is_known(&self, id: &str) -> bool {
         let answer = self.answer.as_ref().expect("an answer");
         answer.ids.contains(id) || self.touched.contains(id)
+    }
+
+    /// Whether this device saved something of it since a word up to `number`.
+    fn is_saved_since(&self, id: &str, number: i64) -> bool {
+        self.saved.get(id).is_some_and(|taken| *taken > number)
     }
 
     /// Whether something newer than the answer brings the item in, of what
@@ -719,7 +729,8 @@ impl Question {
 
     fn lets_in(&self, row: &Row) -> bool {
         let Some(answer) = &self.answer else { return true };
-        if self.is_known(&row.id) || self.newer.contains(&row.id) {
+        let is_saved = self.is_saved_since(&row.id, self.last_word().said);
+        if self.is_known(&row.id) || is_saved || self.newer.contains(&row.id) {
             return true;
         }
         let place = |value: &Json| {
@@ -772,6 +783,7 @@ impl Question {
             false => (row, &self.newer_across[1]),
         };
         self.is_known(&row.id)
+            || self.is_saved_since(&row.id, self.last_word_under().stands)
             || !answer.ids.contains(&parent.id)
             || self.linked.get(&holder.id).is_some_and(|linked| *linked > self.last_word_under().stands)
             || (holds_the_link && linked_here())
@@ -1058,9 +1070,9 @@ fn a_question(rng: &mut Rng, store: &mut Store, items: u32) -> Question {
     let kept = rng.one_in(3).then(|| KeptList { counted: known(rng), whole: known(rng) });
     let said = kept.and_then(|list| list.counted).unwrap_or(answer.upto);
     let stands = Stands { upto: known(rng).map(|further| said + further), kept };
-    let (touched, given, linked, newer, newer_across) = Default::default();
+    let (touched, saved, given, linked, newer, newer_across) = Default::default();
     let answer = Some(answer);
-    Question { asks, decides, across, order, answer, stands, touched, given, linked, newer, newer_across }
+    Question { asks, decides, across, order, answer, stands, touched, saved, given, linked, newer, newer_across }
 }
 
 /// What a question asks for of the items across `link`. What decides about
@@ -1213,7 +1225,14 @@ fn a_scope(rng: &mut Rng, items: u32, most: u64) -> Json {
 ///
 /// In a world whose process may end (`ends`) no part of an older store's
 /// comes: what is lost of one is its copy's to bring again.
-fn arrive(rng: &mut Rng, store: &mut Store, attrs: &AttrsStore, fresh: Vec<(Eid, Vec<Fact>)>, ends: bool) {
+fn arrive(
+    rng: &mut Rng,
+    store: &mut Store,
+    attrs: &AttrsStore,
+    fresh: Vec<(Eid, Vec<Fact>)>,
+    ends: bool,
+    saved: &mut Saved,
+) {
     if rng.one_in(2) {
         store.write(|tx| tx.device_import(fresh)).expect("import");
     } else if !ends {
@@ -1229,6 +1248,14 @@ fn arrive(rng: &mut Rng, store: &mut Store, attrs: &AttrsStore, fresh: Vec<(Eid,
             .collect();
         let upto = rng.below(NUMBERS) as i64;
         store.write(|tx| tx.device_apply(&Waiting::of(attrs, &writes(&steps)), upto)).expect("made here");
+        are_saved(saved, fresh.iter().map(|(id, _)| id.to_text().expect("an id")), upto);
+    }
+}
+
+fn are_saved(saved: &mut Saved, touched: impl IntoIterator<Item = String>, upto: i64) {
+    for id in touched {
+        let last = saved.entry(id).or_insert(upto);
+        *last = upto.max(*last);
     }
 }
 
@@ -1252,19 +1279,30 @@ fn a_few_steps(rng: &mut Rng, items: u32) -> Vec<Json> {
 /// New rows arrive, the server takes writes of others, some of the run goes
 /// into its tables, and with `ends` the process may end and another open the
 /// store.
-fn change(rng: &mut Rng, store: &mut Store, attrs: &AttrsStore, items: &mut u32, ends: bool) {
+fn change(
+    rng: &mut Rng,
+    store: &mut Store,
+    attrs: &AttrsStore,
+    items: &mut u32,
+    ends: bool,
+    saved: &mut Saved,
+) {
     let mut fresh = Vec::new();
     for _ in 0..rng.below(4) {
         fresh.push(an_item(rng, *items));
         *items += 1;
     }
-    arrive(rng, store, attrs, fresh, ends);
+    arrive(rng, store, attrs, fresh, ends, saved);
     let steps = a_few_steps(rng, *items);
     if !steps.is_empty() {
         let upto = rng.below(NUMBERS) as i64;
-        store
-            .write(|tx| tx.device_apply(&Waiting::of(attrs, &writes(&steps)), upto))
-            .expect("apply");
+        let every = |store: &mut Store| {
+            rows_of(&store.device_read_under(&Scope::of("items"), &Waiting::none()).expect("read"))
+        };
+        let bare: ById = every(store).into_iter().map(|row| (row.id, row.facts)).collect();
+        let taken = Waiting::of(attrs, &writes(&steps));
+        store.write(|tx| tx.device_apply(&taken, upto)).expect("apply");
+        are_saved(saved, touched(&bare, &taken, &every(store)), upto);
     }
     if rng.one_in(2) {
         let most = rng.below(40) as usize + 1;
@@ -1300,8 +1338,9 @@ fn read_at_random(mut rng: Rng, for_a_question: bool) {
         let mut store = Store::open_in_memory().expect("open");
         let attrs = catalog();
         let mut items = first;
+        let mut saved = Saved::new();
         let rows: Vec<(Eid, Vec<Fact>)> = (0..first).map(|n| an_item(&mut rng, n)).collect();
-        arrive(&mut rng, &mut store, &attrs, rows, ends);
+        arrive(&mut rng, &mut store, &attrs, rows, ends, &mut saved);
         // In half of the worlds writes wait all the while: they come and go
         // between the reads, and the rows change under them.
         let waits = world % 4 > 1;
@@ -1315,6 +1354,7 @@ fn read_at_random(mut rng: Rng, for_a_question: bool) {
             answer: None,
             stands: Stands::default(),
             touched: HashSet::new(),
+            saved: Saved::new(),
             given: HashSet::new(),
             linked: HashMap::new(),
             newer: HashSet::new(),
@@ -1346,10 +1386,10 @@ fn read_at_random(mut rng: Rng, for_a_question: bool) {
                 );
             }
             // The indexes the reads made are kept in step from here on.
-            change(&mut rng, &mut store, &attrs, &mut items, ends);
+            change(&mut rng, &mut store, &attrs, &mut items, ends, &mut saved);
             in_step(&mut store, &format!("world {world}, turn {turn}"));
             if for_a_question {
-                question = Some(a_question(&mut rng, &mut store, items));
+                question = Some(Question { saved: saved.clone(), ..a_question(&mut rng, &mut store, items) });
             }
         }
     }

@@ -204,7 +204,7 @@ impl Judged {
     pub(super) fn is_told_by(&mut self, tx: &mut Tx<'_>, laid: &Laid, id: &Eid, others: &mut Others) -> Result<bool> {
         let who_tell = self.who_tell(tx, laid, others)?;
         let said = self.said();
-        let left = self.question.outside.get(id).copied().unwrap_or(i64::MIN);
+        let left = self.question.left_at(id);
         for at in who_tell.iter().copied() {
             let Some(upto) = others.say(tx, at, id)? else { continue };
             let of_it = tx.beside.joined.get(&others.open[at].key).and_then(|joined| joined.get(id));

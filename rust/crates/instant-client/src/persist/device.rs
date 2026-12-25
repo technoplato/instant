@@ -1456,6 +1456,7 @@ impl Tx<'_> {
         if self.gone_is_kept()? {
             self.remember_deletes(laid.steps())?;
         }
+        self.beside.are_saved(&touched, upto);
         changed.extend(self.decided_by_the_rows()?);
         Ok(changed)
     }
