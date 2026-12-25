@@ -809,6 +809,29 @@ async fn an_answer_the_disk_refused_hides_nothing_newer_than_the_one_it_holds() 
     assert_eq!(device.read(my_list()).await, [1, 3]);
 }
 
+/// Board 3 is shown beside the answer, and note 2 for its sake. The next
+/// answer takes both back, and the disk refuses it: they are shown still.
+/// Then the note changes, and is read by its id for what it is shown for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_an_answer_the_disk_refused_would_have_taken_back_is_shown_still() {
+    let device = Device::new().await;
+    device.answered(&pinned(), pins_are(&[1]), 5).await;
+    let note_2 = |text: u32| says(&note(2), vec![("notes/at", json!(2)), ("notes/text", json!(text))]);
+    let three = json!({"boards": {"$": {"where": {"id": board(3)}}, "pins": {}}});
+    device.answered(&three, answer(vec![a_board(3, &[2]), note_2(0)], None), 7).await;
+    assert_eq!(device.read(boards_and_pins()).await, [1, 2, 3, 9]);
+
+    let refused = format!(
+        "CREATE TEMP TRIGGER no BEFORE UPDATE ON main.queries WHEN OLD.hash = '{}' \
+         BEGIN SELECT RAISE(ABORT, 'no'); END",
+        query_hash(&pinned())
+    );
+    device.durable.run(move |tx| tx.exec(&refused, ()).map(|_| ())).await.expect("a trigger");
+    device.goes_on(vec![(&pinned(), pins_are(&[1, 4]))], 8).await;
+    device.answered(&Question::One(2).asks(), answer(vec![note_2(1)], None), 9).await;
+    assert_eq!(device.by_id(&[2], Some(&pinned())).await, [2]);
+}
+
 // ---------------------------------------------------------------------------
 // What a link leads to
 // ---------------------------------------------------------------------------
@@ -900,6 +923,37 @@ async fn a_note_that_the_question_never_comes_to_leads_it_nowhere() {
     // Not even for a host that asks what the note leads to.
     let its_board = what_these_lead_to("notes", &[note(7)], &[Follow::forward("notes/board")], &question.asks());
     assert_eq!(device.read(its_board).await, Vec::<u32>::new());
+}
+
+/// The boards that are called 1, the notes on them, and the boards that those
+/// are pinned to. Board 8 was called 1 before the answer. Note 2 is pinned to
+/// it, and newer than the answer. It is on no board, so the question does not
+/// come to it, and board 8 does not come back for its sake. Then the note is
+/// put on board 9, which is called 1, and leads to board 8 from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_note_that_nothing_leads_to_leads_nowhere() {
+    let question = Question::Elsewhere(1);
+    let device = Device::new().await;
+    let note_2 = |more: Vec<(&str, Value)>| says(&note(2), [vec![("notes/at", json!(2))], more].concat());
+    let pinned_to_8 = |name: u32| answer(vec![called(name, a_board(8, &[2])), note_2(Vec::new())], None);
+    let nine = || called(1, a_board(9, &[]));
+    device.answered(&pinned(), pinned_to_8(1), 4).await;
+    device.answered(&question.asks(), answer(vec![nine()], None), 5).await;
+    let mut screen = Screen::opens(question, &device).await;
+    assert_eq!(screen.shows(), ["board 9"]);
+    screen.is_told(&device).await;
+
+    let says_new = note_2(vec![("notes/text", json!(1))]);
+    device.answered(&Question::One(2).asks(), answer(vec![says_new], None), 7).await;
+    screen.is_told(&device).await;
+    assert_eq!(screen.shows(), ["board 9"], "note 2 says something else");
+
+    device.goes_on(vec![(&pinned(), pinned_to_8(8))], 8).await;
+    let is_on_9 = vec![note_2(vec![("notes/board", json!(board(9)))]), nine()];
+    device.answered(&Question::On(1).asks(), answer(is_on_9, None), 9).await;
+    screen.is_told(&device).await;
+    let with_the_note = ["board 9", "board 9: note 2 at 2", "board 9: note 2 is pinned to board 8"];
+    assert_eq!(screen.shows(), with_the_note);
 }
 
 /// A note is made here, on a board that the device knows from before, and is
@@ -1912,6 +1966,13 @@ impl Screen {
         let is_alone = |id: &&String| places.iter().filter(|place| place.space == space_of(id)).count() == 1;
         self.followed.extend(read.keys().filter(is_alone).cloned());
         self.held.extend(read);
+    }
+
+    /// It hears of all that has changed by now.
+    async fn is_told(&mut self, device: &Device) {
+        device.settles().await;
+        let changed = device.reactor.take_device_changes().await;
+        self.hears(&changed, device).await;
     }
 
     async fn hears(&mut self, changed: &DeviceChanged, device: &Device) {
