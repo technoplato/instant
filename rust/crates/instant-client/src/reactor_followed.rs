@@ -41,14 +41,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
+use instant_core::attrs::InstantDBAttr;
 use instant_core::compact::{CompactDiff, Datom, Datoms, Eid, SVal};
 use instant_core::value::Value as CoreValue;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
 
 use super::device_rt::kind_of;
+use super::once::Said;
 use super::*;
 use crate::persist::answered::{OfSome, Report};
+use crate::persist::device::Removed;
 use crate::persist::ClockFn;
 
 /// What the host of the followed lists is told at once, in the order in
@@ -83,8 +86,18 @@ pub enum ListWord {
         /// The newest transaction the server knew.
         upto: Option<i64>,
     },
-    /// The server took writes of this device's that change these rows.
-    Saved(Vec<SavedRow>),
+    /// The server took writes of this device's that change rows of tables
+    /// with a followed list.
+    Saved {
+        rows: Vec<SavedRow>,
+        /// As this transaction of its own.
+        taken: Option<i64>,
+        /// What the writes leave the rows' fields with. It holds no field that
+        /// has many values, or that they changed a part of or took a value
+        /// from: they do not say what is in it then. It is empty when one of
+        /// them found its row by a value, for that can be any.
+        said: ServerAnswer,
+    },
     /// The server failed a question beside lists.
     Failed {
         asked_as: Vec<String>,
@@ -104,6 +117,29 @@ pub struct SavedRow {
     /// What was last said of its stamp. `None` when it was deleted, or its
     /// stamp was left as it was.
     pub stamp: Option<Value>,
+}
+
+/// What a host changes of a list that it keeps ([`Reactor::join`]). It names
+/// the rows by their ids. One that it names twice is taken for the last of
+/// `rows`, `leaving` and `passed` that has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListChange {
+    /// The list holds these as the answer says them, each whole in the place
+    /// of what it held of it. One that is not in the answer goes as those of
+    /// `leaving` do.
+    pub rows: Vec<String>,
+    /// These were deleted, or meet the list's conditions no more.
+    pub leaving: Vec<String>,
+    /// These made room for others: they may be there still, and stay on the
+    /// device when it holds more of them than the list asks for. Each as of
+    /// this transaction of the server's. Whatever this device saved of one
+    /// since is news to the list.
+    pub passed: HashMap<String, i64>,
+    /// Of `rows`, those that stayed out before ([`Join::left_out`]) and were
+    /// asked for by their ids since.
+    pub decided: HashMap<String, i64>,
+    /// The list's page starts and ends where the answer's does.
+    pub ends_as_said: bool,
 }
 
 /// What came of [`Reactor::join`].
@@ -577,6 +613,48 @@ impl QuerySub {
     }
 }
 
+/// What writes leave the fields of rows with, as far as they say so
+/// themselves: the last value that each field of one value was given.
+#[derive(Default)]
+struct Fields {
+    /// By the row and the attribute, each as a triple of an answer.
+    left: BTreeMap<(String, String), Vec<CoreValue>>,
+    /// One of them found its row by a value.
+    of_any: bool,
+}
+
+impl Fields {
+    /// A `step` on a row that it names by its id, made at this time.
+    fn takes(&mut self, id: &str, step: &[CoreValue], attr: &InstantDBAttr, made_at_ms: i64) {
+        if !attr.has_ea() {
+            return;
+        }
+        // A merged object changes a part of what is there. A link that is
+        // given by a value leads to whoever has that.
+        let is_left = |value: &&CoreValue| match kind_of(step) {
+            "add-triple" => !(attr.is_ref() && value.is_array()),
+            "deep-merge-triple" => !value.is_object(),
+            _ => false,
+        };
+        let field = (id.to_owned(), attr.id.clone());
+        match step.get(3).filter(is_left) {
+            Some(value) => {
+                let triple = vec![id.into(), attr.id.as_str().into(), value.clone(), made_at_ms.into()];
+                self.left.insert(field, triple);
+            }
+            None => drop(self.left.remove(&field)),
+        }
+    }
+
+    fn goes(&mut self, id: &str) {
+        self.left.retain(|(row, _), _| row != id);
+    }
+
+    fn into_triples(self) -> Vec<Vec<CoreValue>> {
+        if self.of_any { Vec::new() } else { self.left.into_values().collect() }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // What happens
 // ---------------------------------------------------------------------------
@@ -601,7 +679,7 @@ pub(super) fn session_opened(cx: &SessionCtx<'_>, s: &mut ReactorState) {
 /// left as it was. So the list goes back to before them until its host has
 /// looked.
 pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>) {
-    let ReactorState { followed, queries, pending_mutations, catalogs, .. } = s;
+    let ReactorState { followed, queries, pending_mutations, catalogs, users, .. } = s;
     let Followed { lists, words, .. } = followed;
     if lists.is_empty() {
         return;
@@ -609,9 +687,11 @@ pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>
     let attrs = catalogs.all();
     let stamps: BTreeMap<&str, &str> = lists.values().map(|list| (&*list.table, &*list.stamp)).collect();
     let mut rows: BTreeMap<(&str, String), Option<Value>> = BTreeMap::new();
+    let mut fields = Fields::default();
     for write in pending_mutations.iter().filter(|write| members.contains(&write.client_event_id)) {
         for step in write.steps_by(attrs).iter() {
             // One that finds its row by a value names none here.
+            fields.of_any |= step.get(1).is_some_and(CoreValue::is_array);
             let Some(id) = step.get(1).and_then(CoreValue::as_str) else { continue };
             let named = step.get(2).and_then(CoreValue::as_str);
             let kind = kind_of(step);
@@ -620,6 +700,7 @@ pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>
                 for table in stamps.keys().filter(|table| named.is_none_or(|named| named == **table)) {
                     rows.insert((*table, id.to_owned()), None);
                 }
+                fields.goes(id);
                 continue;
             }
             let Some(attr) = named.and_then(|named| attrs.get_attr(named)) else { continue };
@@ -628,6 +709,7 @@ pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>
             if attr.fwd_label() == *stamp {
                 *said = step.get(3).filter(|_| kind != "retract-triple").map(core_value_to_json);
             }
+            fields.takes(id, step, attr, write.created_at_ms);
         }
     }
     if rows.is_empty() {
@@ -642,7 +724,9 @@ pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>
     }
     let row = |((table, id), stamp): ((&str, String), _)| SavedRow { table: table.to_owned(), id, stamp };
     let rows = rows.into_iter().map(row).collect();
-    words.push(ListWord::Saved(rows));
+    let _ = fields.into_triples();
+    let said = Said::of(&[], attrs, None, taken, *users);
+    words.push(ListWord::Saved { rows, taken, said });
 }
 
 // ---------------------------------------------------------------------------
@@ -853,17 +937,13 @@ impl Reactor {
         }
     }
 
-    /// Have a list hold the rows `rows` as `said` says them, each whole in
-    /// the place of what it held of it, and hold those of `leaving` no more.
-    /// A row of `rows` that is not in the answer is held no more either. The
-    /// list's other rows stay as they are, whatever is said of them.
+    /// Have a list hold rows as `said` says them, and others no more
+    /// ([`ListChange`]). Its other rows stay as they are, whatever is said of
+    /// them.
     ///
-    /// The answer has to say of a row all that the list shows of it. What it
-    /// says is said to every other screen too, also when the list held the
-    /// row so already.
-    ///
-    /// `decided` are rows that stayed out before ([`Join::left_out`]) and
-    /// were asked for by their ids since.
+    /// The answer has to say of a row all that the list shows of it
+    /// ([`ServerAnswer::saying`]). What it says is said to every other screen
+    /// too, also when the list held the row so already.
     ///
     /// `notes` are kept for the host ([`Reactor::keep_host_note`]) in the
     /// transaction that writes the rows, so they cost no commit, and one is
@@ -873,23 +953,23 @@ impl Reactor {
         &self,
         list: &str,
         said: &ServerAnswer,
-        rows: &[String],
-        leaving: &[String],
-        decided: &HashMap<String, i64>,
+        change: &ListChange,
         notes: Vec<(String, String)>,
     ) -> Join {
         // Any query may say otherwise of a row.
         let mut s = self.with_the_stores_of(|_| true).await;
         let s = &mut *s;
+        let pages = said.its_pages().filter(|_| change.ends_as_said);
         let (said, upto, users) = said.to_join();
         let nothing = |joined| Join { joined, left_out: HashMap::new() };
         if users != s.users {
             return nothing(Joined::ToAnotherUser);
         }
         let ids = |ids: &[String]| ids.iter().map(|id| Eid::of(id)).collect::<HashSet<Eid>>();
-        let (mut rows, leaving) = (ids(rows), ids(leaving));
+        let (mut rows, leaving) = (ids(&change.rows), ids(&change.leaving));
+        let passed: HashMap<Eid, i64> = change.passed.iter().map(|(id, upto)| (Eid::of(id), *upto)).collect();
         let held = s.queries.get(list).and_then(|sub| sub.processed_tx_id);
-        let left_out = contradicted(s, list, (said, upto.or(held).unwrap_or(0)), &rows, decided);
+        let left_out = contradicted(s, list, (said, upto.or(held).unwrap_or(0)), &rows, &change.decided);
         rows.retain(|id| id.to_text().is_none_or(|id| !left_out.contains_key(&id)));
         let Some(attrs) = s.catalogs.server() else { return nothing(Joined::NothingHeld) };
         let Some(sub) = s.queries.get_mut(list).filter(|sub| !sub.local_only) else {
@@ -897,22 +977,30 @@ impl Reactor {
         };
         let Some(store) = sub.server_store.as_mut() else { return nothing(Joined::NothingHeld) };
         store.drop_pending();
-        let diff = store.join(attrs, said, &rows, &leaving);
-        let of_some = {
-            let has = said.upserted.iter().map(|(id, _)| id).filter(|id| rows.contains(*id) && !leaving.contains(*id));
-            let has: HashSet<Eid> = has.cloned().collect();
-            let left = rows.difference(&has).chain(&leaving).cloned().collect();
-            OfSome { upto, joined: has.into_iter().collect(), left }
+        let has = said.upserted.iter().map(|(id, _)| id).filter(|id| rows.contains(*id));
+        let has: HashSet<Eid> =
+            has.filter(|id| !leaving.contains(*id) && !passed.contains_key(*id)).cloned().collect();
+        let left: Vec<Removed> = {
+            let gone: HashSet<&Eid> =
+                rows.difference(&has).chain(&leaving).filter(|id| !passed.contains_key(*id)).collect();
+            // Nothing is known to be newer than an answer without a number.
+            let gone_as_of = upto.unwrap_or(i64::MAX);
+            let gone = gone.into_iter().cloned().chain(passed.into_keys());
+            gone.map(|id| Removed { id, upto: gone_as_of, is_gone: true }).collect()
         };
+        let diff = store.join(attrs, said, &has, &left.iter().map(|left| left.id.clone()).collect());
+        let of_some = OfSome { upto, joined: has.into_iter().collect(), left };
         let upto = upto.or(sub.heard.said).unwrap_or(0);
         sub.has_joined(&of_some.joined, &of_some.left, upto);
-        let is_new = !diff.is_empty();
+        let ends_elsewhere = sub.ends_as(pages.filter(|_| false));
+        let is_new = !diff.is_empty() || ends_elsewhere;
         if is_new {
             // The server gave no answer that is as this one is now.
             sub.version = None;
         }
-        let (rows, notes) = (of_some.joined.clone(), if is_new { notes } else { Vec::new() });
-        writes::base_joined(s, list, diff, writes::Join { upto, rows, notes });
+        let (rows, left) = (of_some.joined.clone(), of_some.left.clone());
+        let notes = if is_new { notes } else { Vec::new() };
+        writes::base_joined(s, list, diff, writes::Join { upto, rows, left, notes });
         device_rt::restate(s);
         let list = [list.to_owned()];
         device_rt::spoke(s, &list, Report::OfSome(of_some));

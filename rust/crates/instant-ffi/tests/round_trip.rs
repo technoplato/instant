@@ -36,12 +36,12 @@ use instant_core::value::Value;
 use instant_ffi::wire::{self, DecodedChange, DecodedPage, DecodedPatch, DecodedRow, WriteBuffer};
 use instant_ffi::{
     FfiAnswer, FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiFailure,
-    FfiHeldFrame, FfiJoin, FfiJoined, FfiListWord, FfiLogLevel, FfiLogLine, FfiMutationState, FfiOpenOptions,
-    FfiPageInfo, FfiPageOrder, FfiQueryFailure, FfiRefusal, FfiSaid, FfiSavedRow, FfiServerAnswer, FfiSignals,
-    FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode,
+    FfiHeldFrame, FfiJoin, FfiJoined, FfiListChange, FfiListWord, FfiLogLevel, FfiLogLine, FfiMutationState,
+    FfiOpenOptions, FfiPageInfo, FfiPageOrder, FfiQueryFailure, FfiRefusal, FfiSaid, FfiSavedRow, FfiServerAnswer,
+    FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode,
 };
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -4258,7 +4258,8 @@ fn a_host_keeps_a_list_by_what_it_asks_beside_it() {
     let joins = |note: &str| {
         let notes = HashMap::from([("the list".into(), note.into())]);
         let (rows, leaving) = (vec!["t1".into(), "t3".into()], vec!["t2".into()]);
-        let join = store.join_list(list, said.clone(), rows, leaving, HashMap::new(), notes).unwrap();
+        let change = FfiListChange { rows, leaving, ..FfiListChange::default() };
+        let join = store.join_list(list, said.clone(), change, notes).unwrap();
         assert!(join.left_out.is_empty(), "{join:?}");
         join.joined
     };
@@ -4312,11 +4313,13 @@ fn a_host_keeps_a_list_by_what_it_asks_beside_it() {
     reads(&[("t1", "ONE"), ("t3", "three")]);
 
     // A write of this device's is told of when the server took it, by the
-    // rows it changed.
+    // rows it changed and what it left them with.
     set_title(&store, &signals, &mock, "t3", 1);
     let (number, words) = hears();
     let row = FfiSavedRow { table: "todos".into(), id: "t3".into(), stamp: Some("\"a title\"".into()) };
-    assert!(matches!(&words[..], [FfiListWord::Saved { rows }] if *rows == [row.clone()]), "{words:?}");
+    let [FfiListWord::Saved { rows, taken: Some(taken), said }] = &words[..] else { panic!("{words:?}") };
+    assert_eq!((rows, said.processed_tx_id()), (&vec![row], Some(*taken)));
+    assert_eq!(device_titles(&said.rows()), pairs(&[("t3", "a title")]));
     store.lists_heard(number);
 
     // Over the next session it is asked again. Nothing was missed until the
@@ -4382,8 +4385,8 @@ fn a_keeper_is_named_the_rows_that_stay_out() {
         (number, said[0].answer.clone())
     };
     let joins = |said: &Arc<FfiServerAnswer>, decided: &HashMap<String, i64>| {
-        let rows = vec!["t1".into()];
-        store.join_list(list, said.clone(), rows, vec![], decided.clone(), HashMap::new()).unwrap()
+        let change = FfiListChange { rows: vec!["t1".into()], decided: decided.clone(), ..FfiListChange::default() };
+        store.join_list(list, said.clone(), change, HashMap::new()).unwrap()
     };
     todo("2");
     let (number, said) = asks("what is new", json!({"todos": {"$": {"where": {"status": "new"}}}}));
@@ -4394,6 +4397,66 @@ fn a_keeper_is_named_the_rows_that_stay_out() {
     let (number, said) = asks("the row", json!({"todos": {"$": {"where": {"title": "2"}}}}));
     assert_eq!(joins(&said, &left_out), FfiJoin { joined: FfiJoined::Here, left_out: HashMap::new() });
     store.lists_heard(number);
+    store.close();
+}
+
+/// A keeper knows of a row what an answer leaves out of it, and says so: with
+/// that it joins the list whole. The one that made room for it is named with
+/// the number of the answer that lacked it.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_keeper_says_what_an_answer_leaves_out_of_a_row() {
+    use swift_ops::{all, insert, merge, text};
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let path = temp_store("leaves-out");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let (tell, told) = std::sync::mpsc::channel();
+    let hears = || told.recv_timeout(Duration::from_secs(60)).expect("the keeper is told");
+    assert!(store.keep_lists(Arc::new(Keeper(tell))).unwrap());
+    store.connect().unwrap();
+    store.lists_heard(hears().0);
+    let list = store.follow(json!({"todos": {}}).to_string(), "title".into(), false).unwrap();
+    store.lists_heard(hears().0);
+
+    mock.put("todos", "t2", json!({"title": "two"}));
+    let called_two = json!({"todos": {"$": {"where": {"title": "two"}}}});
+    store.ask_beside(list, "the names".into(), called_two.to_string()).unwrap();
+    store.stand_by(list).unwrap();
+    let (number, words) = hears();
+    let [FfiListWord::Answers { said, .. }] = &words[..] else { panic!("{words:?}") };
+    let names = said[0].answer.clone();
+    let five = |row: &str, attribute: &str| insert(row, attribute, &text("5"));
+    let whole = names.saying(all(&[five("t2", "todos/title"), five("t2", "todos/n")])).unwrap();
+    let rows = wire::decode_device_rows(&whole.rows()).unwrap().entities;
+    let [(id, facts)] = &rows[..] else { panic!("{rows:?}") };
+    let facts = facts.iter().map(|(attribute, value, _)| (attribute.as_str(), value.as_str().unwrap_or_default()));
+    let facts = BTreeMap::from_iter(facts);
+    assert_eq!(id, "t2");
+    assert_eq!(facts, BTreeMap::from([("todos/id", "t2"), ("todos/n", "5"), ("todos/title", "two")]));
+    assert_eq!(whole.processed_tx_id(), names.processed_tx_id());
+    for (what, refused) in [
+        ("it states more than rows", all(&[merge("t2", "todos/n", &text("5"))])),
+        ("a row that the answer does not name", all(&[five("t1", "todos/n")])),
+        ("an attribute that it is not read by", all(&[five("t2", "todos/nobody knows")])),
+        ("no operations", "not json".to_owned()),
+    ] {
+        assert!(matches!(names.saying(refused), Err(FfiError::BadInput { .. })), "{what}");
+    }
+
+    let passed = HashMap::from([("t1".into(), names.processed_tx_id().expect("it has a number"))]);
+    let change = FfiListChange { rows: vec!["t2".into()], passed, ..FfiListChange::default() };
+    let join = store.join_list(list, whole, change, HashMap::new()).unwrap();
+    assert_eq!(join, FfiJoin { joined: FfiJoined::Here, left_out: HashMap::new() });
+    store.lists_heard(number);
+    let mut mirror = Mirror::default();
+    signals.until_true("the one is in the other's place", || {
+        mirror.pull(&store, list);
+        mirror.titles() == pairs(&[("t2", "two")])
+    });
+    let here = store.device_read(json!({"ns": "todos"}).to_string()).unwrap();
+    assert_eq!(device_titles(&here), pairs(&[("t2", "two")]), "and the device has nothing else of the other");
     store.close();
 }
 

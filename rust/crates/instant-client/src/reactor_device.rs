@@ -74,7 +74,7 @@ use super::{beneath, Attributes, Followed, Heard, PendingMutation, QuerySub, Rea
 use crate::error::{ClientError, Result};
 use crate::persist::answered::{Answered, Asking, Contested, Due, KeptList, Link, Open};
 use crate::persist::answered::{Report, Spoken, Stands, Told, Word};
-use crate::persist::device::{name_of, Brought, Coverage, Follow, Kept, Leads, Rows, Scope};
+use crate::persist::device::{name_of, Brought, Coverage, Follow, Kept, Leads, Removed, Rows, Scope};
 use crate::persist::laid::{Wait, Waiting};
 use crate::persist::Tx;
 
@@ -337,8 +337,6 @@ struct Speaker {
     /// This device's writes that the server took as later ones.
     since: Arc<Waiting>,
     leads: Arc<Leads>,
-    /// It is every row that meets the query's conditions.
-    lists_all: bool,
 }
 
 impl Speaker {
@@ -349,11 +347,10 @@ impl Speaker {
         tx: &mut Tx<'_>,
         diff: &CompactDiff,
         change: Option<&CompactDiff>,
-        removable: &[Eid],
+        removable: &[Removed],
     ) -> crate::persist::Result<Vec<Eid>> {
-        let Speaker { kept, coverage, upto, since, leads, lists_all } = self;
-        let (upto, lists_all) = (*upto, *lists_all);
-        tx.device_merge(&Brought { diff, change, kept, coverage, removable, lists_all, upto, since, leads })
+        let Speaker { kept, coverage, upto, since, leads } = self;
+        tx.device_merge(&Brought { diff, change, kept, coverage, removable, upto: *upto, since, leads })
     }
 }
 
@@ -363,7 +360,7 @@ pub(super) struct Gathered {
     speaker: Speaker,
     word: Word,
     stands: Stands,
-    removable: Vec<Eid>,
+    removable: Vec<Removed>,
     /// What a write names is not removed, whoever lets go of it.
     waiting: Arc<Waiting>,
     /// When a host read the device's rows for this query.
@@ -418,15 +415,14 @@ fn entity_of(step: &[CoreValue]) -> Option<&str> {
 /// came back is not removed.
 ///
 /// `upto` is the server's transaction as of which that is said, by this
-/// `word`. A list that hears of single rows is every row that meets its
-/// conditions.
+/// `word`.
 ///
 /// Called once the base is as the server says, with no write on it.
 pub(super) fn gather(
     s: &mut ReactorState,
     hash: &str,
     says: &CompactDiff,
-    removed: &[Eid],
+    removed: &[Removed],
     upto: i64,
     word: Word,
 ) -> Option<Gathered> {
@@ -441,7 +437,8 @@ pub(super) fn gather(
         beneath,
         ..
     } = s;
-    beneath::changed(beneath, queries, says.upserted.iter().map(|(id, _)| id).chain(removed), |_| 0);
+    let left = removed.iter().map(|removed| &removed.id);
+    beneath::changed(beneath, queries, says.upserted.iter().map(|(id, _)| id).chain(left), |_| 0);
     let attrs = catalogs.server()?;
     device.reads_by(attrs);
     let sub = queries.get(hash)?;
@@ -451,7 +448,6 @@ pub(super) fn gather(
         .map(|sym| store.attr_is_stated(sym).then(|| device.name(attrs, store.attr_id(sym))).flatten())
         .collect();
     let coverage = sub.coverage(attrs);
-    let lists_all = word == Word::OfSome;
     let others = || answers(queries).filter(|(other, ..)| *other != hash);
     let every: Vec<&CompactStore> = others().map(|(.., store, _)| store).collect();
     // Who has a row from later than this is newer about it, though this came
@@ -464,18 +460,21 @@ pub(super) fn gather(
     for (id, _) in says.upserted.iter().filter(|(id, _)| newer.iter().any(|other| is_newer(other, id))) {
         device.doubts.note(id, upto + 1);
     }
-    let mut removable = Vec::new();
-    for id in removed.iter().filter(|id| !store.has_entity(id)) {
-        if every.iter().any(|store| store.confirmed(id).is_some()) {
+    // Once each, by the last word about it: what the disk refused before
+    // comes behind.
+    let mut removable: HashMap<&Eid, &Removed> = HashMap::new();
+    for left in removed.iter().filter(|left| !store.has_entity(&left.id)) {
+        if every.iter().any(|store| store.confirmed(&left.id).is_some()) {
             // What this one said of it goes with it.
-            device.doubts.note(id, upto);
+            device.doubts.note(&left.id, upto);
         } else {
-            removable.push(id.clone());
+            removable.entry(&left.id).or_insert(left);
         }
     }
+    let removable = removable.into_values().cloned().collect();
     device.doubts.held_to = device.doubts.held_to.min(upto);
     Some(Gathered {
-        speaker: Speaker { kept, coverage, upto, since, leads: device.leads(), lists_all },
+        speaker: Speaker { kept, coverage, upto, since, leads: device.leads() },
         word,
         stands,
         removable,
@@ -558,12 +557,12 @@ impl QuerySub {
 
     /// These rows were joined to it as another answer had them as of `upto`,
     /// and those of `left` are in it no more.
-    pub(super) fn has_joined(&mut self, rows: &[Eid], left: &[Eid], upto: i64) {
+    pub(super) fn has_joined(&mut self, rows: &[Eid], left: &[Removed], upto: i64) {
         let Some(by_rows) = &mut self.by_rows else { return };
         let said = SaidAt { upto, came: Some(Instant::now()) };
         by_rows.joined.extend(rows.iter().map(|id| (id.clone(), said)));
         by_rows.furthest = by_rows.furthest.max(upto);
-        for id in left {
+        for Removed { id, .. } in left {
             by_rows.joined.remove(id);
         }
     }
@@ -737,7 +736,7 @@ pub(super) fn restate(s: &mut ReactorState) {
         device.reads_by(attrs);
         let kept = diff.attr_ids().iter().map(|id| device.name(attrs, id)).collect();
         let coverage = sub.coverage(attrs);
-        again.push((Speaker { kept, coverage, upto, since, leads: device.leads(), lists_all: false }, diff));
+        again.push((Speaker { kept, coverage, upto, since, leads: device.leads() }, diff));
     }
     if again.is_empty() {
         return;
@@ -1581,6 +1580,10 @@ mod by_hand;
 #[cfg(test)]
 #[path = "reactor_followed_tests.rs"]
 mod followed_tests;
+
+#[cfg(test)]
+#[path = "reactor_full_list_tests.rs"]
+mod full_list_tests;
 
 #[cfg(test)]
 #[path = "reactor_newest_tests.rs"]

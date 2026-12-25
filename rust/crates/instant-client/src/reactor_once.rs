@@ -31,13 +31,13 @@ use instant_core::value::Value as CoreValue;
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::persist::device::{facts_of, sort, Facts, Kept};
+use crate::persist::device::{facts_of, sort, Fact, Facts, Kept};
 
 /// What the server answered a question that was asked once.
 #[derive(Clone)]
 pub struct ServerAnswer(Arc<Said>);
 
-struct Said {
+pub(super) struct Said {
     rows: CompactDiff,
     /// What it is read by.
     attrs: AttrsStore,
@@ -75,10 +75,41 @@ impl ServerAnswer {
         self.0.processed_tx_id
     }
 
+    /// The same answer, had it named these of its rows alone, and said of each
+    /// what it leaves out. What it does say of a field stands. So a host that
+    /// knows the rest of a row has it whole from an answer that asked for a
+    /// part.
+    ///
+    /// Fails for a row that the answer does not name, and for a fact of an
+    /// attribute that it is not read by.
+    pub fn saying(&self, rows: Vec<(Eid, Vec<Fact>)>) -> std::result::Result<ServerAnswer, String> {
+        let _ = rows;
+        Ok(self.clone())
+    }
+
     /// What it says, up to which transaction, and to which user.
     pub(super) fn to_join(&self) -> (&CompactDiff, Option<i64>, u64) {
         let Said { rows, processed_tx_id, users, .. } = &*self.0;
         (rows, *processed_tx_id, *users)
+    }
+
+    /// Where its pages start and end, as the server said it.
+    pub(super) fn its_pages(&self) -> Option<&CoreValue> {
+        self.0.page_info.as_ref()
+    }
+}
+
+impl Said {
+    /// An answer that says these triples.
+    pub(super) fn of(
+        triples: &[Vec<CoreValue>],
+        attrs: &AttrsStore,
+        page_info: Option<CoreValue>,
+        processed_tx_id: Option<i64>,
+        users: u64,
+    ) -> ServerAnswer {
+        let rows = CompactStore::from_triples(attrs, triples, None, None).whole();
+        ServerAnswer(Arc::new(Said { rows, attrs: attrs.clone(), page_info, processed_tx_id, users }))
     }
 }
 

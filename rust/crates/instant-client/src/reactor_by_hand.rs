@@ -205,6 +205,19 @@ impl Device {
         self.durable.read(|_| Ok(())).await.expect("the store's thread");
     }
 
+    /// The disk takes no change of the answer that is kept under this hash.
+    pub async fn disk_refuses(&self, hash: &str) {
+        let refused = format!(
+            "CREATE TEMP TRIGGER no BEFORE UPDATE ON main.queries WHEN OLD.hash = '{hash}' \
+             BEGIN SELECT RAISE(ABORT, 'no'); END"
+        );
+        self.durable.run(move |tx| tx.exec(&refused, ()).map(|_| ())).await.expect("a trigger");
+    }
+
+    pub async fn disk_takes_all_again(&self) {
+        self.durable.run(|tx| tx.exec("DROP TRIGGER temp.no", ()).map(|_| ())).await.expect("no trigger");
+    }
+
     /// What the host is told to read again, once the store has settled.
     /// `None`: everything it holds.
     pub async fn told(&self) -> Option<Vec<u32>> {

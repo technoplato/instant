@@ -45,7 +45,7 @@ use instant_core::store::step_changes_attrs;
 use instant_core::value::Value;
 
 use super::deciding::Said;
-use super::device::{name_of, namespace_of, sort, Fact, Facts, Met, Part};
+use super::device::{name_of, namespace_of, sort, Fact, Facts, Met, Part, Removed};
 use super::{Result, Tx};
 
 // ---------------------------------------------------------------------------
@@ -1143,9 +1143,9 @@ impl Tx<'_> {
         read
     }
 
-    /// Of `ids`, those no write of `waiting` names or takes with it.
-    pub(crate) fn unwritten(&mut self, ids: &[Eid], waiting: &Arc<Waiting>) -> Result<Vec<Eid>> {
-        self.under(waiting, |_, laid| Ok(ids.iter().filter(|id| !laid.touches(id)).cloned().collect()))
+    /// Of `removed`, those no write of `waiting` names or takes with it.
+    pub(crate) fn unwritten(&mut self, removed: &[Removed], waiting: &Arc<Waiting>) -> Result<Vec<Removed>> {
+        self.under(waiting, |_, laid| Ok(removed.iter().filter(|gone| !laid.touches(&gone.id)).cloned().collect()))
     }
 
     /// Follow the line, and say which entities a host has to read again

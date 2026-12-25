@@ -86,6 +86,17 @@ impl QuerySub {
         self.set_beside(page_info, aggregate);
     }
 
+    /// Its page starts and ends where that of another answer does. One that
+    /// says nothing of a page leaves it as it was. Says whether that is news.
+    pub(super) fn ends_as(&mut self, page_info: Option<&CoreValue>) -> bool {
+        if page_info.is_none() || self.page_info.as_ref() == page_info {
+            return false;
+        }
+        let aggregate = self.aggregate.take();
+        self.set_beside(page_info.cloned(), aggregate);
+        true
+    }
+
     fn set_beside(&mut self, page_info: Option<CoreValue>, aggregate: Option<CoreValue>) {
         if self.page_info != page_info || self.aggregate != aggregate {
             self.beside_unsaved = true;

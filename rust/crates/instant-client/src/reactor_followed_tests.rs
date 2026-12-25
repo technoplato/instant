@@ -21,7 +21,7 @@ use super::unsaid_tests::{notes_and_boards, now, say, under_boards, News, ME, TH
 use crate::connection::{ClientOptions, NativeTransport, ServerFrame};
 use crate::persist::KeptResults;
 use crate::protocol::ServerMessage;
-use crate::reactor::followed::{self, Join, Joined, ListWord, ListsTold, SavedRow};
+use crate::reactor::followed::{self, Join, Joined, ListChange, ListWord, ListsTold, SavedRow};
 use crate::reactor::tests::{deliver, session_of};
 use crate::reactor::{query_hash, send, QueryState, Reactor, ServerAnswer};
 
@@ -48,12 +48,23 @@ fn are(notes: &[(u32, i64)]) -> Value {
 }
 
 /// The texts a screen shows.
-fn texts(shown: &watch::Receiver<QueryState>) -> Vec<String> {
+pub(super) fn texts(shown: &watch::Receiver<QueryState>) -> Vec<String> {
     let state = shown.borrow();
     let rows = state.data().and_then(|data| data.get("notes")?.as_array().cloned()).unwrap_or_default();
     let mut texts: Vec<String> = rows.iter().map(|row| row["text"].as_str().unwrap_or("none").to_owned()).collect();
     texts.sort();
     texts
+}
+
+/// What an answer says: each field of each row, and its value.
+fn facts(said: &ServerAnswer) -> Vec<String> {
+    let mut all = Vec::new();
+    for (id, facts) in said.entities() {
+        let n = number_of(&id.to_text().expect("an id made here"));
+        all.extend(facts.iter().map(|fact| format!("{n}: {} {}", fact.attr, fact.value.to_json())));
+    }
+    all.sort();
+    all
 }
 
 /// A word to the host in brief: a row by its number, an answer by the names
@@ -69,7 +80,7 @@ fn brief(word: &ListWord) -> String {
             });
             whole.chain(said).collect::<Vec<String>>().join(", ")
         }
-        ListWord::Saved(rows) => {
+        ListWord::Saved { rows, .. } => {
             let row = |SavedRow { id, stamp, .. }: &SavedRow| match stamp {
                 Some(stamp) => format!("{} at {stamp}", number_of(id)),
                 None => number_of(id).to_string(),
@@ -132,7 +143,7 @@ pub(super) struct Kept {
     clock: Arc<AtomicI64>,
     /// The number of what it looked at last.
     number: u64,
-    shown: watch::Receiver<QueryState>,
+    pub shown: watch::Receiver<QueryState>,
 }
 
 impl Kept {
@@ -141,7 +152,7 @@ impl Kept {
         Kept::opens_list(server, list(), stands_by).await
     }
 
-    async fn opens_list(server: Server, list: Value, stands_by: bool) -> Kept {
+    pub async fn opens_list(server: Server, list: Value, stands_by: bool) -> Kept {
         let reactor = server.device.reactor.clone();
         let clock = Arc::new(AtomicI64::new(0));
         let read = clock.clone();
@@ -238,7 +249,19 @@ impl Kept {
         leaving: &[String],
         kept: Vec<(String, String)>,
     ) -> Joined {
-        let Join { joined, left_out } = self.reactor.join(list, said, rows, leaving, &HashMap::new(), kept).await;
+        let change = ListChange { rows: rows.to_vec(), leaving: leaving.to_vec(), ..ListChange::default() };
+        self.changes_to(list, said, change, kept).await
+    }
+
+    /// The host changes a list so, and notes that. All its rows join.
+    pub async fn changes_to(
+        &self,
+        list: &str,
+        said: &ServerAnswer,
+        change: ListChange,
+        kept: Vec<(String, String)>,
+    ) -> Joined {
+        let Join { joined, left_out } = self.reactor.join(list, said, &change, kept).await;
         assert!(left_out.is_empty(), "{left_out:?}");
         joined
     }
@@ -246,8 +269,9 @@ impl Kept {
     /// The host joins these rows, of which some were asked for since they
     /// stayed out.
     async fn takes(&self, said: &ServerAnswer, rows: &[u32], decided: &HashMap<String, i64>) -> Join {
-        let rows: Vec<String> = rows.iter().map(|n| note(*n)).collect();
-        self.reactor.join(&notes(), said, &rows, &[], decided, vec![]).await
+        let rows = rows.iter().map(|n| note(*n)).collect();
+        let change = ListChange { rows, decided: decided.clone(), ..ListChange::default() };
+        self.reactor.join(&notes(), said, &change, vec![]).await
     }
 
     /// What other screens show of a note.
@@ -291,7 +315,7 @@ impl Kept {
         self.server.refreshes(vec![]).await;
     }
 
-    async fn sent(&mut self, question: &Value) -> Vec<&'static str> {
+    pub async fn sent(&mut self, question: &Value) -> Vec<&'static str> {
         self.server.hears().await;
         self.server.sent(question)
     }
@@ -436,8 +460,8 @@ async fn a_row_that_leaves_goes_with_what_was_written_here() {
 }
 
 /// This device changed something of the row that its last list does not show.
-/// That is no word of the list's, and no reason to stay once the list lets go
-/// of it: other screens would go on showing a row that is not there.
+/// That is no word of the list's, and no reason to stay once the server has
+/// said since that the row is not there: other screens would go on showing it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_that_leaves_goes_though_this_device_changed_it_beside_the_list() {
     let mut kept = Kept::new().await;
@@ -454,8 +478,91 @@ async fn a_row_that_leaves_goes_though_this_device_changed_it_beside_the_list() 
     kept.goes_on(20).await;
     assert_eq!(kept.waiting().await, 0, "both lists have gone past the save");
     assert_eq!(kept.server.device.row(&note(1)).await["text"], [json!("mine")]);
+    let said = kept.changes(&[(2, 9)]).await;
     kept.joins_to(&query_hash(&times), &said, &[], &[note(1)], vec![]).await;
     assert_eq!(kept.server.device.row(&note(1)).await, BTreeMap::new());
+}
+
+/// This device makes a note, and another deletes it before any answer had it.
+/// The list has nothing to let go of. Its host asks for the note by its id, and
+/// is told that there is none: it goes from the device as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_the_list_never_held_goes_by_its_word() {
+    let mut kept = Kept::new().await;
+    let made = json!([["add-triple", note(5), "notes/id", note(5)], ["add-triple", note(5), "notes/at", 7]]);
+    kept.server.device.writes(made).await;
+    kept.server.device.takes(Some(10)).await;
+    assert_eq!(kept.hears(), ["saved 5 at 7"]);
+    kept.asks("what was saved", &one(5)).await;
+    kept.is_done().await;
+    kept.goes_on(20).await;
+    assert_eq!(kept.server.device.row(&note(5)).await["at"], [json!(7)]);
+
+    kept.server.answers(&one(5), are(&[])).await;
+    let said = kept.said();
+    kept.server.device.told().await;
+    assert_eq!(kept.joins(&said, &[5], &[]).await, Joined::NothingNew);
+    assert_eq!(kept.server.device.told().await, Some(vec![5]), "whoever shows it is told");
+    assert_eq!(kept.server.device.row(&note(5)).await, BTreeMap::new());
+    kept.is_done().await;
+    assert_eq!(texts(&kept.shown), ["1 at 1", "2 at 1"]);
+}
+
+/// Another device deletes note 1, which this one has changed. The note leaves
+/// its list by a word as of 20, and which of the two the server took first says
+/// whether it is there. So it does when the host joins that word only after the
+/// list has gone past the save.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_saved_after_the_word_that_lets_a_row_go_stays() {
+    for (taken, is_past) in [(19, false), (19, true), (21, false), (21, true)] {
+        let mut kept = Kept::new().await;
+        kept.server.upto = 19;
+        let said = kept.changes(&[(2, 9)]).await;
+        assert_eq!(said.processed_tx_id(), Some(20));
+        kept.server.device.writes(json!([["add-triple", note(1), "notes/text", "mine"]])).await;
+        kept.server.device.takes(Some(taken)).await;
+        if is_past {
+            kept.is_done().await;
+            kept.goes_on(30).await;
+            assert_eq!(kept.waiting().await, 0, "the list has gone past the save");
+        }
+        assert_eq!(kept.joins(&said, &[2], &[1]).await, Joined::Here);
+        let stays = (taken > 20).then(|| json!("mine"));
+        assert_eq!(kept.text_elsewhere(1).await, stays, "taken as {taken}, and the list is past it: {is_past}");
+    }
+}
+
+/// The disk refuses a list that note 2 has left, which this device had
+/// changed. The device has the note still, and what was said of it goes with
+/// the next write: that it was deleted. When it was changed once more since,
+/// it takes the next word about the note, which counts before the refused one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_the_disk_kept_goes_with_the_next_write() {
+    let changed = json!([["add-triple", note(2), "notes/text", "mine"]]);
+    for is_changed_since in [false, true] {
+        let mut kept = Kept::new().await;
+        kept.server.device.writes(changed.clone()).await;
+        kept.server.device.takes(Some(10)).await;
+        kept.is_done().await;
+        kept.goes_on(20).await;
+        let said = kept.changes(&[]).await;
+        kept.server.device.disk_refuses(&notes()).await;
+        assert_eq!(kept.joins(&said, &[], &[2]).await, Joined::Here);
+        assert_eq!(kept.text_elsewhere(2).await, Some(json!("mine")), "the disk refused it");
+        kept.server.device.disk_takes_all_again().await;
+        kept.is_done().await;
+
+        if is_changed_since {
+            kept.server.device.writes(changed.clone()).await;
+            kept.server.device.takes(Some(30)).await;
+            kept.is_done().await;
+            kept.goes_on(40).await;
+        }
+        let said = kept.changes(&[(1, 5)]).await;
+        let leaving: &[u32] = if is_changed_since { &[2] } else { &[] };
+        assert_eq!(kept.joins(&said, &[1], leaving).await, Joined::Here);
+        assert_eq!(kept.text_elsewhere(2).await, None, "changed since: {is_changed_since}");
+    }
 }
 
 /// A row stays whole while another list holds it, with what only the first
@@ -1217,6 +1324,65 @@ async fn a_save_stays_on_the_screen_until_its_row_is_joined() {
     assert_eq!((kept.upto().await, kept.waiting().await), (Some(30), 0));
 }
 
+/// What a save leaves the fields of its rows with is told with it, for the
+/// host to join when the server names a row as the save left it. A save says so
+/// itself of a field that it gave its one value. It does not say what is in a
+/// field that holds many, or that it merged an object into, or took a value
+/// from; nor whom a link leads to that it gave by a value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_is_told_what_a_save_left_its_rows_with() {
+    let mut kept = Kept::new().await;
+    kept.reactor.follow(json!({"boards": {}}), "name", true).await;
+    let steps = json!([
+        ["add-triple", note(1), "notes/at", 6],
+        ["add-triple", note(1), "notes/at", 7],
+        ["add-triple", note(1), "notes/board", board(1)],
+        ["add-triple", note(2), "notes/text", "taken back"],
+        ["retract-triple", note(2), "notes/text", "taken back"],
+        ["deep-merge-triple", note(2), "notes/at", 8],
+        ["add-triple", note(3), "notes/owner", {"a": 1}],
+        ["add-triple", note(3), "notes/text", {"a": 1}],
+        ["deep-merge-triple", note(3), "notes/text", {"b": 2}],
+        ["add-triple", note(4), "notes/at", 9],
+        ["delete-entity", note(4), "notes"],
+        ["add-triple", note(4), "notes/text", "made again"],
+        ["add-triple", note(5), "notes/board", ["boards/name", "a board"]],
+        ["add-triple", board(6), "boards/name", "a board"],
+        ["add-triple", board(6), "boards/pins", note(1)],
+    ]);
+    kept.server.device.writes(steps).await;
+    kept.server.device.takes(Some(10)).await;
+    let words = kept.looks();
+    let [ListWord::Saved { rows, taken: Some(10), said }] = &words[..] else { panic!("{words:?}") };
+    assert_eq!((rows.len(), said.processed_tx_id()), (6, Some(10)));
+    let its_board = format!("1: notes/board {}", json!(board(1)));
+    let left = [
+        "1: notes/at 7",
+        &its_board,
+        "2: notes/at 8",
+        "3: notes/owner {\"a\":1}",
+        "4: notes/text \"made again\"",
+        "6: boards/name \"a board\"",
+    ];
+    assert_eq!(facts(said), left);
+}
+
+/// A save can find a row by a value. It is not known here which that is, so
+/// it may be any: nothing is said of what the save left in a field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_that_finds_a_row_by_a_value_says_nothing_of_any() {
+    let mut kept = Kept::new().await;
+    let by_its_owner = json!([
+        ["add-triple", note(1), "notes/at", 7],
+        ["add-triple", ["notes/owner", "me"], "notes/at", 8],
+    ]);
+    kept.server.device.writes(by_its_owner).await;
+    kept.server.device.takes(Some(10)).await;
+    let words = kept.looks();
+    let [ListWord::Saved { rows, said, .. }] = &words[..] else { panic!("{words:?}") };
+    assert_eq!((rows.len(), facts(said)), (1, vec![]));
+}
+
 /// The rows of a save that lists may show, each with the stamp the save gave
 /// it last, written or merged. A row that was deleted has none, nor has one
 /// whose stamp was taken away or left as it was.
@@ -1431,11 +1597,7 @@ async fn a_row_goes_when_the_count_has_passed_what_its_board_lacks() {
 async fn a_join_that_the_disk_refused_hides_nothing_by_the_lists_count() {
     let mut kept = with_a_note_beside_them().await;
     let (list, hash) = (list_of_now(), query_hash(&now()));
-    let refused = format!(
-        "CREATE TEMP TRIGGER no BEFORE UPDATE ON main.queries WHEN OLD.hash = '{hash}' \
-         BEGIN SELECT RAISE(ABORT, 'no'); END"
-    );
-    kept.server.device.durable.run(move |tx| tx.exec(&refused, ()).map(|_| ())).await.expect("a trigger");
+    kept.server.device.disk_refuses(&hash).await;
     assert!(kept.server.restates(&since(1), &say(&[(2, ME, "now")])).await);
     let said = kept.said();
     assert_eq!(kept.joins_to(&hash, &said, &[note(2)], &[], vec![]).await, Joined::Here);

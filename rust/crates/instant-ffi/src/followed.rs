@@ -14,6 +14,8 @@
 //!                                                   of it are kept
 //!   told(number, words)             ◀─────────────  all that one frame said
 //!   answer.rows()                   ─────────────▶  its rows, as `IDR1`
+//!   answer.saying(rows)             ─────────────▶  it, with what it left out
+//!                                                   of them and the keeper knows
 //!   join_list(list, answer, …)      ─────────────▶  rows of it in the list
 //!   lists_heard(number)             ─────────────▶  the server's next frame
 //!                                                   is taken in from here on
@@ -26,7 +28,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use instant_client::persist::device::{Fact, Rows};
-use instant_client::{Join, Joined, ListWord, ListsTold, SavedRow, ServerAnswer};
+use instant_client::persist::swift_operations_rows;
+use instant_client::{Join, Joined, ListChange, ListWord, ListsTold, SavedRow, ServerAnswer};
 use instant_core::compact::SVal;
 
 use crate::{
@@ -73,8 +76,18 @@ pub enum FfiListWord {
         /// The newest transaction the server knew.
         upto: Option<i64>,
     },
-    /// The server took writes of this device's that change these rows.
-    Saved { rows: Vec<FfiSavedRow> },
+    /// The server took writes of this device's that change rows of tables
+    /// with a followed list.
+    Saved {
+        rows: Vec<FfiSavedRow>,
+        /// As this transaction of its own.
+        taken: Option<i64>,
+        /// What the writes leave the rows' fields with. It holds no field that
+        /// has many values, or that they changed a part of or took a value
+        /// from: they do not say what is in it then. It is empty when one of
+        /// them found its row by a value, for that can be any.
+        said: Arc<FfiServerAnswer>,
+    },
     /// The server failed a question beside lists.
     Failed {
         asked_as: Vec<String>,
@@ -125,6 +138,46 @@ impl FfiServerAnswer {
     /// The newest transaction it includes.
     pub fn processed_tx_id(&self) -> Option<i64> {
         self.0.processed_tx_id()
+    }
+
+    /// The same answer, had it named these of its rows alone, and said of each
+    /// what it leaves out. What it does say of a field stands. So a keeper that
+    /// knows the rest of a row has it whole, to join, from an answer that asked
+    /// for a part.
+    ///
+    /// `operations_json` states the rows as [`FfiStore::take_rows`] is given
+    /// them. Fails with `BadInput` when it states anything else, a row that the
+    /// answer does not name, or an attribute that it is not read by.
+    pub fn saying(&self, operations_json: String) -> Result<Arc<FfiServerAnswer>, FfiError> {
+        let said = swift_operations_rows(&operations_json).and_then(|rows| self.0.saying(rows));
+        said.map(|said| Arc::new(FfiServerAnswer(said))).map_err(|message| FfiError::BadInput { message })
+    }
+}
+
+/// What the keeper changes of a list ([`FfiStore::join_list`]). It names the
+/// rows by their ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiListChange {
+    /// The list holds these as the answer says them, each whole in the place
+    /// of what it held of it. One that is not in the answer goes as those of
+    /// `leaving` do.
+    pub rows: Vec<String>,
+    /// These were deleted, or meet the list's conditions no more.
+    pub leaving: Vec<String>,
+    /// These made room for others: they may be there still. Each as of this
+    /// transaction of the server's.
+    pub passed: HashMap<String, i64>,
+    /// Of `rows`, those that stayed out before ([`FfiJoin::left_out`]) and
+    /// were asked for by their ids since.
+    pub decided: HashMap<String, i64>,
+    /// The list's page starts and ends where the answer's does.
+    pub ends_as_said: bool,
+}
+
+impl From<FfiListChange> for ListChange {
+    fn from(change: FfiListChange) -> ListChange {
+        let FfiListChange { rows, leaving, passed, decided, ends_as_said } = change;
+        ListChange { rows, leaving, passed, decided, ends_as_said }
     }
 }
 
@@ -205,7 +258,11 @@ impl FfiListWord {
                 said: said.into_iter().map(|(asked_as, answer)| FfiSaid::of(asked_as, answer)).collect(),
                 upto,
             },
-            ListWord::Saved(rows) => FfiListWord::Saved { rows: rows.into_iter().map(Into::into).collect() },
+            ListWord::Saved { rows, taken, said } => FfiListWord::Saved {
+                rows: rows.into_iter().map(Into::into).collect(),
+                taken,
+                said: Arc::new(FfiServerAnswer(said)),
+            },
             ListWord::Failed { asked_as, why, is_asked_again } => {
                 FfiListWord::Failed { asked_as, why: (&*why).into(), is_asked_again }
             }
@@ -364,15 +421,12 @@ impl FfiStore {
         self.block(async { self.reactor.is_counted(&kept.opened().await, upto).await })
     }
 
-    /// Have a list hold the rows `rows` as `said` says them, each whole in the
-    /// place of what it held of it, and hold those of `leaving` no more. A row
-    /// of `rows` that is not in the answer is held no more either. The list's
-    /// other rows stay as they are, whatever is said of them.
+    /// Have a list hold rows as `said` says them, and others no more
+    /// ([`FfiListChange`]). Its other rows stay as they are, whatever is said
+    /// of them.
     ///
-    /// The answer has to say of a row all that the list shows of it.
-    ///
-    /// `decided` are rows that stayed out before ([`FfiJoin::left_out`]) and
-    /// were asked for by their ids since.
+    /// The answer has to say of a row all that the list shows of it
+    /// ([`FfiServerAnswer::saying`]).
     ///
     /// `notes` are kept for the host by their names
     /// ([`FfiStore::keep_host_note`]) in the transaction that writes the rows,
@@ -382,17 +436,13 @@ impl FfiStore {
         &self,
         list: u64,
         said: Arc<FfiServerAnswer>,
-        rows: Vec<String>,
-        leaving: Vec<String>,
-        decided: HashMap<String, i64>,
+        change: FfiListChange,
         notes: HashMap<String, String>,
     ) -> Result<FfiJoin, FfiError> {
         self.called();
         let kept = self.kept(list)?;
-        let notes = Vec::from_iter(notes);
-        let join = self.block(async {
-            self.reactor.join(&kept.opened().await, &said.0, &rows, &leaving, &decided, notes).await
-        })?;
+        let (change, notes) = (change.into(), Vec::from_iter(notes));
+        let join = self.block(async { self.reactor.join(&kept.opened().await, &said.0, &change, notes).await })?;
         Ok(join.into())
     }
 

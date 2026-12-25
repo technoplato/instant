@@ -46,7 +46,7 @@ use instant_core::compact::Eid;
 
 use super::{Again, Beside, Judged, Members, Question, Stands, Told, Until, Word};
 use crate::persist::deciding::Decides;
-use crate::persist::device::Coverage;
+use crate::persist::device::{Coverage, Removed};
 use crate::persist::laid::{Laid, Waiting};
 use crate::persist::{Result, Tx};
 
@@ -81,8 +81,9 @@ pub(crate) struct OfSome {
     pub upto: Option<i64>,
     /// The answer holds these,
     pub joined: Vec<Eid>,
-    /// and lacks these.
-    pub left: Vec<Eid>,
+    /// and lacks these, each as of its own transaction: some may have been
+    /// named no more before the answer to these came.
+    pub left: Vec<Removed>,
 }
 
 /// What decides about the questions that leave out an entity another one can
@@ -382,16 +383,16 @@ impl Tx<'_> {
     ) -> Result<Told> {
         if let Some(upto) = upto {
             let its = self.beside.joined.entry(Arc::from(key)).or_default();
-            for id in left {
+            for Removed { id, .. } in left {
                 its.remove(id);
             }
             its.extend(joined.iter().map(|id| (id.clone(), *upto)));
         }
         let Some(mut question) = self.beside.take(key) else { return Ok(Told::These(Vec::new())) };
         let mut gone = Vec::new();
-        for id in left {
-            if let Some(upto) = upto {
-                question.outside.insert(id.clone(), *upto);
+        for Removed { id, upto: left_at, .. } in left {
+            if upto.is_some() {
+                question.outside.insert(id.clone(), *left_at);
             }
             if question.shown.remove(id).is_some() {
                 gone.push(id.clone());

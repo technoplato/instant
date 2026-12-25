@@ -32,8 +32,8 @@
 //!   holds it, and the device holds nothing of it that the query did not
 //!   state. An entity this device changed since a query last stated it stays
 //!   (a row moved to another list has left the first list's result, not the
-//!   device). Of a result that lists every row there is
-//!   ([`Brought::lists_all`]) it goes all the same.
+//!   device). One that the server said is gone ([`Removed::is_gone`]) goes all
+//!   the same. One that changed since it left the result stays.
 //!
 //! A read may carry a page ([`super::page`]): the part of its filter, order
 //! and bound the store answers itself, from an index, so that a host is
@@ -550,6 +550,20 @@ impl Coverage {
     }
 }
 
+/// An entity that is in a query's result no more.
+#[derive(Clone, Debug)]
+pub struct Removed {
+    pub id: Eid,
+    /// As of this transaction of the server's. When the device was told a
+    /// change of it since, that is the newer word, and it stays.
+    pub upto: i64,
+    /// The server said that it was deleted, or meets the query's conditions no
+    /// more: it goes whole. Any other stays when this device changed it, or
+    /// holds more of it than the query asks for, for a page can leave out one
+    /// that is still there.
+    pub is_gone: bool,
+}
+
 /// One change of a query's result, as the device is to take it.
 pub struct Brought<'a> {
     pub diff: &'a CompactDiff,
@@ -562,12 +576,7 @@ pub struct Brought<'a> {
     pub coverage: &'a Coverage,
     /// The entities that left the result which no other open query holds
     /// and no unanswered write touches.
-    pub removable: &'a [Eid],
-    /// The result is every row that meets the query's conditions. What left
-    /// it was deleted or meets them no more, and goes whole. Of any other
-    /// result a row stays that this device changed, or holds more of than the
-    /// query asks for: a page can leave out one that is still there.
-    pub lists_all: bool,
+    pub removable: &'a [Removed],
     /// The result holds every transaction of the server's up to this one.
     pub upto: i64,
     /// This device's writes that the server took as later ones: they stand
@@ -1310,14 +1319,16 @@ impl Tx<'_> {
         }
         if !brought.removable.is_empty() {
             let stated: HashSet<&str> = brought.kept.iter().flatten().map(|kept| &*kept.name).collect();
-            let keys = SortedKeys::of(brought.removable.iter());
+            let keys = SortedKeys::of(brought.removable.iter().map(|removed| &removed.id));
             let mut going = Vec::new();
             for (at, key) in keys.iter() {
+                let Removed { id, upto, is_gone } = &brought.removable[at];
                 let old = self.device_held(key)?;
+                let _ = upto;
                 // One an older store still holds goes before it has come.
                 let behind = match &old {
                     Some(_) => None,
-                    None => self.still_behind(key, &brought.removable[at])?,
+                    None => self.still_behind(key, id)?,
                 };
                 // Changed here since, or held beyond what the query asks for:
                 // it left the query's result, and perhaps not the device.
@@ -1325,7 +1336,7 @@ impl Tx<'_> {
                     |fact: &Fact| stated.contains(&*fact.attr) || brought.coverage.says_all_of(&fact.attr);
                 let is_all_of_it = |held: &Entity| !held.local && held.facts.iter().all(is_of_it);
                 let held = old.as_ref().and_then(|old| old.entity.as_ref()).or(behind.as_ref());
-                if held.is_some_and(|held| brought.lists_all || is_all_of_it(held)) {
+                if held.is_some_and(|held| *is_gone || is_all_of_it(held)) {
                     going.push((at, key, old));
                 }
             }
@@ -1334,7 +1345,7 @@ impl Tx<'_> {
             // again.
             let kept = self.held_by_results(&going.iter().map(|(_, key, _)| *key).collect::<Vec<_>>())?;
             for ((at, key, old), _) in going.into_iter().zip(kept).filter(|(_, is_kept)| !is_kept) {
-                let id = &brought.removable[at];
+                let id = &brought.removable[at].id;
                 self.device_drop(key, id, old.as_ref(), &mut rows)?;
                 changed.push(id.clone());
             }

@@ -798,12 +798,7 @@ async fn an_answer_the_disk_refused_hides_nothing_newer_than_the_one_it_holds() 
     device.answered(&every, answer(vec![whole(1), whole(2)], None), 5).await;
     assert_eq!(device.read(my_list()).await, [1, 2]);
 
-    let refused = format!(
-        "CREATE TEMP TRIGGER no BEFORE UPDATE ON main.queries WHEN OLD.hash = '{}' \
-         BEGIN SELECT RAISE(ABORT, 'no'); END",
-        query_hash(&mine)
-    );
-    device.durable.run(move |tx| tx.exec(&refused, ()).map(|_| ())).await.expect("a trigger");
+    device.disk_refuses(&query_hash(&mine)).await;
     let all = || answer(vec![whole(1), whole(2), whole(3)], None);
     device.goes_on(vec![(&every, all()), (&mine, mine_are(&[1, 2, 3]))], 6).await;
     assert_eq!(device.read(my_list()).await, [1, 2, 3]);
@@ -813,7 +808,7 @@ async fn an_answer_the_disk_refused_hides_nothing_newer_than_the_one_it_holds() 
 
     // It takes the next one, whole.
     device.closes(&every).await;
-    device.durable.run(|tx| tx.exec("DROP TRIGGER temp.no", ()).map(|_| ())).await.expect("no trigger");
+    device.disk_takes_all_again().await;
     device.goes_on(vec![(&mine, mine_are(&[1, 3]))], 8).await;
     assert_ne!(device.told().await, Some(vec![]));
     assert_eq!(device.read(my_list()).await, [1, 3]);

@@ -44,6 +44,7 @@ use crate::reactor::{Clock, ConnectionStatus, Later};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, CompactStore, Eid};
 use crate::persist::answered::{Answered, Report, Stands, Word};
+use crate::persist::device::Removed;
 use crate::persist::{now_ms, EncodedDiff, EntityRows, Made, NewWrite, QueryMeta, Refusal, Slot, WriteState};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2595,7 +2596,7 @@ enum Standing {
     /// They are an earlier base, for a change could not be written (the
     /// store's thread says so). The next one is written whole, and with it
     /// that these left the result since.
-    Behind(Vec<Eid>),
+    Behind(Vec<Removed>),
     /// They are the names of what an older client's answer held, and no more
     /// ([`crate::persist`]'s `older_answers`). The next result is written
     /// whole, and those of them it does not hold have left.
@@ -2755,6 +2756,9 @@ pub(super) struct Join {
     /// They themselves, also those that the base held so already. The device
     /// may have been told something else of one since.
     pub(super) rows: Vec<Eid>,
+    /// Every row that the base holds no more for it, and those that it never
+    /// held: this device can have made one that no answer ever had.
+    pub(super) left: Vec<Removed>,
     /// What the host keeps, by name, in the same transaction as the rows.
     pub(super) notes: Vec<(String, String)>,
 }
@@ -2766,21 +2770,33 @@ impl Join {
 }
 
 /// Rows of another answer were joined to the base of a list that its host
-/// keeps. It is every row that meets the list's conditions, so one that left
-/// it was deleted or meets them no more: it goes from the device whole,
-/// unless somebody else holds it.
+/// keeps, and others left it by the host's word about each.
 pub(super) fn base_joined(s: &mut ReactorState, hash: &str, diff: CompactDiff, join: Join) {
     base_says(s, hash, Some(diff), false, Some(join));
 }
 
-fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked: bool, join: Option<Join>) {
+fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked: bool, mut join: Option<Join>) {
     if s.writes.durable.is_none() {
         return;
     }
     beneath::let_go(s, hash, diff.as_ref());
     note_shown(s, hash, diff.as_ref(), |_| true);
-    let Some(standing) = s.queries.get(hash).map(|sub| sub.on_disk.standing.clone()) else { return };
-    let mut left = diff.as_ref().map_or_else(Vec::new, |diff| diff.removed.clone());
+    let Some(sub) = s.queries.get(hash) else { return };
+    let standing = sub.on_disk.standing.clone();
+    // What it says it says as of its own number, also when frames about
+    // other queries were ahead of that.
+    let come_to = sub.heard.said.unwrap_or(0);
+    // Nothing is known to be newer than an answer without a number.
+    let lacks_as_of = sub.heard.said.unwrap_or(i64::MAX);
+    let is_lacking = |id: &Eid| Removed { id: id.clone(), upto: lacks_as_of, is_gone: false };
+    let mut left = match (&mut join, &diff) {
+        (Some(join), Some(diff)) => {
+            let held = |left: &Removed| diff.removed.contains(&left.id);
+            std::mem::take(&mut join.left).into_iter().filter(held).collect()
+        }
+        (None, Some(diff)) => diff.removed.iter().map(is_lacking).collect(),
+        (_, None) => Vec::new(),
+    };
     let in_step = match &*of(&standing) {
         Standing::InStep => true,
         Standing::Unknown => false,
@@ -2789,7 +2805,7 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
             false
         }
         Standing::ByName(held) => {
-            left.extend(held.iter().cloned());
+            left.extend(held.iter().map(is_lacking));
             false
         }
     };
@@ -2806,9 +2822,6 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
     // The device's one copy of every entity takes the same change, in the
     // same transaction as the query's own rows.
     let Some(says) = said.as_ref().or(patch.as_ref()) else { return };
-    // What it says it says as of its own number, also when frames about
-    // other queries were ahead of that.
-    let come_to = s.queries.get(hash).and_then(|sub| sub.heard.said).unwrap_or(0);
     let word = match &join {
         Some(_) => Word::OfSome,
         None if asked => Word::First,
@@ -2822,6 +2835,7 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
     let (version, processed_tx_id) = (sub.version, sub.heard.said);
     let whole_tx_id = sub.heard.whole.filter(|_| sub.heard.whole != processed_tx_id);
     let now = Numbers { version, processed_tx_id, whole_tx_id };
+    let names_none = join.rows.is_empty() && left.is_empty();
     let lost = {
         let standing = standing.clone();
         move || {
@@ -2836,7 +2850,7 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
 
     if let Some(diff) = patch {
         let is_kept = diff.is_empty() && sub.on_disk.sent == Some(now) && !sub.beside_is_unsaved();
-        if is_kept && !asked && join.rows.is_empty() {
+        if is_kept && !asked && names_none {
             return;
         }
         let before = sub.on_disk.sent.replace(now);
