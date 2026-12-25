@@ -1448,5 +1448,9 @@ mod told_tests;
 mod unsaid_tests;
 
 #[cfg(test)]
+#[path = "reactor_witness_tests.rs"]
+mod witness_tests;
+
+#[cfg(test)]
 #[path = "reactor_device_tests.rs"]
 mod tests;

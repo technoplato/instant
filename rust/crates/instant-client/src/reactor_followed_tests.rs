@@ -30,11 +30,11 @@ fn notes() -> String {
 }
 
 /// The notes that changed after a time.
-fn since(at: i64) -> Value {
+pub(super) fn since(at: i64) -> Value {
     json!({"notes": {"$": {"where": {"at": {"$gt": at}}}}})
 }
 
-fn one(n: u32) -> Value {
+pub(super) fn one(n: u32) -> Value {
     json!({"notes": {"$": {"where": {"id": note(n)}}}})
 }
 
@@ -85,7 +85,7 @@ fn brief(word: &ListWord) -> String {
 impl Server {
     /// A connection opens, as the client's own loop has it. Its server has
     /// heard of no question, and what waited to be sent is dropped.
-    async fn opens_a_session(&mut self) {
+    pub(super) async fn opens_a_session(&mut self) {
         let reactor = self.device.reactor.clone();
         {
             let mut queue = reactor.outgoing_rx.lock().await;
@@ -122,9 +122,9 @@ impl Server {
 }
 
 /// A device whose host keeps the list of every note, and the server of both.
-struct Kept {
-    server: Server,
-    reactor: Arc<Reactor>,
+pub(super) struct Kept {
+    pub server: Server,
+    pub reactor: Arc<Reactor>,
     /// What the host is told.
     told: UnboundedReceiver<ListsTold>,
     /// Its clock.
@@ -136,7 +136,7 @@ struct Kept {
 
 impl Kept {
     /// A host comes, and opens the list of every note.
-    async fn opens(server: Server, stands_by: bool) -> Kept {
+    pub async fn opens(server: Server, stands_by: bool) -> Kept {
         Kept::opens_list(server, list(), stands_by).await
     }
 
@@ -172,7 +172,7 @@ impl Kept {
     // The host
 
     /// Looks at all it was told since the last time.
-    fn looks(&mut self) -> Vec<ListWord> {
+    pub fn looks(&mut self) -> Vec<ListWord> {
         let mut words = Vec::new();
         while let Ok(told) = self.told.try_recv() {
             self.number = told.number;
@@ -187,7 +187,7 @@ impl Kept {
     }
 
     /// The first answer that it was told last.
-    fn said(&mut self) -> ServerAnswer {
+    pub fn said(&mut self) -> ServerAnswer {
         let answers = self.looks().into_iter().rev().find_map(|word| match word {
             ListWord::Answers { said, .. } => said.into_iter().next(),
             _ => None,
@@ -196,22 +196,22 @@ impl Kept {
     }
 
     /// It is done with everything it was told, and the client goes on.
-    async fn is_done(&mut self) {
+    pub async fn is_done(&mut self) {
         self.looks();
         self.reactor.lists_heard(self.number);
         followed::lists_go_on(&session_of(&self.reactor).await).await;
     }
 
-    async fn asks(&self, name: &str, question: &Value) {
+    pub async fn asks(&self, name: &str, question: &Value) {
         self.reactor.ask_beside(&notes(), name, question.clone()).await;
     }
 
-    async fn is_current(&self, session: u64) {
+    pub async fn is_current(&self, session: u64) {
         self.reactor.stand_by(&notes()).await;
         self.reactor.is_current(&notes(), session).await;
     }
 
-    async fn joins(&self, said: &ServerAnswer, rows: &[u32], leaving: &[u32]) -> Joined {
+    pub async fn joins(&self, said: &ServerAnswer, rows: &[u32], leaving: &[u32]) -> Joined {
         self.joins_and_notes(said, rows, leaving, &[]).await
     }
 
@@ -229,7 +229,7 @@ impl Kept {
     }
 
     /// The same for any list and any rows. All of them join.
-    async fn joins_to(
+    pub async fn joins_to(
         &self,
         list: &str,
         said: &ServerAnswer,
@@ -274,7 +274,7 @@ impl Kept {
     }
 
     /// The server goes on to this transaction, and every answer stands.
-    async fn goes_on(&mut self, upto: i64) {
+    pub async fn goes_on(&mut self, upto: i64) {
         self.server.upto = upto - 1;
         self.server.refreshes(vec![]).await;
     }
@@ -296,7 +296,7 @@ impl Kept {
     // The client
 
     /// The transaction the list has come to.
-    async fn upto(&self) -> Option<i64> {
+    pub async fn upto(&self) -> Option<i64> {
         self.reactor.state.read().await.queries[&notes()].processed_tx_id
     }
 
