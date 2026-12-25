@@ -43,7 +43,7 @@ use crate::protocol::ClientMessage;
 use crate::reactor::{Clock, ConnectionStatus, Later};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, CompactStore, Eid};
-use crate::persist::answered::Answered;
+use crate::persist::answered::{Answered, Stands};
 use crate::persist::{now_ms, EncodedDiff, EntityRows, Made, NewWrite, QueryMeta, Refusal, Slot, WriteState};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2619,25 +2619,25 @@ impl OnDisk {
         matches!(*of(&self.standing), Standing::InStep | Standing::Behind(_))
     }
 
-    /// For a read sent now: that the server's answer holds everything up to
-    /// `processed_tx_id`.
-    pub(super) fn as_of(&self, processed_tx_id: Option<i64>) -> AsOf {
-        AsOf { standing: self.standing.clone(), upto: processed_tx_id }
+    /// For a read sent now: how far the server has said that its answer
+    /// `stands`.
+    pub(super) fn as_of(&self, stands: Option<Stands>) -> AsOf {
+        AsOf { standing: self.standing.clone(), stands }
     }
 }
 
 /// How far the server had got with a query when a read was sent.
 pub(super) struct AsOf {
     standing: Arc<Mutex<Standing>>,
-    upto: Option<i64>,
+    stands: Option<Stands>,
 }
 
 impl AsOf {
     /// Asked on the store's thread, behind every job sent before the read.
     /// `None` when one of those could not be written: the rows on disk are
     /// an earlier answer's, and so is the number beside them.
-    pub(super) fn now(&self) -> Option<i64> {
-        self.upto.filter(|_| matches!(*of(&self.standing), Standing::InStep))
+    pub(super) fn now(&self) -> Option<Stands> {
+        self.stands.filter(|_| matches!(*of(&self.standing), Standing::InStep))
     }
 }
 
@@ -2786,14 +2786,16 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
     // The device's one copy of every entity takes the same change, in the
     // same transaction as the query's own rows.
     let Some(says) = whole.as_ref().or(patch.as_ref()) else { return };
-    let come_to = s.queries.get(hash).and_then(|sub| sub.processed_tx_id).unwrap_or(0);
+    // What it says it says as of its own number, also when frames about
+    // other queries were ahead of that.
+    let come_to = s.queries.get(hash).and_then(|sub| sub.heard.said).unwrap_or(0);
     let lists_all = join.is_some();
     let join = join.unwrap_or_default();
     let upto = join.upto.filter(|_| whole.is_none()).unwrap_or(come_to);
     let device = super::device_rt::gather(s, hash, says, &left, upto, lists_all);
     let Some(durable) = &s.writes.durable else { return };
     let Some(sub) = s.queries.get_mut(hash) else { return };
-    let (version, processed_tx_id) = (sub.version, sub.processed_tx_id);
+    let (version, processed_tx_id) = (sub.version, sub.heard.said);
     let lost = {
         let standing = standing.clone();
         move || {
@@ -2949,6 +2951,7 @@ pub(super) fn show_stored(s: &mut ReactorState, hash: &str, stored: Stored) {
     // Rows read from disk are not a result the server just sent: no version,
     // no refresh counted. They do say how far the server had got.
     if let Some(ptx) = meta.processed_tx_id {
+        sub.heard.said = sub.heard.said.or(Some(ptx));
         if sub.processed_tx_id.is_none_or(|current| ptx > current) {
             sub.processed_tx_id = Some(ptx);
         }

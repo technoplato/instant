@@ -18,7 +18,7 @@ use super::by_hand::{
 use super::tests::{fact, hello, note, temp_dir};
 use super::*;
 use crate::persist::device::{namespace_of, Facts, Follow};
-use crate::persist::page::{Order, Page};
+use crate::persist::page::{Order, Page, Pred, Scalar};
 use crate::protocol::ServerMessage;
 use crate::reactor::query_hash;
 use crate::reactor::tests::deliver;
@@ -205,12 +205,14 @@ async fn a_row_the_answer_let_go_of_is_in_its_list_no_more() {
 }
 
 /// Another question was asked later, and brought notes that the answer to
-/// my list is too old to hold.
+/// my list is too old to hold. A frame that does not name my list says no
+/// more of them, however far the server is by then: they are shown until the
+/// list has a word of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_newer_than_the_answer_is_shown_until_the_answer_has_passed_it() {
     let (every, mine) = (json!({"notes": {}}), mine());
-    // The server goes on, and my list stands as it was, or has one of them.
-    for (next, left) in [(None, vec![1]), (Some(mine_are(&[1, 2])), vec![1, 2])] {
+    // My list is as it was, or has one of them.
+    for (next, left) in [(mine_are(&[1]), vec![1]), (mine_are(&[1, 2]), vec![1, 2])] {
         let device = Device::new().await;
         device.answered(&mine, mine_are(&[1]), 5).await;
         assert_eq!(device.read(my_list()).await, [1]);
@@ -221,11 +223,13 @@ async fn a_row_newer_than_the_answer_is_shown_until_the_answer_has_passed_it() {
         assert_eq!(device.by_id(&[1, 2, 3], Some(&mine)).await, [1, 2, 3]);
         assert_eq!(device.read(my_list()).await, [1, 2, 3]);
 
-        // A frame of before they came says nothing of them.
-        device.goes_on(vec![], 8).await;
-        assert_eq!(device.told().await, Some(vec![]));
+        for upto in [8, 9, 12] {
+            device.goes_on(vec![], upto).await;
+            assert_eq!(device.told().await, Some(vec![]));
+            assert_eq!(device.read(my_list()).await, [1, 2, 3]);
+        }
 
-        device.goes_on(next.into_iter().map(|next| (&mine, next)).collect(), 9).await;
+        device.goes_on(vec![(&mine, next)], 13).await;
         assert_eq!(device.told().await, Some(vec![2, 3]));
         assert_eq!(device.by_id(&[1, 2, 3], Some(&mine)).await, left);
         assert_eq!(device.read(my_list()).await, left);
@@ -270,7 +274,12 @@ async fn a_write_of_this_devices_is_in_its_list_until_the_answer_has_passed_it()
                 // Another device deletes it.
                 device.goes_on(vec![(&mine, mine_are(&[1]))], passed + 1).await;
             } else {
+                // The frame does not name the list: it may lack the note for
+                // a reason that nobody told it of.
                 device.goes_on(vec![], passed).await;
+                assert_eq!(device.told().await, Some(vec![]));
+                assert_eq!(device.read(my_list()).await, [1, 2]);
+                device.goes_on(vec![(&mine, mine_are(&[1]))], passed + 1).await;
             }
             assert_eq!(device.told().await, Some(vec![2]));
             assert!(device.by_id(&[2], Some(&mine)).await.is_empty());
@@ -435,8 +444,8 @@ async fn one_that_stands_where_a_page_ends_is_before_the_end_or_past_it_by_its_i
 }
 
 /// What stands beside the end of a page came after the answer was made, and
-/// is shown until the answer has passed it. Then it goes, for it is not in
-/// the page.
+/// is shown until the page has a word of its own. Then it goes, for it is
+/// not in the page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_made_beside_the_end_of_a_page_goes_when_the_answer_has_passed_it() {
     let end = End::of(Some(json!({"at": "desc"})), &[(5, 50), (3, 30)]);
@@ -456,6 +465,8 @@ async fn one_made_beside_the_end_of_a_page_goes_when_the_answer_has_passed_it() 
     assert_eq!(device.read(end.list()).await, [2, 3, 4, 5]);
     device.told().await;
     device.goes_on(vec![], 7).await;
+    assert_eq!(device.told().await, Some(vec![]), "the frame does not name the page");
+    device.goes_on(vec![(&end.asks, end.page.clone())], 8).await;
     assert_eq!(device.told().await, Some(vec![4]), "it stands before 3, and 2 after it");
     assert_eq!(device.read(end.list()).await, [2, 3, 5]);
 }
@@ -476,7 +487,7 @@ async fn one_that_nobody_knows_the_making_of_is_in_no_page_by_that() {
         device.takes(Some(6)).await;
         assert_eq!(device.read(end.list()).await, [3, 4, 5], "once the server has it");
         device.told().await;
-        device.goes_on(vec![], 6).await;
+        device.goes_on(vec![(&end.asks, end.page.clone())], 7).await;
         assert_eq!(device.told().await, Some(vec![4]), "{}", end.asks);
         assert_eq!(device.read(end.list()).await, [3, 5], "{}", end.asks);
     }
@@ -680,23 +691,46 @@ async fn a_frame_that_leaves_every_row_shown_asks_the_store_nothing() {
     device.answered(&every, answer(vec![whole(1), whole(2), whole(3)], None), 9).await;
     assert_eq!(device.read(my_list()).await, [1, 2, 3]);
     device.told().await;
-
-    assert!(!device.sends(vec![], 7).await, "note 3 may be shown until 9");
-    assert!(device.sends(vec![], 9).await);
-    assert_eq!(device.told().await, Some(vec![3]));
-    assert!(!device.sends(vec![], 10).await, "nothing is shown beside the answer now");
+    for upto in [7, 9, 10] {
+        assert!(!device.sends(vec![], upto).await, "note 3 is shown until the list has a word of its own");
+    }
 
     // Row 2 left the answer, then row 1 changes: each is told as it does.
     assert!(device.sends(vec![(&mine, mine_are(&[1]))], 11).await);
-    assert_eq!(device.told().await, Some(vec![2]));
+    assert_eq!(device.told().await, Some(vec![2, 3]));
     let moved = says(&note(1), vec![("notes/owner", json!("me")), ("notes/at", json!(7))]);
     assert!(device.sends(vec![(&mine, answer(vec![moved], None))], 12).await);
     assert_eq!(device.told().await, Some(vec![1]));
 }
 
+/// Notes that nobody has. That a note has no owner is said by nothing on the
+/// device, which knows since when the row is as it is and no more. The server
+/// tells such a list of whatever comes to lack one: once it is as far, a note
+/// the list does not hold has an owner that nobody told this device of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_row_lacks_is_held_to_the_last_frame_and_not_to_the_last_word() {
+    let (every, nobodys) = (json!({"notes": {}}), json!({"notes": {"$": {"where": {"owner": {"$isNull": true}}}}}));
+    let at = |n: u32| says(&note(n), vec![("notes/at", json!(n))]);
+    let device = Device::new().await;
+    device.answered(&nobodys, answer(vec![at(1)], None), 5).await;
+    let page = Page { pred: Some(Pred::Null { attr: "notes/owner".into(), one: true }), ..Page::default() };
+    let list = || Scope::of("notes").paged(page.clone()).for_question(&query_hash(&nobodys), None);
+    assert_eq!(device.read(list()).await, [1]);
+    device.answered(&every, answer(vec![at(1), at(2)], None), 9).await;
+    assert_eq!(device.read(list()).await, [1, 2]);
+    device.told().await;
+
+    assert!(!device.sends(vec![], 8).await, "note 2 may be shown until 9");
+    assert_eq!(device.read(list()).await, [1, 2]);
+    assert!(device.sends(vec![], 9).await);
+    assert_eq!(device.told().await, Some(vec![2]));
+    assert_eq!(device.read(list()).await, [1]);
+    assert!(!device.sends(vec![], 10).await, "nothing is shown beside the answer now");
+}
+
 /// Something is worked out from my list once, and then nobody looks at it.
-/// It is shown note 3, which is newer than the answer, and the frame that
-/// passes the note has nothing to take back from anybody.
+/// It is shown note 3, which is newer than the answer, and the word that
+/// takes the note out of the list takes it back from nobody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_made_once_is_followed_by_nobody() {
     let (every, mine) = (json!({"notes": {}}), mine());
@@ -705,7 +739,8 @@ async fn a_read_made_once_is_followed_by_nobody() {
     device.answered(&every, answer(vec![whole(1), whole(2), whole(3)], None), 9).await;
     assert_eq!(device.read(my_list().once()).await, [1, 2, 3]);
     device.told().await;
-    assert!(!device.sends(vec![], 9).await, "nobody holds note 3 for the list");
+    device.goes_on(vec![(&mine, mine_are(&[1, 2]))], 10).await;
+    assert_eq!(device.told().await, Some(vec![]), "nobody holds note 3 for the list");
     // It is left out of what is worked out next.
     assert_eq!(device.read(my_list().once()).await, [1, 2]);
 }
@@ -1306,6 +1341,8 @@ fn all_said(answer: &Value) -> Said {
 enum Question {
     /// My notes by their place, few of their fields.
     Mine,
+    /// Those of them that say this, which is asked for behind whose they are.
+    MySays(u32),
     /// The first so many of them, or the last.
     Page { most: usize, last: bool },
     /// The ones the server made first, or last.
@@ -1331,6 +1368,11 @@ impl Question {
     fn asks(&self) -> Value {
         match self {
             Question::Mine => mine(),
+            Question::MySays(text) => json!({"notes": {"$": {
+                "where": {"owner": "me", "text": text},
+                "order": {"at": "asc"},
+                "fields": ["at"],
+            }}}),
             Question::Page { most, last } => json!({"notes": {"$": {
                 "where": {"owner": "me"},
                 "order": {"at": if *last { "desc" } else { "asc" }},
@@ -1372,6 +1414,10 @@ impl Question {
         let (its_board, its_pins) = (Follow::forward("notes/board"), Follow::forward("boards/pins"));
         let (scope, order) = match self {
             Question::Mine => (my_notes(), Some(by_place(false))),
+            Question::MySays(text) => {
+                let says = Pred::Eq { attr: "notes/text".into(), value: Scalar::Number(f64::from(*text)), one: true };
+                (my_notes().paged(Page { pred: Some(says), ..Page::default() }), Some(by_place(false)))
+            }
             Question::Page { most, last } => {
                 let page = Page { order: Some(by_place(*last)), keep: Some(most + 1), ..Page::default() };
                 (my_notes().paged(page), Some(by_place(*last)))
@@ -1409,7 +1455,7 @@ impl Question {
     /// The attributes of which its answer says all there is.
     fn says_all_of(&self) -> &'static [&'static str] {
         match self {
-            Question::Mine | Question::Page { .. } | Question::Made { .. } => &["notes/at"],
+            Question::Mine | Question::MySays(_) | Question::Page { .. } | Question::Made { .. } => &["notes/at"],
             Question::Every | Question::One(_) | Question::On(_) => {
                 &["notes/owner", "notes/at", "notes/text", "notes/board"]
             }
@@ -1417,6 +1463,34 @@ impl Question {
             Question::OnBoards | Question::MyPins => &["boards/name", "notes/at"],
             Question::WithMine => &["boards/name"],
             Question::Round(_) | Question::Elsewhere(_) => &["boards/name", "notes/at", "notes/board"],
+        }
+    }
+
+    /// What brings a row in: attributes of the row, and by a link of its own
+    /// those of the rows it leads to.
+    fn decides(&self) -> (&'static [&'static str], Option<(&'static str, &'static [&'static str])>) {
+        match self {
+            Question::Mine => (&["notes/owner"], None),
+            Question::MySays(_) => (&["notes/owner", "notes/text"], None),
+            Question::Page { .. } => (&["notes/owner", "notes/at"], None),
+            Question::Made { .. } => (&["notes/owner", "notes/id"], None),
+            Question::Every | Question::One(_) => (&["notes/id"], None),
+            Question::On(_) => (&["notes/board"], Some(("notes/board", &["boards/name"]))),
+            Question::WithMine => (&["boards/pins"], Some(("boards/pins", &["notes/owner"]))),
+            Question::OnBoards | Question::Pinned | Question::MyPins => (&["boards/id"], None),
+            Question::Round(_) | Question::Elsewhere(_) => (&["boards/name"], None),
+        }
+    }
+
+    /// Whether the server looks at the question again for this change, when
+    /// its last answer holds the notes `held`. Of a note that is none of them
+    /// it watches the first thing that is asked for, and not the next, nor
+    /// what a page is ordered by.
+    fn is_looked_at_for(&self, change: &Change, held: &[u32]) -> bool {
+        match (self, change) {
+            (Question::MySays(_), Change::Say { n, .. }) => held.contains(n),
+            (Question::Page { .. }, Change::Move { n, .. }) => held.contains(n),
+            _ => true,
         }
     }
 
@@ -1431,6 +1505,7 @@ impl Question {
         });
         match self {
             Question::Mine => (mine, false),
+            Question::MySays(text) => (mine.into_iter().filter(|n| world.notes[n].text == *text).collect(), false),
             Question::Page { most, last } | Question::Made { most, last } => {
                 if *last {
                     mine.reverse();
@@ -1477,7 +1552,7 @@ impl Question {
     /// What its screen shows of a world, line by line.
     fn shows(&self, world: &World) -> Vec<String> {
         match self {
-            Question::Mine | Question::Page { .. } | Question::Made { .. } => {
+            Question::Mine | Question::MySays(_) | Question::Page { .. } | Question::Made { .. } => {
                 self.notes(world).0.iter().map(|n| format!("note {n} at {}", world.notes[n].at)).collect()
             }
             Question::Every | Question::One(_) | Question::On(_) => {
@@ -1568,6 +1643,10 @@ impl Question {
                 });
                 answer(notes.iter().map(|n| says(n, vec![whose(n), at(n)])).collect(), Some(info))
             }
+            Question::MySays(text) => {
+                let all = |n: &u32| says(n, vec![whose(n), at(n), ("notes/text", json!(text))]);
+                answer(self.notes(world).0.iter().map(all).collect(), None)
+            }
             Question::Every | Question::One(_) | Question::On(_) => {
                 let all = |n: &u32| {
                     let Note { text, on, .. } = &world.notes[n];
@@ -1626,9 +1705,15 @@ impl Question {
 /// A server as Instant's is: it looks at every open question again after
 /// something changed, each at a state of its own, and says in one frame which
 /// answers are others, and a state that none of them is older than.
+///
+/// Instant's does not look at each question for every change
+/// ([`Question::is_looked_at_for`]). In half of the stories this one does.
 struct Server {
+    looks_for_all: bool,
     /// Its world after each transaction, the first an empty one.
     worlds: Vec<World>,
+    /// What made each of them of the one before.
+    changes: Vec<Change>,
     /// What each open question was last told.
     open: BTreeMap<Question, Answer>,
     /// The state every frame so far has reached.
@@ -1671,6 +1756,7 @@ impl Server {
         let taken = change.done(&mut world);
         if taken {
             self.worlds.push(world);
+            self.changes.push(change.clone());
         }
         taken
     }
@@ -1694,6 +1780,12 @@ impl Server {
         let mut others = Vec::new();
         for (question, told) in std::mem::take(&mut self.open) {
             let state = self.some_state_since(rng, told.state.max(self.reached));
+            let held = question.notes(&self.worlds[told.state]).0;
+            let mut since = self.changes[told.state..state].iter();
+            if !self.looks_for_all && !since.any(|change| question.is_looked_at_for(change, &held)) {
+                self.open.insert(question, told);
+                continue;
+            }
             let answer = Answer { state, result: question.answer(&self.worlds[state]), ..told.clone() };
             if answer.result != told.result {
                 others.push(answer.clone());
@@ -1745,12 +1837,14 @@ fn space_of(id: &str) -> &'static str {
 /// A row that comes to a screen may link to rows that did not change, and it
 /// alone is named then. So a host reads what a row leads to, once, when the
 /// row comes: a row that the question asks for, or one across a link that
-/// other links go on from.
+/// other links go on from. One that such a read does not hand over has not
+/// come yet, though a write may name it: a board that this device pinned a
+/// note to, before anybody told it what the board is called.
 struct Screen {
     question: Question,
     held: BTreeMap<String, Facts>,
-    /// The rows that were read with what they lead to, from every place at
-    /// which the question may come to them.
+    /// The rows that were read with what they lead to, from the one place at
+    /// which the question comes to such rows.
     followed: BTreeSet<String>,
 }
 
@@ -1777,15 +1871,12 @@ impl Screen {
     }
 
     /// A read went on from each of these rows, from the place it came to it
-    /// at. When the question comes to such rows at several, and does not go on
-    /// from each alike, nobody can say from which it did.
+    /// at. When the question comes to such rows at several, nobody can say
+    /// from which it did: they are followed whenever they are named.
     fn holds(&mut self, read: BTreeMap<String, Facts>) {
         let places = places(&self.question.scope());
-        let is_alike = |id: &&String| {
-            let mut there = places.iter().filter(|place| place.space == space_of(id)).map(|place| &place.follow);
-            there.next().is_none_or(|first| there.all(|other| other == first))
-        };
-        self.followed.extend(read.keys().filter(is_alike).cloned());
+        let is_alone = |id: &&String| places.iter().filter(|place| place.space == space_of(id)).count() == 1;
+        self.followed.extend(read.keys().filter(is_alone).cloned());
         self.held.extend(read);
     }
 
@@ -1839,7 +1930,6 @@ impl Screen {
                 self.holds(by_text(device.reads_scope(led_to).await));
             }
         }
-        self.followed.extend(new);
     }
 
     fn world(&self) -> World {
@@ -1861,6 +1951,8 @@ struct Story {
     asked: BTreeSet<Question>,
     /// The state each answer the device has had was of.
     had: BTreeMap<Question, usize>,
+    /// The number of the last word on each question that the device has had.
+    said: BTreeMap<Question, i64>,
     /// This device's writes that it has heard nothing of, oldest first, each
     /// with whether the server took it.
     line: VecDeque<(String, Change, bool)>,
@@ -1885,16 +1977,24 @@ impl Story {
     async fn begins(seed: u64, dir: &Path) -> Story {
         let path = dir.join(format!("story-{seed}.sqlite"));
         let device = Device::online(&path).await;
-        let server =
-            Server { worlds: vec![World::default()], open: BTreeMap::new(), reached: 0, wire: VecDeque::new() };
+        let mut rng = Rng(seed);
+        let server = Server {
+            looks_for_all: rng.one_in(2),
+            worlds: vec![World::default()],
+            changes: Vec::new(),
+            open: BTreeMap::new(),
+            reached: 0,
+            wire: VecDeque::new(),
+        };
         let mut story = Story {
-            rng: Rng(seed),
+            rng,
             path,
             device,
             server,
             screens: Vec::new(),
             asked: BTreeSet::new(),
             had: BTreeMap::new(),
+            said: BTreeMap::new(),
             line: VecDeque::new(),
             notes: Vec::new(),
             boards: Vec::new(),
@@ -2004,6 +2104,7 @@ impl Story {
                 deliver(&self.device.reactor, message).await;
                 if self.asked.contains(&question) {
                     self.had.insert(question, state);
+                    self.said.insert(question, upto);
                 }
             }
             Frame::GoesOn(others, upto) => {
@@ -2013,6 +2114,7 @@ impl Story {
                 for other in &others {
                     if self.asked.contains(&other.question) {
                         self.had.insert(other.question, other.state);
+                        self.said.insert(other.question, upto);
                     }
                 }
                 self.device.hears_of(others.into_iter().map(|other| (other.text, other.result)).collect(), upto).await;
@@ -2035,7 +2137,7 @@ impl Story {
 
     async fn a_screen_opens(&mut self) {
         let board = self.rng.of(&self.boards).unwrap_or(1);
-        let question = match self.rng.below(15) {
+        let question = match self.rng.below(17) {
             0..=1 => Question::Mine,
             2..=3 => Question::Page { most: self.rng.below(3) as usize + 1, last: self.rng.one_in(2) },
             4..=5 => Question::Made { most: self.rng.below(3) as usize + 1, last: self.rng.one_in(2) },
@@ -2047,6 +2149,7 @@ impl Story {
             11 => Question::MyPins,
             12 => Question::Round(board),
             13 => Question::Elsewhere(board),
+            14..=15 => Question::MySays(self.rng.below(2) as u32 + 1),
             _ => Question::One(self.rng.of(&self.notes).unwrap_or(1)),
         };
         if self.screens.iter().any(|screen| screen.question == question) {
@@ -2204,9 +2307,75 @@ impl Story {
         assert_eq!(together.left_out, apart, "together, and apart");
     }
 
-    /// The server answers every write and says all it has to say. Each screen
-    /// then shows what the server's own answer holds: nothing more (but for
-    /// [`Question::may_keep`]), nothing less, nothing older.
+    /// Whether something that brings the row of a line in is newer on the
+    /// device than the last word on the question: the row is shown until the
+    /// next one, whether it is so or not.
+    async fn is_newer(&self, question: Question, line: &str) -> bool {
+        let root = line.split(' ').nth(1).and_then(|n| n.trim_end_matches(':').parse().ok()).expect("a row's number");
+        let root = if line.starts_with("board") { board(root) } else { note(root) };
+        let (own, across) = question.decides();
+        let mut newest = self.newest(&root, own).await;
+        if let Some((link, there)) = across {
+            let row = self.device.reads_by_id(vec![root], Vec::new()).await;
+            for fact in row.entities.iter().flat_map(|(_, facts)| facts.iter()).filter(|fact| &*fact.attr == link) {
+                newest = newest.max(self.newest(&fact.value.to_eid().to_text().expect("an id made here"), there).await);
+            }
+        }
+        newest > self.said[&question]
+    }
+
+    /// The newest that told the device something of these attributes of a row.
+    async fn newest(&self, id: &str, attrs: &'static [&'static str]) -> i64 {
+        let id = Eid::of(id);
+        let told = self.device.durable.read(move |tx| tx.device_told(&id, attrs)).await.expect("since when");
+        told.1.into_iter().flatten().max().unwrap_or(i64::MIN)
+    }
+
+    /// Each screen shows what the server's own answer holds: nothing more (but
+    /// for [`Question::may_keep`] and what is newer here than the last word on
+    /// it), nothing less, nothing older.
+    ///
+    /// Less it may show of what the server told nobody, when it does not look
+    /// at each question for every change. But a row that the device knows
+    /// better of, by another question or from its own hand, is shown.
+    async fn the_screens_show_what_is_so(&self) {
+        let every: Vec<String> = self.notes.iter().map(|n| note(*n)).collect();
+        let here = World::of(by_text(self.device.reads_by_id(every, Vec::new()).await).iter());
+        for screen in &self.screens {
+            let question = screen.question;
+            let right = question.shows(&self.server.worlds[self.server.now()]);
+            let mut shown = screen.shows();
+            shown.retain(|line| right.contains(line) || !question.may_keep(line, &right));
+            let (all, last) = (shown.clone(), question.shows(&self.server.worlds[self.had[&question]]));
+
+            let is_told = |line: &String| self.server.looks_for_all || last.contains(line);
+            let mut too_many = Vec::new();
+            for line in shown.iter().filter(|line| !right.contains(line)) {
+                // A page that a row went into unsaid holds the one before it.
+                let is_held = question.is_listed() && !self.server.looks_for_all && last.contains(line);
+                if is_held || self.is_newer(question, line).await {
+                    too_many.push(line.clone());
+                }
+            }
+            shown.retain(|line| !too_many.contains(line));
+
+            let mut lacks = Vec::new();
+            for line in right.iter().filter(|line| !shown.contains(line)) {
+                // In a page one that is too many takes the place of another.
+                let has_no_place = question.is_bounded() && lacks.len() < too_many.len();
+                let every_page = if question.is_bounded() { Question::Mine } else { question };
+                let is_known = every_page.shows(&here).contains(line);
+                let is_unknown = !is_told(line) && !(is_known && self.is_newer(question, line).await);
+                if has_no_place || is_unknown {
+                    lacks.push(line.clone());
+                }
+            }
+            let right: Vec<String> = right.into_iter().filter(|line| !lacks.contains(line)).collect();
+            assert_eq!(shown, right, "{question:?}: what is shown, and what is so. All it shows: {all:?}");
+        }
+    }
+
+    /// The server answers every write and says all it has to say.
     async fn everything_is_said(&mut self) {
         while self.line.iter().any(|(_, _, taken)| !taken) {
             self.the_server_answers_a_write().await;
@@ -2216,18 +2385,14 @@ impl Story {
             self.a_frame_arrives().await;
         }
         self.the_screens_hear_everything().await;
-        for screen in &self.screens {
-            let question = screen.question;
-            let right = question.shows(&self.server.worlds[self.server.now()]);
-            let mut shown = screen.shows();
-            shown.retain(|line| right.contains(line) || !question.may_keep(line, &right));
-            assert_eq!(shown, right, "{question:?}: what is shown, and what is so");
-        }
+        self.the_screens_show_what_is_so().await;
         self.the_rows_are_right().await;
     }
 
     /// The device's one row of a note or a board says what each open answer
     /// that holds it does: they say the same once the server has said all.
+    /// Where it does not look at each question for every change, that is the
+    /// last one it gave: a row that came to be in it since is told to nobody.
     /// And a row is here for as long as any answer that is kept holds it.
     async fn the_rows_are_right(&self) {
         let every: Vec<String> =
@@ -2237,7 +2402,8 @@ impl Story {
         let held: Said = by_text(held).iter().map(|(id, facts)| (id.clone(), facts.iter().map(fact).collect())).collect();
         let nothing = BTreeSet::new();
         for question in &self.asked {
-            for (id, said) in all_said(&question.answer(&self.server.worlds[self.server.now()])) {
+            let state = if self.server.looks_for_all { self.server.now() } else { self.had[question] };
+            for (id, said) in all_said(&question.answer(&self.server.worlds[state])) {
                 let row = held.get(&id).unwrap_or(&nothing);
                 let wrong = |what: &str| format!("{question:?} says {said:?} of {id}, {what} {row:?}");
                 assert!(said.is_subset(row), "{}", wrong("and its row"));

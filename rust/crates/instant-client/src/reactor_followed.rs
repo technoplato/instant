@@ -279,8 +279,9 @@ fn go_on(cx: &SessionCtx<'_>, s: &mut ReactorState) {
         let Some(number) = followed.all_answered_up_to(hash) else { continue };
         let Some(sub) = queries.get_mut(hash).filter(|sub| sub.served) else { continue };
         let held = sub.processed_tx_id.unwrap_or(0);
-        if held < number {
-            sub.processed_tx_id = Some(number);
+        if held < number || sub.heard.stands < Some(number) {
+            sub.processed_tx_id = Some(held.max(number));
+            sub.heard = Heard::a_word(number);
             (from, to) = (from.min(held), to.max(number));
             moved.push(hash.clone());
         }
@@ -511,6 +512,8 @@ impl ReactorState {
         let list = self.followed.lists.get_mut(hash).filter(|list| !list.stands_by)?;
         list.stands_by = true;
         let sub = self.queries.get_mut(hash)?;
+        // From its last whole answer on its host counts.
+        sub.heard.stands = sub.heard.stands.and(sub.heard.said);
         sub.goes_out();
         sub.given_up = None;
         let query = sub.query.clone();
@@ -612,11 +615,10 @@ pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>
     }
     let is_changed = |list: &List| rows.keys().any(|(table, _)| *table == list.table);
     for (hash, _) in lists.iter().filter(|(_, list)| list.stands_by && is_changed(list)) {
-        let Some(sub) = queries.get_mut(hash) else { continue };
-        sub.processed_tx_id = match (sub.processed_tx_id, taken) {
-            (Some(held), Some(taken)) => Some(held.min(taken - 1)),
-            (held, _) => held,
-        };
+        let (Some(sub), Some(taken)) = (queries.get_mut(hash), taken) else { continue };
+        for number in [&mut sub.processed_tx_id, &mut sub.heard.said, &mut sub.heard.stands] {
+            *number = number.map(|held| held.min(taken - 1));
+        }
     }
     let row = |((table, id), stamp): ((&str, String), _)| SavedRow { table: table.to_owned(), id, stamp };
     let rows = rows.into_iter().map(row).collect();

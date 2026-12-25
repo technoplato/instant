@@ -54,6 +54,7 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 use super::{Pending, PendingMutation, QuerySub, Reactor, ReactorState};
+use crate::persist::deciding::{is_cut_by, CUTS};
 use crate::persist::device::{name_of, Fact, Facts};
 use crate::persist::Tx;
 
@@ -80,17 +81,14 @@ impl Plain {
     /// `None` for every other question, and by attributes that do not have
     /// all it looks at.
     pub(super) fn of(query: &Value, attrs: &AttrsStore) -> Option<Plain> {
-        /// What makes an answer end before its last row: which rows it holds
-        /// is then a matter of their order too.
-        const CUTS: [&str; 6] = ["limit", "first", "last", "offset", "after", "before"];
         let mut forms = query.as_object()?.iter().filter(|(ns, _)| *ns != "$$ruleParams");
         let (Some((ns, form)), None) = (forms.next(), forms.next()) else { return None };
         let form = form.as_object()?;
         let mut plain = Plain { ns: ns.clone(), looks_at: Vec::new(), only: Vec::new() };
         // Who says it of a row makes the row, if there was none.
         plain.look_at("id", attrs)?;
-        let Some(options) = form.get("$") else { return form.is_empty().then_some(plain) };
-        let options = options.as_object()?;
+        let Some(all) = form.get("$") else { return form.is_empty().then_some(plain) };
+        let options = all.as_object()?;
         let is_understood = |option: &str| matches!(option, "where" | "order" | "fields") || CUTS.contains(&option);
         if form.len() > 1 || !options.keys().all(|option| is_understood(option)) {
             return None;
@@ -98,7 +96,7 @@ impl Plain {
         if let Some(clauses) = options.get("where") {
             plain.clauses(clauses, true, attrs)?;
         }
-        if CUTS.iter().any(|cut| options.get(*cut).is_some_and(|by| !by.is_null())) {
+        if is_cut_by(all) {
             let order = options.get("order").and_then(Value::as_object);
             // When a row was made is said with its id.
             for label in order.into_iter().flat_map(|order| order.keys()).filter(|label| *label != "serverCreatedAt") {

@@ -16,7 +16,7 @@ use instant_core::value::Value;
 use serde_json::{json, Value as Json};
 
 use super::*;
-use crate::persist::answered::{Asking, Link, Spoken};
+use crate::persist::answered::{Asking, Link, Spoken, Stands};
 use crate::persist::codec::decode_eid;
 use crate::persist::device::{eid, key_of, part_tests, Rows};
 use crate::persist::found::tests::{in_step, opened_again};
@@ -559,8 +559,11 @@ fn reached(all: &[Row], scope: &Json, question: Option<&Question>) -> BTreeMap<S
     into
 }
 
-/// What the reads of the questions below are kept under.
-const KEY: &str = "a question";
+/// What the reads of a question are kept under: the same while the server is
+/// asked the same.
+fn key(asks: &Json) -> String {
+    asks.to_string()
+}
 
 /// The server's answer to the question the reads are for.
 struct Answer {
@@ -575,36 +578,105 @@ struct Answer {
 /// Which row it is, the value it stands at, and when it was made.
 type End = (String, Json, i64);
 
+/// The facts of each row, by its id.
+type ById = HashMap<String, Vec<(String, Json, i64)>>;
+
+/// What brings an item in, by the fields a question names.
+#[derive(Clone, Debug, Default)]
+struct Decides {
+    own: Vec<&'static str>,
+    /// Of the item it lies under.
+    above: Vec<&'static str>,
+    /// Of those that lie under it.
+    below: Vec<&'static str>,
+}
+
 /// A question, with what the rules about it go by.
 struct Question {
     /// What the server was asked.
     asks: Json,
+    decides: Decides,
     /// The order a host states for it.
     order: Option<Json>,
     /// `None`: the server never answered it.
     answer: Option<Answer>,
     /// What the client knows of how far the server went on since.
-    went_on: Option<i64>,
+    stands: Option<Stands>,
     touched: HashSet<String>,
     /// Which row a write that waits gives which value.
     given: HashSet<(String, String)>,
     numbers: HashMap<String, i64>,
+    /// The rows that something newer than the answer brings in.
+    newer: HashSet<String>,
 }
 
 impl Question {
+    /// The answer holds everything up to this, as far as the server said.
     fn upto(&self) -> i64 {
-        self.answer.as_ref().map_or(0, |answer| answer.upto).max(self.went_on.unwrap_or(0))
+        self.stands.map_or(self.answer.as_ref().map_or(0, |answer| answer.upto), |stands| stands.upto)
     }
 
-    /// The answer holds it, or cannot: it is newer, or this device's own.
-    fn stands(&self, id: &str) -> bool {
+    /// And of what brings a row in everything up to this.
+    fn said(&self) -> i64 {
+        let own = self.answer.as_ref().map_or(0, |answer| answer.upto);
+        self.stands.filter(|stands| stands.by_count).map_or(own, |stands| stands.upto)
+    }
+
+    /// The answer holds it, or cannot: it is this device's own.
+    fn is_known(&self, id: &str) -> bool {
         let answer = self.answer.as_ref().expect("an answer");
-        answer.ids.contains(id) || self.touched.contains(id) || self.numbers[id] > self.upto()
+        answer.ids.contains(id) || self.touched.contains(id)
+    }
+
+    /// Whether something newer than the answer brings the item in: a field
+    /// that the device has since after the question's own last word; or one
+    /// that is not there, of a row that changed since the answer was last
+    /// said to stand. Where no row says since when, the server was not heard
+    /// of the question at all. `bare` are the rows without the writes.
+    fn is_newer(&self, store: &mut Store, bare: &ById, waiting: &Waiting, id: &str) -> bool {
+        // The number of a row, and since when each of the fields is there.
+        let mut since = |id: &str, fields: &[&str]| -> (i64, Vec<Option<i64>>) {
+            // A write that waits says it, of a row that a link leads to.
+            let is_said_now = steps_of(waiting).any(|step| {
+                step[1] == id && (step[0] == "delete-entity" || fields.contains(&&*step[2].replace("a-", "items/")))
+            });
+            match is_said_now {
+                true => (0, vec![Some(i64::MAX)]),
+                false => store.read(|tx| tx.device_told(&eid(id), fields)).expect("since when"),
+            }
+        };
+        let lies_under = |id: &str| -> Vec<String> {
+            let facts = bare.get(id).into_iter().flatten().filter(|fact| fact.0 == "items/under");
+            facts.map(|fact| fact.1.as_str().expect("an id").to_string()).collect()
+        };
+        let mut looks = vec![since(id, &self.decides.own)];
+        let number = looks[0].0;
+        if !self.decides.above.is_empty() {
+            // That there is none is a field of its own that lacks.
+            looks.extend(lies_under(id).iter().map(|one| since(one, &self.decides.above)));
+        }
+        if !self.decides.below.is_empty() {
+            let mut below: BTreeSet<String> =
+                bare.keys().filter(|one| lies_under(one).iter().any(|to| to == id)).cloned().collect();
+            let given = steps_of(waiting).filter(|step| step[2] == "a-under" && step[3] == id);
+            below.extend(given.map(|step| step[1].clone()));
+            looks.extend(below.iter().map(|one| since(one, &self.decides.below)));
+            if below.is_empty() {
+                looks.push((i64::MIN, vec![None]));
+            }
+        }
+        looks.into_iter().enumerate().any(|(at, (of_it, told))| {
+            let lacks = told.contains(&None);
+            let is_across_a_link = at > 0;
+            told.iter().flatten().any(|told| *told > self.said())
+                || (lacks && of_it.max(number) > self.upto())
+                || (lacks && is_across_a_link && of_it == i64::MIN && self.stands.is_none())
+        })
     }
 
     fn lets_in(&self, row: &Row) -> bool {
         let Some(answer) = &self.answer else { return true };
-        if self.stands(&row.id) {
+        if self.is_known(&row.id) || self.newer.contains(&row.id) {
             return true;
         }
         let place = |value: &Json| {
@@ -650,7 +722,8 @@ impl Question {
     fn lets_across(&self, row: &Row, parent: &Row, holds_the_link: bool) -> bool {
         let Some(answer) = &self.answer else { return true };
         let linked_here = || self.given.contains(&(parent.id.clone(), row.id.clone()));
-        self.stands(&row.id)
+        self.is_known(&row.id)
+            || self.numbers[&row.id] > self.upto()
             || !answer.ids.contains(&parent.id)
             || (holds_the_link && (linked_here() || self.numbers[&parent.id] > self.upto()))
     }
@@ -674,14 +747,18 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
     let (mut asking, mut asked) = (Asking::default(), None);
     let mut scope = scope.clone();
     if let Some(question) = question {
+        let bare = store.device_read_under(&Scope::of("items"), &Waiting::none()).expect("read");
+        let bare: ById = rows_of(&bare).into_iter().map(|row| (row.id, row.facts)).collect();
         question.numbers = numbers(store);
-        question.touched = touched(store, waiting, &all);
+        question.touched = touched(&bare, waiting, &all);
         question.given = given(waiting);
         // A row there is only under the writes has none.
         for row in &all {
             question.numbers.entry(row.id.clone()).or_insert(0);
         }
-        asking.upto = question.went_on;
+        let newer = |row: &&Row| question.is_newer(store, &bare, waiting, &row.id);
+        question.newer = all.iter().filter(newer).map(|row| row.id.clone()).collect();
+        asking.stands = question.stands;
         // The items are linked to one another: read to filter by, the
         // answer has no word of any.
         let filters = scope["follow"].as_array().is_some_and(|links| links.iter().any(|link| link["filter"] == json!(true)));
@@ -695,7 +772,7 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
                 to: "items".into(),
             })
             .collect();
-        scope["asked"] = json!({"key": KEY, "order": question.order});
+        scope["asked"] = json!({"key": key(&question.asks), "order": question.order});
         asked = Some(&*question);
     }
     let scope = &scope;
@@ -705,13 +782,23 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
     assert!(paged.page.is_some(), "{scope}");
     let got = store.read(|tx| tx.device_read_for(&paged, &asking, waiting)).expect("read");
     let have: BTreeSet<String> = got.entities.iter().filter_map(|(id, _)| id.to_text()).collect();
+    if have != want {
+        let when = asked.map_or(when.to_string(), |question| {
+            let ends = question.answer.as_ref().map(|answer| (answer.upto, &answer.before, &answer.after));
+            format!("{when}: {:?}, answered {ends:?}, {:?}", question.decides, question.stands)
+        });
+        let in_one = |row: &&Row| have.contains(&row.id) != want.contains(&row.id);
+        let odd: Vec<&Row> = all.iter().filter(in_one).collect();
+        let every: Vec<String> = all.iter().map(|row| format!("{row:?}")).collect();
+        panic!("{when}: {scope}\nin one alone: {odd:?}\nhanded over: {have:?}\nof all:\n{}", every.join("\n"));
+    }
     if let Some(question) = asked {
         // What a read of the question handed over, one by its ids does too,
         // if it can tell. Of no entity it can.
         let can_tell = asking.spaces.as_ref().is_some_and(|spaces| spaces["items"] == Spoken::Of);
         let leaves_out = (can_tell || got.entities.is_empty()).then(Vec::new);
         let ids: Vec<Eid> = got.entities.iter().map(|(id, _)| id.clone()).collect();
-        let by_ids = [(KEY.to_string(), asking.upto)];
+        let by_ids = [(key(&question.asks), asking.stands)];
         let again = store.read(|tx| tx.device_entities_for(&ids, None, &by_ids, waiting)).expect("read by ids");
         assert_eq!((again.gone, again.left_out), (Vec::new(), vec![leaves_out]), "{when}: {scope}");
         assert_eq!(again.entities, got.entities, "{when}: {scope}");
@@ -721,9 +808,9 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
         let mut leads_to = |these: &[&str]| -> BTreeSet<String> {
             let mut part = scope.clone();
             part["page"] = json!({"pred": {"in": "items/id", "vs": these, "one": true}});
-            part["asked"] = json!({"key": KEY, "shown": true});
+            part["asked"] = json!({"key": key(&question.asks), "shown": true});
             let part = Scope::from_json(&part).expect("a scope");
-            let asking = Asking { upto: asking.upto, ..Asking::default() };
+            let asking = Asking { stands: asking.stands, ..Asking::default() };
             let read = store.read(|tx| tx.device_read_for(&part, &asking, waiting)).expect("read from what is shown");
             read.entities.iter().filter_map(|(id, _)| id.to_text()).collect()
         };
@@ -732,12 +819,6 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
             let of_one = leads_to(&[*one]);
             assert!(of_one.contains(*one) && of_one.is_subset(&have), "{when}, from {one}: {of_one:?}: {scope}");
         }
-    }
-    if have != want {
-        let in_one = |row: &&Row| have.contains(&row.id) != want.contains(&row.id);
-        let odd: Vec<&Row> = all.iter().filter(in_one).collect();
-        let every: Vec<String> = all.iter().map(|row| format!("{row:?}")).collect();
-        panic!("{when}: {scope}\nin one alone: {odd:?}\nhanded over: {have:?}\nof all:\n{}", every.join("\n"));
     }
     assert_eq!(have.len(), got.entities.len(), "{when}, each once: {scope}");
     // Each entity as the plain reading has it.
@@ -791,7 +872,8 @@ fn check_in_part(
     part_tests::hold(got, &named, &uncut, &part, || format!("{when}: {scope}"));
 
     let ids: Vec<Eid> = all.iter().map(|row| eid(&row.id)).chain([eid(&item(9_999))]).collect();
-    let asked: Vec<(String, Option<i64>)> = question.iter().map(|_| (KEY.to_string(), asking.upto)).collect();
+    let asked: Vec<(String, Option<Stands>)> =
+        question.iter().map(|question| (key(&question.asks), asking.stands)).collect();
     let mut by_ids = |fields: Option<&[String]>| {
         store.read(|tx| tx.device_entities_for(&ids, fields, &asked, waiting)).expect("read by ids")
     };
@@ -832,24 +914,25 @@ fn numbers(store: &mut Store) -> HashMap<String, i64> {
 }
 
 /// The rows the writes name, and those they change without naming them.
-fn touched(store: &mut Store, waiting: &Arc<Waiting>, under: &[Row]) -> HashSet<String> {
-    let bare = store.device_read_under(&Scope::of("items"), &Waiting::none()).expect("read");
-    let bare: HashMap<String, Vec<(String, Json, i64)>> =
-        rows_of(&bare).into_iter().map(|row| (row.id, row.facts)).collect();
-    let steps = waiting.writes.iter().flat_map(|write| write.steps.iter());
-    let mut touched: HashSet<String> =
-        steps.filter_map(|step| step.get(1).and_then(Value::as_str)).map(str::to_string).collect();
+fn touched(bare: &ById, waiting: &Waiting, under: &[Row]) -> HashSet<String> {
+    let mut touched: HashSet<String> = steps_of(waiting).map(|step| step[1].clone()).collect();
     touched.extend(under.iter().filter(|row| bare.get(&row.id) != Some(&row.facts)).map(|row| row.id.clone()));
     touched
 }
 
 /// The rows the writes give a value, each with the value. Whether it stands
 /// is for the rows to say.
-fn given(waiting: &Arc<Waiting>) -> HashSet<(String, String)> {
+fn given(waiting: &Waiting) -> HashSet<(String, String)> {
+    let gives = steps_of(waiting).filter(|step| step[0] == "add-triple");
+    gives.map(|step| (step[1].clone(), step[3].clone())).collect()
+}
+
+/// The words of each step of the writes that wait: what it does, the row, the
+/// attribute and the value. One that is no text is none here.
+fn steps_of(waiting: &Waiting) -> impl Iterator<Item = [String; 4]> + '_ {
+    let word = |step: &[Value], at: usize| step.get(at).and_then(Value::as_str).unwrap_or_default().to_string();
     let steps = waiting.writes.iter().flat_map(|write| write.steps.iter());
-    let gives = steps.filter(|step| step.first().and_then(Value::as_str) == Some("add-triple"));
-    let text = |step: &[Value], at: usize| step.get(at).and_then(Value::as_str).map(str::to_string);
-    gives.filter_map(|step| Some((text(step, 1)?, text(step, 3)?))).collect()
+    steps.map(move |step| [0, 1, 2, 3].map(|at| word(step, at)))
 }
 
 // ---------------------------------------------------------------------------
@@ -875,18 +958,61 @@ fn a_question(rng: &mut Rng, store: &mut Store, items: u32) -> Question {
         before: edge(rng, 4),
         after: edge(rng, 2),
     };
-    let asks = match (&order, rng.below(4)) {
-        (Some(_), _) => json!({"items": {"$": {"order": {"at": "asc"}}}}),
-        (None, 0) => json!({"items": {}}),
-        (None, 1) => json!({"items": {"$": {"order": {"serverCreatedAt": "asc"}}}}),
-        (None, 2) => json!({"items": {"$": {"order": {"serverCreatedAt": "desc"}}}}),
+    let (conditions, mut decides) = a_condition(rng);
+    let mut options = match (&order, rng.below(4)) {
+        (Some(_), _) => json!({"order": {"at": "asc"}}),
+        (None, 0) => json!({}),
+        (None, 1) => json!({"order": {"serverCreatedAt": "asc"}}),
+        (None, 2) => json!({"order": {"serverCreatedAt": "desc"}}),
         // By a value that the host reads by rules of its own.
-        (None, _) => json!({"items": {"$": {"order": {"day": "asc"}}}}),
+        (None, _) => json!({"order": {"kind": "asc"}}),
     };
+    if !rng.one_in(3) {
+        options["where"] = conditions;
+    } else {
+        decides = Decides::default();
+    }
+    let is_cut = rng.one_in(3);
+    if is_cut {
+        options["limit"] = json!(3);
+    }
+    if is_cut || options.get("where").is_none() {
+        // Of a page the order brings a row in too, and of all the items that
+        // it is one.
+        let by = |field: &str| is_cut && options["order"].get(field).is_some();
+        decides.own.push(if by("at") { "items/at" } else if by("kind") { "items/kind" } else { "items/id" });
+    }
+    let asks = json!({"items": {"$": options}});
     answered(store, &asks, &answer);
-    let went_on = (!rng.one_in(3)).then(|| rng.below(NUMBERS) as i64);
-    let (touched, given) = Default::default();
-    Question { asks, order, answer: Some(answer), went_on, touched, given, numbers: HashMap::new() }
+    // Its own word goes on with it, or its host counts for it.
+    let stands = (!rng.one_in(3)).then(|| match rng.one_in(3) {
+        true => Stands { upto: rng.below(NUMBERS) as i64, by_count: true },
+        false => Stands { upto: answer.upto + rng.below(NUMBERS) as i64, by_count: false },
+    });
+    let (touched, given, numbers, newer) = Default::default();
+    Question { asks, decides, order, answer: Some(answer), stands, touched, given, numbers, newer }
+}
+
+/// What a question may ask of an item, and what decides about that.
+fn a_condition(rng: &mut Rng) -> (Json, Decides) {
+    let decides = |own: &[&'static str], above: &[&'static str], below: &[&'static str]| Decides {
+        own: own.to_vec(),
+        above: above.to_vec(),
+        below: below.to_vec(),
+    };
+    let mut all = vec![
+        (json!({"kind": "draft"}), decides(&["items/kind"], &[], &[])),
+        (json!({"kind": {"$isNull": true}, "tags": "one"}), decides(&["items/kind", "items/tags"], &[], &[])),
+        (
+            json!({"and": [{"flag": true}, {"or": [{"at": {"$gt": 3}}, {"owner": "nobody"}]}]}),
+            decides(&["items/flag", "items/at", "items/owner"], &[], &[]),
+        ),
+        (json!({"under": item(1)}), decides(&["items/under"], &[], &[])),
+        (json!({"under.kind": "note", "flag": true}), decides(&["items/under", "items/flag"], &["items/kind"], &[])),
+        (json!({"over": item(1)}), decides(&[], &[], &["items/under"])),
+        (json!({"over.flag": true, "kind": "note"}), decides(&["items/kind"], &[], &["items/under", "items/flag"])),
+    ];
+    all.swap_remove(rng.below(all.len() as u64) as usize)
 }
 
 /// The server's answer to what it `asks` is this one from here on.
@@ -905,7 +1031,7 @@ fn answered(store: &mut Store, asks: &Json, answer: &Answer) {
     };
     let keys: Vec<Vec<u8>> = answer.ids.iter().map(|id| key_of(&eid(id))).collect();
     let rows = keys.iter().map(|key| (key.as_slice(), &b"some facts"[..]));
-    store.write(|tx| tx.save_query(KEY, &meta, rows)).expect("an answer");
+    store.write(|tx| tx.save_query(&key(asks), &meta, rows)).expect("an answer");
 }
 
 /// The server's transactions the rows and the answers of a world are of.
@@ -1093,12 +1219,14 @@ fn read_at_random(mut rng: Rng, for_a_question: bool) {
         // No answer has come in the first turn.
         let mut question = for_a_question.then(|| Question {
             asks: json!({"items": {"$": {"order": {"at": "asc"}}}}),
+            decides: Decides::default(),
             order: Some(json!({"attr": "items/at", "desc": false, "one": true})),
             answer: None,
-            went_on: None,
+            stands: None,
             touched: HashSet::new(),
             given: HashSet::new(),
             numbers: HashMap::new(),
+            newer: HashSet::new(),
         });
         for turn in 0..5 {
             for read in 0..5 {
@@ -1146,13 +1274,14 @@ fn read_at_random(mut rng: Rng, for_a_question: bool) {
 #[test]
 fn an_item_a_link_led_to_is_looked_at_by_itself_too() {
     let mut store = many(6);
+    let asks = json!({"items": {"$": {"order": {"at": "asc"}}}});
     let under = writes(&[json!(["add-triple", item(4), "a-under", item(1)])]);
     store.write(|tx| tx.device_apply(&Waiting::of(&catalog(), &under), 0)).expect("apply");
     let scope = Scope::from_json(&json!({
         "ns": "items",
         "where": ["items/id", item(1)],
         "follow": [{"attr": "items/under", "reverse": true}],
-        "asked": {"key": KEY, "order": {"attr": "items/at", "one": true}},
+        "asked": {"key": key(&asks), "order": {"attr": "items/at", "one": true}},
     }))
     .expect("a scope");
     let spaces = Some(HashMap::from([("items".into(), Spoken::Of)]));
@@ -1162,10 +1291,9 @@ fn an_item_a_link_led_to_is_looked_at_by_itself_too() {
     assert_eq!(rows.entities.len(), 2, "1, and 4 across the link");
 
     let after = Some((item(3), json!(3), 7));
-    let asks = json!({"items": {"$": {"order": {"at": "asc"}}}});
     answered(&mut store, &asks, &Answer { ids: [item(1)].into(), upto: 9, before: None, after });
     let ids = [1, 2, 4].map(|n| eid(&item(n)));
-    let asked = [(KEY.to_string(), None)];
+    let asked = [(key(&asks), None)];
     for _ in 0..2 {
         let rows = store.read(|tx| tx.device_entities_for(&ids, None, &asked, &none)).expect("read by ids");
         assert_eq!(rows.left_out, [Some(vec![1])], "2 alone, which stands before the end");

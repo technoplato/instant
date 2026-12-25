@@ -533,6 +533,27 @@ impl Laid {
         self.named.contains_key(id)
     }
 
+    /// Whether a write gives the entity a value of one of `attrs`, or takes
+    /// one, or deletes it.
+    pub(super) fn says_of(&self, id: &Eid, attrs: &[Arc<str>]) -> bool {
+        let (Some(steps), Some(reader)) = (self.named.get(id), &self.reader) else { return false };
+        let is_one = |step: &[Value]| {
+            let attr = text(step, 2).and_then(|id| reader.attrs.get_attr(id));
+            attr.is_some_and(|attr| attrs.iter().any(|name| name.split_once('/') == Some((attr.fwd_etype(), attr.fwd_label()))))
+        };
+        let mut place = 0;
+        steps.iter().any(|at| {
+            place += self.line[place..].partition_point(|entry| entry.number < at.write);
+            let step = &self.line[place].steps()[at.step as usize];
+            kind(step) == "delete-entity" || is_one(step)
+        })
+    }
+
+    /// The catalog that questions are read by.
+    pub(super) fn attrs(&self) -> Option<&AttrsStore> {
+        self.waiting.as_ref().map(|waiting| &waiting.attrs)
+    }
+
     /// The entities the writes change.
     pub(super) fn touched(&self) -> Vec<Eid> {
         self.named.keys().cloned().collect()

@@ -327,7 +327,9 @@ async fn what_the_server_took_last_is_in_its_list() {
         device.answered(&mine(), mine_are(&[1]), 7).await;
         assert_eq!(device.read(my_list()).await, [1, 2], "{size:?}");
         device.told().await;
-        device.goes_on(vec![], 8).await;
+        device.goes_on(vec![], 9).await;
+        assert_eq!(device.told().await, Some(vec![]), "{size:?}, and the frame does not name the list");
+        device.goes_on(vec![(&mine(), mine_are(&[1]))], 9).await;
         assert_eq!(device.told().await, Some(vec![2]), "{size:?}");
         assert_eq!(device.read(my_list()).await, [1], "{size:?}");
     }

@@ -13,16 +13,31 @@
 //! ```text
 //!   1  the answer holds it
 //!   2  a write the server has not answered touches it
-//!   3  it changed after the answer was made     its number > the answer's
+//!   3  what brings it in is newer than the answer
 //!   4  the answer was cut, and it lies past the cut
 //! ```
 //!
 //! and any is while the server has never answered the question. The clock is
-//! the server's own: an answer holds every transaction up to a number, and an
-//! entity's row has the number of the answer, or of the write the server
-//! took, that last changed it. An answer that an older client kept, and the
-//! rows it held, have numbers from before the server's first
+//! the server's own: an answer holds every transaction up to a number, and a
+//! fact has the number of the answer, or of the write the server took, that
+//! first said it as it is. An answer that an older client kept, and the rows
+//! it held, have numbers from before the server's first
 //! ([`super::older_answers`]).
+//!
+//! What brings an entity in is what the question asks for
+//! ([`super::deciding`]). An answer has two numbers to hold that to:
+//!
+//! ```text
+//!   said     the question's own last word         a fact that is there
+//!   stands   the last frame, about whatever       one that is not
+//! ```
+//!
+//! For the server goes on with a question by what its last answer looked at.
+//! It tells each change of an entity that the answer holds, and who comes to
+//! lack something that is asked for. Of the others it watches one condition
+//! alone: the rest it looked at in those that met that one. So a frame that
+//! does not name the question says nothing of an entity that came to meet
+//! another one. The entity is shown until the question's own next word.
 //!
 //! Where an entity lies is told as the server tells it: by the value the
 //! question orders by, or by when the server made the entity, and of two at
@@ -53,6 +68,9 @@
 //! question, and is named to nobody then. A host reads it for the rows it is
 //! handed by their ids ([`Asked::shown`]).
 //!
+//! For 6 the answer is as new as it stands. A list that its host keeps by
+//! questions of its own has one number, the host's count ([`Stands`]).
+//!
 //! What came by 2 to 6 may have to go when the server says more, and no row
 //! of it changes then. So the store remembers what it handed over beside an
 //! answer, and why ([`Beside`]), looks at it again when the answer changes
@@ -63,10 +81,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use instant_core::attrs::InstantDBAttr;
 use instant_core::compact::{CompactDiff, Eid, SVal};
 use instant_core::paging::{Cursor, PageInfo};
 use rusqlite::params;
 
+use super::deciding::{Decides, Since};
 use super::device::{key_of, namespace_of, Asked, Fact, Facts, Scope};
 use super::laid::{Laid, Waiting};
 use super::page::{place, place_of, Order, Place};
@@ -90,14 +110,24 @@ const QUESTIONS: usize = 1_024;
 /// not.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Asking {
-    /// The number the server's last answer is known to hold everything up
-    /// to. It moves without the answer's changing, and is then not written.
-    pub upto: Option<i64>,
+    /// `None` when the server has said nothing of the question since it was
+    /// opened: its answer is as the store has it.
+    pub stands: Option<Stands>,
     /// The namespaces the question reaches. `None` when a link leads to one
     /// that is not known.
     pub spaces: Option<HashMap<Arc<str>, Spoken>>,
     /// The links it reaches them by, but for those it only filters by.
     pub links: Vec<Link>,
+}
+
+/// How far the server had got when it last said that an answer stands. It
+/// goes on without the answer's changing, and is not written then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Stands {
+    pub upto: i64,
+    /// The host of a list says so ([`crate::Reactor::follow`]), once it has
+    /// looked at all that changed until then. The answer lacks none of that.
+    pub by_count: bool,
 }
 
 /// A link that a question leads across.
@@ -148,10 +178,57 @@ pub(super) enum Way {
 /// An entity handed over that the answer does not hold.
 #[derive(Clone, Debug, PartialEq)]
 struct Shown {
-    /// It may be shown until the answer holds everything up to this number.
-    /// `i64::MAX`: until the answer itself is another.
-    until: i64,
+    until: Until,
     way: Way,
+}
+
+/// Until when an entity may be shown that the answer does not hold. A word
+/// of the question's own has each of them looked at again; this is what else
+/// does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Until {
+    /// The answer stands as of this number.
+    Stands(i64),
+    /// The question says something that holds everything up to this number.
+    /// A count that comes to it says as much.
+    Says(i64),
+    /// Nothing else does.
+    Another,
+}
+
+impl Until {
+    fn has_come(self, stands: Stands) -> bool {
+        match self {
+            Until::Stands(number) => number <= stands.upto,
+            Until::Says(number) => stands.by_count && number <= stands.upto,
+            Until::Another => false,
+        }
+    }
+}
+
+/// Of all that is shown beside an answer: the lowest number of each kind at
+/// which something may have to go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Due {
+    stands: i64,
+    says: i64,
+}
+
+impl Due {
+    const NEVER: Due = Due { stands: i64::MAX, says: i64::MAX };
+
+    fn note(&mut self, until: Until) {
+        match until {
+            Until::Stands(number) => self.stands = self.stands.min(number),
+            Until::Says(number) => self.says = self.says.min(number),
+            Until::Another => {}
+        }
+    }
+
+    /// Whether an answer that `stands` so has something to look at.
+    pub(crate) fn has_come(self, stands: Stands) -> bool {
+        Until::Stands(self.stands).has_come(stands) || Until::Says(self.says).has_come(stands)
+    }
 }
 
 /// A question reads were for.
@@ -164,10 +241,16 @@ struct Question {
     order: Option<Order>,
     spaces: Option<HashMap<Arc<str>, Spoken>>,
     links: Vec<Link>,
+    /// What brings in one it asks for by itself, by the attributes it was
+    /// worked out from. `None` until it is asked for.
+    decides: Option<(Arc<HashMap<String, InstantDBAttr>>, Arc<Decides>)>,
     shown: HashMap<Eid, Shown>,
-    /// No entity of `shown` has to go while the answer's number is below
-    /// this. It may be too low, which costs a look.
-    least: i64,
+    /// No entity of `shown` has to go before this. It may be too early,
+    /// which costs a look.
+    due: Due,
+    /// The newest thing there was to say for any that was left out. A word
+    /// that does not come to that may let some of them in.
+    left_out_to: i64,
     /// Entities were handed over because the answer is cut and nobody here
     /// can say on which side of the cut they lie. There may be thousands,
     /// and they stay for as long as it is cut: they are remembered as one.
@@ -185,8 +268,10 @@ impl Question {
             order: None,
             spaces: None,
             links: Vec::new(),
+            decides: None,
             shown: HashMap::new(),
-            least: i64::MAX,
+            due: Due::NEVER,
+            left_out_to: i64::MIN,
             unplaced: false,
             unsure: false,
             read: 0,
@@ -226,9 +311,21 @@ impl Question {
         }
     }
 
+    /// What brings in one it asks for by itself. It is kept under `q_id`.
+    fn decides(&mut self, tx: &Tx<'_>, laid: &Laid, q_id: i64) -> Result<Arc<Decides>> {
+        let Some(attrs) = laid.attrs() else { return Ok(Arc::new(Decides::unknown())) };
+        if let Some((_, decides)) = self.decides.as_ref().filter(|(by, _)| Arc::ptr_eq(by, &attrs.attrs)) {
+            return Ok(decides.clone());
+        }
+        let asked: Option<String> = tx.row("SELECT query FROM queries WHERE q_id = ?1", [q_id], |r| r.get(0))?;
+        let decides = Arc::new(Decides::of(&asked.unwrap_or_default(), self.root(), attrs));
+        self.decides = Some((attrs.attrs.clone(), decides.clone()));
+        Ok(decides)
+    }
+
     /// Remember that the entity is shown beside the answer.
-    fn keep(&mut self, id: Eid, until: i64, way: Way) {
-        self.least = self.least.min(until);
+    fn keep(&mut self, id: Eid, until: Until, way: Way) {
+        self.due.note(until);
         self.shown.insert(id, Shown { until, way });
     }
 
@@ -291,10 +388,10 @@ pub(crate) struct Beside {
 
 impl Beside {
     /// For each question of which something was handed over beside its
-    /// answer: the lowest number at which that may have to go.
-    pub(crate) fn due(&self) -> HashMap<String, i64> {
-        let due = self.questions.iter().filter(|(_, question)| question.least < i64::MAX);
-        due.map(|(key, question)| (key.clone(), question.least)).collect()
+    /// answer: when that may have to go.
+    pub(crate) fn due(&self) -> HashMap<String, Due> {
+        let due = self.questions.iter().filter(|(_, question)| question.due != Due::NEVER);
+        due.map(|(key, question)| (key.clone(), question.due)).collect()
     }
 
     /// What a transaction did is undone: what was forgotten in it may still
@@ -314,7 +411,7 @@ impl Beside {
         if self.questions.values().map(|question| question.shown.len()).sum::<usize>() > REMEMBERED {
             for question in self.questions.values_mut().filter(|question| !question.shown.is_empty()) {
                 question.shown = HashMap::new();
-                question.least = i64::MAX;
+                question.due = Due::NEVER;
                 question.unsure = true;
             }
         }
@@ -340,8 +437,13 @@ impl Beside {
 /// The server's last answer to a question, as the store holds it.
 struct Answer {
     q_id: i64,
-    /// It holds every transaction up to this number.
+    /// The question's own last word holds every transaction up to this.
+    said: i64,
+    /// The answer stands as of this.
     upto: i64,
+    /// The server spoke of it since it was opened: it is not only what the
+    /// store holds of it.
+    is_heard: bool,
     cut: Option<Cut>,
     /// What a trusted peer added to it since.
     pieces: Pieces,
@@ -376,29 +478,61 @@ impl Answer {
 
     /// Whether an entity the answer does not hold, and no write touches, may
     /// be shown, and until when.
-    fn allows(&mut self, tx: &mut Tx<'_>, laid: &Laid, id: &Eid, way: &Way) -> Result<Allowed> {
-        let mut until = tx.device_number(id)?;
-        match way {
-            Way::Itself(place) => match self.cut.as_ref().map_or(Past::No, |cut| cut.hides(id, *place)) {
-                Past::Yes => return Ok(Allowed::Until(i64::MAX)),
-                Past::Unsaid => return Ok(Allowed::WhileCut),
-                Past::No => {}
-            },
+    fn allows(
+        &mut self,
+        tx: &mut Tx<'_>,
+        laid: &Laid,
+        question: &mut Question,
+        id: &Eid,
+        way: &Way,
+    ) -> Result<Allowed> {
+        let newest = match way {
+            Way::Itself(place) => {
+                match self.cut.as_ref().map_or(Past::No, |cut| cut.hides(id, *place)) {
+                    Past::Yes => return Ok(Allowed::Until(Until::Another)),
+                    Past::Unsaid => return Ok(Allowed::WhileCut),
+                    Past::No => {}
+                }
+                let decides = question.decides(tx, laid, self.q_id)?;
+                let number = tx.device_number(id)?;
+                if number <= self.said && decides.is_of_the_row() {
+                    // No fact of a row is newer than the row.
+                    number
+                } else {
+                    let Since { told, lacks, is_unsaid } = tx.since(laid, id, &decides)?;
+                    if told > self.said {
+                        return Ok(Allowed::Until(Until::Says(told)));
+                    }
+                    if let Some(newest) = lacks.filter(|newest| *newest > self.upto) {
+                        return Ok(Allowed::Until(Until::Stands(newest)));
+                    }
+                    if is_unsaid && !self.is_heard {
+                        return Ok(Allowed::Until(Until::Another));
+                    }
+                    told.max(lacks.unwrap_or(told))
+                }
+            }
             Way::Links(from) => {
+                let mut newest = tx.device_number(id)?;
                 for (parent, holds_the_link) in from {
                     if !self.holds(tx, parent)? {
-                        return Ok(Allowed::Until(i64::MAX));
+                        return Ok(Allowed::Until(Until::Another));
                     }
                     if *holds_the_link {
-                        until = until.max(tx.device_number(parent)?);
+                        newest = newest.max(tx.device_number(parent)?);
                         if laid.gives(parent, id) {
-                            until = until.max(self.upto.saturating_add(1));
+                            newest = newest.max(self.upto.saturating_add(1));
                         }
                     }
                 }
+                if newest > self.upto {
+                    return Ok(Allowed::Until(Until::Stands(newest)));
+                }
+                newest
             }
-        }
-        Ok(if until > self.upto { Allowed::Until(until) } else { Allowed::No })
+        };
+        question.left_out_to = question.left_out_to.max(newest);
+        Ok(Allowed::No)
     }
 }
 
@@ -406,7 +540,7 @@ enum Allowed {
     /// The answer holds it, or a write of this device's does: whoever
     /// changes that names it.
     Known,
-    Until(i64),
+    Until(Until),
     WhileCut,
     No,
 }
@@ -573,8 +707,8 @@ impl Judged {
         }
         let way = way(&self.question);
         let allowed = match &mut self.answer {
-            Some(answer) => answer.allows(tx, laid, id, &way)?,
-            None => Allowed::Until(i64::MAX),
+            Some(answer) => answer.allows(tx, laid, &mut self.question, id, &way)?,
+            None => Allowed::Until(Until::Another),
         };
         Ok(self.remember(id, allowed, Some(way)))
     }
@@ -786,7 +920,7 @@ fn still_links(tx: &mut Tx<'_>, laid: &mut Laid, link: &Link, holder: &Eid, id: 
 }
 
 impl Tx<'_> {
-    fn answer(&mut self, key: &str, question: &Question, upto: Option<i64>) -> Result<Option<Answer>> {
+    fn answer(&mut self, key: &str, question: &Question, stands: Option<Stands>) -> Result<Option<Answer>> {
         let held = "SELECT q_id, processed_tx_id, page_info, query FROM queries WHERE hash = ?1";
         let held = self.row(held, [key], |r| {
             let info = r.get_ref(2)?.as_str_or_null().unwrap_or_default();
@@ -795,10 +929,13 @@ impl Tx<'_> {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, cut))
         })?;
         let Some((q_id, kept, cut)) = held else { return Ok(None) };
+        // Each word of the question's own is written with its number.
         let kept = kept.unwrap_or(0);
         Ok(Some(Answer {
             q_id,
-            upto: upto.map_or(kept, |upto| kept.max(upto)),
+            said: stands.filter(|stands| stands.by_count).map_or(kept, |stands| stands.upto),
+            upto: stands.map_or(kept, |stands| stands.upto),
+            is_heard: stands.is_some(),
             cut,
             pieces: self.peer_segments_of(q_id)?,
             ids: None,
@@ -821,7 +958,7 @@ impl Tx<'_> {
             question.is_read_by(scope, asked, asking);
         }
         question.read = self.beside.reads;
-        let answer = match self.answer(&asked.key, &question, asking.upto) {
+        let answer = match self.answer(&asked.key, &question, asking.stands) {
             Ok(answer) => answer,
             Err(error) => {
                 if let Some(key) = &key {
@@ -842,13 +979,13 @@ impl Tx<'_> {
         self.beside.put(&key, question);
     }
 
-    /// Who judges a read by ids for the questions `asked`, each with the
-    /// number its answer is known to hold everything up to. They are given
-    /// back once the read is over ([`Tx::judged_by_id`]).
-    pub(super) fn judges_by_id(&mut self, asked: &[(String, Option<i64>)]) -> JudgesById {
+    /// Who judges a read by ids for the questions `asked`, each with what is
+    /// known of its answer ([`Asking::stands`]). They are given back once the
+    /// read is over ([`Tx::judged_by_id`]).
+    pub(super) fn judges_by_id(&mut self, asked: &[(String, Option<Stands>)]) -> JudgesById {
         let beside = &mut self.beside;
         beside.reads += 1;
-        let judge = |(key, upto): &(String, Option<i64>)| {
+        let judge = |(key, stands): &(String, Option<Stands>)| {
             let judged = beside.take(key).map(|question| Judged {
                 key: Some(key.clone()),
                 question: Question { read: beside.reads, ..question },
@@ -857,7 +994,7 @@ impl Tx<'_> {
                 from_shown: false,
             });
             let (key, again) = (key.clone(), judged.is_none());
-            JudgeById { key, judged, upto: *upto, is_read: false, left_out: Vec::new(), again }
+            JudgeById { key, judged, stands: *stands, is_read: false, left_out: Vec::new(), again }
         };
         JudgesById(asked.iter().map(judge).collect())
     }
@@ -921,16 +1058,16 @@ impl Tx<'_> {
         })
     }
 
-    /// The answers to these questions stand, and now hold everything up to
-    /// these numbers. Returns what is shown no more.
-    pub(crate) fn went_on(&mut self, moved: &[(String, i64)], waiting: &Arc<Waiting>) -> Result<Told> {
+    /// The answers to these questions stand, now as of this. Returns what is
+    /// shown no more.
+    pub(crate) fn went_on(&mut self, moved: &[(String, Stands)], waiting: &Arc<Waiting>) -> Result<Told> {
         let mut told = Vec::new();
-        for (key, upto) in moved {
-            if self.beside.questions.get(key).is_none_or(|question| question.least > *upto) {
+        for (key, stands) in moved {
+            if !self.beside.questions.get(key).is_some_and(|question| question.due.has_come(*stands)) {
                 continue;
             }
             let Some(mut question) = self.beside.take(key) else { continue };
-            let again = self.judge_again(key, &mut question, Some(*upto), waiting);
+            let again = self.judge_again(key, &mut question, Some(*stands), waiting);
             question.unsure |= again.is_err();
             self.beside.put(key, question);
             match again? {
@@ -942,31 +1079,40 @@ impl Tx<'_> {
     }
 
     /// Look again at what was handed over beside the answer to `question`:
-    /// at all of it, or, when the answer stands and only its number moved to
-    /// `upto`, at what may have been shown until then, and at what was shown
-    /// for the sake of that. Returns what is to be read again.
+    /// at all of it when the question has a word of its own, or, when the
+    /// answer only `stands`, at what may have been shown until then, and at
+    /// what was shown for the sake of that. Returns what is to be read again.
     fn judge_again(
         &mut self,
         key: &str,
         question: &mut Question,
-        upto: Option<i64>,
+        stands: Option<Stands>,
         waiting: &Arc<Waiting>,
     ) -> Result<Told> {
-        let answer = self.answer(key, question, upto)?;
+        let mut answer = self.answer(key, question, stands)?;
+        if let Some(answer) = &mut answer {
+            answer.is_heard = true;
+            if stands.is_none() && answer.said < question.left_out_to {
+                // The server is behind the one that answered before. Nobody
+                // knows what was left out by that one's word.
+                question.left_out_to = i64::MIN;
+                return Ok(Told::Any);
+            }
+        }
         if question.unplaced && answer.as_ref().is_some_and(|answer| answer.cut.is_none()) {
             // What could lie past a cut has none to lie past.
             question.unplaced = false;
             return Ok(Told::Any);
         }
         if question.shown.is_empty() {
-            question.least = i64::MAX;
+            question.due = Due::NEVER;
             return Ok(Told::These(Vec::new()));
         }
         let shown = std::mem::take(&mut question.shown);
         let taken = std::mem::replace(question, Question::new());
         let mut judged = Judged { key: None, question: taken, answer, now: HashSet::new(), from_shown: false };
-        judged.question.least = i64::MAX;
-        let is_due = |until: i64| upto.is_none_or(|upto| until <= upto);
+        judged.question.due = Due::NEVER;
+        let is_due = |until: Until| stands.is_none_or(|stands| until.has_come(stands));
         let told = self.under(waiting, |tx, laid| {
             let (mut gone, mut led_to) = (Vec::new(), Vec::new());
             for (id, Shown { until, way }) in shown {
@@ -1013,7 +1159,7 @@ struct JudgeById {
     /// `None` for a question that no scope was read for, as far as is
     /// remembered here.
     judged: Option<Judged>,
-    upto: Option<i64>,
+    stands: Option<Stands>,
     /// Its answer is, with the first entity it speaks of.
     is_read: bool,
     left_out: Vec<usize>,
@@ -1050,7 +1196,7 @@ impl JudgesById {
             return Ok(());
         }
         let spaces = spaces_of(facts);
-        for JudgeById { key, judged, upto, is_read, left_out, again } in &mut self.0 {
+        for JudgeById { key, judged, stands, is_read, left_out, again } in &mut self.0 {
             let Some(judged) = judged else { continue };
             match judged.question.speaks_of(&spaces) {
                 None | Some(Spoken::Not) => continue,
@@ -1061,7 +1207,7 @@ impl JudgesById {
                 Some(Spoken::Of) => {}
             }
             if !*is_read {
-                judged.answer = tx.answer(key, &judged.question, *upto)?;
+                judged.answer = tx.answer(key, &judged.question, *stands)?;
                 *is_read = true;
             }
             if !judged.judge_by_id(tx, laid, id, facts, &spaces)? {

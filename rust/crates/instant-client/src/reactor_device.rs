@@ -69,7 +69,7 @@ use tokio::sync::watch;
 use super::writes::AsOf;
 use super::{beneath, Attributes, PendingMutation, QuerySub, Reactor, ReactorState, Steps};
 use crate::error::{ClientError, Result};
-use crate::persist::answered::{Answered, Asking, Link, Spoken, Told};
+use crate::persist::answered::{Answered, Asking, Due, Link, Spoken, Stands, Told};
 use crate::persist::device::{name_of, Brought, Coverage, Follow, Kept, Leads, Rows, Scope};
 use crate::persist::laid::{Wait, Waiting};
 use crate::persist::Tx;
@@ -257,10 +257,10 @@ struct Asked {
     /// Held once more by each read for a question, and by each answer to
     /// one, that the store's thread is still to run.
     on_their_way: Arc<()>,
-    /// Of each question something was shown beside the answer to: the lowest
-    /// number at which that may have to go. The store's thread leaves it
-    /// here after each read and each answer.
-    due: Arc<Mutex<HashMap<String, i64>>>,
+    /// Of each question something was shown beside the answer to: when that
+    /// may have to go. The store's thread leaves it here after each read and
+    /// each answer.
+    due: Arc<Mutex<HashMap<String, Due>>>,
 }
 
 impl Asked {
@@ -277,7 +277,7 @@ impl Asked {
 
 /// Goes along with what the store's thread does for a question.
 struct Judging {
-    due: Arc<Mutex<HashMap<String, i64>>>,
+    due: Arc<Mutex<HashMap<String, Due>>>,
     _on_its_way: Arc<()>,
 }
 
@@ -887,7 +887,7 @@ fn tell_what_is_reached(s: &ReactorState) {
 }
 
 /// The server has gone on to transaction `upto`, and says of the queries that
-/// `stands` picks, of those it serves, that their answers stand. What a host
+/// `is_moved` picks, of those it serves, that their answers stand. What a host
 /// was shown beside such an answer, as newer than it, may be older than it
 /// now. So may what this device wrote.
 ///
@@ -896,7 +896,7 @@ fn tell_what_is_reached(s: &ReactorState) {
 ///
 /// A frame that leaves nothing to look at, the usual one, sends the store
 /// nothing.
-pub(super) fn went_on(s: &mut ReactorState, from: i64, upto: i64, stands: impl Fn(&str) -> bool) {
+pub(super) fn went_on(s: &mut ReactorState, from: i64, upto: i64, is_moved: impl Fn(&str) -> bool) {
     let held_to = s.device.doubts.held_to;
     let from = from.min(held_to);
     if from < upto {
@@ -914,12 +914,16 @@ pub(super) fn went_on(s: &mut ReactorState, from: i64, upto: i64, stands: impl F
             return;
         }
         let keys = lock(&asked.keys);
-        let is_due = |key: &String, sub: &QuerySub| match on_their_way {
+        let is_due = |key: &String, stands: Stands| match on_their_way {
             true => keys.contains(key),
-            false => due.get(key).is_some_and(|least| Some(*least) <= sub.processed_tx_id),
+            false => due.get(key).is_some_and(|due| due.has_come(stands)),
         };
-        let served = s.queries.iter().filter(|(key, sub)| sub.served && stands(key) && is_due(key, sub));
-        served.map(|(key, sub)| (key.clone(), sub.on_disk.as_of(sub.processed_tx_id))).collect()
+        let served = s.queries.iter().filter(|(key, sub)| sub.served && is_moved(key));
+        let looked_at = served.filter_map(|(key, sub)| {
+            let stands = stands(s, key, sub).filter(|stands| is_due(key, *stands))?;
+            Some((key.clone(), sub.on_disk.as_of(Some(stands))))
+        });
+        looked_at.collect()
     };
     if moved.is_empty() {
         return;
@@ -928,7 +932,7 @@ pub(super) fn went_on(s: &mut ReactorState, from: i64, upto: i64, stands: impl F
     let (changes, to_note) = (s.device.changes.clone(), s.device.to_note.clone());
     // Sent here.
     drop(durable.begin_read(move |tx| {
-        let moved: Vec<(String, i64)> =
+        let moved: Vec<(String, Stands)> =
             moved.into_iter().filter_map(|(key, as_of)| Some((key, as_of.now()?))).collect();
         let told = tx.went_on(&moved, &waiting);
         judging.over(tx);
@@ -936,6 +940,12 @@ pub(super) fn went_on(s: &mut ReactorState, from: i64, upto: i64, stands: impl F
         drop(to_note);
         Ok(())
     }));
+}
+
+/// How far the server had got when it last said that the answer to a query
+/// stands.
+fn stands(s: &ReactorState, hash: &str, sub: &QuerySub) -> Option<Stands> {
+    Some(Stands { upto: sub.heard.stands?, by_count: s.followed.stands_by(hash) })
 }
 
 /// The namespaces a scope reaches, each with whether the answer to its
@@ -1071,7 +1081,7 @@ impl Reactor {
                 }
             }
             // How far the server had got with each question as this is sent.
-            let as_of = |key: &String| s.queries.get(key).map(|sub| sub.on_disk.as_of(sub.processed_tx_id));
+            let as_of = |key: &String| s.queries.get(key).map(|sub| sub.on_disk.as_of(stands(&s, key, sub)));
             let asked: Vec<(String, Option<AsOf>)> =
                 read.asked().into_iter().map(|key| (key.clone(), as_of(&key))).collect();
             let judging = (!asked.is_empty() && is_followed).then(|| s.device.asked.judging());
@@ -1086,15 +1096,15 @@ impl Reactor {
             };
             let (spaces, links) = reach.map_or((None, Vec::new()), |(spaces, links)| (Some(spaces), links));
             durable.begin_read(move |tx| {
-                let asked: Vec<(String, Option<i64>)> =
+                let asked: Vec<(String, Option<Stands>)> =
                     asked.into_iter().map(|(key, as_of)| (key, as_of.and_then(|as_of| as_of.now()))).collect();
                 let rows = match &read {
                     Read::Entities { ids, fields, .. } => {
                         tx.device_entities_for(ids, fields.as_deref(), &asked, &waiting)
                     }
                     Read::Scope(scope) => {
-                        let upto = asked.first().and_then(|(_, upto)| *upto);
-                        tx.device_read_for(scope, &Asking { upto, spaces, links }, &waiting)
+                        let stands = asked.first().and_then(|(_, stands)| *stands);
+                        tx.device_read_for(scope, &Asking { stands, spaces, links }, &waiting)
                     }
                 };
                 if let Some(judging) = &judging {

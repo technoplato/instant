@@ -287,6 +287,8 @@ struct QuerySub {
     result: watch::Sender<QueryState>,
     /// The last processedTxId from the server for this query.
     processed_tx_id: Option<i64>,
+    /// The same, as far as it goes for the rows its result lacks.
+    heard: Heard,
     /// This query's own store: the server's last result for it and nothing
     /// else (its confirmed base), with this client's unconfirmed writes on
     /// top while there are any (its pending layer). Keyed as the TypeScript
@@ -405,6 +407,7 @@ impl QuerySub {
             query,
             result,
             processed_tx_id: None,
+            heard: Heard::default(),
             server_store: None,
             version: None,
             page_info: None,
@@ -557,11 +560,36 @@ impl QuerySub {
     /// The server's rows hold everything up to this transaction now.
     fn comes_to(&mut self, processed_tx_id: Option<i64>) {
         if let Some(ptx) = processed_tx_id {
+            self.heard = Heard::a_word(ptx);
             if self.processed_tx_id.is_none_or(|cur| ptx > cur) {
                 self.processed_tx_id = Some(ptx);
             }
         }
         self.last_refresh_at = Some(Instant::now());
+    }
+}
+
+/// How far the server had got when it spoke of the rows that a query's result
+/// lacks.
+///
+/// It tells each change of a row that the result holds, so of those a frame
+/// that does not name the query says that they stand, and the query's
+/// `processed_tx_id` goes on with every frame. Of the others it says so little
+/// that two numbers are kept apart ([`crate::persist::answered`]). Either
+/// may go back: a new session's server can be behind the last one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Heard {
+    /// As of the query's own last word. The disk has it with the result.
+    said: Option<i64>,
+    /// As of the last frame, whatever it was about. `None` while the server
+    /// said nothing since the query was opened.
+    stands: Option<i64>,
+}
+
+impl Heard {
+    /// A word of the query's own, which holds everything up to `number`.
+    fn a_word(number: i64) -> Heard {
+        Heard { said: Some(number), stands: Some(number) }
     }
 }
 
@@ -4049,6 +4077,7 @@ impl Reactor {
                 .map(|m| m.event_id)
                 .collect();
             for (hash, sub) in queries.iter_mut().filter(|(hash, sub)| is_covered(hash, sub)) {
+                sub.heard.stands = sub.heard.stands.max(Some(ptx));
                 if sub.processed_tx_id.is_none_or(|cur| ptx > cur) {
                     sub.processed_tx_id = Some(ptx);
                     let holds_a_passed_write = sub

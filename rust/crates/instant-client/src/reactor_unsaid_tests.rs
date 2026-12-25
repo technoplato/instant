@@ -22,14 +22,14 @@
 
 use serde_json::{json, Value};
 
-use super::by_hand::{answer, by_place, says, Device};
+use super::by_hand::{answer, board, by_place, says, Device};
 use super::tests::{note, temp_dir};
 use crate::persist::device::Scope;
 use crate::persist::page::{Page, Pred, Scalar};
 use crate::reactor::query_hash;
 
-const ME: &str = "me";
-const THEM: &str = "them";
+pub(super) const ME: &str = "me";
+pub(super) const THEM: &str = "them";
 
 /// Every note, and all it says.
 fn every() -> Value {
@@ -42,7 +42,7 @@ fn by_their_place(conditions: Value) -> Value {
 }
 
 /// My notes that say "now".
-fn now() -> Value {
+pub(super) fn now() -> Value {
     by_their_place(json!({"and": [{"owner": ME}, {"text": "now"}]}))
 }
 
@@ -69,13 +69,13 @@ fn mine() -> Scope {
     Scope::of("notes").with("notes/owner", json!(ME))
 }
 
-fn list_of_now() -> Scope {
+pub(super) fn list_of_now() -> Scope {
     listing(&now(), mine(), Some(text(is, "now")))
 }
 
 /// All there is of these notes: each at the place of its number, whose it is
 /// and what it says.
-fn say(notes: &[(u32, &str, &str)]) -> Value {
+pub(super) fn say(notes: &[(u32, &str, &str)]) -> Value {
     let all = |(n, owner, text): &(u32, &str, &str)| {
         says(&note(*n), vec![("notes/owner", json!(owner)), ("notes/at", json!(n)), ("notes/text", json!(text))])
     };
@@ -83,14 +83,14 @@ fn say(notes: &[(u32, &str, &str)]) -> Value {
 }
 
 /// Notes of mine that say "now".
-fn mine_say_now(notes: &[u32]) -> Value {
+pub(super) fn mine_say_now(notes: &[u32]) -> Value {
     say(&notes.iter().map(|n| (*n, ME, "now")).collect::<Vec<_>>())
 }
 
 impl Device {
     /// `list`, which is for `question`, shows these of the notes 1 to 9,
     /// whichever way it is read.
-    async fn lists(&self, list: &Scope, question: &Value, notes: &[u32], when: &str) {
+    pub(super) async fn lists(&self, list: &Scope, question: &Value, notes: &[u32], when: &str) {
         assert_eq!(self.read(list.clone()).await, notes, "{when}, read by its scope");
         let all: Vec<u32> = (1..10).collect();
         assert_eq!(self.by_id(&all, Some(question)).await, notes, "{when}, read by their ids");
@@ -269,6 +269,42 @@ async fn a_row_that_lost_what_a_condition_asks_for_goes_when_the_answer_has_pass
     device.goes_on(vec![], 8).await;
     assert_eq!(device.told().await, Some(vec![2]));
     device.lists(&list, &question, &[], "the server had it to tell, and did not").await;
+}
+
+/// Note 2 was pinned to board 1, whose row said so. Nothing that is left
+/// here says since when it is pinned to none. An open list of such notes is
+/// told of it by the server. One that was closed meanwhile shows the note
+/// until the server says something.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_lost_its_only_link_is_shown_until_the_server_speaks() {
+    let boards = json!({"boards": {}});
+    let pinning = |notes: &[u32]| {
+        let pins = notes.iter().map(|n| ("boards/pins", json!(note(*n))));
+        let named = std::iter::once(("boards/name", json!("a board")));
+        answer(vec![says(&board(1), named.chain(pins).collect())], None)
+    };
+    let question = by_their_place(json!({"pinnedTo": {"$isNull": true}}));
+    // The store says who may be shown, and the host who is pinned.
+    let list = listing(&question, Scope::of("notes"), None);
+    let speaks = [(None, &[1, 2][..]), (Some(&[1, 2][..]), &[1, 2][..]), (Some(&[1][..]), &[1][..])];
+    for (its_answer, shown) in speaks {
+        let device = Device::new().await;
+        device.answered(&every(), mine_say_now(&[1, 2]), 5).await;
+        device.closes(&every()).await;
+        device.answered(&boards, pinning(&[2]), 5).await;
+        device.answered(&question, mine_say_now(&[1]), 5).await;
+        device.lists(&list, &question, &[1], "note 2 is pinned").await;
+        device.closes(&question).await;
+
+        device.goes_on(vec![(&boards, pinning(&[]))], 8).await;
+        device.lists(&list, &question, &[1, 2], "nobody asks for it").await;
+        device.reactor.subscribe(question.clone()).await;
+        device.lists(&list, &question, &[1, 2], "it is asked for again").await;
+        if let Some(notes) = its_answer {
+            device.answers(&question, mine_say_now(notes), 9).await;
+        }
+        device.lists(&list, &question, shown, &format!("answered with {its_answer:?}")).await;
+    }
 }
 
 /// With no server to ask, a list shows what it showed: its last word and
