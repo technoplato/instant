@@ -538,6 +538,23 @@ async fn is_counted(kept: &mut Kept, list: &Value, upto: i64) {
     kept.reactor.is_counted(&query_hash(list), upto).await;
 }
 
+/// The host counts one of its lists as of this transaction: while the client
+/// waits for it to be done with a frame that answers the question `beside`
+/// that list, or when it has long been done.
+async fn is_counted_while(is_waited_for: bool, kept: &mut Kept, (list, beside): (&Value, &Value), upto: i64) {
+    if !is_waited_for {
+        return is_counted(kept, list, upto).await;
+    }
+    kept.server.upto = upto - 1;
+    assert!(kept.server.restates(beside, &answer(vec![], None)).await, "the server follows the question");
+    kept.reactor.is_counted(&query_hash(list), upto).await;
+    kept.is_done().await;
+}
+
+/// Whether a list is read by itself, and whether the client waits for the host
+/// when that counts.
+const WAYS: [(bool, bool); 4] = [(true, true), (true, false), (false, true), (false, false)];
+
 /// The host keeps my notes that say "now" too, which are these as of the
 /// server's next transaction. It asks for what changed of them, and is not
 /// answered: so that list is not counted, and hears of single rows alone.
@@ -575,7 +592,7 @@ async fn note_2_comes_as_it_was(kept: &mut Kept, upto: i64) -> ServerAnswer {
 /// since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_counted_list_is_a_witness_as_far_as_it_is_counted() {
-    for is_alone in [true, false] {
+    for (is_alone, is_waited_for) in WAYS {
         let mut kept = of_every_note().await;
         let _shown = keeps_now_too(&mut kept, &[1]).await;
         let mut list = Reader::opens(&kept.server.device, is_alone).await;
@@ -587,18 +604,18 @@ async fn a_counted_list_is_a_witness_as_far_as_it_is_counted() {
         is_said_to_stand(&mut kept, 6).await;
         assert_eq!(kept.upto().await, Some(6));
         list.shows(&kept.server.device, &[1, 2], "a frame that brings nothing says nothing of the others").await;
-        is_counted(&mut kept, &every(), 6).await;
+        is_counted_while(is_waited_for, &mut kept, (&every(), &since(1)), 6).await;
         list.shows(&kept.server.device, &[1, 2, 3], "counted since").await;
 
         // The list's own word about a note is newer, until a later count.
         let said = is_answered(&mut kept, &one(3), say(&[(3, ME, "later")]), 7).await;
         assert_eq!(kept.joins_to(&query_hash(&now()), &said, &[], &[note(3)], vec![]).await, Joined::NothingNew);
         list.shows(&kept.server.device, &[1, 2], "the list is told that it lacks note 3").await;
-        is_counted(&mut kept, &every(), 7).await;
+        is_counted_while(is_waited_for, &mut kept, (&every(), &since(1)), 7).await;
         list.shows(&kept.server.device, &[1, 2], "counted by the same number").await;
         is_said_to_stand(&mut kept, 8).await;
         list.shows(&kept.server.device, &[1, 2], "a later frame, and no count").await;
-        is_counted(&mut kept, &every(), 8).await;
+        is_counted_while(is_waited_for, &mut kept, (&every(), &since(1)), 8).await;
         list.shows(&kept.server.device, &[1, 2, 3], "counted by a later one").await;
         let words = kept.server.device.durable.read(|tx| Ok(tx.beside.words_of_one())).await;
         assert_eq!(words.expect("read"), 0, "the count says more than the word about note 2");
@@ -712,7 +729,7 @@ async fn what_a_list_told_of_one_row_stands_when_it_closes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_later_count_ends_what_a_witness_told() {
     let all_but = json!({"notes": {"$": {"where": {"text": {"$not": "never"}}}}});
-    for is_alone in [true, false] {
+    for (is_alone, is_waited_for) in WAYS {
         let mut kept = of_every_note().await;
         let _shown = keeps_now_too(&mut kept, &[1]).await;
         let mut list = Reader::opens(&kept.server.device, is_alone).await;
@@ -728,7 +745,7 @@ async fn a_later_count_ends_what_a_witness_told() {
         kept.reactor.is_current(&query_hash(&now()), 1).await;
         is_said_to_stand(&mut kept, 11).await;
         list.shows(&kept.server.device, &[1, 2, 3], "the server goes on, and nobody has counted the list").await;
-        is_counted(&mut kept, &now(), 11).await;
+        is_counted_while(is_waited_for, &mut kept, (&now(), &since(3)), 12).await;
         list.shows(&kept.server.device, &[1], "the list is counted").await;
     }
 }
