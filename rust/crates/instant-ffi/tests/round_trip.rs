@@ -4337,7 +4337,7 @@ fn a_host_keeps_a_list_by_what_it_asks_beside_it() {
     signals.until_true("the question ends", || asked_for("remove-query", &news) == 1);
     store.unfollow(list).unwrap();
     signals.until_true("the list is asked for", || asked_for("add-query", &every) == 2);
-    shows(&[("t1", "ONE"), ("t2", "two"), ("t3", "a title")]);
+    shows(&[("t1", "ONE"), ("t2", "two"), ("t3", "a title"), ("t4", "four")]);
 
     // What follows no list cannot be kept, nor what has ended.
     let plain = store.subscribe(json!({"notes": {}}).to_string()).unwrap();
