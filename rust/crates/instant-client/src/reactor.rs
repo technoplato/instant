@@ -1044,14 +1044,15 @@ pub fn query_hash(query: &Value) -> String {
 #[derive(Clone, Copy)]
 struct Route {
     there: bool,
-    /// How often it came back, so that no return is missed however quickly
-    /// one follows a loss.
-    returns: u64,
+    /// How often there was another one than before: the network came back, or
+    /// the device reaches it another way ([`Reactor::reroute`]). Counted, so
+    /// that none is missed however quickly one follows a loss.
+    renewals: u64,
 }
 
-/// Returns when the network has come back more than `since` times.
-async fn returned(route: &mut watch::Receiver<Route>, since: u64) {
-    while route.borrow_and_update().returns <= since {
+/// Returns when there is another route than there was at `since`.
+async fn renewed(route: &mut watch::Receiver<Route>, since: u64) {
+    while route.borrow_and_update().renewals <= since {
         if route.changed().await.is_err() {
             // The reactor is gone; the task's other arms end it.
             std::future::pending::<()>().await;
@@ -1510,8 +1511,8 @@ enum SessionEnd {
     /// The client itself wants another session (a new user, a better route)
     /// or none (a pause): nothing went wrong, and nothing is waited for.
     Forced,
-    /// The network went and came back while the socket was being made: it is
-    /// made again at once.
+    /// There is another route than when the socket was asked for, and the
+    /// server has not answered over it yet: it is made again at once.
     Rerouted,
     /// The socket ended without an error (a close frame, or it dropped).
     Closed { why: Interruption, stable: bool },
@@ -1741,7 +1742,7 @@ impl Reactor {
             reconnect_tx,
             reconnect_rx: Mutex::new(Some(reconnect_rx)),
             online_tx: watch::channel(true).0,
-            route_tx: watch::channel(Route { there: true, returns: 0 }).0,
+            route_tx: watch::channel(Route { there: true, renewals: 0 }).0,
             options,
             link: Arc::new(std::sync::Mutex::new(LinkStats::default())),
         }
@@ -1837,7 +1838,7 @@ impl Reactor {
                     while reconnect_rx.try_recv().is_ok() {}
                     continue;
                 }
-                let returns = route.borrow().returns;
+                let renewals = route.borrow().renewals;
                 if !trouble.told {
                     let _ = status_tx.send(ConnectionStatus::Connecting);
                 }
@@ -1877,6 +1878,7 @@ impl Reactor {
                                 &mut outgoing_rx,
                                 &mut reconnect_rx,
                                 &mut shutdown_rx,
+                                (&mut route, renewals),
                                 &mut trouble,
                                 &mut attempt,
                             )
@@ -1895,9 +1897,9 @@ impl Reactor {
                     // Paused while the socket was being made: it is let go
                     // of, and the top of the loop waits.
                     _ = paused(&mut online) => SessionEnd::Forced,
-                    // The network went and came back meanwhile: the socket is
-                    // made again, over what is there now.
-                    _ = returned(&mut route, returns) => SessionEnd::Rerouted,
+                    // Another route meanwhile: the socket is made again, over
+                    // what is there now.
+                    _ = renewed(&mut route, renewals) => SessionEnd::Rerouted,
                 };
 
                 // The socket is gone, however it went: no room is joined
@@ -1957,10 +1959,10 @@ impl Reactor {
                             backoff.reset();
                             trouble = Trouble::default();
                         }
-                        // So does a network that came back since the socket
-                        // was asked for: what failed without it says nothing
+                        // So does another route since the socket was asked
+                        // for: what failed over the one before says nothing
                         // of what is there now. A time the server set stands.
-                        _ = returned(&mut route, returns), if told.is_zero() => backoff.reset(),
+                        _ = renewed(&mut route, renewals), if told.is_zero() => backoff.reset(),
                         _ = shutdown_rx.recv() => {
                             let _ = status_tx.send(ConnectionStatus::Closed);
                             return;
@@ -1978,8 +1980,11 @@ impl Reactor {
     /// Sends the init, asks again for everything the client holds (queries,
     /// rooms, unconfirmed writes, read streams), then reads and writes until
     /// the socket ends, goes silent, is refused, or the client asks to stop or
-    /// reconnect. Says how it ended. Always clears per-session request and room
-    /// ack waiters on exit so callers never stall behind a dead socket.
+    /// reconnect. Until the server has answered the init, another route than
+    /// the one it was made over ends it too: `route` has how many there were
+    /// when it was asked for. Says how it ended. Always clears per-session
+    /// request and room ack waiters on exit so callers never stall behind a
+    /// dead socket.
     #[allow(clippy::too_many_arguments)]
     async fn run_session(
         cx: SessionCtx<'_>,
@@ -1990,6 +1995,7 @@ impl Reactor {
         outgoing_rx: &mut mpsc::UnboundedReceiver<Outgoing>,
         reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
         shutdown_rx: &mut mpsc::Receiver<()>,
+        route: (&mut watch::Receiver<Route>, u64),
         trouble: &mut Trouble,
         attempt: &mut Attempt<'_>,
     ) -> SessionEnd {
@@ -2002,6 +2008,7 @@ impl Reactor {
             outgoing_rx,
             reconnect_rx,
             shutdown_rx,
+            route,
             trouble,
             attempt,
         )
@@ -2031,6 +2038,7 @@ impl Reactor {
         outgoing_rx: &mut mpsc::UnboundedReceiver<Outgoing>,
         reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
         shutdown_rx: &mut mpsc::Receiver<()>,
+        route: (&mut watch::Receiver<Route>, u64),
         trouble: &mut Trouble,
         attempt: &mut Attempt<'_>,
     ) -> SessionEnd {
@@ -2061,6 +2069,7 @@ impl Reactor {
             cx.options.connect_timeout,
             transport.send_with_id(&init_id, config.init_message_with(&cx.options.features(), attrs_hash)),
         );
+        let (route, renewals) = route;
         let init_sent = tokio::select! {
             res = send_init => res,
             _ = shutdown_rx.recv() => {
@@ -2070,6 +2079,10 @@ impl Reactor {
             Some(()) = reconnect_rx.recv() => {
                 let _ = transport.close().await;
                 return SessionEnd::Forced;
+            }
+            _ = renewed(route, renewals) => {
+                let _ = transport.close().await;
+                return SessionEnd::Rerouted;
             }
         };
         match init_sent {
@@ -2427,6 +2440,11 @@ impl Reactor {
                     let _ = transport.close().await;
                     return SessionEnd::Shutdown;
                 }
+                // The answer to the init was to come over the route before.
+                _ = renewed(route, renewals), if authenticated_at.is_none() => {
+                    let _ = transport.close().await;
+                    return SessionEnd::Rerouted;
+                }
                 _ = ping.tick() => {
                     // A session that has stayed healthy has outlived an
                     // earlier message over the size limit: the error is old.
@@ -2527,14 +2545,29 @@ impl Reactor {
     /// path monitor). It is taken to have one until the host says otherwise.
     ///
     /// Without one no connection is attempted, and the moment there is one
-    /// again it is, whatever was left to wait. A socket that is open is left
+    /// again it is, whatever was left to wait: also in the place of a socket
+    /// over which the server has not answered yet. An open session is left
     /// alone: it ends by itself when the route it used is gone.
     pub fn set_route(&self, there: bool) {
         self.route_tx.send_if_modified(|route| {
             let changed = route.there != there;
             route.there = there;
-            route.returns += u64::from(changed && there);
+            route.renewals += u64::from(changed && there);
             changed
+        });
+    }
+
+    /// Say that this device reaches the network another way than before (a
+    /// phone that left its Wi-Fi goes on over cellular).
+    ///
+    /// What is under way over the route before may never hear that it is
+    /// gone. So a socket over which the server has not answered yet is made
+    /// again at once, and so is one that waits for its turn after a failure.
+    /// An open session is left alone: [`Reactor::reconnect`] replaces it.
+    pub fn reroute(&self) {
+        self.route_tx.send_if_modified(|route| {
+            route.renewals += u64::from(route.there);
+            route.there
         });
     }
 

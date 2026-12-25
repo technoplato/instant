@@ -1125,6 +1125,48 @@ fn why_a_hosts_socket_failed_is_told_in_the_hosts_words() {
     store.close();
 }
 
+/// Only the host sees which networks there are. The socket it was asked for
+/// is on the way over one of them: once the device goes another way that
+/// one is closed, and the host is asked for the next at once.
+#[test]
+fn a_host_that_goes_another_way_is_asked_for_another_socket() {
+    let path = temp_store("another-way");
+    let (store, signals) = open(options(&path, "ws://127.0.0.1:9/runtime/session", FfiTransportMode::HostTransport));
+    let asked = |after: u64| {
+        signals.until("the host is asked for a socket", |seen| {
+            seen.iter().find_map(|signal| match signal {
+                Signal::HostOpen(connection, _) if *connection > after => Some(*connection),
+                _ => None,
+            })
+        })
+    };
+    store.connect().unwrap();
+    let first = asked(0);
+
+    store.network_rerouted();
+    let second = asked(first);
+    let mut buffer = vec![0u8; 4_096];
+    let written = store.host_drain(&mut buffer);
+    assert!(written > 0, "the host is told what to do with the first: {written}");
+    let commands = wire::decode_host_commands(&buffer[..written as usize]).expect("host commands");
+    assert_eq!(commands, vec![HostCommand::Close { connection: first }]);
+    assert_eq!(store.connection_health().interruption, None, "nothing has failed");
+
+    // What the first one's end says is no word about the second.
+    store.host_closed(first, Some(broke(FfiCause::Link, "The network connection was lost.")));
+    store.host_opened(second);
+    signals.until_true("the second is spoken over", || {
+        let written = store.host_drain(&mut buffer);
+        written > 0
+            && wire::decode_host_commands(&buffer[..written as usize])
+                .expect("host commands")
+                .iter()
+                .any(|command| matches!(command, HostCommand::Text { connection, .. } if *connection == second))
+    });
+    assert_eq!(store.connection_health().interruption, None);
+    store.close();
+}
+
 #[cfg(feature = "rust-socket")]
 #[test]
 fn a_blocking_call_from_inside_a_signal_is_refused_and_a_pull_is_not() {

@@ -1777,11 +1777,19 @@ impl FfiStore {
 
     /// Say whether the device has a route to the network, whenever that
     /// changes. Without one no connection is attempted; the moment there is
-    /// one again it is, whatever was left to wait. An open socket is left
+    /// one again it is, whatever was left to wait. An open session is left
     /// alone. Taken to be there until the host says otherwise.
     pub fn network_route(&self, there: bool) {
         self.called();
         self.reactor.set_route(there);
+    }
+
+    /// Say that the device reaches the network another way than before, as a
+    /// phone that leaves its Wi-Fi does. A connection that is still being
+    /// made begins again at once; an open session is left alone.
+    pub fn network_rerouted(&self) {
+        self.called();
+        self.reactor.reroute();
     }
 
     /// Let go of the open socket and make another at once: the host knows a

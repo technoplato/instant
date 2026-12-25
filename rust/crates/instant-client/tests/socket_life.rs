@@ -602,6 +602,80 @@ async fn an_open_socket_outlives_the_route_and_is_not_replaced_until_it_returns(
     reactor.stop().await;
 }
 
+/// A phone leaves its Wi-Fi and goes on over cellular: there is a network all
+/// the while, and nothing that was under way over the one before may ever
+/// hear that it is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_route_has_a_socket_that_is_being_made_made_again() {
+    // It takes the connection and answers no handshake.
+    let deaf = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let reactor = slow_to_retry(&format!("ws://{}/runtime/session", deaf.local_addr().expect("its address")));
+    let mut told = reactor.connection_events().expect("nobody listens yet");
+    reactor.start().await.expect("start");
+    let _first = tokio::time::timeout(ms(2000), deaf.accept()).await.expect("an attempt").expect("a connection");
+    reactor.reroute();
+    let second = tokio::time::timeout(ms(2000), deaf.accept()).await;
+    assert!(second.is_ok(), "it waits for a handshake over a route that is gone");
+    assert_eq!(told.recv().await, Some(ConnectionEvent::Opening { again: false }));
+    assert_eq!(told.recv().await, Some(ConnectionEvent::Opening { again: true }), "nothing failed");
+    reactor.stop().await;
+
+    // It answers the handshake and not the init.
+    let mock = Mock::start(Opts { drop_init_ok: true, ..Opts::default() }).await;
+    let reactor = slow_to_retry(&mock.url());
+    let mut status = reactor.subscribe_connection_status();
+    reactor.start().await.expect("start");
+    let open = statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Opened).await;
+    assert_eq!(open.last(), Some(&ConnectionStatus::Opened), "{open:?}");
+    reactor.reroute();
+    let m = mock.clone();
+    let again = wait_until(2000, move || m.conn_count() == 2).await;
+    assert!(again.is_some(), "it waits for an answer over a route that is gone");
+    reactor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_route_ends_the_wait_after_a_failure() {
+    let addr = Mock::free_addr().await;
+    let reactor = slow_to_retry(&format!("ws://{addr}/runtime/session"));
+    let mut status = reactor.subscribe_connection_status();
+    reactor.start().await.expect("start");
+    let down = statuses_until(&mut status, 3000, |s| matches!(s, ConnectionStatus::Errored(_))).await;
+    assert!(matches!(down.last(), Some(ConnectionStatus::Errored(_))), "{down:?}");
+
+    let mock = Mock::start_at(addr, Opts::default()).await;
+    reactor.reroute();
+    let up = statuses_until(&mut status, 2000, |s| *s == ConnectionStatus::Authenticated).await;
+    assert_eq!(up.last(), Some(&ConnectionStatus::Authenticated), "{up:?}");
+    assert_eq!(mock.conn_count(), 1);
+
+    // The session is open: whether it goes on is its own socket's to say.
+    reactor.reroute();
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(reactor.connection_status(), ConnectionStatus::Authenticated);
+    assert_eq!(mock.conn_count(), 1);
+    reactor.stop().await;
+}
+
+/// Told of another way to the network when it was last told that there is
+/// none, the client goes by that: it is told once there is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_route_there_is_no_other_one() {
+    let mock = Mock::start(Opts::default()).await;
+    let reactor = slow_to_retry(&mock.url());
+    let mut status = reactor.subscribe_connection_status();
+    reactor.set_route(false);
+    reactor.start().await.expect("start");
+    reactor.reroute();
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(mock.conn_count(), 0, "an attempt was made with no network to make it over");
+    reactor.set_route(true);
+    let up = statuses_until(&mut status, 2000, |s| *s == ConnectionStatus::Authenticated).await;
+    assert_eq!(up.last(), Some(&ConnectionStatus::Authenticated), "{up:?}");
+    assert_eq!(mock.conn_count(), 1);
+    reactor.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_host_that_knows_a_better_route_has_the_socket_made_again() {
     let mock = Mock::start(Opts::default()).await;
