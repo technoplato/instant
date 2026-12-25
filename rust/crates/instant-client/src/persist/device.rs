@@ -1196,7 +1196,11 @@ impl Tx<'_> {
             linked.extend(led_to(in_the_rows.map_or(&[], |old| &old.facts), &entity.facts, brought.leads));
             self.device_put(key, id, old.as_ref(), &entity, brought.upto, &mut rows)?;
             self.device_back(key)?;
-            changed.push(id.clone());
+            // What this device had written can be the server's word now, and
+            // say nothing else: whoever read it has it.
+            if in_the_rows.is_none_or(|old| old.facts != entity.facts) {
+                changed.push(id.clone());
+            }
         }
         if !brought.removable.is_empty() {
             let stated: HashSet<&str> = brought.kept.iter().flatten().map(|kept| &*kept.name).collect();
