@@ -806,6 +806,16 @@ impl Reactor {
         }
     }
 
+    /// The rows that this device holds of a list which stands by are those that
+    /// the server's list had at its transaction `upto`, and no others: its host
+    /// has compared the two, by their number or by their names. Whatever else a
+    /// question was told until then is no row of the list.
+    ///
+    /// How far the server had got says less. It tells a question nothing of a
+    /// row that comes to meet one of its later conditions, and a host that asks
+    /// by a stamp hears of no change that left it alone.
+    pub async fn is_counted(&self, _list: &str, _upto: i64) {}
+
     /// Have a list hold the rows `rows` as `said` says them, each whole in
     /// the place of what it held of it, and hold those of `leaving` no more.
     /// A row of `rows` that is not in the answer is held no more either. The

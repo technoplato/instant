@@ -321,7 +321,7 @@ async fn a_row_that_lost_its_only_link_is_shown_until_the_server_speaks() {
 
 /// What a device does to a note or a board.
 #[derive(Clone, Debug)]
-enum News {
+pub(super) enum News {
     Says(String, &'static str, Value),
     /// It says a value of an attribute no more.
     Drops(String, &'static str, Value),
@@ -366,7 +366,7 @@ impl News {
 /// pinned to it, which is called "first". Notes 2 and 3 are on board 9, the
 /// "second", and 2 and 5 are pinned to that. On board 7 there is nothing.
 /// All notes but 1 say "later".
-fn notes_and_boards(news: &[News]) -> [(Value, Value); 2] {
+pub(super) fn notes_and_boards(news: &[News]) -> [(Value, Value); 2] {
     let a_note = |n: u32, owner, text, on: Option<u32>| {
         let mut facts = vec![("notes/owner", json!(owner)), ("notes/at", json!(n)), ("notes/text", json!(text))];
         facts.extend(on.map(|on| ("notes/board", json!(board(on)))));
@@ -519,7 +519,7 @@ async fn a_row_that_comes_or_goes_by_what_another_one_says_is_named_with_it() {
 
 /// Every board, and under each the notes that `label` leads to and that are as
 /// `asked` there. With how a host reads the device for it.
-fn boards_with(label: &str, asked: &Value) -> (Value, Scope) {
+pub(super) fn boards_with(label: &str, asked: &Value) -> (Value, Scope) {
     let mut options = asked.clone();
     options["fields"] = json!(["at"]);
     let question = json!({"boards": {label: {"$": options}}});
@@ -529,7 +529,7 @@ fn boards_with(label: &str, asked: &Value) -> (Value, Scope) {
 }
 
 /// Its answer when these are the notes, each with the board it is under.
-fn under_boards(label: &str, notes: &[(u32, u32)]) -> Value {
+pub(super) fn under_boards(label: &str, notes: &[(u32, u32)]) -> Value {
     let a_note = |(n, on): &(u32, u32)| {
         let link = (label == "notes").then(|| ("notes/board", json!(board(*on))));
         says(&note(*n), std::iter::once(("notes/at", json!(n))).chain(link).collect())
@@ -546,7 +546,7 @@ fn under_boards(label: &str, notes: &[(u32, u32)]) -> Value {
 impl Device {
     /// `list`, which is for `question`, shows these of the notes 1 to 9 under
     /// its boards, whichever way it is read.
-    async fn lists_under(&self, list: &Scope, question: &Value, notes: &[u32], when: &str) {
+    pub(super) async fn lists_under(&self, list: &Scope, question: &Value, notes: &[u32], when: &str) {
         assert_eq!(self.across(list.clone()).await, notes, "{question}, {when}, read by its scope");
         let all: Vec<u32> = (1..10).collect();
         assert_eq!(self.by_id(&all, Some(question)).await, notes, "{question}, {when}, read by their ids");

@@ -16,7 +16,8 @@ use tokio::sync::watch;
 use super::askings_tests::{heard, list, mine, Server};
 use super::by_hand::{answer, board, catalog, number_of, numbers, says, Device};
 use super::tests::{alone_keeping, hello, note, temp_dir};
-use super::unsaid_tests::{list_of_now, mine_say_now, now, say, ME, THEM};
+use super::unsaid_tests::{boards_with, list_of_now, mine_say_now, notes_and_boards, now, say, under_boards};
+use super::unsaid_tests::{News, ME, THEM};
 use crate::connection::{ClientOptions, NativeTransport, ServerFrame};
 use crate::persist::KeptResults;
 use crate::protocol::ServerMessage;
@@ -297,7 +298,12 @@ impl Kept {
 
     /// The transaction the list has come to.
     pub async fn upto(&self) -> Option<i64> {
-        self.reactor.state.read().await.queries[&notes()].processed_tx_id
+        self.upto_of(&notes()).await
+    }
+
+    /// The same of any list, by what it is kept under.
+    async fn upto_of(&self, list: &str) -> Option<i64> {
+        self.reactor.state.read().await.queries[list].processed_tx_id
     }
 
     /// The writes that are still laid over the lists that need them.
@@ -552,6 +558,7 @@ async fn a_list_is_on_disk_as_of_its_last_count() {
     let said = kept.said();
     kept.reactor.stand_by(&hash).await;
     kept.reactor.is_current(&hash, 1).await;
+    kept.reactor.is_counted(&hash, said.processed_tx_id().expect("a number")).await;
     kept.is_done().await;
     kept.server.device.lists(&list, &now(), &[1], "its count has passed note 2").await;
     kept.joins_to(&hash, &said, &[note(4)], &[], vec![]).await;
@@ -983,10 +990,10 @@ async fn of_my_notes_now() -> Kept {
 }
 
 /// Note 2 comes to say "now", and the screen is told. The list's own question
-/// would never be. Its host is told of every change of a note, by the note's
-/// stamp, and joins it or not: so what it did not join is no row of the list
-/// by the time its count has passed that. Its count begins at its last whole
-/// answer, and not at the frames that came until it stood by.
+/// would never be, nor one of the host's when the note kept its stamp. So a
+/// frame that brings nothing for the list is no word on it, however far the
+/// server had got. The host's count is one: it says which rows the server's
+/// list has. What it did not join by then is none of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_beside_a_list_goes_when_the_lists_count_has_passed_it() {
     for (is_joined, shown) in [(true, &[1, 2][..]), (false, &[1][..])] {
@@ -1009,17 +1016,52 @@ async fn a_row_beside_a_list_goes_when_the_lists_count_has_passed_it() {
             kept.joins_to(&hash, &said, &[note(2)], &[], vec![]).await;
         }
         kept.reactor.is_current(&hash, 1).await;
-        kept.server.device.told().await;
         kept.is_done().await;
+        kept.goes_on(20).await;
+        assert_eq!(kept.upto_of(&hash).await, Some(20), "it holds what its question was answered up to");
+        kept.server.device.lists(&list, &now(), &[1, 2], "nobody has counted it since").await;
+        kept.server.device.told().await;
+        kept.reactor.is_counted(&hash, said.processed_tx_id().expect("a number")).await;
         let told: &[u32] = if is_joined { &[] } else { &[2] };
         assert_eq!(kept.server.device.told().await.as_deref(), Some(told), "joined: {is_joined}");
         kept.server.device.lists(&list, &now(), shown, "its count has passed it").await;
     }
 }
 
-/// This device has note 2 say "now". By the numbers of its questions the
-/// list had gone past the save before the server said that it took it, and
-/// its host has not looked. The note is shown until it has.
+/// A list is asked for whole again, and the server that answers is behind the
+/// one it was counted by. It is as that answer says from then on, and what a
+/// screen is told next is newer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_counted_before_a_whole_answer_counts_no_more() {
+    let mut kept = of_my_notes_now().await;
+    let (list, hash) = (list_of_now(), query_hash(&now()));
+    kept.reactor.ask_beside(&hash, "changes", since(1)).await;
+    kept.server.answers(&since(1), answer(vec![], None)).await;
+    kept.reactor.stand_by(&hash).await;
+    kept.reactor.is_current(&hash, 1).await;
+    kept.goes_on(20).await;
+    kept.reactor.is_counted(&hash, 20).await;
+    kept.is_done().await;
+
+    kept.server.opens_a_session().await;
+    kept.server.upto = 5;
+    kept.reactor.ask_whole(&hash).await;
+    kept.server.answers(&now(), mine_say_now(&[1])).await;
+    kept.server.answers(&since(1), answer(vec![], None)).await;
+    kept.reactor.stand_by(&hash).await;
+    kept.reactor.is_current(&hash, 2).await;
+    kept.is_done().await;
+    kept.server.answers(&mine(), say(&[(1, ME, "now"), (2, ME, "now")])).await;
+    kept.server.closes(&mine()).await;
+    kept.goes_on(15).await;
+    kept.server.device.lists(&list, &now(), &[1, 2], "nobody has counted it since").await;
+    kept.reactor.is_counted(&hash, 15).await;
+    kept.server.device.lists(&list, &now(), &[1], "its count has passed it").await;
+}
+
+/// This device has note 2 say "now". The list was counted past the save
+/// before the server said that it took it, and its host has not looked. The
+/// note is shown until it has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_save_is_shown_in_a_list_until_its_count_has_passed_it() {
     let mut kept = of_my_notes_now().await;
@@ -1035,6 +1077,7 @@ async fn a_save_is_shown_in_a_list_until_its_count_has_passed_it() {
     kept.server.device.writes(json!([["add-triple", note(2), "notes/text", "now"]])).await;
     kept.server.device.lists(&list, &now(), &[1, 2], "written").await;
     kept.goes_on(20).await;
+    kept.reactor.is_counted(&hash, 20).await;
     kept.server.device.takes(Some(10)).await;
     assert_eq!(kept.hears(), ["saved 2"]);
     kept.server.device.lists(&list, &now(), &[1, 2], "taken").await;
@@ -1048,6 +1091,70 @@ async fn a_save_is_shown_in_a_list_until_its_count_has_passed_it() {
     kept.server.device.lists(&list, &now(), &[1, 2], "its host was told").await;
     kept.is_done().await;
     kept.server.device.lists(&list, &now(), &[1], "its host has looked").await;
+}
+
+/// A board of a list comes to have another note under it, and the board is as
+/// it was. Its host asks by the boards' stamps and counts the boards: it is
+/// told nothing of the note, and no count of its says that there is none. So
+/// the note is shown there until the list is answered whole. One that the last
+/// whole answer left out stays out meanwhile.
+///
+/// ```text
+///   5 on the second board                2 is there no more, and says it is
+///   3 pinned to it
+///   5 pinned to it, what is asked there  so is 2, and that is not
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_comes_under_a_row_of_a_list_is_shown_until_the_list_is_answered_whole() {
+    let on_nine = News::Says(note(5), "notes/board", json!(board(9)));
+    let pinned_to_nine = News::Says(board(9), "boards/pins", json!(note(3)));
+    let says_now = News::Says(note(5), "notes/text", json!("now"));
+    let those_that_say_now = json!({"where": {"text": "now"}});
+    type Story = (&'static str, Value, &'static [(u32, u32)], News, u32);
+    let stories: [Story; 3] = [
+        ("notes", json!({}), &[(1, 8), (3, 9)], on_nine, 5),
+        ("pins", json!({}), &[(1, 8), (2, 9), (5, 9)], pinned_to_nine, 3),
+        ("pins", those_that_say_now, &[(1, 8)], says_now, 5),
+    ];
+    for (label, asked, at_first, news, comes) in stories {
+        let (question, list) = boards_with(label, &asked);
+        let hash = query_hash(&question);
+        let mut server = Server::new().await;
+        server.opens_a_session().await;
+        for (asked, result) in notes_and_boards(&[]) {
+            server.opens(&asked, result).await;
+            server.closes(&asked).await;
+        }
+        let mut kept = Kept::opens_list(server, question.clone(), false).await;
+        kept.server.answers(&question, under_boards(label, at_first)).await;
+        let renamed = json!({"boards": {"$": {"where": {"name": {"$gt": "a"}}}}});
+        kept.reactor.ask_beside(&hash, "changes", renamed.clone()).await;
+        kept.server.answers(&renamed, answer(vec![], None)).await;
+        kept.reactor.stand_by(&hash).await;
+        kept.reactor.is_current(&hash, 1).await;
+        kept.is_done().await;
+        let before: Vec<u32> = at_first.iter().map(|(n, _)| *n).collect();
+        kept.server.device.lists_under(&list, &question, &before, "at first").await;
+
+        for (asked, result) in notes_and_boards(&[news]) {
+            kept.server.opens(&asked, result).await;
+            kept.server.closes(&asked).await;
+        }
+        let mut shown = [&[comes], &before[..]].concat();
+        shown.sort_unstable();
+        for upto in [20, 30] {
+            kept.goes_on(upto).await;
+            kept.server.device.lists_under(&list, &question, &shown, &format!("up to {upto}")).await;
+            kept.reactor.is_counted(&hash, upto).await;
+            kept.server.device.lists_under(&list, &question, &shown, &format!("counted at {upto}")).await;
+        }
+        kept.server.device.told().await;
+        kept.reactor.ask_whole(&hash).await;
+        kept.server.answers(&question, under_boards(label, at_first)).await;
+        let told = kept.server.device.told().await;
+        assert!(told.is_none_or(|told| told.contains(&comes)), "{question}: the host reads it again");
+        kept.server.device.lists_under(&list, &question, &before, "answered whole").await;
+    }
 }
 
 // ---------------------------------------------------------------------------
