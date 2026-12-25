@@ -171,7 +171,7 @@ pub(super) enum Way {
     /// cannot say where.
     Itself(Option<Place>),
     /// Across a link from these, which are shown, each with whether the link
-    /// lies in that one's row. Empty when nobody knows from where.
+    /// lies in that one's row.
     Links(Vec<(Eid, bool)>),
 }
 
@@ -545,9 +545,6 @@ impl Answer {
 }
 
 enum Allowed {
-    /// The answer holds it, or a write of this device's does: whoever
-    /// changes that names it.
-    Known,
     Until(Until),
     WhileCut,
     No,
@@ -709,51 +706,47 @@ impl Judged {
         id: &Eid,
         way: impl FnOnce(&Question) -> Way,
     ) -> Result<bool> {
+        if self.is_known(tx, laid, id)? {
+            return Ok(true);
+        }
+        let way = way(&self.question);
+        self.is_let_in(tx, laid, id, way)
+    }
+
+    /// Whether the entity is handed over whichever way a read came to it: the
+    /// answer holds it, or a write touches it. Whoever changes that names it,
+    /// and what it was shown for before is forgotten.
+    fn is_known(&mut self, tx: &mut Tx<'_>, laid: &Laid, id: &Eid) -> Result<bool> {
         // What the host shows already it shows for a reason that stands,
         // whichever links lead there too.
         if self.now.contains(id) || (self.from_shown && self.question.shown.contains_key(id)) {
             return Ok(true);
         }
-        let held = match &mut self.answer {
-            Some(answer) => answer.holds(tx, id)?,
-            None => false,
-        };
-        if held || laid.touches(id) {
-            return Ok(self.remember(id, Allowed::Known, None));
+        if !self.question.shown.is_empty() {
+            self.question.shown.remove(id);
         }
-        let way = way(&self.question);
+        Ok(self.is_held(tx, id)? || laid.touches(id))
+    }
+
+    /// Whether one that is not known so is handed over for the way a read
+    /// came to it, and remember why when the answer may change that.
+    fn is_let_in(&mut self, tx: &mut Tx<'_>, laid: &Laid, id: &Eid, way: Way) -> Result<bool> {
         let allowed = match &mut self.answer {
             Some(answer) => answer.allows(tx, laid, &mut self.question, id, &way)?,
             None => Allowed::Until(Until::Another),
         };
-        Ok(self.remember(id, allowed, Some(way)))
-    }
-
-    /// Whether the entity is handed over, and remember why when the answer
-    /// may change that.
-    fn remember(&mut self, id: &Eid, allowed: Allowed, way: Option<Way>) -> bool {
-        let question = &mut self.question;
-        if let (Allowed::Until(until), Some(way)) = (&allowed, way) {
-            question.keep(id.clone(), *until, way);
-            self.now.insert(id.clone());
-            return true;
-        }
-        if !question.shown.is_empty() {
-            question.shown.remove(id);
-        }
         match allowed {
-            Allowed::Known | Allowed::Until(_) => true,
-            Allowed::WhileCut => {
-                question.unplaced = true;
-                self.now.insert(id.clone());
-                true
-            }
-            Allowed::No => false,
+            Allowed::Until(until) => self.question.keep(id.clone(), until, way),
+            Allowed::WhileCut => self.question.unplaced = true,
+            Allowed::No => return Ok(false),
         }
+        self.now.insert(id.clone());
+        Ok(true)
     }
 
     /// The same of an entity read by its id, whose facts are of `spaces`, for
-    /// what is said of it alone: nobody says from where it was come to
+    /// what is said of it alone. That does not say what leads to it: one that
+    /// is there only for another's sake waits for the others
     /// ([`Judged::follow`]).
     fn judge_by_id(
         &mut self,
@@ -763,10 +756,10 @@ impl Judged {
         facts: &[Fact],
         spaces: &[&str],
     ) -> Result<bool> {
-        self.judge(tx, laid, id, |question| match spaces.contains(&question.root()) {
-            true => Way::Itself(question.stands(id, facts)),
-            false => Way::Links(Vec::new()),
-        })
+        match spaces.contains(&self.question.root()) {
+            true => self.judge(tx, laid, id, |question| Way::Itself(question.stands(id, facts))),
+            false => self.is_known(tx, laid, id),
+        }
     }
 
     /// Whether the answer holds the entity.
@@ -791,7 +784,7 @@ impl Judged {
             for at in std::mem::take(left) {
                 let (id, facts) = &entities[at];
                 let from = self.leading_to(tx, laid, id, facts)?;
-                if from.is_empty() || !self.judge(tx, laid, id, |_| Way::Links(from))? {
+                if from.is_empty() || !self.is_let_in(tx, laid, id, Way::Links(from))? {
                     left.push(at);
                 }
             }
@@ -863,13 +856,14 @@ impl Judged {
     /// and is not remembered. So both are asked here. Nor is each of those
     /// remembered that nobody here can place ([`Question::unplaced`]).
     fn is_beside(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, id: &Eid, asked: &mut HashSet<Eid>) -> Result<bool> {
-        if self.now.contains(id) {
+        // More may be shown than is remembered, and this be one of those.
+        if self.now.contains(id) || self.question.unsure {
             return Ok(true);
         }
         let is_touched = laid.touches(id);
         let by_a_link = match self.question.shown.get(id).map(|shown| &shown.way) {
-            Some(Way::Links(from)) if !from.is_empty() => true,
-            Some(_) => return Ok(true),
+            Some(Way::Links(_)) => true,
+            Some(Way::Itself(_)) => return Ok(true),
             None => false,
         };
         if !(is_touched || by_a_link || self.question.unplaced) || !asked.insert(id.clone()) {
@@ -1134,7 +1128,7 @@ impl Tx<'_> {
             let (mut gone, mut led_to) = (Vec::new(), Vec::new());
             for (id, Shown { until, way }) in shown {
                 match way {
-                    Way::Links(from) if !from.is_empty() => led_to.push((id, until, from)),
+                    Way::Links(from) => led_to.push((id, until, from)),
                     way if !is_due(until) => judged.question.keep(id, until, way),
                     way => {
                         if !judged.judge(tx, laid, &id, |_| way)? {
