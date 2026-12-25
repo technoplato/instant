@@ -41,7 +41,7 @@ impl Device {
     /// The server says more ([`Device::goes_on`]). Returns whether the store
     /// is sent anything to do for it: it is kept from doing it meanwhile, so
     /// that what it was sent is still there to be seen.
-    async fn sends(&self, others: Vec<(&Value, Value)>, upto: i64) -> bool {
+    pub(super) async fn sends(&self, others: Vec<(&Value, Value)>, upto: i64) -> bool {
         let (let_go, busy) = std::sync::mpsc::channel::<()>();
         let at_something_else = self.durable.begin_read(move |_| {
             let _ = busy.recv();
