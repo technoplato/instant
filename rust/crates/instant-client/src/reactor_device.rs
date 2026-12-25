@@ -999,15 +999,15 @@ pub(super) fn spoke(s: &ReactorState, keys: &[String], report: Report) {
 }
 
 /// The queries that are open, for a read sent now. Whether one was answered
-/// the store knows.
+/// the store knows, also when it was an older client that asked it.
 fn open_now(s: &ReactorState) -> Vec<(Open, AsOf)> {
-    let Some(attrs) = s.catalogs.server() else { return Vec::new() };
+    let Some(attrs) = s.catalogs.stated() else { return Vec::new() };
     let open = |(key, sub): (&String, &QuerySub)| {
         let is_told_on = sub.served && !s.followed.stands_by(key);
         let open = Open { key: Arc::from(key.as_str()), says: sub.coverage(attrs), stands: None, is_told_on };
         (open, sub.on_disk.as_of(stands(s, key, sub)))
     };
-    s.queries.iter().filter(|(_, sub)| !sub.local_only).map(open).collect()
+    s.queries.iter().map(open).collect()
 }
 
 /// The same, asked on the store's thread.
