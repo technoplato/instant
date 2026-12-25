@@ -529,6 +529,50 @@ async fn what_was_joined_is_there_at_the_next_launch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What its count ruled out of a list is not in it at the next launch. The
+/// count goes to disk with the next rows that are joined. Those that are
+/// joined before there is one leave the last as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_is_on_disk_as_of_its_last_count() {
+    let dir = temp_dir("followed-as-of-its-count");
+    let path = dir.join("store.sqlite");
+    let (list, hash) = (list_of_now(), query_hash(&now()));
+    let mut server = Server::of(Device::online(&path).await);
+    server.opens_a_session().await;
+    server.opens(&mine(), say(&[(1, ME, "now"), (2, ME, "later")])).await;
+    let mut kept = Kept::opens_list(server, now(), false).await;
+    kept.server.answers(&now(), mine_say_now(&[1])).await;
+    kept.is_done().await;
+    // A screen is told that note 2 says "now". The host of the list does not
+    // join it: another device has given it away since.
+    kept.server.restates(&mine(), &say(&[(1, ME, "now"), (2, ME, "now")])).await;
+    kept.server.closes(&mine()).await;
+    kept.reactor.ask_beside(&hash, "changes", since(1)).await;
+    kept.server.answers(&since(1), mine_say_now(&[4])).await;
+    let said = kept.said();
+    kept.reactor.stand_by(&hash).await;
+    kept.reactor.is_current(&hash, 1).await;
+    kept.is_done().await;
+    kept.server.device.lists(&list, &now(), &[1], "its count has passed note 2").await;
+    kept.joins_to(&hash, &said, &[note(4)], &[], vec![]).await;
+    kept.server.device.durable.close().await;
+
+    let server = Server::of(Device::offline(&path).await);
+    server.device.lists(&list, &now(), &[1, 4], "at the next launch").await;
+    let mut kept = Kept::opens_list(server, now(), true).await;
+    kept.server.upto = 20;
+    kept.server.opens_a_session().await;
+    kept.reactor.ask_beside(&hash, "changes", since(1)).await;
+    kept.server.answers(&since(1), mine_say_now(&[4, 5])).await;
+    let said = kept.said();
+    kept.joins_to(&hash, &said, &[note(5)], &[], vec![]).await;
+    kept.server.device.durable.close().await;
+
+    let device = Device::offline(&path).await;
+    device.lists(&list, &now(), &[1, 4, 5], "at the one after, with no count between").await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A list can be asked for whole again and stand by again. One answer that
 /// is on its way serves whoever wants it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1009,6 +1053,28 @@ async fn a_save_is_shown_in_a_list_until_its_count_has_passed_it() {
 // ---------------------------------------------------------------------------
 // Sessions and users
 // ---------------------------------------------------------------------------
+
+/// The server of a new session can be behind the last one. What it answers is
+/// as old as it says, though the device has heard of later transactions: a
+/// note that was there and said "now" by its transaction 6 does not by the
+/// 7th.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_server_that_is_behind_says_is_as_old_as_it_says() {
+    let list = list_of_now();
+    let mut server = Server::new().await;
+    server.opens_a_session().await;
+    server.upto = 8;
+    server.opens(&mine(), say(&[(1, ME, "now")])).await;
+    server.opens(&now(), mine_say_now(&[1])).await;
+    server.device.lists(&list, &now(), &[1], "up to 10").await;
+
+    server.opens_a_session().await;
+    server.upto = 5;
+    server.answers(&mine(), say(&[(1, ME, "now"), (2, ME, "now")])).await;
+    server.closes(&mine()).await;
+    server.answers(&now(), mine_say_now(&[1])).await;
+    server.device.lists(&list, &now(), &[1], "up to 7").await;
+}
 
 /// A new session is asked the questions again, and the host hears of it
 /// before it hears their answers. The list is as it was, and nobody knows
