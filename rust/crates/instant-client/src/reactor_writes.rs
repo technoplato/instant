@@ -43,7 +43,7 @@ use crate::protocol::ClientMessage;
 use crate::reactor::{Clock, ConnectionStatus, Later};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, CompactStore, Eid};
-use crate::persist::answered::{Answered, Stands, Word};
+use crate::persist::answered::{Answered, Report, Stands, Word};
 use crate::persist::{now_ms, EncodedDiff, EntityRows, Made, NewWrite, QueryMeta, Refusal, Slot, WriteState};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2969,6 +2969,6 @@ pub(super) fn show_stored(s: &mut ReactorState, hash: &str, stored: Stored) {
         sub.on_disk.sent = Some((meta.version, meta.processed_tx_id));
     }
     let opened = [hash.to_string()];
-    super::device_rt::spoke(s, &opened, None);
+    super::device_rt::spoke(s, &opened, Report::Opened);
     Reactor::recompute_queries(s, &opened);
 }

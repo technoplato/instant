@@ -84,6 +84,7 @@ use crate::frames::{ResultFrame, ResultKind};
 use crate::error::{ClientError, Result};
 use crate::failing::{self, Cause, Failure, Interruption, QueryFailure, ServerError};
 use crate::listener::Listener;
+use crate::persist::answered::Report;
 use crate::persist::device::{Coverage, Facts};
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::query_data::QueryData;
@@ -3895,7 +3896,7 @@ impl Reactor {
             writes::base_changed(s, &hash, diff, true);
             writes::twice::query_answered(cx, s, &hash);
             device_rt::restate(s);
-            device_rt::spoke(s, std::slice::from_ref(&hash), None);
+            device_rt::spoke(s, std::slice::from_ref(&hash), Report::OfAll);
 
             // Clean up confirmed mutations.
             let cleaned = Self::cleanup_confirmed_mutations(s);
@@ -4103,7 +4104,7 @@ impl Reactor {
             let others = |hash: &str| updated[..named].iter().chain(&stands_by).any(|other| other == hash);
             device_rt::went_on(s, i64::MAX, ptx, |hash| !others(hash));
         }
-        device_rt::spoke(s, &updated[..named], None);
+        device_rt::spoke(s, &updated[..named], Report::OfAll);
         s.followed.is_answered(whole, said, processed_tx_id);
 
         writes::twice::the_rows_came(cx, s);

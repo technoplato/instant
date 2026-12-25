@@ -106,7 +106,7 @@ use super::{Result, Tx};
 mod witness;
 
 use witness::Others;
-pub(crate) use witness::{Contested, OfSome, Open};
+pub(crate) use witness::{Contested, OfSome, Open, Report};
 
 /// An answer is asked for so many entities one by one. Past it all its ids
 /// are read, which costs less than going on.
@@ -1070,8 +1070,10 @@ impl Tx<'_> {
         let key = (!asked.once && (known.is_some() || !asked.shown)).then(|| asked.key.clone());
         let mut question = known.unwrap_or_else(Question::new);
         if let Some(open) = self.beside.questions.get(&asked.key).filter(|_| asked.once) {
-            // What was said of the answer, whoever reads for it.
+            // What was said of single entities, whoever reads for it.
             question.outside = open.outside.clone();
+            let told = open.shown.iter().filter(|(_, shown)| shown.until.is_told());
+            question.shown = told.map(|(id, shown)| (id.clone(), shown.clone())).collect();
         }
         if !asked.shown {
             question.is_read_by(scope, asked, asking);

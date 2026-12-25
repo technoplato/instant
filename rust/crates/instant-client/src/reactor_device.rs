@@ -71,7 +71,7 @@ use tokio::sync::watch;
 use super::writes::AsOf;
 use super::{beneath, Attributes, PendingMutation, QuerySub, Reactor, ReactorState, Steps};
 use crate::error::{ClientError, Result};
-use crate::persist::answered::{Answered, Asking, Contested, Due, Link, OfSome, Open, Spoken, Stands, Told, Word};
+use crate::persist::answered::{Answered, Asking, Contested, Due, Link, Open, Report, Spoken, Stands, Told, Word};
 use crate::persist::device::{name_of, Brought, Coverage, Follow, Kept, Leads, Rows, Scope};
 use crate::persist::laid::{Wait, Waiting};
 use crate::persist::Tx;
@@ -966,19 +966,18 @@ pub(super) fn went_on(s: &mut ReactorState, from: i64, upto: i64, is_moved: impl
     }));
 }
 
-/// The server said something of the answers to the queries `keys`: another
-/// one, or that it stands until later, or how single rows are in it
-/// (`of_some`, of the one query there is then). A question may show a row by
-/// that which its own answer lacks ([`crate::persist::answered`]). Called once
-/// the answers themselves were sent to the store.
+/// There is a `report` of the answers to the queries `keys`. A question may
+/// show a row by that which its own answer lacks
+/// ([`crate::persist::answered`]). Called once the answers themselves were
+/// sent to the store.
 ///
 /// Nothing is sent for an answer that has nothing to tell the others.
-pub(super) fn spoke(s: &ReactorState, keys: &[String], of_some: Option<OfSome>) {
+pub(super) fn spoke(s: &ReactorState, keys: &[String], report: Report) {
     let asked = &s.device.asked;
     let is_read = !keys.is_empty() && !lock(&asked.keys).is_empty();
     let Some(durable) = s.writes.durable.as_ref().filter(|_| is_read) else { return };
     // A read that is still to run may leave out more than is known here.
-    let is_heard = of_some.is_some() || Arc::strong_count(&asked.leave_out) > 1 || {
+    let is_heard = !matches!(report, Report::OfAll) || Arc::strong_count(&asked.leave_out) > 1 || {
         let contested = &lock(&asked.known).contested;
         let coverage = |key: &String| Some(s.queries.get(key)?.coverage(s.catalogs.server()?));
         keys.iter().filter_map(coverage).any(|says| contested.hears(&says))
@@ -991,7 +990,7 @@ pub(super) fn spoke(s: &ReactorState, keys: &[String], of_some: Option<OfSome>) 
     let (changes, to_note) = (s.device.changes.clone(), s.device.to_note.clone());
     // Sent here.
     drop(durable.begin_read(move |tx| {
-        let told = tx.others_spoke(&keys, of_some.as_ref(), &as_they_stand(open), &waiting);
+        let told = tx.others_spoke(&keys, &report, &as_they_stand(open), &waiting);
         judging.over(tx);
         changes.tell(told?);
         drop(to_note);
@@ -999,17 +998,16 @@ pub(super) fn spoke(s: &ReactorState, keys: &[String], of_some: Option<OfSome>) 
     }));
 }
 
-/// The queries that are open and that the server has answered, for a read
-/// sent now.
+/// The queries that are open, for a read sent now. Whether one was answered
+/// the store knows.
 fn open_now(s: &ReactorState) -> Vec<(Open, AsOf)> {
     let Some(attrs) = s.catalogs.server() else { return Vec::new() };
-    let answered = s.queries.iter().filter(|(_, sub)| sub.heard.said.is_some() && !sub.local_only);
     let open = |(key, sub): (&String, &QuerySub)| {
         let is_told_on = sub.served && !s.followed.stands_by(key);
         let open = Open { key: Arc::from(key.as_str()), says: sub.coverage(attrs), stands: None, is_told_on };
         (open, sub.on_disk.as_of(stands(s, key, sub)))
     };
-    answered.map(open).collect()
+    s.queries.iter().filter(|(_, sub)| !sub.local_only).map(open).collect()
 }
 
 /// The same, asked on the store's thread.

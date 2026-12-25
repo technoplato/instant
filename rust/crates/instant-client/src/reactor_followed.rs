@@ -43,7 +43,7 @@ use tokio::sync::Notify;
 
 use super::device_rt::kind_of;
 use super::*;
-use crate::persist::answered::OfSome;
+use crate::persist::answered::{OfSome, Report};
 use crate::persist::ClockFn;
 
 /// What the host of the followed lists is told at once, in the order in
@@ -289,7 +289,7 @@ fn go_on(cx: &SessionCtx<'_>, s: &mut ReactorState) {
     }
     if !moved.is_empty() {
         device_rt::went_on(s, from, to, |hash| moved.iter().any(|moved| moved == hash));
-        device_rt::spoke(s, &moved, None);
+        device_rt::spoke(s, &moved, Report::OfAll);
     }
     // A list may have become current, or shown what a write says.
     writes::twice::the_rows_came(cx, s);
@@ -863,7 +863,7 @@ impl Reactor {
             device_rt::restate(s);
         }
         let list = [list.to_owned()];
-        device_rt::spoke(s, &list, Some(of_some));
+        device_rt::spoke(s, &list, Report::OfSome(of_some));
         Self::recompute_queries(s, &list);
         Join { joined: if is_new { Joined::Here } else { Joined::NothingNew }, left_out }
     }

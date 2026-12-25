@@ -64,8 +64,20 @@ pub(crate) struct Open {
     pub is_told_on: bool,
 }
 
+/// What there is to report of the answers to some questions.
+#[derive(Debug)]
+pub(crate) enum Report {
+    /// They are others now, or stand until later.
+    OfAll,
+    /// How single entities are in the one answer it is about.
+    OfSome(OfSome),
+    /// Its question was opened, and this is the answer as the disk has it.
+    /// Nobody told that question what the others said before.
+    Opened,
+}
+
 /// The server said how single entities are in the answer to a question.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct OfSome {
     /// As of this transaction. `None` when it did not say.
     pub upto: Option<i64>,
@@ -78,30 +90,24 @@ pub(crate) struct OfSome {
 /// What decides about the questions that leave out an entity another one can
 /// tell of.
 #[derive(Debug, Default)]
-pub(crate) struct Contested {
-    by: Vec<Arc<Decides>>,
-    /// Nobody has asked yet what decides about one of them.
-    is_unknown: bool,
-}
+pub(crate) struct Contested(Vec<Arc<Decides>>);
 
 impl Contested {
     /// Whether an answer that `says` so much can tell one of them.
     pub(crate) fn hears(&self, says: &Coverage) -> bool {
-        self.is_unknown || self.by.iter().any(|decides| decides.is_told_by(says))
+        self.0.iter().any(|decides| decides.is_told_by(says))
     }
 }
 
 impl Beside {
     pub(crate) fn contested(&self) -> Contested {
-        let mut contested = Contested::default();
-        for question in self.questions.values().filter(|question| question.is_contested()) {
-            match &question.decides {
-                Some((_, decides)) if contested.by.contains(decides) => {}
-                Some((_, decides)) => contested.by.push(decides.clone()),
-                None => contested.is_unknown = true,
+        let mut by: Vec<Arc<Decides>> = Vec::new();
+        for (_, decides) in self.questions.values().filter(|question| question.is_contested()).flat_map(|question| &question.decides) {
+            if !by.contains(decides) {
+                by.push(decides.clone());
             }
         }
-        contested
+        Contested(by)
     }
 }
 
@@ -164,9 +170,15 @@ impl Other {
 }
 
 impl Question {
-    /// Whether it leaves out an entity that another one can tell of.
+    /// Whether it leaves out an entity that another one can tell of. While
+    /// nobody asked what decides about it, its host has yet to read what left
+    /// it, and asks the others then.
     fn is_contested(&self) -> bool {
-        !self.outside.is_empty() && self.decides.as_ref().is_none_or(|(_, decides)| decides.can_be_told())
+        !self.outside.is_empty() && self.can_be_told()
+    }
+
+    fn can_be_told(&self) -> bool {
+        self.decides.as_ref().is_some_and(|(_, decides)| decides.can_be_told())
     }
 
     /// Whether one of the others at the places `spoke` can tell it of an
@@ -199,7 +211,7 @@ impl Judged {
             let newest = upto.max(of_it).saturating_add(1);
             self.question.left_out_to = self.question.left_out_to.max(newest);
         }
-        if self.question.decides.as_ref().is_some_and(|(_, decides)| decides.can_be_told()) {
+        if self.question.can_be_told() {
             self.question.outside.entry(id.clone()).or_insert(i64::MIN);
         }
         Ok(false)
@@ -284,15 +296,13 @@ impl Judged {
 }
 
 impl Tx<'_> {
-    /// The server said something of the answers to the questions `spoke`:
-    /// another one, or that it stands until later, or how single entities are
-    /// in it (`of_some`, of the one question there is then). The store has it
-    /// by now, and these are `open`. Returns what a host has to read again for
-    /// it, beside what [`Tx::answered`] and [`Tx::went_on`] said.
+    /// There is a `report` of the answers to the questions `spoke`. The store
+    /// has it by now, and these are `open`. Returns what a host has to read
+    /// again for it, beside what [`Tx::answered`] and [`Tx::went_on`] told.
     pub(crate) fn others_spoke(
         &mut self,
         spoke: &[String],
-        of_some: Option<&OfSome>,
+        report: &Report,
         open: &Arc<Vec<Open>>,
         waiting: &Arc<Waiting>,
     ) -> Result<Told> {
@@ -305,7 +315,7 @@ impl Tx<'_> {
             !joined.is_empty()
         });
         let mut told = Vec::new();
-        if let (Some(of_some), [key]) = (of_some, spoke) {
+        if let (Report::OfSome(of_some), [key]) = (report, spoke) {
             let stands = open.iter().find(|open| *open.key == **key).and_then(|open| open.stands);
             match self.heard_of_some(key, of_some, stands, waiting)? {
                 Told::These(ids) => told = ids,
@@ -313,16 +323,23 @@ impl Tx<'_> {
             }
         }
         if self.beside.questions.values().any(Question::is_contested) {
-            told.extend(self.others_hear(spoke, open, waiting)?);
+            told.extend(self.others_hear(spoke, matches!(report, Report::Opened), open, waiting)?);
         }
         Ok(Told::These(told))
     }
 
     /// The entities that a question shows from here on, for what the ones that
-    /// `spoke` say of them.
-    fn others_hear(&mut self, spoke: &[String], open: &Arc<Vec<Open>>, waiting: &Arc<Waiting>) -> Result<Vec<Eid>> {
+    /// `spoke` say of them. One that was just opened hears of all others.
+    fn others_hear(
+        &mut self,
+        spoke: &[String],
+        is_opened: bool,
+        open: &Arc<Vec<Open>>,
+        waiting: &Arc<Waiting>,
+    ) -> Result<Vec<Eid>> {
         let spoke: HashSet<&str> = spoke.iter().map(String::as_str).collect();
-        let spoke: Vec<usize> = (0..open.len()).filter(|at| spoke.contains(&*open[*at].key)).collect();
+        let every: Vec<usize> = (0..open.len()).collect();
+        let spoke: Vec<usize> = every.iter().copied().filter(|at| spoke.contains(&*open[*at].key)).collect();
         let mut others = Others::of(open);
         self.under(waiting, |tx, laid| {
             let mut shown = Vec::new();
@@ -338,7 +355,8 @@ impl Tx<'_> {
                 let mut judged = Judged::of(question, None);
                 let now = answer.and_then(|answer| {
                     judged.answer = answer;
-                    judged.shown_by_others(tx, laid, &spoke, &mut others)
+                    let spoke = if is_opened && spoke.contains(&at) { &every } else { &spoke };
+                    judged.shown_by_others(tx, laid, spoke, &mut others)
                 });
                 judged.question.unsure |= now.is_err();
                 tx.beside.put(key, judged.question);
