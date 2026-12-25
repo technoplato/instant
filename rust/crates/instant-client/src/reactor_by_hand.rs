@@ -158,6 +158,12 @@ impl Device {
         deliver(&self.reactor, message).await;
     }
 
+    /// Another session opens, and its server answers a question that is open.
+    pub async fn answered_anew(&self, question: &Value, result: Value, upto: i64) {
+        deliver(&self.reactor, hello(catalog())).await;
+        self.answers(question, result, upto).await;
+    }
+
     /// The server goes on to `upto`, and says which answers are others now.
     pub async fn goes_on(&self, others: Vec<(&Value, Value)>, upto: i64) {
         let mut under_their_texts = Vec::new();

@@ -23,6 +23,10 @@
 //! What a question asks for may lie in another row than its own. That row
 //! changes then, and the question's says what it said. A host reads again
 //! what it is told of: so it is told of both.
+//!
+//! Of the rows that a question shows under others it is told each link that
+//! those come to have or to lose. What is asked for there comes behind the
+//! link, and is one of the things that nobody tells it.
 
 use std::sync::Mutex;
 
@@ -31,7 +35,7 @@ use serde_json::{json, Value};
 
 use super::by_hand::{answer, board, by_place, is_board, number_of, says, Device};
 use super::tests::{fact, note, temp_dir};
-use crate::persist::device::Scope;
+use crate::persist::device::{Follow, Scope};
 use crate::persist::page::{Page, Pred, Scalar};
 use crate::reactor::query_hash;
 
@@ -511,6 +515,230 @@ async fn a_row_that_comes_or_goes_by_what_another_one_says_is_named_with_it() {
     }
     let differs = differs.into_inner().unwrap();
     assert!(differs.is_empty(), "{}", differs.join("\n"));
+}
+
+/// Every board, and under each the notes that `label` leads to and that are as
+/// `asked` there. With how a host reads the device for it.
+fn boards_with(label: &str, asked: &Value) -> (Value, Scope) {
+    let mut options = asked.clone();
+    options["fields"] = json!(["at"]);
+    let question = json!({"boards": {label: {"$": options}}});
+    let link = if label == "pins" { Follow::forward("boards/pins") } else { Follow::reverse("notes/board") };
+    let list = Scope::of("boards").following(link).for_question(&query_hash(&question), None);
+    (question, list)
+}
+
+/// Its answer when these are the notes, each with the board it is under.
+fn under_boards(label: &str, notes: &[(u32, u32)]) -> Value {
+    let a_note = |(n, on): &(u32, u32)| {
+        let link = (label == "notes").then(|| ("notes/board", json!(board(*on))));
+        says(&note(*n), std::iter::once(("notes/at", json!(n))).chain(link).collect())
+    };
+    let a_board = |(on, name): (u32, &str)| {
+        let pins = notes.iter().filter(|(_, under)| label == "pins" && *under == on);
+        let pins = pins.map(|(n, _)| ("boards/pins", json!(note(*n))));
+        says(&board(on), std::iter::once(("boards/name", json!(name))).chain(pins).collect())
+    };
+    let boards = [(7, "third"), (8, "first"), (9, "second")].map(a_board);
+    answer(boards.into_iter().chain(notes.iter().map(a_note)).collect(), None)
+}
+
+impl Device {
+    /// `list`, which is for `question`, shows these of the notes 1 to 9 under
+    /// its boards, whichever way it is read.
+    async fn lists_under(&self, list: &Scope, question: &Value, notes: &[u32], when: &str) {
+        assert_eq!(self.across(list.clone()).await, notes, "{question}, {when}, read by its scope");
+        let all: Vec<u32> = (1..10).collect();
+        assert_eq!(self.by_id(&all, Some(question)).await, notes, "{question}, {when}, read by their ids");
+    }
+}
+
+/// A note lies under a board all along, and comes to be what is asked for
+/// there: by what it says, by its place, or by what another note says. The
+/// question about all notes is told, or this device did it, and the question
+/// that it comes to is told nothing. It shows the note until it has a word of
+/// its own, and that has the note or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_under_another_that_comes_by_what_is_asked_there_is_shown_until_the_next_word() {
+    let says_now = |n| News::Says(note(n), "notes/text", json!("now"));
+    let is_first = |n| News::Says(note(n), "notes/at", json!(0));
+    type Under = &'static [(u32, u32)];
+    // What is asked there, the notes there are at first, the news, who is told
+    // of, and the notes that come.
+    let stories: [(&str, Value, Under, News, &[u32], Under); 4] = [
+        ("pins", json!({"where": {"text": "now"}}), &[(1, 8)], says_now(5), &[5], &[(5, 9)]),
+        ("notes", json!({"where": {"text": "now"}}), &[(1, 8)], says_now(3), &[3], &[(3, 9)]),
+        ("pins", json!({"order": {"at": "asc"}, "limit": 1}), &[(1, 8), (2, 9)], is_first(5), &[5], &[(5, 9)]),
+        (
+            "pins",
+            json!({"where": {"pinnedTo.notes.text": "now"}}),
+            &[(1, 8)],
+            says_now(3),
+            &[2, 3, 5],
+            &[(2, 9), (5, 9)],
+        ),
+    ];
+    for (label, asked, at_first, news, told, come) in stories {
+        let (question, list) = boards_with(label, &asked);
+        let numbers = |notes: &[(u32, u32)]| {
+            let mut numbers: Vec<u32> = notes.iter().map(|(n, _)| *n).collect();
+            numbers.sort_unstable();
+            numbers
+        };
+        let both = [at_first, come].concat();
+        for (by_its_own_hand, is_in_it) in [(false, true), (false, false), (true, true), (true, false)] {
+            let device = Device::new().await;
+            for (asked, result) in notes_and_boards(&[]) {
+                device.answered(&asked, result, 5).await;
+            }
+            device.answered(&question, under_boards(label, at_first), 5).await;
+            device.lists_under(&list, &question, &numbers(at_first), "at first").await;
+            device.told().await;
+
+            let [all_notes, _] = notes_and_boards(std::slice::from_ref(&news));
+            let others = vec![(&all_notes.0, all_notes.1.clone())];
+            if by_its_own_hand {
+                device.writes(news.steps()).await;
+                assert_eq!(device.told().await.as_deref(), Some(told), "{question}, written");
+                // By its id the one written is handed over in any case, and
+                // the host sees whether something leads to it.
+                assert_eq!(device.across(list.clone()).await, numbers(&both), "{question}, written");
+                assert_eq!(device.by_id(&numbers(come), Some(&question)).await, numbers(come), "{question}, written");
+                device.takes(Some(8)).await;
+                device.lists_under(&list, &question, &numbers(&both), "taken").await;
+                device.goes_on(others, 9).await;
+            } else {
+                device.goes_on(others, 8).await;
+                assert_eq!(device.told().await.as_deref(), Some(told), "{question}, by another question's word");
+            }
+            for upto in [10, 12] {
+                device.lists_under(&list, &question, &numbers(&both), &format!("before {upto}")).await;
+                device.told().await;
+                device.goes_on(vec![], upto).await;
+                assert_eq!(device.told().await, Some(vec![]), "{question}, up to {upto}");
+            }
+            device.lists_under(&list, &question, &numbers(&both), "still").await;
+
+            let last = [if is_in_it { &both[..] } else { at_first }, &[(6, 7)]].concat();
+            device.goes_on(vec![(&question, under_boards(label, &last))], 14).await;
+            let named = device.told().await.expect("each by itself");
+            assert!(numbers(come).iter().all(|n| named.contains(n)), "{question}: {named:?}");
+            device.lists_under(&list, &question, &numbers(&last), "by its own word").await;
+            if !is_in_it {
+                // The next server can be behind that one, and leaves out less.
+                for (asked, _) in notes_and_boards(&[]) {
+                    device.closes(&asked).await;
+                }
+                device.answered_anew(&question, under_boards(label, &last), 7).await;
+                assert_eq!(device.told().await, None, "{question}: nobody remembers who was left out");
+                let all = numbers(&[&both[..], &[(6, 7)]].concat());
+                device.lists_under(&list, &question, &all, "by a word from before").await;
+            }
+        }
+    }
+}
+
+/// Another device took note 2 from under its board, or it is not what is asked
+/// for there any more. The answer that let go of it says no more of that than
+/// that the note is not there, and the device's rows say what they said. A new
+/// place of the note, or a new name of the board, is no news of either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_not_asked_for_brings_no_row_back_under_another() {
+    let of_the_note = json!({"notes": {"$": {"where": {"id": note(2)}, "fields": ["at"]}}});
+    let of_the_board = json!({"boards": {"$": {"where": {"id": board(9)}, "fields": ["name"]}}});
+    let moved = answer(vec![says(&note(2), vec![("notes/at", json!(20))])], None);
+    let renamed = answer(vec![says(&board(9), vec![("boards/name", json!("last"))])], None);
+    for (label, asked) in [("notes", json!({})), ("pins", json!({"where": {"text": "later"}}))] {
+        let (question, list) = boards_with(label, &asked);
+        for (other, result, named) in [(&of_the_note, &moved, 2), (&of_the_board, &renamed, 9)] {
+            let device = Device::new().await;
+            for (asked, result) in notes_and_boards(&[]) {
+                device.answered(&asked, result, 5).await;
+                device.closes(&asked).await;
+            }
+            let all: &[(u32, u32)] = if label == "notes" { &[(1, 8), (2, 9), (3, 9)] } else { &[(2, 9), (5, 9)] };
+            let is_left = |under: &&(u32, u32)| under.0 != 2;
+            let left: Vec<(u32, u32)> = all.iter().filter(is_left).copied().collect();
+            let of = |under: &[(u32, u32)]| under.iter().map(|(n, _)| *n).collect::<Vec<u32>>();
+            device.answered(&question, under_boards(label, all), 5).await;
+            device.lists_under(&list, &question, &of(all), "at first").await;
+            device.told().await;
+            device.goes_on(vec![(&question, under_boards(label, &left))], 6).await;
+            assert_eq!(device.told().await, Some(vec![2]));
+            device.lists_under(&list, &question, &of(&left), "it is gone").await;
+
+            device.answered(other, result.clone(), 8).await;
+            assert_eq!(device.told().await, Some(vec![named]));
+            device.lists_under(&list, &question, &of(&left), &format!("told by {other}")).await;
+            device.goes_on(vec![], 8).await;
+            assert_eq!(device.told().await, Some(vec![]));
+            device.lists_under(&list, &question, &of(&left), "the server has nothing to tell").await;
+        }
+    }
+}
+
+/// A note comes under a board, and another question is told of it before the
+/// one that shows it. The link is held to the last frame: once that is as far,
+/// the server had it to tell, and did not.
+///
+/// ```text
+///   5 on the second board   and it is gone from there by then
+///   5 the same              which this device did not have before
+///   3 pinned to it          and gone: the board says its pins again
+///   1 pinned to it          and it is not what is asked for there
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_a_new_link_brings_in_under_another_goes_when_the_answer_has_passed_the_link() {
+    let on_nine = |n| News::Says(note(n), "notes/board", json!(board(9)));
+    let pinned_to_nine = |n| News::Says(board(9), "boards/pins", json!(note(n)));
+    let later = json!({"where": {"text": "later"}});
+    // What is asked there, the notes there are, what lacks at first, the one
+    // that comes, whether the one who tells of it is closed then, and who is
+    // told of at the end.
+    type Story = (&'static str, Value, &'static [u32], Vec<News>, News, u32, bool, &'static [u32]);
+    let stories: [Story; 4] = [
+        ("notes", json!({}), &[1, 2, 3], vec![], on_nine(5), 5, true, &[5]),
+        ("notes", json!({}), &[1, 2, 3], vec![News::Goes(note(5))], on_nine(5), 5, true, &[5]),
+        ("pins", json!({}), &[1, 2, 5], vec![], pinned_to_nine(3), 3, true, &[3, 9]),
+        ("pins", later, &[2, 5], vec![], pinned_to_nine(1), 1, false, &[1]),
+    ];
+    for (label, asked, all, lacks, news, comes, closes, named) in stories {
+        let (question, list) = boards_with(label, &asked);
+        let device = Device::new().await;
+        for (asked, result) in notes_and_boards(&lacks) {
+            device.answered(&asked, result, 4).await;
+            device.closes(&asked).await;
+        }
+        let under: Vec<(u32, u32)> = all.iter().map(|n| (*n, if *n == 1 { 8 } else { 9 })).collect();
+        device.answered(&question, under_boards(label, &under), 5).await;
+        device.lists_under(&list, &question, all, "at first").await;
+        device.told().await;
+
+        for (asked, result) in notes_and_boards(&[news]) {
+            device.answered(&asked, result, 8).await;
+            if closes {
+                device.closes(&asked).await;
+            }
+        }
+        let mut shown = [&[comes], all].concat();
+        shown.sort_unstable();
+        assert!(device.told().await.expect("each by itself").contains(&comes), "{question}");
+        for upto in [6, 7] {
+            device.lists_under(&list, &question, &shown, &format!("before {upto}")).await;
+            device.goes_on(vec![], upto).await;
+            assert_eq!(device.told().await, Some(vec![]), "{question}, up to {upto}");
+        }
+        device.lists_under(&list, &question, &shown, "up to 7").await;
+        device.goes_on(vec![], 8).await;
+        assert_eq!(device.told().await.as_deref(), Some(named), "{question}");
+        device.lists_under(&list, &question, all, "up to 8").await;
+        // The next server can be behind that one, and leaves out less.
+        if named == [comes] {
+            device.answered_anew(&question, under_boards(label, &under), 7).await;
+            assert_eq!(device.told().await, None, "{question}: nobody remembers who");
+            device.lists_under(&list, &question, &shown, "by a word from before").await;
+        }
+    }
 }
 
 /// A first answer can hold more than its number says. What it links to, and

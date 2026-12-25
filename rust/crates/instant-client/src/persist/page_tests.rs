@@ -17,7 +17,6 @@ use serde_json::{json, Value as Json};
 
 use super::*;
 use crate::persist::answered::{Asking, Link, Spoken, Stands};
-use crate::persist::codec::decode_eid;
 use crate::persist::device::{eid, key_of, part_tests, Rows};
 use crate::persist::found::tests::{in_step, opened_again};
 use crate::persist::laid::{Wait, Waiting};
@@ -589,6 +588,8 @@ struct Decides {
     above: Vec<&'static str>,
     /// Of those that lie under it.
     below: Vec<&'static str>,
+    /// The question does not say.
+    is_unsaid: bool,
 }
 
 /// A question, with what the rules about it go by.
@@ -596,6 +597,9 @@ struct Question {
     /// What the server was asked.
     asks: Json,
     decides: Decides,
+    /// The same of the item that one lies under, and of those that lie under
+    /// one, at each place where the question goes on to them.
+    across: [Vec<Decides>; 2],
     /// The order a host states for it.
     order: Option<Json>,
     /// `None`: the server never answered it.
@@ -605,9 +609,12 @@ struct Question {
     touched: HashSet<String>,
     /// Which row a write that waits gives which value.
     given: HashSet<(String, String)>,
-    numbers: HashMap<String, i64>,
-    /// The rows that something newer than the answer brings in.
+    /// Since when the device has it that a row lies under another.
+    linked: HashMap<String, i64>,
+    /// The rows that something newer than the answer brings in,
     newer: HashSet<String>,
+    /// and across its links by what is asked for there.
+    newer_across: [HashSet<String>; 2],
 }
 
 impl Question {
@@ -628,12 +635,13 @@ impl Question {
         answer.ids.contains(id) || self.touched.contains(id)
     }
 
-    /// Whether something newer than the answer brings the item in: a field
-    /// that the device has since after the question's own last word; or one
-    /// that is not there, of a row that changed since the answer was last
-    /// said to stand. Where no row says since when, the server was not heard
-    /// of the question at all. `bare` are the rows without the writes.
-    fn is_newer(&self, store: &mut Store, bare: &ById, waiting: &Waiting, id: &str) -> bool {
+    /// Whether something newer than the answer brings the item in, of what
+    /// `decides` about it: a field that the device has since after the
+    /// question's own last word; or one that is not there, of a row that
+    /// changed since the answer was last said to stand. Where no row says
+    /// since when, the server was not heard of the question at all. `bare`
+    /// are the rows without the writes.
+    fn is_newer(&self, decides: &Decides, store: &mut Store, bare: &ById, waiting: &Waiting, id: &str) -> bool {
         // The number of a row, and since when each of the fields is there.
         let mut since = |id: &str, fields: &[&str]| -> (i64, Vec<Option<i64>>) {
             // A write that waits says it, of a row that a link leads to.
@@ -649,25 +657,25 @@ impl Question {
             let facts = bare.get(id).into_iter().flatten().filter(|fact| fact.0 == "items/under");
             facts.map(|fact| fact.1.as_str().expect("an id").to_string()).collect()
         };
-        let mut looks = vec![since(id, &self.decides.own)];
+        let mut looks = vec![since(id, &decides.own)];
         let number = looks[0].0;
-        if !self.decides.above.is_empty() {
+        if !decides.above.is_empty() {
             // That there is none is a field of its own that lacks.
-            looks.extend(lies_under(id).iter().map(|one| since(one, &self.decides.above)));
+            looks.extend(lies_under(id).iter().map(|one| since(one, &decides.above)));
         }
-        if !self.decides.below.is_empty() {
+        if !decides.below.is_empty() {
             let mut below: BTreeSet<String> =
                 bare.keys().filter(|one| lies_under(one).iter().any(|to| to == id)).cloned().collect();
             let given = steps_of(waiting).filter(|step| step[2] == "a-under" && step[3] == id);
             below.extend(given.map(|step| step[1].clone()));
-            looks.extend(below.iter().map(|one| since(one, &self.decides.below)));
+            looks.extend(below.iter().map(|one| since(one, &decides.below)));
             if below.is_empty() {
                 looks.push((i64::MIN, vec![None]));
             }
         }
         looks.into_iter().enumerate().any(|(at, (of_it, told))| {
-            let lacks = told.contains(&None);
             let is_across_a_link = at > 0;
+            let lacks = told.contains(&None) || (decides.is_unsaid && !is_across_a_link);
             told.iter().flatten().any(|told| *told > self.said())
                 || (lacks && of_it.max(number) > self.upto())
                 || (lacks && is_across_a_link && of_it == i64::MIN && self.stands.is_none())
@@ -719,13 +727,20 @@ impl Question {
         past(&answer.before, std::cmp::Ordering::Less) || past(&answer.after, std::cmp::Ordering::Greater)
     }
 
+    /// Of one that lies across a link from `parent`: the server tells each
+    /// link that a row of the answer comes to have.
     fn lets_across(&self, row: &Row, parent: &Row, holds_the_link: bool) -> bool {
         let Some(answer) = &self.answer else { return true };
         let linked_here = || self.given.contains(&(parent.id.clone(), row.id.clone()));
+        let (holder, newer) = match holds_the_link {
+            true => (parent, &self.newer_across[0]),
+            false => (row, &self.newer_across[1]),
+        };
         self.is_known(&row.id)
-            || self.numbers[&row.id] > self.upto()
             || !answer.ids.contains(&parent.id)
-            || (holds_the_link && (linked_here() || self.numbers[&parent.id] > self.upto()))
+            || self.linked.get(&holder.id).is_some_and(|linked| *linked > self.upto())
+            || (holds_the_link && linked_here())
+            || newer.contains(&row.id)
     }
 }
 
@@ -749,15 +764,18 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
     if let Some(question) = question {
         let bare = store.device_read_under(&Scope::of("items"), &Waiting::none()).expect("read");
         let bare: ById = rows_of(&bare).into_iter().map(|row| (row.id, row.facts)).collect();
-        question.numbers = numbers(store);
+        question.linked = linked(store, &all);
         question.touched = touched(&bare, waiting, &all);
         question.given = given(waiting);
-        // A row there is only under the writes has none.
-        for row in &all {
-            question.numbers.entry(row.id.clone()).or_insert(0);
-        }
-        let newer = |row: &&Row| question.is_newer(store, &bare, waiting, &row.id);
-        question.newer = all.iter().filter(newer).map(|row| row.id.clone()).collect();
+        let mut newer = |places: &[Decides]| -> HashSet<String> {
+            let mut newer_by =
+                |row: &Row, decides: &Decides| question.is_newer(decides, store, &bare, waiting, &row.id);
+            let newer = all.iter().filter(|row| places.iter().any(|decides| newer_by(row, decides)));
+            newer.map(|row| row.id.clone()).collect()
+        };
+        let across = [newer(&question.across[0]), newer(&question.across[1])];
+        question.newer = newer(std::slice::from_ref(&question.decides));
+        question.newer_across = across;
         asking.stands = question.stands;
         // The items are linked to one another: read to filter by, the
         // answer has no word of any.
@@ -902,15 +920,13 @@ const FIELDS: [&str; 9] = [
     "others/at",
 ];
 
-/// The number of each row of the device's.
-fn numbers(store: &mut Store) -> HashMap<String, i64> {
-    let read = |tx: &mut Tx<'_>| {
-        let mut rows = tx.tx.prepare("SELECT e, tx FROM device_entities")?;
-        let rows = rows.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+/// Since when the device has it of each of `rows` that it lies under another.
+fn linked(store: &mut Store, rows: &[Row]) -> HashMap<String, i64> {
+    let mut since = |row: &Row| -> Option<(String, i64)> {
+        let (_, told) = store.read(|tx| tx.device_told(&eid(&row.id), &["items/under"])).expect("since when");
+        Some((row.id.clone(), told[0]?))
     };
-    let id = |e: Vec<u8>| decode_eid(&e).expect("an id").to_text().expect("a text");
-    store.read(read).expect("their numbers").into_iter().map(|(e, number)| (id(e), number)).collect()
+    rows.iter().filter_map(|row| since(row)).collect()
 }
 
 /// The rows the writes name, and those they change without naming them.
@@ -982,15 +998,48 @@ fn a_question(rng: &mut Rng, store: &mut Store, items: u32) -> Question {
         let by = |field: &str| is_cut && options["order"].get(field).is_some();
         decides.own.push(if by("at") { "items/at" } else if by("kind") { "items/kind" } else { "items/id" });
     }
-    let asks = json!({"items": {"$": options}});
+    let mut asks = json!({"items": {"$": options}});
+    let mut across: [Vec<Decides>; 2] = Default::default();
+    const LINKS: [&str; 2] = ["under", "over"];
+    for link in LINKS {
+        let Some(mut asked) = a_place(rng, link, &mut across) else { continue };
+        // From some it goes on, across the same link or the other one.
+        let then = rng.pick(&LINKS);
+        if let Some(there) = rng.one_in(3).then(|| a_place(rng, then, &mut across)).flatten() {
+            asked[then] = there;
+        }
+        asks["items"][link] = asked;
+    }
+    for places in across.iter_mut().filter(|places| places.is_empty()) {
+        places.push(Decides { is_unsaid: true, ..Decides::default() });
+    }
     answered(store, &asks, &answer);
     // Its own word goes on with it, or its host counts for it.
     let stands = (!rng.one_in(3)).then(|| match rng.one_in(3) {
         true => Stands { upto: rng.below(NUMBERS) as i64, by_count: true },
         false => Stands { upto: answer.upto + rng.below(NUMBERS) as i64, by_count: false },
     });
-    let (touched, given, numbers, newer) = Default::default();
-    Question { asks, decides, order, answer: Some(answer), stands, touched, given, numbers, newer }
+    let (touched, given, linked, newer, newer_across) = Default::default();
+    let answer = Some(answer);
+    Question { asks, decides, across, order, answer, stands, touched, given, linked, newer, newer_across }
+}
+
+/// What a question asks for of the items across `link`. What decides about
+/// those there goes to `across`. `None`: it does not go there, though the
+/// reads do.
+fn a_place(rng: &mut Rng, link: &str, across: &mut [Vec<Decides>; 2]) -> Option<Json> {
+    let by = |field: &'static str| Decides { own: vec![field], ..Decides::default() };
+    let (conditions, decides) = a_condition(rng);
+    let (asked, decides) = match rng.below(5) {
+        0 => return None,
+        // For all of them, it is the link and nothing else.
+        1 => (json!({}), Decides::default()),
+        2 => (json!({"$": {"order": {"at": "asc"}, "limit": 2}}), by("items/at")),
+        3 => (json!({"$": {"where": conditions, "first": 2}}), decides),
+        _ => (json!({"$": {"where": conditions}}), decides),
+    };
+    across[usize::from(link == "over")].push(decides);
+    Some(asked)
 }
 
 /// What a question may ask of an item, and what decides about that.
@@ -999,6 +1048,7 @@ fn a_condition(rng: &mut Rng) -> (Json, Decides) {
         own: own.to_vec(),
         above: above.to_vec(),
         below: below.to_vec(),
+        is_unsaid: false,
     };
     let mut all = vec![
         (json!({"kind": "draft"}), decides(&["items/kind"], &[], &[])),
@@ -1220,13 +1270,15 @@ fn read_at_random(mut rng: Rng, for_a_question: bool) {
         let mut question = for_a_question.then(|| Question {
             asks: json!({"items": {"$": {"order": {"at": "asc"}}}}),
             decides: Decides::default(),
+            across: Default::default(),
             order: Some(json!({"attr": "items/at", "desc": false, "one": true})),
             answer: None,
             stands: None,
             touched: HashSet::new(),
             given: HashSet::new(),
-            numbers: HashMap::new(),
+            linked: HashMap::new(),
             newer: HashSet::new(),
+            newer_across: Default::default(),
         });
         for turn in 0..5 {
             for read in 0..5 {

@@ -525,7 +525,7 @@ fn called(name: u32, mut board: Vec<Value>) -> Vec<Value> {
 
 impl Device {
     /// The notes `scope` reaches across its link.
-    async fn across(&self, scope: Scope) -> Vec<u32> {
+    pub(super) async fn across(&self, scope: Scope) -> Vec<u32> {
         let rows = self.reads_scope(scope).await;
         let ids = rows.entities.iter().map(|(id, _)| id);
         numbers(ids.filter(|id| !is_board(&id.to_text().expect("an id made here"))))
@@ -648,7 +648,8 @@ async fn what_is_linked_here_is_shown_on_a_screen_that_is_open() {
 
 /// Note 2 is another's by now, and all this device has to go by is that the
 /// answer about my pins leaves it out. A change made here to the board it is
-/// pinned to does not bring it back. Pinning it does.
+/// pinned to does not bring it back, while it waits or once the server has it.
+/// Pinning it does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_board_that_changes_brings_back_no_note_that_its_answer_left_out() {
     let (device, question) = (Device::new().await, Question::MyPins);
@@ -661,6 +662,8 @@ async fn a_board_that_changes_brings_back_no_note_that_its_answer_left_out() {
 
     device.writes(json!([["add-triple", board(9), "boards/name", 3]])).await;
     assert_eq!(device.read(question.scope()).await, [1, 9], "the board has another name");
+    device.takes(Some(9)).await;
+    assert_eq!(device.read(question.scope()).await, [1, 9], "and the server has it");
     device.writes(json!([["add-triple", board(9), "boards/pins", note(2)]])).await;
     assert_eq!(device.read(question.scope()).await, [1, 2, 9], "the note is pinned to it here");
 }
@@ -1606,6 +1609,14 @@ impl Question {
         }
     }
 
+    /// What brings a note in under a board, beside the link to it.
+    fn decides_there(&self) -> &'static [&'static str] {
+        match self {
+            Question::MyPins => &["notes/owner"],
+            _ => &[],
+        }
+    }
+
     /// Whether its answer says of each row in it whether that is one of the
     /// `other`'s. What lies across a link no answer says of a row.
     fn tells_of(&self, other: &Question) -> bool {
@@ -1629,7 +1640,8 @@ impl Question {
     /// hold it watches the first thing that is asked for, and not the next,
     /// nor what a page is ordered by. Across a link the first thing is what
     /// is asked of the far end, and the link is watched from those far ends
-    /// that the answer came by.
+    /// that the answer came by. Of the notes under a board the link is the
+    /// first thing, and what is asked for there the next.
     fn is_looked_at_for(&self, change: &Change, then: &World) -> bool {
         let held = self.notes(then).0;
         match (self, change) {
@@ -1639,7 +1651,7 @@ impl Question {
             (Question::On(_), Change::Put { n, on } | Change::Make { n, on: Some(on), .. }) => {
                 held.iter().any(|held| held == n || then.notes[held].on == Some(*on))
             }
-            (Question::WithMine, Change::Pin { n, .. }) => {
+            (Question::WithMine, Change::Pin { n, .. }) | (Question::MyPins, Change::Give { n, .. }) => {
                 self.boards(then).iter().any(|board| self.across(then, *board).contains(n))
             }
             (Question::MineOn(_), Change::Name { board, .. }) => held.iter().any(|n| then.notes[n].on == Some(*board)),
@@ -2111,6 +2123,18 @@ impl Screen {
     }
 }
 
+/// Whether a line shows a row under another one.
+fn is_across_a_link(line: &str) -> bool {
+    line.starts_with("board") && line.contains(": ")
+}
+
+/// Whether a line shows a row under the one that `other` shows.
+fn is_under(line: &str, other: &str) -> bool {
+    let Some((board, there)) = line.split_once(": ").filter(|_| is_across_a_link(line)) else { return false };
+    let its_note = there.split_once(" is ").map(|(note, _)| format!("{board}: {note} at "));
+    board == other || its_note.is_some_and(|note| other.starts_with(&note))
+}
+
 /// The row that a line begins with.
 fn row_of(line: &str) -> String {
     let number = line.split(' ').nth(1).and_then(|n| n.trim_end_matches(':').parse().ok()).expect("a row's number");
@@ -2463,7 +2487,7 @@ impl Story {
             // So is what another open question holds, and tells this one of.
             if self.heard.contains(&question) && !question.is_bounded() {
                 let (here, told) = (question.shows(&by_its_facts), self.told_now(question));
-                for line in here.iter().filter(|line| !line.contains(": ") && told.contains(&row_of(line))) {
+                for line in here.iter().filter(|line| !is_across_a_link(line) && told.contains(&row_of(line))) {
                     assert!(shown.contains(line), "{question:?} is told of {line:?}: {shown:#?}");
                 }
             }
@@ -2501,16 +2525,20 @@ impl Story {
     }
 
     /// A screen that followed what it was told holds what one that opens now
-    /// would read. But that one may show, across the links of a row that has
-    /// changed since the answer, what the answer left out: the change may
-    /// have been that link. One that is open was told which links came.
+    /// would read. But that one may show, by a pin of a board that has another
+    /// one since the answer, what the answer left out: all the pins of a board
+    /// are as new as the last. One that is open was told which ones came.
     async fn the_screens_missed_nothing(&mut self) {
         for screen in &self.screens {
             let question = screen.question;
             let fresh = Screen::as_of_now(question, &self.device).await;
             let (now, held) = (fresh.shows(), screen.shows());
-            let is_across_a_link = |line: &str| line.contains(": note ");
-            let named = |line: &&String| !is_across_a_link(line) || self.is_so(question, line);
+            let is_by_a_pin = |line: &str| match question {
+                Question::OnBoards => false,
+                Question::Elsewhere(_) => line.contains(" is pinned to "),
+                _ => is_across_a_link(line),
+            };
+            let named = |line: &&String| !is_by_a_pin(line) || self.is_so(question, line);
             let lacks: Vec<&String> = now.iter().filter(|line| !held.contains(line)).filter(named).collect();
             let has: Vec<&String> = held.iter().filter(|line| !now.contains(line)).collect();
             assert!(
@@ -2538,8 +2566,13 @@ impl Story {
 
     /// Whether something that brings the row of a line in is newer on the
     /// device than the last word on the question: the row is shown until the
-    /// next one, whether it is so or not.
+    /// next one, whether it is so or not. Under another row it comes by a link
+    /// too, but each of those the server tells.
     async fn is_newer(&self, question: Question, line: &str) -> bool {
+        if let Some((_, there)) = line.split_once(": ").filter(|_| is_across_a_link(line)) {
+            let newest = self.newest(&row_of(there), question.decides_there()).await;
+            return !there.contains(" is ") && newest > self.said[&question];
+        }
         let root = row_of(line);
         let (own, across) = question.decides();
         let mut newest = self.newest(&root, own).await;
@@ -2580,25 +2613,30 @@ impl Story {
 
             let is_told = |line: &String| self.server.looks_for_all || last.contains(line);
             let told_now = self.told_now(question);
-            let mut too_many = Vec::new();
+            let mut too_many: Vec<String> = Vec::new();
             for line in shown.iter().filter(|line| !right.contains(line)) {
                 // A page that a row went into unsaid holds the one before it.
                 let is_held = question.is_listed() && !self.server.looks_for_all && last.contains(line);
-                let was_told_of = self.told.get(&question).is_some_and(|told| told.contains(&row_of(line)));
-                if is_held || was_told_of || self.is_newer(question, line).await {
+                let told = self.told.get(&question).filter(|_| !is_across_a_link(line));
+                let was_told_of = told.is_some_and(|told| told.contains(&row_of(line)));
+                // Of what lies under one that it lacks the answer says nothing.
+                let is_led_to = too_many.iter().any(|other| is_under(line, other));
+                if is_held || was_told_of || is_led_to || self.is_newer(question, line).await {
                     too_many.push(line.clone());
                 }
             }
             shown.retain(|line| !too_many.contains(line));
 
-            let mut lacks = Vec::new();
+            let mut lacks: Vec<String> = Vec::new();
             for line in right.iter().filter(|line| !shown.contains(line)) {
                 // In a page one that is too many takes the place of another.
                 let has_no_place = question.is_bounded() && lacks.len() < too_many.len();
                 let every_page = if question.is_bounded() { Question::Mine } else { question };
                 let is_known = every_page.shows(&here).contains(line);
-                let is_unknown = !is_told(line) && !(is_known && self.is_newer(question, line).await);
-                let is_told_of = !line.contains(": ")
+                let is_led_to = lacks.iter().any(|other| is_under(line, other));
+                let is_newer = is_known && !is_led_to && self.is_newer(question, line).await;
+                let is_unknown = !is_told(line) && !is_newer;
+                let is_told_of = !is_across_a_link(line)
                     && told_now.contains(&row_of(line))
                     && screen.has_a_place_for(line, &self.server.worlds[self.server.now()]);
                 if (has_no_place || is_unknown) && !is_told_of {
