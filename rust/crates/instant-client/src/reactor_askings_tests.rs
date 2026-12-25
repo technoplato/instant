@@ -260,6 +260,12 @@ impl Server {
         self.hears().await;
     }
 
+    /// The end of these came in while a refresh of them was worked out, which
+    /// puts them back.
+    fn takes_up_again(&mut self, texts: &[Value]) {
+        self.follows.extend(texts.iter().cloned());
+    }
+
     /// A run of each of these texts gets to its end only now. It goes by the
     /// text it was started for, and takes what stands under it along.
     fn ends_late(&mut self, texts: &[Value]) {
@@ -306,6 +312,40 @@ async fn a_list_that_was_asked_for_again_outlives_the_run_that_was_given_up() {
 
     assert!(server.restates(&list(), &are(&[1, 2])).await, "{FOLLOWS_NO_MORE}");
     assert_eq!(notes(&shown), [1, 2]);
+}
+
+/// A list is closed while the server works out a refresh of it. The server
+/// marks what it has worked out, and puts it back where it is gone. It would
+/// answer the list at every change until the connection ends, for nobody. The
+/// first such answer ends it once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_is_answered_after_its_end_is_ended_once_more() {
+    let (mut server, _) = Server::with_a_list().await;
+    let ended = server.texts(&list());
+    server.closes(&list()).await;
+    server.takes_up_again(&ended);
+
+    server.restates(&list(), &are(&[1, 2])).await;
+    assert_eq!(server.sent(&list()), ["asked", "ended", "ended"]);
+    assert!(!server.restates(&list(), &are(&[1, 2, 3])).await, "nobody waits for this");
+}
+
+/// The list was opened again by then. What stands under the text before is
+/// ended, and the list goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_was_opened_again_ends_what_is_answered_of_the_one_before() {
+    let (mut server, _) = Server::with_a_list().await;
+    let ended = server.texts(&list());
+    server.closes(&list()).await;
+    let shown = server.opens(&list(), are(&[1])).await;
+    server.takes_up_again(&ended);
+
+    server.restates(&list(), &are(&[1, 2])).await;
+    assert_eq!(server.sent(&list()), ["asked", "ended", "asked", "ended"]);
+    assert_eq!(notes(&shown), [1, 2]);
+    assert_eq!(server.texts(&list()).len(), 1, "the last asking goes on");
+    server.restates(&list(), &are(&[1, 2, 3])).await;
+    assert_eq!(notes(&shown), [1, 2, 3]);
 }
 
 /// Whatever a question is asked again for, it is not under a text that was
