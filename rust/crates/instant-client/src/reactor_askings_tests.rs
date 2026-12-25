@@ -414,7 +414,7 @@ async fn an_answer_to_the_asking_before_is_shown_until_the_present_one_is_answer
 
 /// The versions of an asking begin at one, so the one before had the version
 /// that the present one has. What changed in it is no change of this one, and
-/// no reason to ask again.
+/// no reason to ask again. The one before is ended once more, and this goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_of_the_asking_before_is_not_put_on_the_present_answer() {
     let (mut server, _) = Server::with_a_list().await;
@@ -428,7 +428,8 @@ async fn a_change_of_the_asking_before_is_not_put_on_the_present_answer() {
     };
     server.refreshes(change_of(before)).await;
     assert_eq!(notes(&shown), [1, 2]);
-    assert_eq!(server.sent(&list()), ["asked", "ended", "asked"]);
+    assert_eq!(server.sent(&list()), ["asked", "ended", "asked", "ended"]);
+    assert_eq!(server.texts(&list()), [now.clone()]);
     server.refreshes(change_of(now)).await;
     assert_eq!(notes(&shown), [2, 3], "one of its own is put on");
 }

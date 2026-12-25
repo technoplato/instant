@@ -24,6 +24,13 @@
 //! and whether it speaks of the last asking, is told here
 //! ([`Askings::named`]), and nothing behind it knows of the number.
 //!
+//! A question's end can also come in while a refresh of it is worked out. The
+//! server marks what it has worked out, and puts back what is gone: it
+//! confirms the end, and answers the question all the same at every change,
+//! for as long as the connection lasts. So a text that is answered after its
+//! end is ended once more ([`Askings::ends_again`]). The server may have
+//! written that answer before it heard of the end. Then this changes nothing.
+//!
 //! This is a part of the reactor, and a child of its module to reach the
 //! state of a query.
 
@@ -148,13 +155,28 @@ impl Askings {
         }
     }
 
+    /// The question a text asks, and the number of its asking.
+    fn asked_by(&self, text: &Value) -> (usize, String) {
+        let number = || text.get(RULE_PARAMS)?.get(ASKED_AGAIN)?.as_f64().map(|number| number as usize);
+        let numbered = number().and_then(|number| Some((number, self.numbered.get(number.checked_sub(1)?)?.clone())));
+        numbered.unwrap_or_else(|| (0, query_hash(text)))
+    }
+
+    /// What ends a text once more that the server answers after its end.
+    /// `None` for one that goes on, and for one that was never asked.
+    pub(super) fn ends_again(&self, text: &Value) -> Option<Outgoing> {
+        let (number, hash) = self.asked_by(text);
+        // An asking is ended before the next one goes out.
+        let was_ended = |last: &Asking| last.number != number || last.text == Text::Ended;
+        let q = self.last.get(&hash).filter(|last| was_ended(last)).map(|_| text.clone())?;
+        Some(Outgoing { id: new_event_id(), msg: ClientMessage::RemoveQuery { q } })
+    }
+
     /// Which question a frame speaks of, by the text in it. `None` when that
     /// is of an asking before the last, and the last has rows of its own:
     /// they may be newer than anything that is still said of it.
     pub(super) fn named(&self, text: &Value) -> Option<Named> {
-        let number = || text.get(RULE_PARAMS)?.get(ASKED_AGAIN)?.as_f64().map(|number| number as usize);
-        let numbered = number().and_then(|number| Some((number, self.numbered.get(number.checked_sub(1)?)?.clone())));
-        let (number, hash) = numbered.unwrap_or_else(|| (0, query_hash(text)));
+        let (number, hash) = self.asked_by(text);
         let last = self.last.get(&hash);
         let is_last = last.is_none_or(|asking| asking.number == number);
         let is_over = !is_last && last.is_some_and(|asking| asking.is_answered);

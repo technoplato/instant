@@ -3919,6 +3919,7 @@ impl Reactor {
             let named = match (comp.key, query) {
                 (Some(k), _) if s.is_open(k) => Some(Named { hash: k.to_string(), is_last: true }),
                 (_, Some(q)) => {
+                    send(cx.outgoing_tx, s.askings.ends_again(q));
                     // Of an asking before the last, whole rows are all that
                     // can still be of use, and not for long.
                     let of_use = |named: &Named| named.is_last || comp.result.is_some();
