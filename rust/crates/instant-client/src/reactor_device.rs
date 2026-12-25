@@ -261,6 +261,9 @@ struct Asked {
     /// may have to go. The store's thread leaves it here after each read and
     /// each answer.
     due: Arc<Mutex<HashMap<String, Due>>>,
+    /// The attributes, by name, that a question looks at in other rows than
+    /// its own. From there too.
+    looked_at: Arc<Mutex<Arc<HashSet<Arc<str>>>>>,
 }
 
 impl Asked {
@@ -271,19 +274,29 @@ impl Asked {
     }
 
     fn judging(&self) -> Judging {
-        Judging { due: self.due.clone(), _on_its_way: self.on_their_way.clone() }
+        Judging { due: self.due.clone(), looked_at: self.looked_at.clone(), _on_its_way: self.on_their_way.clone() }
+    }
+
+    /// Whether what a step says may bring another row to a question than the
+    /// one it names.
+    fn looks_at(&self, step: &[CoreValue], attrs: &AttrsStore) -> bool {
+        let looked_at = lock(&self.looked_at);
+        let attr = || step.get(2).and_then(CoreValue::as_str).and_then(|id| attrs.get_attr(id));
+        !looked_at.is_empty() && attr().is_some_and(|attr| looked_at.contains(name_of(attr).as_str()))
     }
 }
 
 /// Goes along with what the store's thread does for a question.
 struct Judging {
     due: Arc<Mutex<HashMap<String, Due>>>,
+    looked_at: Arc<Mutex<Arc<HashSet<Arc<str>>>>>,
     _on_its_way: Arc<()>,
 }
 
 impl Judging {
     fn over(&self, tx: &Tx<'_>) {
         *lock(&self.due) = tx.beside.due();
+        *lock(&self.looked_at) = tx.beside.looked_at();
     }
 }
 
@@ -800,12 +813,14 @@ fn reaches_further(step: &[CoreValue]) -> bool {
 /// A write entered the line. Called once the line is as it is now.
 ///
 /// What it names reads differently from here on, and the host is told at
-/// once. What it changes beside is worked out by the store.
+/// once. What it changes beside, and what a question asks for because of it,
+/// is worked out by the store.
 pub(super) fn wrote(s: &ReactorState, write: &PendingMutation) {
-    let steps = write.steps_by(s.catalogs.all());
+    let attrs = s.catalogs.all();
+    let steps = write.steps_by(attrs);
     s.device.changes.note(named_by(steps.iter()));
     s.device.changes.note(linked_by(s, steps.iter()));
-    if steps.iter().any(|step| reaches_further(step)) {
+    if steps.iter().any(|step| reaches_further(step) || s.device.asked.looks_at(step, attrs)) {
         tell_what_is_reached(s);
     }
 }
@@ -872,8 +887,8 @@ pub(super) fn catalog_changed(s: &ReactorState) {
     }
 }
 
-/// Tell the host what the waiting writes change beside what they name. The
-/// store works it out, and nobody waits for it.
+/// Tell the host what else it has to read again for the waiting writes than
+/// what they name. The store works it out, and nobody waits for it.
 fn tell_what_is_reached(s: &ReactorState) {
     let Some(durable) = &s.writes.durable else { return };
     let waiting = waiting(s);

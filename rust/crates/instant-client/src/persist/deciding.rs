@@ -15,14 +15,19 @@
 //!
 //! Of a page, what it is ordered by decides too. Of a question that asks for
 //! every row it is the row's id: that it is there.
+//!
+//! What lies in another row brings one in though that one is as it was. So
+//! the store knows what the questions look at there ([`Beyond`]), and names
+//! the rows that this decides about when it changes.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use instant_core::attrs::AttrsStore;
 use instant_core::compact::Eid;
 use serde_json::Value;
 
-use super::device::name_of;
+use super::device::{name_of, Fact, Held};
 use super::laid::Laid;
 use super::{Result, Tx};
 
@@ -148,6 +153,86 @@ impl Decides {
     pub(super) fn is_of_the_row(&self) -> bool {
         self.across.is_empty()
     }
+
+    /// Those of its attributes that lie in other rows.
+    fn beyond(&self, attrs: &mut HashSet<Arc<str>>) {
+        for Across { there, .. } in &self.across {
+            attrs.extend(there.own.iter().cloned());
+            there.beyond(attrs);
+        }
+    }
+}
+
+/// What the questions that reads were for look at in other rows than their
+/// own.
+///
+/// ```text
+///   {notes: {$: {where: {owner: me, board.name: first}}}}
+///
+///     board 9 is called "first" now   ─▶   each note on board 9 may be in the answer
+/// ```
+#[derive(Default)]
+pub(super) struct Beyond {
+    /// Each way they go there, once.
+    ways: Vec<Arc<Decides>>,
+    /// The attributes they look at there, by name.
+    attrs: Arc<HashSet<Arc<str>>>,
+    /// What rows came to say of these that nobody has looked at.
+    said: Vec<Said>,
+}
+
+/// An entity came to say something else of an attribute, or nothing.
+#[derive(Clone, Debug)]
+pub(super) struct Said {
+    pub attr: Arc<str>,
+    pub by: Eid,
+    /// One it linked to by that, or links to now.
+    pub to: Option<Eid>,
+}
+
+impl Beyond {
+    /// A question that reads are for is decided so.
+    pub(super) fn learns(&mut self, decides: &Arc<Decides>) {
+        if decides.is_of_the_row() || self.ways.contains(decides) {
+            return;
+        }
+        decides.beyond(Arc::make_mut(&mut self.attrs));
+        self.ways.push(decides.clone());
+    }
+
+    pub(super) fn attrs(&self) -> &Arc<HashSet<Arc<str>>> {
+        &self.attrs
+    }
+
+    /// The row of `id` says `facts` from here on, each since the transaction
+    /// `told` has at its place. Until now it was `old`.
+    pub(super) fn hears(&mut self, id: &Eid, old: Option<&Held>, facts: &[Fact], told: &[i64]) {
+        fn of<'a>(facts: &'a [Fact], attr: &str) -> (usize, &'a [Fact]) {
+            let from = facts.partition_point(|fact| *fact.attr < *attr);
+            (from, &facts[from..from + facts[from..].partition_point(|fact| *fact.attr == *attr)])
+        }
+        if self.attrs.is_empty() {
+            return;
+        }
+        let held = old.and_then(|old| Some((old, &old.entity.as_ref()?.facts[..])));
+        for attr in self.attrs.iter() {
+            let (at, now) = of(facts, attr);
+            let since = now.first().map(|_| told[at]);
+            let (was, before) = held.map_or((&[][..], None), |(old, held)| {
+                let (at, was) = of(held, attr);
+                (was, was.first().map(|_| old.told_at(at)))
+            });
+            let is_as_it_was = since == before && now.iter().map(|now| &now.value).eq(was.iter().map(|was| &was.value));
+            // What a host brings by itself is older than every answer.
+            if is_as_it_was || since.is_some_and(|since| since <= 0) {
+                continue;
+            }
+            let said = |to| Said { attr: attr.clone(), by: id.clone(), to };
+            let is_gone = |was: &&Fact| now.binary_search_by(|now| now.value.cmp(&was.value)).is_err();
+            self.said.push(said(None));
+            self.said.extend(was.iter().filter(is_gone).filter_map(|was| was.value.as_eid()).map(|to| said(Some(to))));
+        }
+    }
 }
 
 impl Since {
@@ -192,8 +277,6 @@ impl Tx<'_> {
                 });
             }
         }
-        // What lacks elsewhere may lack since this one came to lead there.
-        since.lacks = since.lacks.map(|newest| newest.max(number));
         Ok(since)
     }
 
@@ -208,6 +291,49 @@ impl Tx<'_> {
         let by_a_write = laid.valued(id).filter(|holder| laid.says_of(holder, std::slice::from_ref(link)));
         holders.extend(by_a_write.cloned());
         Ok(holders)
+    }
+
+    /// Whom it decides about what the rows came to say since this was last
+    /// asked.
+    ///
+    /// The writes that wait are not asked: where one lies on the way, it has
+    /// brought the entity in by itself.
+    pub(super) fn decided_by_the_rows(&mut self) -> Result<Vec<Eid>> {
+        let said = std::mem::take(&mut self.beside.beyond.said);
+        self.decided_by(&Laid::default(), &said)
+    }
+
+    /// The entities that a question may ask for by now, or no more, for what
+    /// others came to say, as the rows have it under the writes of `laid`.
+    pub(super) fn decided_by(&mut self, laid: &Laid, said: &[Said]) -> Result<Vec<Eid>> {
+        let mut decided = HashSet::new();
+        if !said.is_empty() {
+            for way in self.beside.beyond.ways.clone() {
+                self.led_back(laid, &way, said, &mut decided)?;
+            }
+        }
+        Ok(decided.into_iter().collect())
+    }
+
+    /// Add to `near` the entities from which `decides` leads across links to
+    /// something of what is `said`.
+    fn led_back(&mut self, laid: &Laid, decides: &Decides, said: &[Said], near: &mut HashSet<Eid>) -> Result<()> {
+        for Across { link, reverse, there } in &decides.across {
+            let is_looked_at = |said: &&Said| there.own.contains(&said.attr);
+            let mut far: HashSet<Eid> = said.iter().filter(is_looked_at).map(|said| said.by.clone()).collect();
+            self.led_back(laid, there, said, &mut far)?;
+            for far in &far {
+                near.extend(self.across_from(laid, far, link, !reverse)?);
+                if *reverse {
+                    near.extend(laid.linked(far, link));
+                }
+            }
+            if *reverse {
+                // A link that is gone leads there no more.
+                near.extend(said.iter().filter(|said| said.attr == *link).filter_map(|said| said.to.clone()));
+            }
+        }
+        Ok(())
     }
 }
 

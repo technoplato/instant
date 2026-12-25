@@ -1060,6 +1060,7 @@ impl Tx<'_> {
     ) -> Result<()> {
         let upto = old.map_or(news.upto, |old| old.upto.max(news.upto));
         let told = news.told(old, &new.facts);
+        self.beside.beyond.hears(id, old, &new.facts, &told);
         let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, id, new, Word::Since(upto), &told)?;
         let was = match old.and_then(|old| old.entity.as_ref()) {
             Some(old) => self.finds(id, old)?,
@@ -1110,6 +1111,7 @@ impl Tx<'_> {
     /// still, and is told should it be used again ([`super::hand_back`]).
     fn device_drop(&mut self, key: &[u8], id: &Eid, old: Option<&Held>, rows: &mut found::Rows) -> Result<()> {
         self.laid.row_changed(id, &[]);
+        self.beside.beyond.hears(id, old, &[], &[]);
         if let Some(Held { n, entity, .. }) = old {
             self.exec("DELETE FROM device_entities WHERE n = ?1", params![n])?;
             let was = self.finds(id, entity.as_ref().unwrap_or(&Entity::default()))?;
@@ -1226,7 +1228,8 @@ impl Tx<'_> {
     // -----------------------------------------------------------------------
 
     /// Take one change of a query's result. Returns the entities whose rows
-    /// changed, and those these link to from now on.
+    /// changed, those these link to from now on, and those that a question
+    /// asks for by what changed ([`super::deciding`]).
     pub(crate) fn device_merge(&mut self, brought: &Brought<'_>) -> Result<Vec<Eid>> {
         // Apart from the kept one, which holds the writes nobody answered.
         let mut since = Laid::default();
@@ -1340,6 +1343,7 @@ impl Tx<'_> {
         if covered {
             self.covered_by_the_server()?;
         }
+        linked.extend(self.decided_by_the_rows()?);
         // Nearly every one came with what links to it.
         let named: HashSet<&Eid> = changed.iter().collect();
         linked.retain(|id| !named.contains(id));
@@ -1399,7 +1403,7 @@ impl Tx<'_> {
     }
 
     /// Take writes the server accepted as its transaction `upto`. Returns
-    /// the entities they touched.
+    /// the entities they touched, and those that a question asks for by that.
     pub(crate) fn device_apply(&mut self, taken: &Arc<Waiting>, upto: i64) -> Result<Vec<Eid>> {
         // Apart from the kept one, which these writes have not left yet.
         let mut laid = Laid::default();
@@ -1439,6 +1443,7 @@ impl Tx<'_> {
         if self.gone_is_kept()? {
             self.remember_deletes(laid.steps())?;
         }
+        changed.extend(self.decided_by_the_rows()?);
         Ok(changed)
     }
 
@@ -1676,6 +1681,7 @@ impl Tx<'_> {
     pub(crate) fn device_read_for(&mut self, scope: &Scope, asking: &Asking, waiting: &Arc<Waiting>) -> Result<Rows> {
         let mut judge = self.judge(scope, asking)?;
         let read = self.under(waiting, |tx, laid| {
+            judge.begins(tx, laid)?;
             let part = tx.part_of(scope)?;
             let reading = match scope.is_paged() {
                 true => tx.device_read_paged(scope, part.as_ref(), laid, &mut judge)?,
@@ -1908,6 +1914,13 @@ pub(crate) struct Held {
     told: Option<Vec<i64>>,
 }
 
+impl Held {
+    /// Since when the device has the fact at this place.
+    pub(super) fn told_at(&self, at: usize) -> i64 {
+        self.told.as_ref().map_or(self.upto, |told| told[at])
+    }
+}
+
 /// A number of a row or a fact as it is compared: one that no transaction
 /// brought is older than them all. 0 takes no room in the file, and nearly
 /// every row of an older store's has it.
@@ -1950,7 +1963,7 @@ impl News<'_> {
                 let at = held.partition_point(|fact| fact.attr < *attr);
                 let was = held[at..].iter().take_while(|fact| fact.attr == *attr);
                 let is_as_it_was = was.map(|fact| &fact.value).eq(new.iter().map(|fact| &fact.value));
-                is_as_it_was.then(|| old.told.as_ref().map_or(old.upto, |told| told[at]))
+                is_as_it_was.then(|| old.told_at(at))
             });
             let taken = self.written.filter(|(_, attrs)| attrs.contains(attr)).map(|(taken, _)| taken);
             let since = before.unwrap_or(self.upto).max(taken.unwrap_or(i64::MIN));

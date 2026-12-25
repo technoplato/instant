@@ -81,12 +81,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use instant_core::attrs::InstantDBAttr;
+use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, Eid, SVal};
 use instant_core::paging::{Cursor, PageInfo};
 use rusqlite::params;
 
-use super::deciding::{Decides, Since};
+use super::deciding::{Beyond, Decides, Since};
 use super::device::{key_of, namespace_of, Asked, Fact, Facts, Scope};
 use super::laid::{Laid, Waiting};
 use super::page::{place, place_of, Order, Place};
@@ -312,13 +312,15 @@ impl Question {
     }
 
     /// What brings in one it asks for by itself. It is kept under `q_id`.
-    fn decides(&mut self, tx: &Tx<'_>, laid: &Laid, q_id: i64) -> Result<Arc<Decides>> {
-        let Some(attrs) = laid.attrs() else { return Ok(Arc::new(Decides::unknown())) };
+    /// From here on the store names whom that decides about ([`Beyond`]).
+    fn decides(&mut self, tx: &mut Tx<'_>, attrs: Option<&AttrsStore>, q_id: i64) -> Result<Arc<Decides>> {
+        let Some(attrs) = attrs else { return Ok(Arc::new(Decides::unknown())) };
         if let Some((_, decides)) = self.decides.as_ref().filter(|(by, _)| Arc::ptr_eq(by, &attrs.attrs)) {
             return Ok(decides.clone());
         }
         let asked: Option<String> = tx.row("SELECT query FROM queries WHERE q_id = ?1", [q_id], |r| r.get(0))?;
         let decides = Arc::new(Decides::of(&asked.unwrap_or_default(), self.root(), attrs));
+        tx.beside.beyond.learns(&decides);
         self.decides = Some((attrs.attrs.clone(), decides.clone()));
         Ok(decides)
     }
@@ -384,6 +386,7 @@ fn spaces_of(facts: &[Fact]) -> Vec<&str> {
 pub(crate) struct Beside {
     questions: HashMap<String, Question>,
     reads: u64,
+    pub(super) beyond: Beyond,
 }
 
 impl Beside {
@@ -392,6 +395,11 @@ impl Beside {
     pub(crate) fn due(&self) -> HashMap<String, Due> {
         let due = self.questions.iter().filter(|(_, question)| question.due != Due::NEVER);
         due.map(|(key, question)| (key.clone(), question.due)).collect()
+    }
+
+    /// The attributes that questions look at in other rows than their own.
+    pub(crate) fn looked_at(&self) -> Arc<HashSet<Arc<str>>> {
+        self.beyond.attrs().clone()
     }
 
     /// What a transaction did is undone: what was forgotten in it may still
@@ -493,7 +501,7 @@ impl Answer {
                     Past::Unsaid => return Ok(Allowed::WhileCut),
                     Past::No => {}
                 }
-                let decides = question.decides(tx, laid, self.q_id)?;
+                let decides = question.decides(tx, laid.attrs(), self.q_id)?;
                 let number = tx.device_number(id)?;
                 if number <= self.said && decides.is_of_the_row() {
                     // No fact of a row is newer than the row.
@@ -650,6 +658,14 @@ impl Judge {
     /// Whether the read is for a question.
     pub(super) fn judges(&self) -> bool {
         self.0.is_some()
+    }
+
+    /// The read begins, under the writes of `laid`.
+    pub(super) fn begins(&mut self, tx: &mut Tx<'_>, laid: &Laid) -> Result<()> {
+        if let Some(Judged { question, answer: Some(answer), .. }) = self.0.as_deref_mut() {
+            question.decides(tx, laid.attrs(), answer.q_id)?;
+        }
+        Ok(())
     }
 
     /// Whether the read is of what rows that are shown lead to.
@@ -1092,6 +1108,7 @@ impl Tx<'_> {
         let mut answer = self.answer(key, question, stands)?;
         if let Some(answer) = &mut answer {
             answer.is_heard = true;
+            question.decides(self, Some(&waiting.attrs), answer.q_id)?;
             if stands.is_none() && answer.said < question.left_out_to {
                 // The server is behind the one that answered before. Nobody
                 // knows what was left out by that one's word.

@@ -44,6 +44,7 @@ use instant_core::compact::{apply_catalog_step, CompactStore, Eid, MadeAt, SVal}
 use instant_core::store::step_changes_attrs;
 use instant_core::value::Value;
 
+use super::deciding::Said;
 use super::device::{name_of, namespace_of, sort, Fact, Facts, Met, Part};
 use super::{Result, Tx};
 
@@ -452,6 +453,26 @@ impl Entry {
         let ids: HashSet<&str> = is.keys().chain(was.keys()).copied().collect();
         ids.into_iter().filter(|id| is.get(id) != was.get(id)).map(Eid::of).collect()
     }
+
+    /// What it says of the attributes `looked_at`. One that it deletes says
+    /// nothing of any.
+    fn says(&self, reader: &mut Reader, looked_at: &HashSet<Arc<str>>) -> Vec<Said> {
+        let mut said = Vec::new();
+        for step in self.steps().iter().filter(|_| !looked_at.is_empty()) {
+            let Some(by) = text(step, 1).map(Eid::of) else { continue };
+            if kind(step) == "delete-entity" {
+                let is_of_it = |attr: &&Arc<str>| text(step, 2).is_none_or(|etype| namespace_of(attr) == etype);
+                let of_it = looked_at.iter().filter(is_of_it);
+                said.extend(of_it.map(|attr| Said { attr: attr.clone(), by: by.clone(), to: None }));
+            } else if let Some(attr) = text(step, 2).filter(|_| is_of_a_fact(step)).and_then(|id| reader.attr(id)) {
+                if looked_at.contains(&attr.name) {
+                    let to = text(step, 3).filter(|_| attr.link).map(Eid::of);
+                    said.push(Said { attr: attr.name.clone(), by, to });
+                }
+            }
+        }
+        said
+    }
 }
 
 /// A step of the line: its write's number, and its place in the write.
@@ -507,6 +528,10 @@ pub(crate) struct Laid {
     /// The entities that read differently because of a write that does not
     /// name them, not yet asked for ([`Laid::reached`]).
     reached: HashSet<Eid>,
+    /// What writes that came or went say of what a question looks at in
+    /// other rows than its own. Whom that decides about is still to be asked
+    /// ([`super::deciding`]), and is one of `reached` then.
+    said: Vec<Said>,
     /// Writes taken off since the line was last followed, as they were laid:
     /// what they change otherwise from here on is told.
     off: Vec<Entry>,
@@ -516,14 +541,15 @@ impl Laid {
     /// Something changed that cannot be followed: the next read lays the
     /// whole line anew.
     pub(super) fn forget(&mut self) {
-        let Laid { reader, line, reached, mut off, .. } = std::mem::take(self);
+        let Laid { reader, line, reached, said, mut off, .. } = std::mem::take(self);
         off.extend(line);
-        *self = Laid { reader, reached, off, ..Laid::default() };
+        *self = Laid { reader, reached, said, off, ..Laid::default() };
     }
 
     /// The entities that changed since this was last asked because of a
     /// write that does not name them: what a delete takes with it, and the
-    /// holders of links to what it takes.
+    /// holders of links to what it takes. And those that a question may ask
+    /// for since, or no more, by something that a write says of another.
     pub(crate) fn reached(&mut self) -> Vec<Eid> {
         std::mem::take(&mut self.reached).into_iter().collect()
     }
@@ -536,17 +562,29 @@ impl Laid {
     /// Whether a write gives the entity a value of one of `attrs`, or takes
     /// one, or deletes it.
     pub(super) fn says_of(&self, id: &Eid, attrs: &[Arc<str>]) -> bool {
-        let (Some(steps), Some(reader)) = (self.named.get(id), &self.reader) else { return false };
-        let is_one = |step: &[Value]| {
-            let attr = text(step, 2).and_then(|id| reader.attrs.get_attr(id));
-            attr.is_some_and(|attr| attrs.iter().any(|name| name.split_once('/') == Some((attr.fwd_etype(), attr.fwd_label()))))
-        };
+        let is_one = |step: &[Value]| self.attr_of(step).is_some_and(|attr| attrs.contains(&attr.name));
+        self.steps_of(id).any(|step| kind(step) == "delete-entity" || is_one(step))
+    }
+
+    /// The entities that a write says `id` links to by the attribute `link`,
+    /// or no more. A later write may say otherwise.
+    pub(super) fn linked<'a>(&'a self, id: &Eid, link: &'a str) -> impl Iterator<Item = Eid> + 'a {
+        let by_it = self.steps_of(id).filter(move |step| self.attr_of(step).is_some_and(|attr| *attr.name == *link));
+        by_it.filter_map(|step| text(step, 3).map(Eid::of))
+    }
+
+    /// The steps that name the entity.
+    fn steps_of(&self, id: &Eid) -> impl Iterator<Item = &[Value]> {
         let mut place = 0;
-        steps.iter().any(|at| {
+        self.named.get(id).into_iter().flatten().map(move |at| {
             place += self.line[place..].partition_point(|entry| entry.number < at.write);
-            let step = &self.line[place].steps()[at.step as usize];
-            kind(step) == "delete-entity" || is_one(step)
+            self.line[place].steps()[at.step as usize].as_slice()
         })
+    }
+
+    /// The attribute that a step of the line says something of.
+    fn attr_of(&self, step: &[Value]) -> Option<&Arc<Attr>> {
+        self.reader.as_ref()?.by_id.get(text(step, 2).filter(|_| is_of_a_fact(step))?)?.as_ref()
     }
 
     /// The catalog that questions are read by.
@@ -648,13 +686,21 @@ impl Laid {
         for entry in self.off.drain(..) {
             off.entry(Arc::as_ptr(&entry.given.steps)).or_insert(entry);
         }
+        let looked_at = tx.beside.beyond.attrs();
+        let reader = self.reader.get_or_insert_with(|| Reader::of(&Waiting::none()));
         for entry in &self.line[stayed..] {
             self.reached.extend(match off.remove(&Arc::as_ptr(&entry.given.steps)) {
                 Some(was) => entry.since(&was),
-                None => entry.others(),
+                None => {
+                    self.said.extend(entry.says(reader, looked_at));
+                    entry.others()
+                }
             });
         }
-        self.reached.extend(off.values().flat_map(Entry::others));
+        for entry in off.values() {
+            self.said.extend(entry.says(reader, looked_at));
+            self.reached.extend(entry.others());
+        }
         self.waiting = Some(waiting.clone());
         Ok(())
     }
@@ -1084,7 +1130,12 @@ impl Tx<'_> {
         // Taken out while it is read by, so `read` changes no row: what is
         // kept would not hear of it. After an error it may be laid in part.
         let mut laid = std::mem::take(&mut *self.laid);
-        let read = laid.follow(self, waiting).and_then(|()| read(self, &mut laid));
+        let read = laid.follow(self, waiting).and_then(|()| {
+            let said = std::mem::take(&mut laid.said);
+            let decided = self.decided_by(&laid, &said)?;
+            laid.reached.extend(decided);
+            read(self, &mut laid)
+        });
         if read.is_err() {
             laid.forget();
         }
@@ -1097,8 +1148,8 @@ impl Tx<'_> {
         self.under(waiting, |_, laid| Ok(ids.iter().filter(|id| !laid.touches(id)).cloned().collect()))
     }
 
-    /// Follow the line, and say which entities read differently since it was
-    /// last followed because of a write that does not name them.
+    /// Follow the line, and say which entities a host has to read again
+    /// since it was last followed because of a write that does not name them.
     pub(crate) fn reached(&mut self, waiting: &Arc<Waiting>) -> Result<Vec<Eid>> {
         self.under(waiting, |_, laid| Ok(laid.reached()))
     }
