@@ -442,3 +442,24 @@ async fn a_note_taken_off_its_board_elsewhere_is_on_none_though_a_write_of_it_wa
     assert_eq!(device.says(1, "board").await, None);
     assert_eq!(device.text_of(1).await.as_deref(), Some("mine"));
 }
+
+/// The server answers with what this device wrote: a pin that it put on, then
+/// one that it took off. Each was shown when it was written. The pin that is
+/// here has the server's time from then on, and is read once more with it. For
+/// the one that is gone there is nothing to read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_holds_what_this_device_wrote_names_what_reads_differently() {
+    let device = Device::new().await;
+    device.answered(&every(), answer((1..4).map(|n| whole(n, n, "pinned")).collect(), None), 5).await;
+    device.answered(&pinned(), board_is("mine", &[1, 2]), 5).await;
+    for (op, pin, pins, upto, again) in [
+        ("add-triple", 3, vec![1, 2, 3], 6, vec![1]),
+        ("retract-triple", 1, vec![2, 3], 7, vec![]),
+    ] {
+        device.saves(json!([[op, board(1), "boards/pins", note(pin)]]), upto).await;
+        assert_eq!(device.told().await.map(|named| named.contains(&1)), Some(true), "{op}: it was shown at once");
+        device.goes_on(vec![(&pinned(), board_is("mine", &pins))], upto).await;
+        assert_eq!(device.told().await, Some(again), "{op}");
+        assert!(device.has_pinned(&pins).await, "{op}");
+    }
+}
