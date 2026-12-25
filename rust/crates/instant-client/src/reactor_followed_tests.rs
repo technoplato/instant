@@ -819,6 +819,26 @@ async fn a_list_is_asked_for_whole_and_stands_by_again() {
     assert_eq!(kept.sent(&list()).await[5..], ["ended"]);
 }
 
+/// A list is asked for whole once more while an answer is on its way that can
+/// be from before what the host knows. That one is not the answer it waits
+/// for, and it is told of the next one alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_answer_that_can_be_too_old_is_not_told() {
+    let mut kept = Kept::new().await;
+    kept.reactor.ask_whole(&notes()).await;
+    kept.server.hears().await;
+    let first = kept.server.asking(&list());
+    kept.changes(&[(1, 5)]).await;
+    kept.reactor.ask_whole(&notes()).await;
+    assert_eq!(kept.sent(&list()).await, ["asked", "ended", "asked", "ended", "asked"]);
+
+    kept.server.answers_asking(&first, are(&[(1, 1), (2, 1)])).await;
+    assert!(kept.hears().is_empty(), "it can be from before the change of note 1");
+    kept.server.answers(&list(), are(&[(1, 5), (2, 1)])).await;
+    assert_eq!(kept.hears(), ["the list"]);
+    assert_eq!(texts(&kept.shown), ["1 at 5", "2 at 1"]);
+}
+
 /// Another screen shows the list too, and the host stops keeping it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_that_nobody_keeps_any_more_is_asked_for_whole() {
@@ -984,6 +1004,9 @@ async fn a_question_waits_for_an_answer_on_its_way_unless_that_can_be_too_old() 
         assert_eq!(kept.hears(), [if is_older { "a: [1]" } else { "a and b: [1]" }]);
         kept.is_done().await;
         if is_older {
+            // That every answer stands is not said of the one to come.
+            kept.goes_on(now).await;
+            kept.is_done().await;
             assert_eq!(kept.upto().await, Some(before), "the list goes on once its questions are answered");
             kept.server.answers(&one(1), are(&[(1, 5)])).await;
             assert_eq!(kept.hears(), ["a and b: [1]"]);
@@ -991,6 +1014,46 @@ async fn a_question_waits_for_an_answer_on_its_way_unless_that_can_be_too_old() 
         }
         assert_eq!(kept.upto().await, Some(now));
     }
+}
+
+/// A screen asks a question, and a refresh answers it before the first
+/// answer comes. That one is the older of the two, and is told to nobody. So
+/// a host that asks the same by then does not wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_that_a_refresh_answered_on_a_screen_is_asked_anew_for_the_host() {
+    let mut kept = Kept::new().await;
+    let _shown = kept.reactor.subscribe(one(1)).await;
+    assert!(kept.server.restates(&one(1), &are(&[(1, 5)])).await);
+    assert!(kept.hears().is_empty(), "the host does not ask it");
+    kept.asks("note 1", &one(1)).await;
+    assert_eq!(kept.sent(&one(1)).await, ["asked", "ended", "asked"]);
+    kept.server.answers(&one(1), are(&[(1, 5)])).await;
+    assert_eq!(kept.hears(), ["note 1: [1]"]);
+}
+
+/// Over a new connection each question goes out once, whoever asked it and
+/// however often before, and the server's numbers are its own. So its first
+/// answer there is told to all who asked it by then, and what the host was
+/// told over the last connection does not say how old that answer can be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_connection_counts_its_askings_and_its_answers_anew() {
+    let mut kept = Kept::new().await;
+    kept.asks("a", &one(1)).await;
+    kept.changes(&[(1, 5)]).await;
+    kept.asks("b", &one(1)).await;
+    assert_eq!(kept.sent(&one(1)).await, ["asked", "ended", "asked"]);
+
+    kept.server.opens_a_session().await;
+    kept.server.upto = 0;
+    let first = kept.server.asking(&one(1));
+    kept.server.answers(&since(1), are(&[(1, 6)])).await;
+    kept.hears();
+    kept.asks("c", &one(1)).await;
+    assert_eq!(kept.sent(&one(1)).await[3..], ["asked", "ended", "asked"], "the first answer can be from before that");
+    kept.server.answers_asking(&first, are(&[(1, 5)])).await;
+    assert_eq!(kept.hears(), ["a and b: [1]"]);
+    kept.server.answers(&one(1), are(&[(1, 6)])).await;
+    assert_eq!(kept.hears(), ["a and b and c: [1]"]);
 }
 
 /// A question that may yet be answered is asked again by itself. One that
