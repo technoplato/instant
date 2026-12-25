@@ -73,12 +73,14 @@ impl Reader {
         }
     }
 
-    /// It hears of what changed, and shows these notes then.
+    /// It hears of what changed, and shows these notes then. So does what is
+    /// worked out from the list once.
     async fn shows(&mut self, device: &Device, notes: &[u32], when: &str) {
         self.hears(device).await;
         let shown: Vec<u32> = self.shown.iter().copied().collect();
         assert_eq!(shown, notes, "{when}, on the screen of one that is told, alone: {}", self.is_alone);
         if !self.is_alone {
+            assert_eq!(device.read(list_of_now().once()).await, notes, "{when}, read once");
             device.lists(&list_of_now(), &now(), notes, when).await;
         }
     }
@@ -221,29 +223,43 @@ async fn a_late_answer_brings_a_row_back_until_the_servers_next_word() {
 }
 
 /// Without a connection an answer on disk is a witness too, when it is no
-/// older than the list's.
+/// older than the list's. A screen may read the device before it asks for its
+/// list, and another ask for every note before, after or in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_on_disk_is_believed_unless_it_is_older() {
     let dir = temp_dir("stored-witness");
-    for (is_older, is_alone) in [(true, true), (true, false), (false, true), (false, false)] {
-        let path = dir.join(format!("{is_older}-{is_alone}.sqlite"));
-        let device = Device::online(&path).await;
-        without_note_2(&device).await;
-        device.closes(&now()).await;
-        if !is_older {
-            device.answered(&every(), mine_say_now(&[1, 2, 3]), 6).await;
-        }
-        device.settles().await;
-        device.durable.close().await;
+    let orders = ["reads, list, every", "reads, every, list", "list, reads, every", "list, every, reads",
+                  "every, reads, list", "every, list, reads"];
+    for (at, order) in orders.iter().enumerate() {
+        for (is_older, is_alone) in [(true, true), (true, false), (false, true), (false, false)] {
+            let path = dir.join(format!("{at}-{is_older}-{is_alone}.sqlite"));
+            let device = Device::online(&path).await;
+            without_note_2(&device).await;
+            device.closes(&now()).await;
+            if !is_older {
+                device.answered(&every(), mine_say_now(&[1, 2, 3]), 6).await;
+            }
+            device.settles().await;
+            device.durable.close().await;
 
-        let next = Device::offline(&path).await;
-        next.reactor.subscribe(now()).await;
-        let mut list = Reader::opens(&next, is_alone).await;
-        list.shows(&next, &[1, 3], "nobody asks for every note").await;
-        next.reactor.subscribe(every()).await;
-        let shown: &[u32] = if is_older { &[1, 3] } else { &[1, 2, 3] };
-        list.shows(&next, shown, &format!("every note is asked for, and that is older: {is_older}")).await;
-        next.durable.close().await;
+            let next = Device::offline(&path).await;
+            let (mut list, mut every_is_open) = (None, false);
+            for step in order.split(", ") {
+                match step {
+                    "reads" => list = Some(Reader::opens(&next, is_alone).await),
+                    "list" => _ = next.reactor.subscribe(now()).await,
+                    _ => _ = next.reactor.subscribe(every()).await,
+                }
+                every_is_open |= step == "every";
+                if let (Some(list), false) = (&mut list, every_is_open) {
+                    list.shows(&next, &[1, 3], &format!("{order}: nobody asks for every note")).await;
+                }
+            }
+            let shown: &[u32] = if is_older { &[1, 3] } else { &[1, 2, 3] };
+            let mut list = list.expect("a screen reads");
+            list.shows(&next, shown, &format!("{order}: all are open, and every note is older: {is_older}")).await;
+            next.durable.close().await;
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

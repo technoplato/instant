@@ -1606,6 +1606,24 @@ impl Question {
         }
     }
 
+    /// Whether its answer says of each row in it whether that is one of the
+    /// `other`'s. What lies across a link no answer says of a row.
+    fn tells_of(&self, other: &Question) -> bool {
+        let (own, across) = other.decides();
+        // The server names a row by its id whatever is asked for.
+        let is_of_the_same = |said: &str, attr: &str| namespace_of(said) == namespace_of(attr);
+        let says = |attr: &&str| {
+            let is_an_id = attr.ends_with("/id");
+            self.says_all_of().iter().any(|said| said == attr || (is_an_id && is_of_the_same(said, attr)))
+        };
+        self != other && across.is_none() && own.iter().all(says)
+    }
+
+    /// The rows that its answer holds.
+    fn holds(&self, world: &World) -> BTreeSet<String> {
+        all_said(&self.answer(world)).into_keys().collect()
+    }
+
     /// Whether the server looks at the question again for this change, when
     /// its last answer is that of `then`. Of a note that the answer does not
     /// hold it watches the first thing that is asked for, and not the next,
@@ -2077,8 +2095,29 @@ impl Screen {
         World::of(self.held.iter())
     }
 
+    /// Whether there is a place on it for a line that the server has: a page
+    /// may be full.
+    fn has_a_place_for(&self, line: &str, server: &World) -> bool {
+        let (id, mut world) = (row_of(line), self.world());
+        if let Some(note) = server.notes.get(&number_of(&id)).filter(|_| self.question.is_bounded()) {
+            world.notes.insert(number_of(&id), note.clone());
+            return self.question.shows(&world).iter().any(|shown| shown == line);
+        }
+        true
+    }
+
     fn shows(&self) -> Vec<String> {
         self.question.shows(&self.world())
+    }
+}
+
+/// The row that a line begins with.
+fn row_of(line: &str) -> String {
+    let number = line.split(' ').nth(1).and_then(|n| n.trim_end_matches(':').parse().ok()).expect("a row's number");
+    if line.starts_with("board") {
+        board(number)
+    } else {
+        note(number)
     }
 }
 
@@ -2094,6 +2133,11 @@ struct Story {
     had: BTreeMap<Question, usize>,
     /// The number of the last word on each question that the device has had.
     said: BTreeMap<Question, i64>,
+    /// The open questions that the server has answered over this connection.
+    heard: BTreeSet<Question>,
+    /// For each open question the rows that another one's answer held at any
+    /// time since the last word on it, and could tell it of.
+    told: BTreeMap<Question, BTreeSet<String>>,
     /// This device's writes that it has heard nothing of, oldest first, each
     /// with whether the server took it.
     line: VecDeque<(String, Change, bool)>,
@@ -2136,6 +2180,8 @@ impl Story {
             asked: BTreeSet::new(),
             had: BTreeMap::new(),
             said: BTreeMap::new(),
+            heard: BTreeSet::new(),
+            told: BTreeMap::new(),
             line: VecDeque::new(),
             notes: Vec::new(),
             boards: Vec::new(),
@@ -2246,8 +2292,8 @@ impl Story {
                     ServerMessage::AddQueryOk { q, result, processed_tx_id, version: None, processed_isn: None };
                 deliver(&self.device.reactor, message).await;
                 if self.asked.contains(&question) {
-                    self.had.insert(question, state);
-                    self.said.insert(question, upto);
+                    self.has_a_word(question, state, upto);
+                    self.heard.insert(question);
                 }
             }
             Frame::GoesOn(others, upto) => {
@@ -2256,8 +2302,7 @@ impl Story {
                 self.log.push(format!("arrives: up to {upto}, others are {named:?}"));
                 for other in &others {
                     if self.asked.contains(&other.question) {
-                        self.had.insert(other.question, other.state);
-                        self.said.insert(other.question, upto);
+                        self.has_a_word(other.question, other.state, upto);
                     }
                 }
                 self.device.hears_of(others.into_iter().map(|other| (other.text, other.result)).collect(), upto).await;
@@ -2269,22 +2314,50 @@ impl Story {
                 assert!(first.2);
             }
         }
+        self.notes_what_is_told();
+    }
+
+    /// The device had a word on the question, as of this state and with this
+    /// number.
+    fn has_a_word(&mut self, question: Question, state: usize, upto: i64) {
+        self.had.insert(question, state);
+        self.said.insert(question, upto);
+        self.told.remove(&question);
+    }
+
+    /// An open question tells the others of the rows that its answer holds.
+    fn notes_what_is_told(&mut self) {
+        let answered = self.asked.iter().filter_map(|question| Some((question, *self.had.get(question)?)));
+        for (witness, state) in answered {
+            let held = witness.holds(&self.server.worlds[state]);
+            for question in self.asked.iter().filter(|question| witness.tells_of(question)) {
+                self.told.entry(*question).or_default().extend(held.iter().cloned());
+            }
+        }
+    }
+
+    /// The rows that other open questions tell this one of now.
+    fn told_now(&self, question: Question) -> BTreeSet<String> {
+        let others = self.heard.iter().filter(|other| other.tells_of(&question));
+        others.flat_map(|other| other.holds(&self.server.worlds[self.had[other]])).collect()
     }
 
     async fn is_asked(&mut self, question: Question) {
         self.device.reactor.subscribe(question.asks()).await;
         self.asked.insert(question);
+        // Its answer on disk may tell the others something, or they it.
+        self.notes_what_is_told();
         let text = self.device.text(&question.asks()).await;
         self.server.is_asked(&mut self.rng, question, text);
     }
 
     async fn a_screen_opens(&mut self) {
         let board = self.rng.of(&self.boards).unwrap_or(1);
-        let question = match self.rng.below(19) {
+        let question = match self.rng.below(20) {
             0..=1 => Question::Mine,
             2..=3 => Question::Page { most: self.rng.below(3) as usize + 1, last: self.rng.one_in(2) },
             4..=5 => Question::Made { most: self.rng.below(3) as usize + 1, last: self.rng.one_in(2) },
-            6 => Question::Every,
+            6 | 18 => Question::Every,
             7 => Question::OnBoards,
             8 => Question::Pinned,
             9 => Question::On(board),
@@ -2323,6 +2396,8 @@ impl Story {
         self.log.push(format!("a screen closes: {question:?}"));
         self.device.reactor.unsubscribe(&question.asks()).await;
         self.asked.remove(&question);
+        self.heard.remove(&question);
+        self.told.remove(&question);
         self.server.open.remove(&question);
     }
 
@@ -2353,6 +2428,8 @@ impl Story {
         self.server.wire.clear();
         self.server.open.clear();
         self.asked.clear();
+        self.heard.clear();
+        self.told.clear();
         self.device.durable.close().await;
         self.device = Device::offline(&self.path).await;
         let questions: Vec<Question> = std::mem::take(&mut self.screens).iter().map(|screen| screen.question).collect();
@@ -2381,6 +2458,13 @@ impl Story {
                 let here = question.shows(&by_its_facts);
                 for line in said.iter().filter(|line| here.contains(line)) {
                     assert!(shown.contains(line), "{question:?} lacks {line:?}: {shown:#?}");
+                }
+            }
+            // So is what another open question holds, and tells this one of.
+            if self.heard.contains(&question) && !question.is_bounded() {
+                let (here, told) = (question.shows(&by_its_facts), self.told_now(question));
+                for line in here.iter().filter(|line| !line.contains(": ") && told.contains(&row_of(line))) {
+                    assert!(shown.contains(line), "{question:?} is told of {line:?}: {shown:#?}");
                 }
             }
             // So is what this device did and nobody has answered.
@@ -2456,8 +2540,7 @@ impl Story {
     /// device than the last word on the question: the row is shown until the
     /// next one, whether it is so or not.
     async fn is_newer(&self, question: Question, line: &str) -> bool {
-        let root = line.split(' ').nth(1).and_then(|n| n.trim_end_matches(':').parse().ok()).expect("a row's number");
-        let root = if line.starts_with("board") { board(root) } else { note(root) };
+        let root = row_of(line);
         let (own, across) = question.decides();
         let mut newest = self.newest(&root, own).await;
         if let Some((link, there)) = across {
@@ -2477,12 +2560,13 @@ impl Story {
     }
 
     /// Each screen shows what the server's own answer holds: nothing more (but
-    /// for [`Question::may_keep`] and what is newer here than the last word on
-    /// it), nothing less, nothing older.
+    /// for [`Question::may_keep`], and what is newer here than the last word on
+    /// it or what another question told of since), nothing less, nothing older.
     ///
     /// Less it may show of what the server told nobody, when it does not look
     /// at each question for every change. But a row that the device knows
-    /// better of, by another question or from its own hand, is shown.
+    /// better of, by another question or from its own hand, is shown. So is
+    /// one that another open question tells of, wherever there is a place.
     async fn the_screens_show_what_is_so(&self) {
         let every: Vec<String> =
             self.notes.iter().map(|n| note(*n)).chain(self.boards.iter().map(|n| board(*n))).collect();
@@ -2495,11 +2579,13 @@ impl Story {
             let (all, last) = (shown.clone(), question.shows(&self.server.worlds[self.had[&question]]));
 
             let is_told = |line: &String| self.server.looks_for_all || last.contains(line);
+            let told_now = self.told_now(question);
             let mut too_many = Vec::new();
             for line in shown.iter().filter(|line| !right.contains(line)) {
                 // A page that a row went into unsaid holds the one before it.
                 let is_held = question.is_listed() && !self.server.looks_for_all && last.contains(line);
-                if is_held || self.is_newer(question, line).await {
+                let was_told_of = self.told.get(&question).is_some_and(|told| told.contains(&row_of(line)));
+                if is_held || was_told_of || self.is_newer(question, line).await {
                     too_many.push(line.clone());
                 }
             }
@@ -2512,7 +2598,10 @@ impl Story {
                 let every_page = if question.is_bounded() { Question::Mine } else { question };
                 let is_known = every_page.shows(&here).contains(line);
                 let is_unknown = !is_told(line) && !(is_known && self.is_newer(question, line).await);
-                if has_no_place || is_unknown {
+                let is_told_of = !line.contains(": ")
+                    && told_now.contains(&row_of(line))
+                    && screen.has_a_place_for(line, &self.server.worlds[self.server.now()]);
+                if (has_no_place || is_unknown) && !is_told_of {
                     lacks.push(line.clone());
                 }
             }
@@ -2574,7 +2663,7 @@ impl Story {
     }
 
     async fn goes_on(&mut self) {
-        match self.rng.below(24) {
+        match self.rng.below(25) {
             0..=5 => self.another_device_changes_something(),
             6..=8 => self.this_device_changes_something().await,
             9..=10 => self.the_server_answers_a_write().await,
@@ -2584,6 +2673,10 @@ impl Story {
             20..=22 => {
                 self.the_screens_hear().await;
                 self.the_screens_are_right().await;
+            }
+            23 => {
+                self.the_screens_hear_everything().await;
+                self.the_screens_missed_nothing().await;
             }
             _ if self.rng.one_in(4) => self.is_launched_again().await,
             _ => self.everything_is_said().await,
