@@ -25,8 +25,9 @@
 //! Several answers may speak of one entity, and so may this device's own
 //! writes. They arrive in any order, and the device has one row for them
 //! all. The server's transactions are the clock: an answer holds all of them
-//! up to one, a write was taken as one. Of each field the row says what the
-//! newest of them does:
+//! up to one, or each of its rows up to one of its own ([`ByRows`]), and a
+//! write was taken as one. Of each field the row says what the newest of them
+//! does:
 //!
 //! ```text
 //!   an answer up to 7:   text "a"  ─────────────╮
@@ -57,7 +58,7 @@
 //! along with each read by its value. So does which questions are open: one
 //! can tell of a row that another one's answer lacks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -69,9 +70,10 @@ use instant_core::value::Value as CoreValue;
 use tokio::sync::watch;
 
 use super::writes::AsOf;
-use super::{beneath, Attributes, PendingMutation, QuerySub, Reactor, ReactorState, Steps};
+use super::{beneath, Attributes, Followed, Heard, PendingMutation, QuerySub, Reactor, ReactorState, Steps};
 use crate::error::{ClientError, Result};
-use crate::persist::answered::{Answered, Asking, Contested, Due, Link, Open, Report, Spoken, Stands, Told, Word};
+use crate::persist::answered::{Answered, Asking, Contested, Due, KeptList, Link, Open};
+use crate::persist::answered::{Report, Spoken, Stands, Told, Word};
 use crate::persist::device::{name_of, Brought, Coverage, Follow, Kept, Leads, Rows, Scope};
 use crate::persist::laid::{Wait, Waiting};
 use crate::persist::Tx;
@@ -360,6 +362,7 @@ impl Speaker {
 pub(super) struct Gathered {
     speaker: Speaker,
     word: Word,
+    stands: Stands,
     removable: Vec<Eid>,
     /// What a write names is not removed, whoever lets go of it.
     waiting: Arc<Waiting>,
@@ -389,7 +392,7 @@ impl Gathered {
         };
         let mut changed = self.speaker.says(tx, diff, change, &removable)?;
         if let Some(asked) = &self.asked {
-            let told = tx.answered(key, answered, self.word, &self.waiting)?;
+            let told = tx.answered(key, answered, self.word, self.stands, &self.waiting)?;
             asked.over(tx);
             match told {
                 Told::Any => return Ok(self.changes.note_any()),
@@ -433,6 +436,7 @@ pub(super) fn gather(
     let ReactorState {
         catalogs,
         queries,
+        followed,
         device,
         beneath,
         ..
@@ -441,6 +445,7 @@ pub(super) fn gather(
     let attrs = catalogs.server()?;
     device.reads_by(attrs);
     let sub = queries.get(hash)?;
+    let stands = stands(followed, hash, sub);
     let store = sub.server_store.as_ref()?;
     let kept = (0..store.attr_count() as u32)
         .map(|sym| store.attr_is_stated(sym).then(|| device.name(attrs, store.attr_id(sym))).flatten())
@@ -449,16 +454,19 @@ pub(super) fn gather(
     let lists_all = word == Word::OfSome;
     let others = || answers(queries).filter(|(other, ..)| *other != hash);
     let every: Vec<&CompactStore> = others().map(|(.., store, _)| store).collect();
-    // An answer that has come further than this one is the newer, though
-    // this one came later.
-    let newer: Vec<&CompactStore> = others().filter(|(.., number)| *number > upto).map(|(.., store, _)| store).collect();
-    let is_held = |by: &[&CompactStore], id: &Eid| by.iter().any(|store| store.confirmed(id).is_some());
-    for (id, _) in says.upserted.iter().filter(|(id, _)| is_held(&newer, id)) {
+    // Who has a row from later than this is newer about it, though this came
+    // later.
+    let newer: Vec<(&QuerySub, &CompactStore)> =
+        others().filter(|(_, sub, ..)| sub.furthest() > upto).map(|(_, sub, store, _)| (sub, store)).collect();
+    let is_newer = |(sub, store): &(&QuerySub, &CompactStore), id: &Eid| {
+        sub.said_of(id).upto > upto && store.confirmed(id).is_some()
+    };
+    for (id, _) in says.upserted.iter().filter(|(id, _)| newer.iter().any(|other| is_newer(other, id))) {
         device.doubts.note(id, upto + 1);
     }
     let mut removable = Vec::new();
     for id in removed.iter().filter(|id| !store.has_entity(id)) {
-        if is_held(&every, id) {
+        if every.iter().any(|store| store.confirmed(id).is_some()) {
             // What this one said of it goes with it.
             device.doubts.note(id, upto);
         } else {
@@ -469,6 +477,7 @@ pub(super) fn gather(
     Some(Gathered {
         speaker: Speaker { kept, coverage, upto, since, leads: device.leads(), lists_all },
         word,
+        stands,
         removable,
         waiting,
         asked,
@@ -508,6 +517,78 @@ fn taken_since(s: &ReactorState, upto: i64) -> Arc<Waiting> {
 }
 
 // ---------------------------------------------------------------------------
+// How old a word about a row is
+// ---------------------------------------------------------------------------
+
+/// When something was said of a row: as of which transaction of the server's,
+/// and when it came here. The later of two such words is the newer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SaidAt {
+    pub(super) upto: i64,
+    came: Option<Instant>,
+}
+
+/// How old each row is in a result that the server does not tell of: it is
+/// asked for it no more, for the query is a list that its host keeps
+/// ([`super::followed`]), or it was not asked yet, and the result is the
+/// disk's.
+///
+/// The number of such a list goes on with the answers to its host's small
+/// questions. A row that changed and kept its stamp is told to none of them,
+/// and the list goes on without a word of it. So what it has of a row is as
+/// old as the answer that the row came with, and no newer with any frame.
+///
+/// The disk does not say which rows joined a list since it was answered
+/// whole. At a launch they count as old as the others.
+pub(super) struct ByRows {
+    /// Those that were joined to it since.
+    joined: HashMap<Eid, SaidAt>,
+    others: SaidAt,
+    /// No row is as of later than this.
+    furthest: i64,
+}
+
+impl QuerySub {
+    /// The server tells nothing of its rows from here on, until it answers
+    /// it whole. They are as of `upto`, unless they went by rows before.
+    pub(super) fn goes_by_rows(&mut self, upto: Option<i64>) {
+        let others = SaidAt { upto: upto.unwrap_or(0), came: self.last_refresh_at };
+        self.by_rows.get_or_insert_with(|| ByRows { joined: HashMap::new(), others, furthest: others.upto });
+    }
+
+    /// These rows were joined to it as another answer had them as of `upto`,
+    /// and those of `left` are in it no more.
+    pub(super) fn has_joined(&mut self, rows: &[Eid], left: &[Eid], upto: i64) {
+        let Some(by_rows) = &mut self.by_rows else { return };
+        let said = SaidAt { upto, came: Some(Instant::now()) };
+        by_rows.joined.extend(rows.iter().map(|id| (id.clone(), said)));
+        by_rows.furthest = by_rows.furthest.max(upto);
+        for id in left {
+            by_rows.joined.remove(id);
+        }
+    }
+
+    /// When the server said what this result has of a row.
+    pub(super) fn said_of(&self, id: &Eid) -> SaidAt {
+        match &self.by_rows {
+            Some(by_rows) => by_rows.joined.get(id).copied().unwrap_or(by_rows.others),
+            None => SaidAt { upto: self.processed_tx_id.unwrap_or(0), came: self.last_refresh_at },
+        }
+    }
+
+    /// It has no row from later than this.
+    fn furthest(&self) -> i64 {
+        self.by_rows.as_ref().map_or(self.processed_tx_id.unwrap_or(0), |by_rows| by_rows.furthest)
+    }
+
+    /// The server tells of each change in it, and says with every frame that
+    /// the rest of it stands.
+    pub(super) fn is_told_on(&self) -> bool {
+        self.served && self.by_rows.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rows in doubt
 // ---------------------------------------------------------------------------
 
@@ -525,7 +606,7 @@ fn hold(s: &mut ReactorState, from: i64, to: i64) {
         ..
     } = s;
     let Some(server) = catalogs.server() else { return };
-    let Some(furthest) = answers(queries).map(|(.., number)| number).max() else { return };
+    let Some(furthest) = answers(queries).map(|(_, sub, ..)| sub.furthest()).max() else { return };
     let attrs = catalogs.all();
     let is_meant = |taken: &i64| from < *taken && *taken <= to.min(furthest);
     let meant: Vec<(i64, Steps)> = pending_mutations
@@ -546,12 +627,13 @@ fn hold(s: &mut ReactorState, from: i64, to: i64) {
     if last.is_empty() {
         return;
     }
-    for (_, sub, store, number) in answers(queries) {
+    for (_, sub, store, _) in answers(queries) {
         let coverage = sub.coverage(server);
         for (id, steps) in &last {
             let Some((base, said)) = store.confirmed(id) else { continue };
+            let upto = sub.said_of(id).upto;
             let is_undone = |(taken, step): &&(i64, &[CoreValue])| {
-                *taken <= number && says_otherwise(base, said, &coverage, step, attrs)
+                *taken <= upto && says_otherwise(base, said, &coverage, step, attrs)
             };
             if let Some(from) = steps.iter().filter(is_undone).map(|(taken, _)| *taken).min() {
                 device.doubts.note(id, from);
@@ -610,27 +692,37 @@ fn says_otherwise(
     }
 }
 
-/// Let the open answers say the rows in doubt once more, the oldest first.
-/// Called at the end of each step that may have left one.
+/// Let the open answers say the rows in doubt once more, the oldest word
+/// first. Called at the end of each step that may have left one.
 ///
-/// Of two that have come to the same transaction, the one the server spoke of
-/// last is the newer: what it says otherwise is from a later one, which it
-/// holds already.
+/// Of two as of the same transaction, the one that came last is the newer:
+/// what it says otherwise is from a later one, which it holds already.
 ///
-/// A row stays in doubt for as long as a query the server serves holds it
-/// and has not come as far: what that one says of it now may be older than
-/// what the row says.
+/// A row stays in doubt for as long as an answer that goes on with every
+/// frame holds it and has not come as far: what that one says of it now may
+/// be older than what the row says.
 pub(super) fn restate(s: &mut ReactorState) {
     let doubts = std::mem::take(&mut *lock(&s.device.doubts.rows));
     if doubts.is_empty() {
         return;
     }
     let Some(durable) = s.writes.durable.clone() else { return };
-    let mut open: Vec<(i64, Option<Instant>, String)> =
-        answers(&s.queries).map(|(hash, sub, _, number)| (number, sub.last_refresh_at, hash.clone())).collect();
-    open.sort();
+    let mut due: Vec<(SaidAt, String, Vec<&Eid>)> = Vec::new();
+    for (hash, sub, store, _) in answers(&s.queries) {
+        let mut by_age: BTreeMap<SaidAt, Vec<&Eid>> = BTreeMap::new();
+        for (id, from) in doubts.iter().filter(|(id, _)| store.confirmed(id).is_some()) {
+            let said = sub.said_of(id);
+            if *from <= said.upto {
+                by_age.entry(said).or_default().push(id);
+            } else if sub.is_told_on() {
+                s.device.doubts.note(id, *from);
+            }
+        }
+        due.extend(by_age.into_iter().map(|(said, ids)| (said, hash.clone(), ids)));
+    }
+    due.sort_by(|(said, hash, _), (other, of, _)| (said, hash).cmp(&(other, of)));
     let mut again: Vec<(Speaker, CompactDiff)> = Vec::new();
-    for (upto, _, hash) in open {
+    for (SaidAt { upto, .. }, hash, ids) in due {
         let since = taken_since(s, upto);
         let ReactorState {
             catalogs,
@@ -641,14 +733,7 @@ pub(super) fn restate(s: &mut ReactorState) {
         let Some(attrs) = catalogs.server() else { continue };
         let Some(sub) = queries.get(&hash) else { continue };
         let Some(store) = &sub.server_store else { continue };
-        let (due, early): (Vec<_>, Vec<_>) = doubts.iter().partition(|(_, from)| **from <= upto);
-        for (id, from) in early.into_iter().filter(|(id, _)| sub.served && store.confirmed(id).is_some()) {
-            device.doubts.note(id, *from);
-        }
-        let diff = store.restated(due.into_iter().map(|(id, _)| id));
-        if diff.is_empty() {
-            continue;
-        }
+        let diff = store.restated(ids);
         device.reads_by(attrs);
         let kept = diff.attr_ids().iter().map(|id| device.name(attrs, id)).collect();
         let coverage = sub.coverage(attrs);
@@ -679,13 +764,14 @@ pub(super) fn restate(s: &mut ReactorState) {
 /// Nobody here asks the query `hash` any more. What it said last of a row
 /// may be newer than what the other open answers say. Once the server has
 /// gone on as far with those and says that they stand, they are the newer.
+/// It says so of none that goes by rows.
 pub(super) fn closes(s: &ReactorState, hash: &str) {
-    let Some((.., closing, upto)) = answers(&s.queries).find(|(asked, ..)| *asked == hash) else { return };
-    for (.., store, number) in answers(&s.queries).filter(|(other, sub, ..)| *other != hash && sub.served) {
+    let Some((_, sub, closing, _)) = answers(&s.queries).find(|(asked, ..)| *asked == hash) else { return };
+    for (.., store, number) in answers(&s.queries).filter(|(other, sub, ..)| *other != hash && sub.is_told_on()) {
         let closing_is_less = closing.entity_count() < store.entity_count();
         let (less, more) = if closing_is_less { (closing, store) } else { (store, closing) };
         for (id, _) in less.entities().filter(|(id, _)| more.has_entity(id)) {
-            s.device.doubts.note(id, upto.max(number + 1));
+            s.device.doubts.note(id, sub.said_of(id).upto.max(number + 1));
         }
     }
 }
@@ -928,6 +1014,13 @@ pub(super) fn went_on(s: &mut ReactorState, from: i64, upto: i64, is_moved: impl
         s.device.doubts.held_to = held_to.max(upto);
     }
     restate(s);
+    stand(s, is_moved);
+}
+
+/// The answers to the queries that `is_moved` picks, of those the server
+/// serves, stand until later than they did, or their host has counted them.
+/// Look again at what a host was shown beside them.
+pub(super) fn stand(s: &ReactorState, is_moved: impl Fn(&str) -> bool) {
     let Some(durable) = &s.writes.durable else { return };
     let asked = &s.device.asked;
     // A read that is still to run may show more than is known here.
@@ -944,8 +1037,8 @@ pub(super) fn went_on(s: &mut ReactorState, from: i64, upto: i64, is_moved: impl
         };
         let served = s.queries.iter().filter(|(key, sub)| sub.served && is_moved(key));
         let looked_at = served.filter_map(|(key, sub)| {
-            let stands = stands(s, key, sub).filter(|stands| is_due(key, *stands))?;
-            Some((key.clone(), sub.on_disk.as_of(Some(stands))))
+            let stands = stands(&s.followed, key, sub);
+            is_due(key, stands).then(|| (key.clone(), sub.on_disk.as_of(stands)))
         });
         looked_at.collect()
     };
@@ -956,8 +1049,7 @@ pub(super) fn went_on(s: &mut ReactorState, from: i64, upto: i64, is_moved: impl
     let (changes, to_note) = (s.device.changes.clone(), s.device.to_note.clone());
     // Sent here.
     drop(durable.begin_read(move |tx| {
-        let moved: Vec<(String, Stands)> =
-            moved.into_iter().filter_map(|(key, as_of)| Some((key, as_of.now()?))).collect();
+        let moved: Vec<(String, Stands)> = moved.into_iter().map(|(key, as_of)| (key, as_of.now())).collect();
         let told = tx.went_on(&moved, &waiting);
         judging.over(tx);
         changes.tell(told?);
@@ -1003,9 +1095,10 @@ pub(super) fn spoke(s: &ReactorState, keys: &[String], report: Report) {
 fn open_now(s: &ReactorState) -> Vec<(Open, AsOf)> {
     let Some(attrs) = s.catalogs.stated() else { return Vec::new() };
     let open = |(key, sub): (&String, &QuerySub)| {
-        let is_told_on = sub.served && !s.followed.stands_by(key);
-        let open = Open { key: Arc::from(key.as_str()), says: sub.coverage(attrs), stands: None, is_told_on };
-        (open, sub.on_disk.as_of(stands(s, key, sub)))
+        let stands = stands(&s.followed, key, sub);
+        let (says, is_told_on) = (sub.coverage(attrs), sub.is_told_on());
+        let open = Open { key: Arc::from(key.as_str()), says, stands, is_told_on };
+        (open, sub.on_disk.as_of(stands))
     };
     s.queries.iter().map(open).collect()
 }
@@ -1015,10 +1108,11 @@ fn as_they_stand(open: Vec<(Open, AsOf)>) -> Arc<Vec<Open>> {
     Arc::new(open.into_iter().map(|(open, as_of)| Open { stands: as_of.now(), ..open }).collect())
 }
 
-/// How far the server had got when it last said that the answer to a query
-/// stands.
-fn stands(s: &ReactorState, hash: &str, sub: &QuerySub) -> Option<Stands> {
-    Some(Stands { upto: sub.heard.stands?, by_count: s.followed.stands_by(hash) })
+/// How far the server has got with the answer to a query.
+fn stands(followed: &Followed, hash: &str, sub: &QuerySub) -> Stands {
+    let Heard { whole, said, stands } = sub.heard;
+    let kept = followed.stands_by(hash).then_some(KeptList { counted: said, whole });
+    Stands { upto: stands, kept }
 }
 
 /// The namespaces a scope reaches, each with whether the answer to its
@@ -1154,7 +1248,7 @@ impl Reactor {
                 }
             }
             // How far the server had got with each question as this is sent.
-            let as_of = |key: &String| s.queries.get(key).map(|sub| sub.on_disk.as_of(stands(&s, key, sub)));
+            let as_of = |key: &String| s.queries.get(key).map(|sub| sub.on_disk.as_of(stands(&s.followed, key, sub)));
             let asked: Vec<(String, Option<AsOf>)> =
                 read.asked().into_iter().map(|key| (key.clone(), as_of(&key))).collect();
             let open = if asked.is_empty() { Vec::new() } else { open_now(&s) };
@@ -1170,15 +1264,16 @@ impl Reactor {
             };
             let (spaces, links) = reach.map_or((None, Vec::new()), |(spaces, links)| (Some(spaces), links));
             durable.begin_read(move |tx| {
-                let asked: Vec<(String, Option<Stands>)> =
-                    asked.into_iter().map(|(key, as_of)| (key, as_of.and_then(|as_of| as_of.now()))).collect();
+                let now = |as_of: Option<AsOf>| as_of.map(|as_of| as_of.now()).unwrap_or_default();
+                let asked: Vec<(String, Stands)> =
+                    asked.into_iter().map(|(key, as_of)| (key, now(as_of))).collect();
                 let open = as_they_stand(open);
                 let rows = match &read {
                     Read::Entities { ids, fields, .. } => {
                         tx.device_entities_for(ids, fields.as_deref(), &asked, &open, &waiting)
                     }
                     Read::Scope(scope) => {
-                        let stands = asked.first().and_then(|(_, stands)| *stands);
+                        let stands = asked.first().map(|(_, stands)| *stands).unwrap_or_default();
                         tx.device_read_for(scope, &Asking { stands, spaces, links, open }, &waiting)
                     }
                 };

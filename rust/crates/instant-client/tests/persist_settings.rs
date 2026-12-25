@@ -145,6 +145,7 @@ fn an_entity_of_two_kilobytes_is_read_from_one_page() {
         query: "{}".into(),
         version: Some(1),
         processed_tx_id: None,
+        whole_tx_id: None,
         page_info: None,
         aggregate: None,
     };

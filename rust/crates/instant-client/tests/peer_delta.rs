@@ -39,6 +39,7 @@ fn meta(version: i64) -> QueryMeta {
         query: r#"{"lines":{}}"#.to_string(),
         version: Some(version),
         processed_tx_id: Some(1),
+        whole_tx_id: None,
         page_info: None,
         aggregate: None,
     }

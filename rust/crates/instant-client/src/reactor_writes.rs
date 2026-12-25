@@ -2606,9 +2606,17 @@ enum Standing {
 #[derive(Default)]
 pub(super) struct OnDisk {
     standing: Arc<Mutex<Standing>>,
-    /// The version and the processed tx id last sent to the disk, so that a
-    /// result restated with nothing new sends nothing.
-    sent: Option<(Option<i64>, Option<i64>)>,
+    /// The numbers last sent to the disk, so that a result restated with
+    /// nothing new sends nothing.
+    sent: Option<Numbers>,
+}
+
+/// As of when a result is what it is ([`QueryMeta`]).
+#[derive(Clone, Copy, PartialEq)]
+struct Numbers {
+    version: Option<i64>,
+    processed_tx_id: Option<i64>,
+    whole_tx_id: Option<i64>,
 }
 
 impl OnDisk {
@@ -2621,7 +2629,7 @@ impl OnDisk {
 
     /// For a read sent now: how far the server has said that its answer
     /// `stands`.
-    pub(super) fn as_of(&self, stands: Option<Stands>) -> AsOf {
+    pub(super) fn as_of(&self, stands: Stands) -> AsOf {
         AsOf { standing: self.standing.clone(), stands }
     }
 }
@@ -2629,15 +2637,18 @@ impl OnDisk {
 /// How far the server had got with a query when a read was sent.
 pub(super) struct AsOf {
     standing: Arc<Mutex<Standing>>,
-    stands: Option<Stands>,
+    stands: Stands,
 }
 
 impl AsOf {
     /// Asked on the store's thread, behind every job sent before the read.
-    /// `None` when one of those could not be written: the rows on disk are
-    /// an earlier answer's, and so is the number beside them.
-    pub(super) fn now(&self) -> Option<Stands> {
-        self.stands.filter(|_| matches!(*of(&self.standing), Standing::InStep))
+    /// When one of those could not be written, the rows on disk are an earlier
+    /// answer's, and so is the number beside them.
+    pub(super) fn now(&self) -> Stands {
+        match *of(&self.standing) {
+            Standing::InStep => self.stands,
+            _ => self.stands.of_an_earlier_answer(),
+        }
     }
 }
 
@@ -2740,7 +2751,10 @@ pub(super) fn base_changed(s: &mut ReactorState, hash: &str, diff: Option<Compac
 pub(super) struct Join {
     /// They hold everything up to this transaction. The query itself has come
     /// no further than it had.
-    pub(super) upto: Option<i64>,
+    pub(super) upto: i64,
+    /// They themselves, also those that the base held so already. The device
+    /// may have been told something else of one since.
+    pub(super) rows: Vec<Eid>,
     /// What the host keeps, by name, in the same transaction as the rows.
     pub(super) notes: Vec<(String, String)>,
 }
@@ -2782,10 +2796,16 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
     // Written as it is, or gone along with all there is.
     let (patch, change) = if in_step { (diff, None) } else { (None, diff) };
     let base = s.queries.get(hash).and_then(|sub| sub.server_store.as_ref());
-    let whole = base.filter(|_| asked || patch.is_none()).map(|base| base.whole());
+    let is_whole = asked || patch.is_none();
+    // What was said again beside what changed.
+    let said = base.and_then(|base| match &join {
+        _ if is_whole => Some(base.whole()),
+        Some(join) => Some(base.restated(&join.rows)),
+        None => None,
+    });
     // The device's one copy of every entity takes the same change, in the
     // same transaction as the query's own rows.
-    let Some(says) = whole.as_ref().or(patch.as_ref()) else { return };
+    let Some(says) = said.as_ref().or(patch.as_ref()) else { return };
     // What it says it says as of its own number, also when frames about
     // other queries were ahead of that.
     let come_to = s.queries.get(hash).and_then(|sub| sub.heard.said).unwrap_or(0);
@@ -2794,12 +2814,14 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
         None if asked => Word::First,
         None => Word::Next,
     };
+    let upto = join.as_ref().filter(|_| !is_whole).map_or(come_to, |join| join.upto);
     let join = join.unwrap_or_default();
-    let upto = join.upto.filter(|_| whole.is_none()).unwrap_or(come_to);
     let device = super::device_rt::gather(s, hash, says, &left, upto, word);
     let Some(durable) = &s.writes.durable else { return };
     let Some(sub) = s.queries.get_mut(hash) else { return };
     let (version, processed_tx_id) = (sub.version, sub.heard.said);
+    let whole_tx_id = sub.heard.whole.filter(|_| sub.heard.whole != processed_tx_id);
+    let now = Numbers { version, processed_tx_id, whole_tx_id };
     let lost = {
         let standing = standing.clone();
         move || {
@@ -2813,13 +2835,11 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
     let key = hash.to_string();
 
     if let Some(diff) = patch {
-        let is_kept = diff.is_empty()
-            && sub.on_disk.sent == Some((version, processed_tx_id))
-            && !sub.beside_is_unsaved();
-        if is_kept && !asked {
+        let is_kept = diff.is_empty() && sub.on_disk.sent == Some(now) && !sub.beside_is_unsaved();
+        if is_kept && !asked && join.rows.is_empty() {
             return;
         }
-        sub.on_disk.sent = Some((version, processed_tx_id));
+        let before = sub.on_disk.sent.replace(now);
         // The page info and aggregate, when they changed with the rows.
         let beside = sub.beside_to_save();
         durable.submit_or(
@@ -2829,13 +2849,16 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
                     let rows = EncodedDiff::of(&diff);
                     tx.patch_query(&key, version, processed_tx_id, rows.removed(), rows.upserted())?;
                 }
+                if before.is_none_or(|before| before.whole_tx_id != whole_tx_id) {
+                    tx.set_query_whole(&key, whole_tx_id)?;
+                }
                 if let Some((page_info, aggregate)) = &beside {
                     tx.set_query_beside(&key, page_info.as_deref(), aggregate.as_deref())?;
                 }
                 // Behind all the answer says: what a host is shown is held
                 // to it.
                 if let Some(device) = &device {
-                    let says = whole.as_ref().unwrap_or(&diff);
+                    let says = said.as_ref().unwrap_or(&diff);
                     device.take(tx, &key, says, Some(&diff), &Answered::Changed(&diff))?;
                 }
                 join.keep_notes(tx)
@@ -2846,17 +2869,18 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
     }
 
     // The disk does not hold this base: write all of it.
-    let Some(whole) = whole else { return };
+    let Some(whole) = said else { return };
     let (page_info, aggregate) = sub.beside_text();
     sub.beside_saved();
     let meta = QueryMeta {
         query: sub.query.to_string(),
         version,
         processed_tx_id,
+        whole_tx_id,
         page_info,
         aggregate,
     };
-    sub.on_disk.sent = Some((version, processed_tx_id));
+    sub.on_disk.sent = Some(now);
     *of(&standing) = Standing::InStep;
     let subscribed: Vec<String> = s.queries.keys().cloned().collect();
     let keep = durable.results_kept();
@@ -2956,17 +2980,20 @@ pub(super) fn show_stored(s: &mut ReactorState, hash: &str, stored: Stored) {
     // no refresh counted. They do say how far the server had got.
     if let Some(ptx) = meta.processed_tx_id {
         sub.heard.said = sub.heard.said.or(Some(ptx));
+        sub.heard.whole = sub.heard.whole.or(meta.whole_tx_id).or(Some(ptx));
         if sub.processed_tx_id.is_none_or(|current| ptx > current) {
             sub.processed_tx_id = Some(ptx);
         }
     }
+    sub.goes_by_rows(sub.heard.whole);
     // The base is the disk's rows, unless some could not be taken as they
     // are: then the next result is written whole.
     *of(&sub.on_disk.standing) = if loaded.whole() { Standing::InStep } else { Standing::Behind(Vec::new()) };
     // And the disk holds the version and the transaction it was last told:
     // a first answer that restates the rows at the same two writes nothing.
     if loaded.whole() {
-        sub.on_disk.sent = Some((meta.version, meta.processed_tx_id));
+        let QueryMeta { version, processed_tx_id, whole_tx_id, .. } = meta;
+        sub.on_disk.sent = Some(Numbers { version, processed_tx_id, whole_tx_id });
     }
     let opened = [hash.to_string()];
     super::device_rt::spoke(s, &opened, Report::Opened);

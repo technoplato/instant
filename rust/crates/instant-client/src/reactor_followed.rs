@@ -19,9 +19,14 @@
 //!   the next frame is taken only when the host is done with the last
 //!   ([`Reactor::lists_heard`]). So a row is never joined over a newer one.
 //!   This device's own writes, and whatever else it sends, go on meanwhile.
-//! - **Numbers.** A list that stands by holds every transaction of the
-//!   server's up to its number, as any answer does. When nothing is left to
-//!   do about a frame it goes on to the lowest number of its questions.
+//! - **Numbers.** When nothing is left to do about a frame, a list that
+//!   stands by goes on to the lowest number of its questions: what they were
+//!   told until then is in it. They need not be told of a change that left a
+//!   row's stamp alone. So what the list has of a row is as old as the answer
+//!   that the row came with ([`device_rt::ByRows`]).
+//! - **Counts.** Of a row that the list lacks no such number says anything:
+//!   none of the questions need have been told of it. Its host does, once it
+//!   has compared the rows here with the server's ([`Reactor::is_counted`]).
 //! - **This device's writes.** One that the server took stays over the list
 //!   until the list has come to it. That is after the host heard of it
 //!   ([`ListWord::Saved`]) and joined its rows.
@@ -120,7 +125,7 @@ pub struct Join {
 pub enum Joined {
     /// The list holds the rows as they were said, and shows them.
     Here,
-    /// It held them so already. Nothing was written.
+    /// It held them so already. The host's notes were not kept.
     NothingNew,
     /// This device holds no answer of the list. Nothing was joined, and it
     /// has to be asked for whole.
@@ -134,6 +139,9 @@ pub enum Joined {
 pub(super) struct List {
     /// The server is not asked for it.
     stands_by: bool,
+    /// Its host counted it last as of this ([`Reactor::is_counted`]). `None`
+    /// when it did not since the server was last asked for all of it.
+    counted: Option<i64>,
     /// The table whose rows it lists.
     table: String,
     /// The field that every change of a row moves.
@@ -271,26 +279,32 @@ pub(super) async fn lists_go_on(cx: &SessionCtx<'_>) {
 
 /// Each list that stands by, and is as the server had it, now holds all that
 /// the answers to its questions do. It goes on to the lowest of their
-/// numbers, once each has one, and lets go of the writes that it passes.
+/// numbers, once each has one, and lets go of the writes that it passes. What
+/// its host said of the rows that it lacks counts from here on.
 fn go_on(cx: &SessionCtx<'_>, s: &mut ReactorState) {
     let ReactorState { followed, queries, .. } = &mut *s;
-    let mut moved: Vec<String> = Vec::new();
+    let (mut moved, mut counted) = (Vec::new(), Vec::new());
     let (mut from, mut to) = (i64::MAX, i64::MIN);
-    for (hash, _) in followed.lists.iter().filter(|(_, list)| list.stands_by) {
+    for (hash, list) in followed.lists.iter().filter(|(_, list)| list.stands_by) {
         let Some(number) = followed.all_answered_up_to(hash) else { continue };
         let Some(sub) = queries.get_mut(hash).filter(|sub| sub.served) else { continue };
+        if sub.heard.goes_by(list.counted) {
+            counted.push(hash.clone());
+        }
         let held = sub.processed_tx_id.unwrap_or(0);
         if held < number || sub.heard.stands < Some(number) {
             sub.processed_tx_id = Some(held.max(number));
-            sub.heard = Heard::a_word(number);
+            sub.heard.stands = sub.heard.stands.max(Some(number));
             (from, to) = (from.min(held), to.max(number));
             moved.push(hash.clone());
         }
     }
     if !moved.is_empty() {
-        device_rt::went_on(s, from, to, |hash| moved.iter().any(|moved| moved == hash));
-        device_rt::spoke(s, &moved, Report::OfAll);
+        device_rt::went_on(s, from, to, |hash| moved.iter().chain(&counted).any(|news| news == hash));
+    } else if !counted.is_empty() {
+        device_rt::stand(s, |hash| counted.iter().any(|counted| counted == hash));
     }
+    device_rt::spoke(s, &counted, Report::OfAll);
     // A list may have become current, or shown what a write says.
     writes::twice::the_rows_came(cx, s);
     if moved.is_empty() {
@@ -312,7 +326,7 @@ impl List {
     fn of(query: &Value, stamp: &str, stands_by: bool) -> Option<List> {
         let mut tables = query.as_object()?.keys().filter(|key| !key.starts_with("$$"));
         let table = tables.next().filter(|_| tables.next().is_none())?.clone();
-        Some(List { stands_by, table, stamp: stamp.to_owned() })
+        Some(List { stands_by, counted: None, table, stamp: stamp.to_owned() })
     }
 }
 
@@ -494,7 +508,8 @@ impl ReactorState {
         let is_open = self.queries.contains_key(hash);
         // The server is asked for one that is open, unless it stood by.
         let stood_by = if is_open { self.followed.stands_by(hash) } else { stands_by };
-        self.followed.lists.insert(hash.to_owned(), List { stands_by: stood_by, ..list });
+        let counted = self.followed.lists.get(hash).and_then(|list| list.counted);
+        self.followed.lists.insert(hash.to_owned(), List { stands_by: stood_by, counted, ..list });
         match (stood_by, stands_by) {
             (false, true) => self.puts_by(hash).into_iter().collect(),
             (true, false) => self.asks_for_all_of(hash),
@@ -506,6 +521,8 @@ impl ReactorState {
     fn asks_for_all_of(&mut self, hash: &str) -> Vec<Outgoing> {
         let Some(list) = self.followed.lists.get_mut(hash) else { return Vec::new() };
         list.stands_by = false;
+        // The server that answers can be behind the one it was counted by.
+        list.counted = None;
         self.asks_whole(hash)
     }
 
@@ -514,8 +531,7 @@ impl ReactorState {
         let list = self.followed.lists.get_mut(hash).filter(|list| !list.stands_by)?;
         list.stands_by = true;
         let sub = self.queries.get_mut(hash)?;
-        // From its last whole answer on its host counts.
-        sub.heard.stands = sub.heard.stands.and(sub.heard.said);
+        sub.goes_by_rows(sub.heard.stands);
         sub.goes_out();
         sub.given_up = None;
         let query = sub.query.clone();
@@ -551,8 +567,10 @@ impl ReactorState {
 }
 
 impl QuerySub {
-    /// It is as the server has it, by the word of who keeps it.
+    /// It is as the server has it, by the word of who keeps it. The server
+    /// itself says nothing of it.
     fn is_current(&mut self) {
+        self.goes_by_rows(None);
         self.served = true;
         self.failing = None;
         self.refreshes += 1;
@@ -641,8 +659,9 @@ pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>
 /// something else of the row, in a field of one value, under a stamp that is
 /// as late. But for two:
 ///
-/// - An answer with a higher number is newer. The device shows the row as it
-///   says, whatever the list holds, and the list is still told of the change.
+/// - What an answer has of the row as of a higher number is newer. The device
+///   shows the row as it says, whatever the list holds, and the list is still
+///   told of the change.
 /// - What the list held until now is older than its next word, whoever says
 ///   the same. A device whose clock is behind gives a row an earlier stamp
 ///   than it had.
@@ -667,7 +686,7 @@ fn contradicted(
         let Some((_, stamped)) = word.iter().find(|(attr, _)| *attr == stamp) else { continue };
         let contradicts = |sub: &QuerySub| {
             let Some(store) = &sub.server_store else { return false };
-            sub.processed_tx_id.unwrap_or(0) <= upto
+            sub.said_of(id).upto <= upto
                 && says(store, id, stamp).is_some_and(|its| its >= stamped)
                 && word.iter().any(|(attr, value)| {
                     says(store, id, attr)
@@ -814,14 +833,34 @@ impl Reactor {
     /// How far the server had got says less. It tells a question nothing of a
     /// row that comes to meet one of its later conditions, and a host that asks
     /// by a stamp hears of no change that left it alone.
-    pub async fn is_counted(&self, _list: &str, _upto: i64) {}
+    ///
+    /// It counts once the host is done with all that it was told, and the
+    /// server with all that is asked beside the list. A save of this device's
+    /// may be on its way there.
+    pub async fn is_counted(&self, list: &str, upto: i64) {
+        let mut s = self.state.write().await;
+        let ReactorState { followed, queries, .. } = &mut *s;
+        let Some(kept) = followed.lists.get_mut(list).filter(|list| list.stands_by) else { return };
+        kept.counted = kept.counted.max(Some(upto));
+        let counted = kept.counted;
+        if self.ear.is_owed() || !followed.words.is_empty() || followed.all_answered_up_to(list).is_none() {
+            return;
+        }
+        let Some(sub) = queries.get_mut(list).filter(|sub| sub.served) else { return };
+        if sub.heard.goes_by(counted) {
+            device_rt::stand(&s, |hash| hash == list);
+            device_rt::spoke(&s, &[list.to_owned()], Report::OfAll);
+        }
+    }
 
     /// Have a list hold the rows `rows` as `said` says them, each whole in
     /// the place of what it held of it, and hold those of `leaving` no more.
     /// A row of `rows` that is not in the answer is held no more either. The
     /// list's other rows stay as they are, whatever is said of them.
     ///
-    /// The answer has to say of a row all that the list shows of it.
+    /// The answer has to say of a row all that the list shows of it. What it
+    /// says is said to every other screen too, also when the list held the
+    /// row so already.
     ///
     /// `decided` are rows that stayed out before ([`Join::left_out`]) and
     /// were asked for by their ids since.
@@ -865,13 +904,16 @@ impl Reactor {
             let left = rows.difference(&has).chain(&leaving).cloned().collect();
             OfSome { upto, joined: has.into_iter().collect(), left }
         };
+        let upto = upto.or(sub.heard.said).unwrap_or(0);
+        sub.has_joined(&of_some.joined, &of_some.left, upto);
         let is_new = !diff.is_empty();
         if is_new {
             // The server gave no answer that is as this one is now.
             sub.version = None;
-            writes::base_joined(s, list, diff, writes::Join { upto, notes });
-            device_rt::restate(s);
         }
+        let (rows, notes) = (of_some.joined.clone(), if is_new { notes } else { Vec::new() });
+        writes::base_joined(s, list, diff, writes::Join { upto, rows, notes });
+        device_rt::restate(s);
         let list = [list.to_owned()];
         device_rt::spoke(s, &list, Report::OfSome(of_some));
         Self::recompute_queries(s, &list);

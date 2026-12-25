@@ -81,8 +81,12 @@
 //! question, and is named to nobody then. A host reads it for the rows it is
 //! handed by their ids ([`Asked::shown`]).
 //!
-//! A list that its host keeps by questions of its own has one number for all
-//! of this, the host's count ([`Stands`]).
+//! A list that its host keeps by questions of its own is held to what the host
+//! says ([`KeptList`]). No frame says anything of a row that such a list lacks: a
+//! host that asks what changed since hears of no change that left the row's
+//! stamp as it was. What it says is its count, and that is of the rows of the
+//! list. By 6 and 7, and by what is asked for there, the list is as new as its
+//! last whole answer: nobody counted what lies under its rows since.
 //!
 //! What came by 2 to 7 may have to go when the server says more, and no row
 //! of it changes then. So the store remembers what it handed over beside an
@@ -129,9 +133,7 @@ const QUESTIONS: usize = 1_024;
 /// not.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Asking {
-    /// `None` when the server has said nothing of the question since it was
-    /// opened: its answer is as the store has it.
-    pub stands: Option<Stands>,
+    pub stands: Stands,
     /// The namespaces the question reaches. `None` when a link leads to one
     /// that is not known.
     pub spaces: Option<HashMap<Arc<str>, Spoken>>,
@@ -141,14 +143,43 @@ pub(crate) struct Asking {
     pub open: Arc<Vec<Open>>,
 }
 
-/// How far the server had got when it last said that an answer stands. It
-/// goes on without the answer's changing, and is not written then.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// How far the server has got with an answer. It goes on without the answer's
+/// changing, and is not written then.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Stands {
-    pub upto: i64,
-    /// The host of a list says so ([`crate::Reactor::follow`]), once it has
-    /// looked at all that changed until then. The answer lacks none of that.
-    pub by_count: bool,
+    /// The server last said as of this that the answer stands. `None` when it
+    /// said nothing of the question since that was opened: the answer is as
+    /// the store has it.
+    pub upto: Option<i64>,
+    /// `None` for an answer that the server goes on with.
+    pub kept: Option<KeptList>,
+}
+
+/// How far a list has come that its host keeps ([`crate::Reactor::follow`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct KeptList {
+    /// It has the rows that the server's list had as of this, by the host's
+    /// last count or by the last whole answer. `None` when that is as the
+    /// store has it.
+    pub counted: Option<i64>,
+    /// The last whole answer is as of this. What lies under the rows was not
+    /// told of all of them since. `None` when that is as the store has it.
+    pub whole: Option<i64>,
+}
+
+impl Stands {
+    /// The store holds an earlier answer than the one this is about, and the
+    /// number of that one.
+    pub(crate) fn of_an_earlier_answer(self) -> Stands {
+        Stands { upto: None, kept: self.kept.map(|_| KeptList::default()) }
+    }
+
+    /// As of when the answer says how each entity in it is, when the server
+    /// does not tell it their changes. `None` when that is as the store has
+    /// it.
+    fn of_each(self) -> Option<i64> {
+        self.kept.map_or(self.upto, |list| list.counted)
+    }
 }
 
 /// A link that a question leads across.
@@ -230,11 +261,12 @@ enum Until {
 }
 
 impl Until {
-    fn has_come(self, stands: Stands) -> bool {
+    fn has_come(self, Stands { upto, kept }: Stands) -> bool {
+        let counted = kept.and_then(|list| list.counted);
         match self {
-            Until::Stands(number) => number <= stands.upto,
-            Until::Says(number) => stands.by_count && number <= stands.upto,
-            Until::Told(said) => stands.by_count && said < stands.upto,
+            Until::Stands(number) => upto.is_some_and(|upto| number <= upto),
+            Until::Says(number) => counted.is_some_and(|counted| number <= counted),
+            Until::Told(said) => counted.is_some_and(|counted| said < counted),
             Until::Another => false,
         }
     }
@@ -506,14 +538,34 @@ impl Beside {
 /// The server's last answer to a question, as the store holds it.
 struct Answer {
     members: Members,
-    /// The question's own last word holds every transaction up to this.
+    /// The question's own last word, or the last count of its host, holds
+    /// every transaction up to this.
     said: i64,
     /// The answer stands as of this.
     upto: i64,
+    /// Of a list that its host keeps, or kept until it was closed: what lies
+    /// under its rows it holds as of this.
+    under: Option<i64>,
     /// The server spoke of it since it was opened: it is not only what the
     /// store holds of it.
     is_heard: bool,
     cut: Option<Cut>,
+}
+
+/// The last word on an entity that an answer lacks.
+#[derive(Clone, Copy)]
+struct LastWord {
+    /// On what the device has of it.
+    said: i64,
+    /// On what the device has not.
+    stands: i64,
+}
+
+impl LastWord {
+    /// One of this number was about the entity alone.
+    fn or(self, left: i64) -> LastWord {
+        LastWord { said: self.said.max(left), stands: self.stands.max(left) }
+    }
 }
 
 /// The entities that an answer holds.
@@ -556,6 +608,11 @@ impl Members {
 }
 
 impl Answer {
+    /// On an entity that the question asks for by itself.
+    fn last_word(&self) -> LastWord {
+        LastWord { said: self.said, stands: self.upto }
+    }
+
     /// Whether an entity the answer does not hold, and no write touches, may
     /// be shown, and until when.
     fn allows(
@@ -575,7 +632,7 @@ impl Answer {
                 }
                 let decides = question.decides(tx, laid.attrs(), self.members.q_id)?;
                 let left = question.outside.get(id).copied().unwrap_or(i64::MIN);
-                self.decided_since(tx, laid, question, id, &decides.itself, left)?
+                self.decided_since(tx, laid, question, id, &decides.itself, self.last_word().or(left))?
             }
             Way::Links(from) => {
                 let mut until = None;
@@ -605,20 +662,41 @@ impl Answer {
         id: &Eid,
         via: &Via,
     ) -> Result<Option<Until>> {
+        match self.under {
+            None => self.linked_after(tx, laid, question, id, via, self.last_word()),
+            Some(whole) => {
+                let whole = LastWord { said: whole, stands: whole };
+                let until = self.linked_after(tx, laid, question, id, via, whole)?;
+                // No count and no frame says more of it.
+                Ok(until.map(|_| Until::Another))
+            }
+        }
+    }
+
+    /// The same, when this was the `last` word on what lies there.
+    fn linked_after(
+        &self,
+        tx: &mut Tx<'_>,
+        laid: &Laid,
+        question: &mut Question,
+        id: &Eid,
+        via: &Via,
+        last: LastWord,
+    ) -> Result<Option<Until>> {
         let (holder, to) = if via.reverse { (id, &via.from) } else { (&via.from, id) };
         let mut newest = tx.device_number(holder)?;
         if laid.gives(holder, to) {
-            newest = self.upto.saturating_add(1);
-        } else if newest > self.upto {
+            newest = last.stands.saturating_add(1);
+        } else if newest > last.stands {
             // Something of the row is newer: the link, or something else.
             let (_, told) = tx.device_told(holder, &[&via.link])?;
             newest = told[0].unwrap_or(newest);
         }
-        if newest > self.upto {
+        if newest > last.stands {
             return Ok(Some(Until::Stands(newest)));
         }
         for decides in question.decides(tx, laid.attrs(), self.members.q_id)?.across(&via.link, via.reverse) {
-            let until = self.decided_since(tx, laid, question, id, &decides, i64::MIN)?;
+            let until = self.decided_since(tx, laid, question, id, &decides, last)?;
             if until.is_some() {
                 return Ok(until);
             }
@@ -628,8 +706,8 @@ impl Answer {
     }
 
     /// Until when an entity that the answer lacks may be shown for what
-    /// `decides` about it. It `left` by a word of this number about it alone.
-    /// `None` when the answer has the last word on all of that.
+    /// `decides` about it. `None` when this `last` word was later than all of
+    /// that.
     fn decided_since(
         &self,
         tx: &mut Tx<'_>,
@@ -637,9 +715,8 @@ impl Answer {
         question: &mut Question,
         id: &Eid,
         decides: &Decides,
-        left: i64,
+        LastWord { said, stands }: LastWord,
     ) -> Result<Option<Until>> {
-        let (said, upto) = (self.said.max(left), self.upto.max(left));
         let number = tx.device_number(id)?;
         if number <= said && decides.is_of_the_row() {
             // No fact of a row is newer than the row.
@@ -650,11 +727,12 @@ impl Answer {
         if told > said {
             return Ok(Some(Until::Says(told)));
         }
-        if let Some(newest) = lacks.filter(|newest| *newest > upto) {
+        if let Some(newest) = lacks.filter(|newest| *newest > stands) {
             return Ok(Some(Until::Stands(newest)));
         }
         if is_unsaid && !self.is_heard {
-            return Ok(Some(Until::Another));
+            // The next frame is newer than whatever it was.
+            return Ok(Some(Until::Stands(stands.saturating_add(1))));
         }
         question.leaves_out(told.max(lacks.unwrap_or(told)));
         Ok(None)
@@ -1085,22 +1163,24 @@ fn still_links(tx: &mut Tx<'_>, laid: &mut Laid, via: &Via, id: &Eid) -> Result<
 }
 
 impl Tx<'_> {
-    fn answer(&mut self, key: &str, question: &Question, stands: Option<Stands>) -> Result<Option<Answer>> {
-        let held = "SELECT q_id, processed_tx_id, page_info, query FROM queries WHERE hash = ?1";
+    fn answer(&mut self, key: &str, question: &Question, stands: Stands) -> Result<Option<Answer>> {
+        let held = "SELECT q_id, processed_tx_id, page_info, query, whole_tx_id FROM queries WHERE hash = ?1";
         let held = self.row(held, [key], |r| {
             let info = r.get_ref(2)?.as_str_or_null().unwrap_or_default();
             let asked = r.get_ref(3)?.as_str().unwrap_or_default();
             let cut = info.and_then(|info| Cut::of(info, asked, question.root(), question.order.as_ref()));
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, cut))
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, cut, r.get::<_, Option<i64>>(4)?))
         })?;
-        let Some((q_id, kept, cut)) = held else { return Ok(None) };
         // Each word of the question's own is written with its number.
-        let kept = kept.unwrap_or(0);
+        let Some((q_id, held, cut, whole)) = held else { return Ok(None) };
+        let said = stands.kept.and_then(|list| list.counted).or(held).unwrap_or(0);
+        let under = |list: KeptList| list.whole.or(whole).or(held).unwrap_or(0);
         Ok(Some(Answer {
             members: Members::of(self, q_id)?,
-            said: stands.filter(|stands| stands.by_count).map_or(kept, |stands| stands.upto),
-            upto: stands.map_or(kept, |stands| stands.upto),
-            is_heard: stands.is_some(),
+            said,
+            upto: stands.upto.unwrap_or(said),
+            under: stands.kept.map(under).or(whole),
+            is_heard: stands.upto.is_some(),
             cut,
         }))
     }
@@ -1150,10 +1230,10 @@ impl Tx<'_> {
     /// Who judges a read by ids for the questions `asked`, each with what is
     /// known of its answer ([`Asking::stands`]), when these are `open`. They
     /// are given back once the read is over ([`Tx::judged_by_id`]).
-    pub(super) fn judges_by_id(&mut self, asked: &[(String, Option<Stands>)], open: &Arc<Vec<Open>>) -> JudgesById {
+    pub(super) fn judges_by_id(&mut self, asked: &[(String, Stands)], open: &Arc<Vec<Open>>) -> JudgesById {
         let beside = &mut self.beside;
         beside.reads += 1;
-        let judge = |(key, stands): &(String, Option<Stands>)| {
+        let judge = |(key, stands): &(String, Stands)| {
             let judged = beside.take(key).map(|question| Question { read: beside.reads, ..question });
             let judged = judged.map(|question| Judged::of(question, None));
             let (key, again) = (key.clone(), judged.is_none());
@@ -1181,14 +1261,15 @@ impl Tx<'_> {
     // -----------------------------------------------------------------------
 
     /// The server's answer to the question `key` is another, by this `word`,
-    /// and so is the store's copy of it: what a host that read for the
-    /// question has to read again. `waiting` are the writes the server has not
-    /// answered.
+    /// and `stands` so. The store's copy of it is that one by now. Returns
+    /// what a host that read for the question has to read again. `waiting` are
+    /// the writes the server has not answered.
     pub(crate) fn answered(
         &mut self,
         key: &str,
         answered: &Answered<'_>,
         word: Word,
+        stands: Stands,
         waiting: &Arc<Waiting>,
     ) -> Result<Told> {
         // One that left the answer is shown no more unless the device knows
@@ -1218,7 +1299,7 @@ impl Tx<'_> {
             let ids = whole.upserted.iter().map(|(id, _)| id);
             told.extend(ids.filter(|id| !question.shown.contains_key(id)).cloned());
         }
-        let again = self.judge_again(key, &mut question, Again::By(word, &left), None, waiting);
+        let again = self.judge_again(key, &mut question, Again::By(word, &left), stands, waiting);
         question.unsure |= again.is_err();
         let any = matches!(answered, Answered::Anew) || std::mem::take(&mut question.unsure);
         self.beside.put(key, question);
@@ -1240,7 +1321,7 @@ impl Tx<'_> {
                 continue;
             }
             let Some(mut question) = self.beside.take(key) else { continue };
-            let again = self.judge_again(key, &mut question, Again::Stands, Some(*stands), waiting);
+            let again = self.judge_again(key, &mut question, Again::Stands, *stands, waiting);
             question.unsure |= again.is_err();
             self.beside.put(key, question);
             match again? {
@@ -1262,7 +1343,7 @@ impl Tx<'_> {
         key: &str,
         question: &mut Question,
         why: Again<'_>,
-        stands: Option<Stands>,
+        stands: Stands,
         waiting: &Arc<Waiting>,
     ) -> Result<Told> {
         let mut answer = self.answer(key, question, stands)?;
@@ -1299,7 +1380,7 @@ impl Tx<'_> {
         let is_due = |until: Until| match why {
             Again::By(Word::OfSome, _) => !until.is_told(),
             Again::By(..) => true,
-            Again::Stands => stands.is_some_and(|stands| until.has_come(stands)),
+            Again::Stands => until.has_come(stands),
         };
         let told = self.under(waiting, |tx, laid| {
             let (mut gone, mut led_to) = (Vec::new(), Vec::new());
@@ -1350,7 +1431,7 @@ struct JudgeById {
     /// `None` for a question that no scope was read for, as far as is
     /// remembered here.
     judged: Option<Judged>,
-    stands: Option<Stands>,
+    stands: Stands,
     /// Its answer is, with the first entity it speaks of.
     is_read: bool,
     left_out: Vec<usize>,

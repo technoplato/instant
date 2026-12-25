@@ -2105,6 +2105,7 @@ fn a_peers_frame_is_read_through_at_once_and_kept_when_asked() {
             query: asked.clone(),
             version: Some(7),
             processed_tx_id: Some(1),
+            whole_tx_id: None,
             page_info: None,
             aggregate: None,
         };
@@ -4278,6 +4279,37 @@ fn a_host_keeps_a_list_by_what_it_asks_beside_it() {
         mock.frames_with_op(op).iter().filter(|(_, frame)| is_it(frame)).count()
     };
     assert_eq!(asked_for("add-query", &every), 1, "the server was asked for the list once");
+
+    // Another screen is told of a row, and the list is told nothing of it.
+    // Who reads the device for the list is shown the row, until the keeper has
+    // counted the list's rows as of then.
+    let screen = store.subscribe(json!({"todos": {"$": {"where": {"status": "other"}}}}).to_string()).unwrap();
+    let mut seen = Mirror::default();
+    signals.until_true("the screen is answered", || {
+        seen.pull(&store, screen);
+        !seen.patches.is_empty()
+    });
+    todo("t4", "four", "other");
+    mock.send(Ctl::RefreshWithTx { only: vec![], tx_id: 95 });
+    store.lists_heard(hears().0);
+    signals.until_true("the screen has the row", || {
+        seen.pull(&store, screen);
+        seen.titles() == pairs(&[("t4", "four")])
+    });
+    store.unsubscribe(screen);
+    let asked = json!({"key": instant_ffi::question_key(every.to_string()).unwrap()});
+    let for_the_list = json!({"ns": "todos", "asked": asked}).to_string();
+    let reads = |titles: &[(&str, &str)]| {
+        signals.until_true(&format!("read for the list: {titles:?}"), || {
+            device_titles(&store.device_read(for_the_list.clone()).unwrap()) == pairs(titles)
+        });
+    };
+    for upto in [None, Some(94)] {
+        upto.map(|upto| store.list_is_counted(list, upto).unwrap());
+        reads(&[("t1", "ONE"), ("t3", "three"), ("t4", "four")]);
+    }
+    store.list_is_counted(list, 95).unwrap();
+    reads(&[("t1", "ONE"), ("t3", "three")]);
 
     // A write of this device's is told of when the server took it, by the
     // rows it changed.

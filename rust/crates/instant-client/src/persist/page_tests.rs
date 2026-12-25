@@ -16,7 +16,7 @@ use instant_core::value::Value;
 use serde_json::{json, Value as Json};
 
 use super::*;
-use crate::persist::answered::{Asking, Link, Spoken, Stands};
+use crate::persist::answered::{Asking, KeptList, Link, Spoken, Stands};
 use crate::persist::device::{eid, key_of, part_tests, Rows};
 use crate::persist::found::tests::{in_step, opened_again};
 use crate::persist::laid::{Wait, Waiting};
@@ -568,6 +568,8 @@ fn key(asks: &Json) -> String {
 struct Answer {
     ids: HashSet<String>,
     upto: i64,
+    /// All of it is as of this, when a host counted it since.
+    whole: Option<i64>,
     /// As the server states it: whether more rows lie on either side, and
     /// the first and the last row.
     before: Option<End>,
@@ -605,7 +607,7 @@ struct Question {
     /// `None`: the server never answered it.
     answer: Option<Answer>,
     /// What the client knows of how far the server went on since.
-    stands: Option<Stands>,
+    stands: Stands,
     touched: HashSet<String>,
     /// Which row a write that waits gives which value.
     given: HashSet<(String, String)>,
@@ -617,16 +619,38 @@ struct Question {
     newer_across: [HashSet<String>; 2],
 }
 
+/// The transactions as of which an answer has the last word on a row that it
+/// lacks: on what the device has of the row, and on what it has not.
+#[derive(Clone, Copy)]
+struct LastWord {
+    said: i64,
+    stands: i64,
+}
+
 impl Question {
-    /// The answer holds everything up to this, as far as the server said.
-    fn upto(&self) -> i64 {
-        self.stands.map_or(self.answer.as_ref().map_or(0, |answer| answer.upto), |stands| stands.upto)
+    fn upto_on_disk(&self) -> i64 {
+        self.answer.as_ref().map_or(0, |answer| answer.upto)
     }
 
-    /// And of what brings a row in everything up to this.
-    fn said(&self) -> i64 {
-        let own = self.answer.as_ref().map_or(0, |answer| answer.upto);
-        self.stands.filter(|stands| stands.by_count).map_or(own, |stands| stands.upto)
+    /// On a row that it asks for by itself.
+    fn last_word(&self) -> LastWord {
+        let said = self.stands.kept.and_then(|list| list.counted).unwrap_or(self.upto_on_disk());
+        LastWord { said, stands: self.stands.upto.unwrap_or(said) }
+    }
+
+    /// On one that lies under another. A host counts the rows of its list and
+    /// nothing under them, so for that a list is as it was last answered
+    /// whole, also when nobody keeps it any more.
+    fn last_word_under(&self) -> LastWord {
+        let on_disk = self.answer.as_ref().and_then(|answer| answer.whole);
+        let whole = match self.stands.kept {
+            Some(list) => list.whole.or(on_disk).unwrap_or(self.upto_on_disk()),
+            None => match on_disk {
+                Some(whole) => whole,
+                None => return self.last_word(),
+            },
+        };
+        LastWord { said: whole, stands: whole }
     }
 
     /// The answer holds it, or cannot: it is this device's own.
@@ -636,12 +660,20 @@ impl Question {
     }
 
     /// Whether something newer than the answer brings the item in, of what
-    /// `decides` about it: a field that the device has since after the
-    /// question's own last word; or one that is not there, of a row that
-    /// changed since the answer was last said to stand. Where no row says
-    /// since when, the server was not heard of the question at all. `bare`
-    /// are the rows without the writes.
-    fn is_newer(&self, decides: &Decides, store: &mut Store, bare: &ById, waiting: &Waiting, id: &str) -> bool {
+    /// `decides` about it: a field that the device has since after what the
+    /// question last `said`; or one that is not there, when the row that lacks
+    /// it changed since the answer was last said to stand. Where no row says
+    /// since when, the server was not heard of the question at all. `bare` are
+    /// the rows without the writes.
+    fn is_newer(
+        &self,
+        decides: &Decides,
+        LastWord { said, stands }: LastWord,
+        store: &mut Store,
+        bare: &ById,
+        waiting: &Waiting,
+        id: &str,
+    ) -> bool {
         // The number of a row, and since when each of the fields is there.
         let mut since = |id: &str, fields: &[&str]| -> (i64, Vec<Option<i64>>) {
             // A write that waits says it, of a row that a link leads to.
@@ -657,28 +689,31 @@ impl Question {
             let facts = bare.get(id).into_iter().flatten().filter(|fact| fact.0 == "items/under");
             facts.map(|fact| fact.1.as_str().expect("an id").to_string()).collect()
         };
-        let mut looks = vec![since(id, &decides.own)];
-        let number = looks[0].0;
+        // Each with whether no row says since when a field lacks.
+        let (number, mut own) = since(id, &decides.own);
+        own.extend(decides.is_unsaid.then_some(None));
+        let mut looks = vec![(number, own, false)];
+        let mut there = |one: &String, fields: &[&str]| {
+            let (number, told) = since(one, fields);
+            (number, told, number == i64::MIN)
+        };
         if !decides.above.is_empty() {
             // That there is none is a field of its own that lacks.
-            looks.extend(lies_under(id).iter().map(|one| since(one, &decides.above)));
+            looks.extend(lies_under(id).iter().map(|one| there(one, &decides.above)));
         }
         if !decides.below.is_empty() {
             let mut below: BTreeSet<String> =
                 bare.keys().filter(|one| lies_under(one).iter().any(|to| to == id)).cloned().collect();
             let given = steps_of(waiting).filter(|step| step[2] == "a-under" && step[3] == id);
             below.extend(given.map(|step| step[1].clone()));
-            looks.extend(below.iter().map(|one| since(one, &decides.below)));
+            looks.extend(below.iter().map(|one| there(one, &decides.below)));
             if below.is_empty() {
-                looks.push((i64::MIN, vec![None]));
+                looks.push((number, vec![None], true));
             }
         }
-        looks.into_iter().enumerate().any(|(at, (of_it, told))| {
-            let is_across_a_link = at > 0;
-            let lacks = told.contains(&None) || (decides.is_unsaid && !is_across_a_link);
-            told.iter().flatten().any(|told| *told > self.said())
-                || (lacks && of_it.max(number) > self.upto())
-                || (lacks && is_across_a_link && of_it == i64::MIN && self.stands.is_none())
+        looks.into_iter().any(|(number, told, is_unsaid)| {
+            let since_then = number > stands || (is_unsaid && self.stands.upto.is_none());
+            told.iter().flatten().any(|told| *told > said) || (told.contains(&None) && since_then)
         })
     }
 
@@ -738,7 +773,7 @@ impl Question {
         };
         self.is_known(&row.id)
             || !answer.ids.contains(&parent.id)
-            || self.linked.get(&holder.id).is_some_and(|linked| *linked > self.upto())
+            || self.linked.get(&holder.id).is_some_and(|linked| *linked > self.last_word_under().stands)
             || (holds_the_link && linked_here())
             || newer.contains(&row.id)
     }
@@ -767,14 +802,14 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
         question.linked = linked(store, &all);
         question.touched = touched(&bare, waiting, &all);
         question.given = given(waiting);
-        let mut newer = |places: &[Decides]| -> HashSet<String> {
+        let mut newer = |places: &[Decides], last: LastWord| -> HashSet<String> {
             let mut newer_by =
-                |row: &Row, decides: &Decides| question.is_newer(decides, store, &bare, waiting, &row.id);
+                |row: &Row, decides: &Decides| question.is_newer(decides, last, store, &bare, waiting, &row.id);
             let newer = all.iter().filter(|row| places.iter().any(|decides| newer_by(row, decides)));
             newer.map(|row| row.id.clone()).collect()
         };
-        let across = [newer(&question.across[0]), newer(&question.across[1])];
-        question.newer = newer(std::slice::from_ref(&question.decides));
+        let across = [0, 1].map(|way| newer(&question.across[way], question.last_word_under()));
+        question.newer = newer(std::slice::from_ref(&question.decides), question.last_word());
         question.newer_across = across;
         asking.stands = question.stands;
         // The items are linked to one another: read to filter by, the
@@ -807,7 +842,9 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
         });
         let in_one = |row: &&Row| have.contains(&row.id) != want.contains(&row.id);
         let odd: Vec<&Row> = all.iter().filter(in_one).collect();
-        let every: Vec<String> = all.iter().map(|row| format!("{row:?}")).collect();
+        let decides = ["items/under", "items/flag", "items/kind", "items/at", "items/owner", "items/tags"];
+        let mut since = |row: &Row| store.read(|tx| tx.device_told(&eid(&row.id), &decides)).expect("since when");
+        let every: Vec<String> = all.iter().map(|row| format!("{row:?} since {:?}", since(row))).collect();
         panic!("{when}: {scope}\nin one alone: {odd:?}\nhanded over: {have:?}\nof all:\n{}", every.join("\n"));
     }
     if let Some(question) = asked {
@@ -890,7 +927,7 @@ fn check_in_part(
     part_tests::hold(got, &named, &uncut, &part, || format!("{when}: {scope}"));
 
     let ids: Vec<Eid> = all.iter().map(|row| eid(&row.id)).chain([eid(&item(9_999))]).collect();
-    let asked: Vec<(String, Option<Stands>)> =
+    let asked: Vec<(String, Stands)> =
         question.iter().map(|question| (key(&question.asks), asking.stands)).collect();
     let mut by_ids = |fields: Option<&[String]>| {
         store.read(|tx| tx.device_entities_for(&ids, fields, &asked, &asking.open, waiting)).expect("read by ids")
@@ -971,6 +1008,7 @@ fn a_question(rng: &mut Rng, store: &mut Store, items: u32) -> Question {
     let answer = Answer {
         ids: (0..items).filter(|_| rng.one_in(3)).map(item).collect(),
         upto: rng.below(NUMBERS) as i64,
+        whole: rng.one_in(4).then(|| rng.below(NUMBERS) as i64),
         before: edge(rng, 4),
         after: edge(rng, 2),
     };
@@ -1014,11 +1052,12 @@ fn a_question(rng: &mut Rng, store: &mut Store, items: u32) -> Question {
         places.push(Decides { is_unsaid: true, ..Decides::default() });
     }
     answered(store, &asks, &answer);
-    // Its own word goes on with it, or its host counts for it.
-    let stands = (!rng.one_in(3)).then(|| match rng.one_in(3) {
-        true => Stands { upto: rng.below(NUMBERS) as i64, by_count: true },
-        false => Stands { upto: answer.upto + rng.below(NUMBERS) as i64, by_count: false },
-    });
+    // The server went on with it, or its host counted it; or nobody knows of
+    // either.
+    let known = |rng: &mut Rng| (!rng.one_in(3)).then(|| rng.below(NUMBERS) as i64);
+    let kept = rng.one_in(3).then(|| KeptList { counted: known(rng), whole: known(rng) });
+    let said = kept.and_then(|list| list.counted).unwrap_or(answer.upto);
+    let stands = Stands { upto: known(rng).map(|further| said + further), kept };
     let (touched, given, linked, newer, newer_across) = Default::default();
     let answer = Some(answer);
     Question { asks, decides, across, order, answer, stands, touched, given, linked, newer, newer_across }
@@ -1076,6 +1115,7 @@ fn answered(store: &mut Store, asks: &Json, answer: &Answer) {
         query: asks.to_string(),
         version: None,
         processed_tx_id: Some(answer.upto),
+        whole_tx_id: answer.whole,
         page_info: Some(info.to_string()),
         aggregate: None,
     };
@@ -1273,7 +1313,7 @@ fn read_at_random(mut rng: Rng, for_a_question: bool) {
             across: Default::default(),
             order: Some(json!({"attr": "items/at", "desc": false, "one": true})),
             answer: None,
-            stands: None,
+            stands: Stands::default(),
             touched: HashSet::new(),
             given: HashSet::new(),
             linked: HashMap::new(),
@@ -1343,9 +1383,9 @@ fn an_item_a_link_led_to_is_looked_at_by_itself_too() {
     assert_eq!(rows.entities.len(), 2, "1, and 4 across the link");
 
     let after = Some((item(3), json!(3), 7));
-    answered(&mut store, &asks, &Answer { ids: [item(1)].into(), upto: 9, before: None, after });
+    answered(&mut store, &asks, &Answer { ids: [item(1)].into(), upto: 9, whole: None, before: None, after });
     let ids = [1, 2, 4].map(|n| eid(&item(n)));
-    let asked = [(key(&asks), None)];
+    let asked = [(key(&asks), Stands::default())];
     for _ in 0..2 {
         let rows = store.read(|tx| tx.device_entities_for(&ids, None, &asked, &asking.open, &none)).expect("read by ids");
         assert_eq!(rows.left_out, [Some(vec![1])], "2 alone, which stands before the end");

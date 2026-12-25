@@ -290,6 +290,9 @@ struct QuerySub {
     processed_tx_id: Option<i64>,
     /// The same, as far as it goes for the rows its result lacks.
     heard: Heard,
+    /// How old each row in its result is, while the server does not tell of
+    /// them. `None`: all are as of `processed_tx_id`.
+    by_rows: Option<device_rt::ByRows>,
     /// This query's own store: the server's last result for it and nothing
     /// else (its confirmed base), with this client's unconfirmed writes on
     /// top while there are any (its pending layer). Keyed as the TypeScript
@@ -411,6 +414,7 @@ impl QuerySub {
             result,
             processed_tx_id: None,
             heard: Heard::default(),
+            by_rows: None,
             server_store: None,
             version: None,
             page_info: None,
@@ -504,6 +508,7 @@ impl QuerySub {
         want_diff: bool,
     ) -> Option<CompactDiff> {
         self.drop_local();
+        self.by_rows = None;
         let store = self.server_store.get_or_insert_with(CompactStore::new);
         store.drop_pending();
         let diff = match result {
@@ -584,11 +589,16 @@ impl QuerySub {
 /// It tells each change of a row that the result holds, so of those a frame
 /// that does not name the query says that they stand, and the query's
 /// `processed_tx_id` goes on with every frame. Of the others it says so little
-/// that two numbers are kept apart ([`crate::persist::answered`]). Either
-/// may go back: a new session's server can be behind the last one.
+/// that the numbers of its words are kept apart by what they were about
+/// ([`crate::persist::answered`]). Each may go back: a new session's server
+/// can be behind the last one.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Heard {
-    /// As of the query's own last word. The disk has it with the result.
+    /// As of the last word about the whole result.
+    whole: Option<i64>,
+    /// As of the last word about which rows are in it: that one, or a count
+    /// since of the host that keeps it ([`Reactor::is_counted`]). The disk has
+    /// both with the result.
     said: Option<i64>,
     /// As of the last frame, whatever it was about. `None` while the server
     /// said nothing since the query was opened.
@@ -598,7 +608,19 @@ struct Heard {
 impl Heard {
     /// A word of the query's own, which holds everything up to `number`.
     fn a_word(number: i64) -> Heard {
-        Heard { said: Some(number), stands: Some(number) }
+        Heard { whole: Some(number), said: Some(number), stands: Some(number) }
+    }
+
+    /// The host of a list last counted it as of `counted`, since the last word
+    /// about all of it. Whether that is news.
+    fn goes_by(&mut self, counted: Option<i64>) -> bool {
+        let said = self.whole.max(counted);
+        let is_news = self.said < said;
+        if is_news {
+            self.said = said;
+            self.stands = self.stands.max(said);
+        }
+        is_news
     }
 }
 
@@ -4069,9 +4091,8 @@ impl Reactor {
         // while it stays in the line. Nor one that stands by, which goes on
         // with its questions once its host has looked at their answers.
         let ReactorState { queries, followed, pending_mutations, .. } = &mut *s;
-        let is_covered = |hash: &String, sub: &QuerySub| sub.served && !followed.stands_by(hash);
         if let Some(isn) = processed_isn.map(Arc::<str>::from) {
-            for (_, sub) in queries.iter_mut().filter(|(hash, sub)| is_covered(hash, sub)) {
+            for sub in queries.values_mut().filter(|sub| sub.is_told_on()) {
                 sub.note_isn(Some(&isn));
             }
         }
@@ -4086,7 +4107,7 @@ impl Reactor {
                 .filter(|m| m.tx_id.is_some_and(|tx| tx <= ptx))
                 .map(|m| m.event_id)
                 .collect();
-            for (hash, sub) in queries.iter_mut().filter(|(hash, sub)| is_covered(hash, sub)) {
+            for (hash, sub) in queries.iter_mut().filter(|(_, sub)| sub.is_told_on()) {
                 sub.heard.stands = sub.heard.stands.max(Some(ptx));
                 if sub.processed_tx_id.is_none_or(|cur| ptx > cur) {
                     sub.processed_tx_id = Some(ptx);

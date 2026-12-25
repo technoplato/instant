@@ -17,6 +17,7 @@ use super::by_hand::{
 };
 use super::tests::{fact, hello, note, temp_dir};
 use super::*;
+use crate::persist::answered::Stands;
 use crate::persist::device::{namespace_of, Facts, Follow};
 use crate::persist::page::{Order, Page, Pred, Scalar};
 use crate::protocol::ServerMessage;
@@ -834,7 +835,7 @@ async fn what_an_answer_the_disk_refused_would_have_taken_back_is_shown_still() 
     let key = query_hash(&pinned());
     let refused = device.durable.run(move |tx| {
         tx.exec("UPDATE queries SET processed_tx_id = 8 WHERE hash = ?1", [&key])?;
-        tx.answered(&key, &Answered::Anew, Word::Next, &Waiting::none())?;
+        tx.answered(&key, &Answered::Anew, Word::Next, Stands::default(), &Waiting::none())?;
         tx.exec("INSERT INTO nowhere DEFAULT VALUES", ())
     });
     refused.await.expect_err("there is no such table");

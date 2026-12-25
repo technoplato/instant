@@ -24,7 +24,12 @@ pub struct QueryMeta {
     /// The version the server gave this result. A refresh delta names the
     /// version it applies to, so a result without one takes no delta.
     pub version: Option<i64>,
+    /// It has the entities that the server's result had as of this
+    /// transaction.
     pub processed_tx_id: Option<i64>,
+    /// The server last said all of it as of this. `None` when that is
+    /// `processed_tx_id` too, and no host counted the entities since.
+    pub whole_tx_id: Option<i64>,
     pub page_info: Option<String>,
     pub aggregate: Option<String>,
 }
@@ -140,7 +145,7 @@ impl Tx<'_> {
         let held: Option<(i64, i64)> = self.row(
             "UPDATE queries
                 SET query = ?2, version = ?3, processed_tx_id = ?4, page_info = ?5,
-                    aggregate = ?6, updated_at_ms = ?7, used_at_ms = ?7
+                    aggregate = ?6, updated_at_ms = ?7, used_at_ms = ?7, whole_tx_id = ?8
               WHERE hash = ?1
               RETURNING q_id, triples",
             params![
@@ -150,7 +155,8 @@ impl Tx<'_> {
                 meta.processed_tx_id,
                 meta.page_info,
                 meta.aggregate,
-                self.now
+                self.now,
+                meta.whole_tx_id
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -166,8 +172,8 @@ impl Tx<'_> {
                 self.exec(
                     "INSERT INTO queries
                        (hash, query, version, processed_tx_id, page_info, aggregate,
-                        updated_at_ms, used_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                        updated_at_ms, used_at_ms, whole_tx_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
                     params![
                         hash,
                         meta.query,
@@ -175,7 +181,8 @@ impl Tx<'_> {
                         meta.processed_tx_id,
                         meta.page_info,
                         meta.aggregate,
-                        self.now
+                        self.now,
+                        meta.whole_tx_id
                     ],
                 )?;
                 self.known.queries += 1;
@@ -337,6 +344,15 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Keep with a stored result as of when the server last said all of it
+    /// ([`QueryMeta::whole_tx_id`]).
+    ///
+    /// For a query that no result is held for it stores nothing.
+    pub fn set_query_whole(&mut self, hash: &str, whole_tx_id: Option<i64>) -> Result<()> {
+        self.exec("UPDATE queries SET whole_tx_id = ?2 WHERE hash = ?1", params![hash, whole_tx_id])?;
+        Ok(())
+    }
+
     /// The page info kept beside a stored result, and none of its rows.
     pub fn query_page_info(&self, hash: &str) -> Result<Option<String>> {
         let kept = self.row("SELECT page_info FROM queries WHERE hash = ?1", [hash], |r| r.get::<_, Option<String>>(0))?;
@@ -348,7 +364,7 @@ impl Tx<'_> {
     pub fn load_query(&self, hash: &str) -> Result<Option<(QueryMeta, EntityRows)>> {
         let held: Option<(i64, QueryMeta)> = self.row(
             &format!(
-                "SELECT q_id, query, version, processed_tx_id, page_info, aggregate
+                "SELECT q_id, query, version, processed_tx_id, page_info, aggregate, whole_tx_id
                    FROM queries WHERE hash = ?1 AND {IS_WHOLE}"
             ),
             [hash],
@@ -359,6 +375,7 @@ impl Tx<'_> {
                         query: r.get(1)?,
                         version: r.get(2)?,
                         processed_tx_id: r.get(3)?,
+                        whole_tx_id: r.get(6)?,
                         page_info: r.get(4)?,
                         aggregate: r.get(5)?,
                     },
@@ -776,6 +793,7 @@ mod tests {
             query: "{}".into(),
             version: Some(1),
             processed_tx_id: None,
+            whole_tx_id: None,
             page_info: None,
             aggregate: None,
         }
@@ -825,6 +843,25 @@ mod tests {
             .unwrap();
         assert!(new);
         assert_eq!(ids(&mut store, "a"), vec![b"e9".to_vec()]);
+    }
+
+    #[test]
+    fn a_result_that_was_counted_since_says_when_all_of_it_was_said() {
+        let mut store = Store::open_in_memory().unwrap();
+        let numbers = |store: &mut Store| {
+            let (held, _) = store.read(|tx| tx.load_query("a")).unwrap().unwrap();
+            (held.processed_tx_id, held.whole_tx_id)
+        };
+        let counted = QueryMeta { processed_tx_id: Some(9), whole_tx_id: Some(5), ..meta() };
+        store.write(|tx| tx.save_query("a", &counted, TWO)).unwrap();
+        assert_eq!(numbers(&mut store), (Some(9), Some(5)));
+        store.write(|tx| tx.patch_query("a", None, Some(10), [&b"e1"[..]], std::iter::empty())).unwrap();
+        assert_eq!(numbers(&mut store), (Some(10), Some(5)), "one that leaves says nothing of the others");
+        store.write(|tx| tx.set_query_whole("a", None)).unwrap();
+        assert_eq!(numbers(&mut store), (Some(10), None));
+        store.write(|tx| tx.save_query("a", &counted, TWO)).unwrap();
+        store.write(|tx| tx.save_query("a", &meta(), TWO)).unwrap();
+        assert_eq!(numbers(&mut store), (None, None), "written whole");
     }
 
     #[test]

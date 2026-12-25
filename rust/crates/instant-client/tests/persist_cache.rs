@@ -24,6 +24,7 @@ fn meta(query: &str, version: Option<i64>) -> QueryMeta {
         query: query.to_string(),
         version,
         processed_tx_id: Some(7),
+        whole_tx_id: None,
         page_info: None,
         aggregate: None,
     }

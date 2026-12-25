@@ -153,7 +153,7 @@ impl From<Join> for FfiJoin {
 pub enum FfiJoined {
     /// The list holds the rows as they were said, and shows them.
     Here,
-    /// It held them so already. Nothing was written.
+    /// It held them so already. The host's notes were not kept.
     NothingNew,
     /// This device holds no answer of the list. Nothing was joined, and it
     /// has to be asked for whole.
@@ -348,6 +348,20 @@ impl FfiStore {
         self.called();
         let kept = self.kept(list)?;
         self.block(async { self.reactor.is_current(&kept.opened().await, session).await })
+    }
+
+    /// The rows that this device holds of a list which stands by are those
+    /// that the server's list had at its transaction `upto`, and no others:
+    /// the keeper has compared the two, by their number or by their names.
+    ///
+    /// Who reads the device for the list is shown a row beside those as long
+    /// as something newer brings it in. No question beside a list need have
+    /// been told of such a row, so nobody but the keeper can say that it is
+    /// none of the list's.
+    pub fn list_is_counted(&self, list: u64, upto: i64) -> Result<(), FfiError> {
+        self.called();
+        let kept = self.kept(list)?;
+        self.block(async { self.reactor.is_counted(&kept.opened().await, upto).await })
     }
 
     /// Have a list hold the rows `rows` as `said` says them, each whole in the

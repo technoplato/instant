@@ -10,11 +10,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, TransactionBehavior};
 use std::collections::BTreeMap;
 
-/// The newest schema this build writes. The tables of 14 are those of 13. What
-/// is new is in the rows of `device_entities`: one of which not everything
-/// came with one transaction says so behind its facts, and since when it has
-/// each ([`super::device`]). A build of 13 would take that for a row it cannot
-/// read, which holds nothing, so it must not open the file.
+/// The newest schema this build writes.
 const VERSION: i64 = 14;
 
 const V1: &str = r#"
@@ -695,6 +691,17 @@ BEGIN
 END;
 "#;
 
+/// Version 14: since when something is known.
+///
+/// - `device_entities.data`: a row of which not everything came with one
+///   transaction says so behind its facts, and since when it has each
+///   ([`super::device`]). A build of 13 would take that for a row it cannot
+///   read, which holds nothing, so it must not open the file.
+/// - `queries.whole_tx_id`: the server last said all of the result as of this.
+///   `NULL` when that is `processed_tx_id` too. Of a list that its host counted
+///   since, that one is the count ([`super::answered`]).
+const V14: &str = "ALTER TABLE queries ADD COLUMN whole_tx_id INTEGER;";
+
 /// Put each write of the tables version 12 had in a row of its own.
 fn one_row_a_write(tx: &Connection) -> Result<()> {
     tx.execute_batch(V13)?;
@@ -819,6 +826,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     if found < 13 {
         one_row_a_write(&tx)?;
         count_triples(&tx)?;
+    }
+    if found < 14 {
+        tx.execute_batch(V14)?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;

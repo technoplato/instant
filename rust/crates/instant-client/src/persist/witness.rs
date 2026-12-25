@@ -17,7 +17,7 @@
 //!
 //! ```text
 //!   now                           the server tells it their changes
-//!   its last count                its host keeps it ([`Stands::by_count`])
+//!   its last count                its host keeps it ([`Stands::kept`])
 //!   the last frame it heard       its connection ended
 //!   the number on disk            nobody said anything since it was opened
 //! ```
@@ -57,9 +57,7 @@ pub(crate) struct Open {
     pub key: Arc<str>,
     /// What its answer says of an entity in it.
     pub says: Arc<Coverage>,
-    /// How far the server had got when it last said that the answer stands.
-    /// `None` when that is as the store has it.
-    pub stands: Option<Stands>,
+    pub stands: Stands,
     /// The server tells it each change of its answer.
     pub is_told_on: bool,
 }
@@ -167,9 +165,8 @@ impl Other {
         let held = tx.row(held, [&*open.key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))?;
         let Some((q_id, said)) = held else { return Ok(None) };
         let upto = match open.stands {
-            Some(_) if open.is_told_on => Some(i64::MAX),
-            Some(stands) => Some(stands.upto),
-            None => said,
+            Stands { upto: Some(_), .. } if open.is_told_on => Some(i64::MAX),
+            stands => stands.of_each().or(said),
         };
         let Some(upto) = upto else { return Ok(None) };
         Ok(Some(Other { upto, members: Members::of(tx, q_id)? }))
@@ -317,13 +314,13 @@ impl Tx<'_> {
         // whole answer.
         self.beside.joined.retain(|key, joined| {
             let its = open.iter().find(|open| open.key == *key).filter(|open| !open.is_told_on);
-            let said = its.map(|open| open.stands.map_or(i64::MIN, |stands| stands.upto));
+            let said = its.map(|open| open.stands.of_each().unwrap_or(i64::MIN));
             joined.retain(|_, upto| said.is_some_and(|said| *upto >= said));
             !joined.is_empty()
         });
         let mut told = Vec::new();
         if let (Report::OfSome(of_some), [key]) = (report, spoke) {
-            let stands = open.iter().find(|open| *open.key == **key).and_then(|open| open.stands);
+            let stands = open.iter().find(|open| *open.key == **key).map(|open| open.stands).unwrap_or_default();
             match self.heard_of_some(key, of_some, stands, waiting)? {
                 Told::These(ids) => told = ids,
                 Told::Any => return Ok(Told::Any),
@@ -380,7 +377,7 @@ impl Tx<'_> {
         &mut self,
         key: &str,
         OfSome { upto, joined, left }: &OfSome,
-        stands: Option<Stands>,
+        stands: Stands,
         waiting: &Arc<Waiting>,
     ) -> Result<Told> {
         if let Some(upto) = upto {

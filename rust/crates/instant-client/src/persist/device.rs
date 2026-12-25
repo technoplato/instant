@@ -1629,7 +1629,7 @@ impl Tx<'_> {
         &mut self,
         ids: &[Eid],
         fields: Option<&[String]>,
-        asked: &[(String, Option<Stands>)],
+        asked: &[(String, Stands)],
         open: &Arc<Vec<Open>>,
         waiting: &Arc<Waiting>,
     ) -> Result<Rows> {

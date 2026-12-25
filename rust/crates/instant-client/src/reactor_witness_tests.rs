@@ -520,16 +520,22 @@ async fn of_every_note() -> Kept {
     kept.server.answers(&since(1), answer(vec![], None)).await;
     kept.is_current(1).await;
     kept.is_done().await;
-    is_counted(&mut kept, 4).await;
+    is_counted(&mut kept, &every(), 4).await;
     assert_eq!(kept.upto().await, Some(4));
     kept
 }
 
-/// The server goes on to this transaction, and the host has looked at all
-/// that changed until then.
-async fn is_counted(kept: &mut Kept, upto: i64) {
+/// The server goes on to this transaction, by a frame that brings nothing.
+async fn is_said_to_stand(kept: &mut Kept, upto: i64) {
     kept.goes_on(upto).await;
     kept.is_done().await;
+}
+
+/// The same, and the host has compared the rows of one of its lists with the
+/// server's, as of then.
+async fn is_counted(kept: &mut Kept, list: &Value, upto: i64) {
+    is_said_to_stand(kept, upto).await;
+    kept.reactor.is_counted(&query_hash(list), upto).await;
 }
 
 /// The host keeps my notes that say "now" too, which are these as of the
@@ -578,16 +584,21 @@ async fn a_counted_list_is_a_witness_as_far_as_it_is_counted() {
         let said = note_2_comes_as_it_was(&mut kept, 6).await;
         assert_eq!(kept.joins(&said, &[2], &[]).await, Joined::NothingNew);
         list.shows(&kept.server.device, &[1, 2], "a row is joined").await;
-        is_counted(&mut kept, 6).await;
+        is_said_to_stand(&mut kept, 6).await;
+        assert_eq!(kept.upto().await, Some(6));
+        list.shows(&kept.server.device, &[1, 2], "a frame that brings nothing says nothing of the others").await;
+        is_counted(&mut kept, &every(), 6).await;
         list.shows(&kept.server.device, &[1, 2, 3], "counted since").await;
 
         // The list's own word about a note is newer, until a later count.
         let said = is_answered(&mut kept, &one(3), say(&[(3, ME, "later")]), 7).await;
         assert_eq!(kept.joins_to(&query_hash(&now()), &said, &[], &[note(3)], vec![]).await, Joined::NothingNew);
         list.shows(&kept.server.device, &[1, 2], "the list is told that it lacks note 3").await;
-        is_counted(&mut kept, 7).await;
+        is_counted(&mut kept, &every(), 7).await;
         list.shows(&kept.server.device, &[1, 2], "counted by the same number").await;
-        is_counted(&mut kept, 8).await;
+        is_said_to_stand(&mut kept, 8).await;
+        list.shows(&kept.server.device, &[1, 2], "a later frame, and no count").await;
+        is_counted(&mut kept, &every(), 8).await;
         list.shows(&kept.server.device, &[1, 2, 3], "counted by a later one").await;
         let words = kept.server.device.durable.read(|tx| Ok(tx.beside.words_of_one())).await;
         assert_eq!(words.expect("read"), 0, "the count says more than the word about note 2");
@@ -623,9 +634,10 @@ async fn a_count_does_not_bring_back_a_row_that_just_left() {
             list.shows(&kept.server.device, &[1, 3], &when("it left")).await;
             kept.is_done().await;
             assert_eq!(kept.upto().await, Some(6));
+            kept.reactor.is_counted(&query_hash(&every()), 6).await;
             list.shows(&kept.server.device, &[1, 3], &when("counted by the same number")).await;
             if goes_on {
-                is_counted(&mut kept, 7).await;
+                is_counted(&mut kept, &every(), 7).await;
                 list.shows(&kept.server.device, &[1, 2, 3], &when("counted by a later one")).await;
             } else {
                 kept.server.opens_a_session().await;
@@ -667,6 +679,7 @@ async fn of_two_words_about_a_row_the_one_that_has_it_is_believed() {
             if counted {
                 kept.is_done().await;
                 assert_eq!(kept.upto().await, Some(6));
+                kept.reactor.is_counted(&query_hash(&every()), 6).await;
             }
         }
         let when = format!("the one that has it comes first: {comes_first}, and is counted: {counted}");
@@ -713,7 +726,9 @@ async fn a_later_count_ends_what_a_witness_told() {
             list.shows(&kept.server.device, &[1, 2, 3], &format!("{question} is answered")).await;
         }
         kept.reactor.is_current(&query_hash(&now()), 1).await;
-        is_counted(&mut kept, 11).await;
+        is_said_to_stand(&mut kept, 11).await;
+        list.shows(&kept.server.device, &[1, 2, 3], "the server goes on, and nobody has counted the list").await;
+        is_counted(&mut kept, &now(), 11).await;
         list.shows(&kept.server.device, &[1], "the list is counted").await;
     }
 }
@@ -769,7 +784,7 @@ async fn a_lists_own_word_about_a_row_is_held_against_what_was_told_before() {
 async fn an_answer_that_is_behind_a_count_goes_by_it() {
     for (by_a_frame, is_alone) in [(false, true), (false, false), (true, true), (true, false)] {
         let mut kept = of_every_note().await;
-        is_counted(&mut kept, 105).await;
+        is_counted(&mut kept, &every(), 105).await;
         kept.server.upto = 107;
         let _shown = kept.server.opens(&now(), mine_say_now(&[1, 2, 3])).await;
         let mut list = Reader::opens(&kept.server.device, is_alone).await;
@@ -796,7 +811,7 @@ async fn an_answer_that_is_behind_a_count_goes_by_it() {
 async fn what_the_last_connection_said_has_other_numbers() {
     for is_alone in [true, false] {
         let mut kept = of_every_note().await;
-        is_counted(&mut kept, 105).await;
+        is_counted(&mut kept, &every(), 105).await;
         kept.server.upto = 107;
         let _shown = kept.server.opens(&now(), mine_say_now(&[1, 2, 3])).await;
         let mut list = Reader::opens(&kept.server.device, is_alone).await;
@@ -813,6 +828,8 @@ async fn what_the_last_connection_said_has_other_numbers() {
         kept.is_current(2).await;
         kept.is_done().await;
         assert_eq!(kept.upto().await, Some(108));
+        list.shows(&kept.server.device, &[1, 3], "its questions are answered up to 108").await;
+        kept.reactor.is_counted(&query_hash(&every()), 108).await;
         list.shows(&kept.server.device, &[1, 2, 3], "every note is counted up to 108").await;
     }
 }

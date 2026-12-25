@@ -337,6 +337,7 @@ fn seed(path: &Path, hash: &str, base: u64, durability: Durability) {
                     query: r#"{"lines":{}}"#.to_string(),
                     version: Some(BASE_VERSION),
                     processed_tx_id: Some(1),
+                    whole_tx_id: None,
                     page_info: None,
                     aggregate: None,
                 },
