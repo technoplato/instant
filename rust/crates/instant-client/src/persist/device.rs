@@ -1324,7 +1324,9 @@ impl Tx<'_> {
             for (at, key) in keys.iter() {
                 let Removed { id, upto, is_gone } = &brought.removable[at];
                 let old = self.device_held(key)?;
-                let _ = upto;
+                if old.as_ref().is_some_and(|old| old.upto > *upto) {
+                    continue;
+                }
                 // One an older store still holds goes before it has come.
                 let behind = match &old {
                     Some(_) => None,

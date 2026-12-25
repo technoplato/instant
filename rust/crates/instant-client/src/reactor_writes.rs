@@ -2790,12 +2790,9 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
     let lacks_as_of = sub.heard.said.unwrap_or(i64::MAX);
     let is_lacking = |id: &Eid| Removed { id: id.clone(), upto: lacks_as_of, is_gone: false };
     let mut left = match (&mut join, &diff) {
-        (Some(join), Some(diff)) => {
-            let held = |left: &Removed| diff.removed.contains(&left.id);
-            std::mem::take(&mut join.left).into_iter().filter(held).collect()
-        }
+        (Some(join), _) => std::mem::take(&mut join.left),
         (None, Some(diff)) => diff.removed.iter().map(is_lacking).collect(),
-        (_, None) => Vec::new(),
+        (None, None) => Vec::new(),
     };
     let in_step = match &*of(&standing) {
         Standing::InStep => true,

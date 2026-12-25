@@ -724,8 +724,7 @@ pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>
     }
     let row = |((table, id), stamp): ((&str, String), _)| SavedRow { table: table.to_owned(), id, stamp };
     let rows = rows.into_iter().map(row).collect();
-    let _ = fields.into_triples();
-    let said = Said::of(&[], attrs, None, taken, *users);
+    let said = Said::of(&fields.into_triples(), attrs, None, taken, *users);
     words.push(ListWord::Saved { rows, taken, said });
 }
 
@@ -985,14 +984,14 @@ impl Reactor {
                 rows.difference(&has).chain(&leaving).filter(|id| !passed.contains_key(*id)).collect();
             // Nothing is known to be newer than an answer without a number.
             let gone_as_of = upto.unwrap_or(i64::MAX);
-            let gone = gone.into_iter().cloned().chain(passed.into_keys());
-            gone.map(|id| Removed { id, upto: gone_as_of, is_gone: true }).collect()
+            let gone = gone.into_iter().map(|id| Removed { id: id.clone(), upto: gone_as_of, is_gone: true });
+            gone.chain(passed.into_iter().map(|(id, upto)| Removed { id, upto, is_gone: false })).collect()
         };
         let diff = store.join(attrs, said, &has, &left.iter().map(|left| left.id.clone()).collect());
         let of_some = OfSome { upto, joined: has.into_iter().collect(), left };
         let upto = upto.or(sub.heard.said).unwrap_or(0);
         sub.has_joined(&of_some.joined, &of_some.left, upto);
-        let ends_elsewhere = sub.ends_as(pages.filter(|_| false));
+        let ends_elsewhere = sub.ends_as(pages);
         let is_new = !diff.is_empty() || ends_elsewhere;
         if is_new {
             // The server gave no answer that is as this one is now.

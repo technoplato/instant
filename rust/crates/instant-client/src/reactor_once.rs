@@ -25,7 +25,7 @@ use std::collections::hash_map::Entry;
 use std::fmt;
 use std::future::Future;
 
-use instant_core::compact::{Datoms, Eid};
+use instant_core::compact::{Datoms, Eid, SVal};
 use instant_core::paging::PageInfo;
 use instant_core::value::Value as CoreValue;
 use tokio::sync::oneshot;
@@ -83,8 +83,26 @@ impl ServerAnswer {
     /// Fails for a row that the answer does not name, and for a fact of an
     /// attribute that it is not read by.
     pub fn saying(&self, rows: Vec<(Eid, Vec<Fact>)>) -> std::result::Result<ServerAnswer, String> {
-        let _ = rows;
-        Ok(self.clone())
+        let Said { rows: named, attrs, page_info, processed_tx_id, users } = &*self.0;
+        let mut left_out: HashMap<Eid, Vec<Fact>> = rows.into_iter().collect();
+        let mut triples = Vec::new();
+        for (id, datoms) in &named.upserted {
+            let Some(facts) = left_out.remove(id) else { continue };
+            let triple = |attr: &str, value: &SVal, time| vec![id.to_value(), attr.into(), value.to_value(), time];
+            let own = datoms.iter().map(|datom| (named.attr_id(datom), datom));
+            triples.extend(own.map(|(attr, datom)| triple(attr, &datom.v, named.time_of(datom).to_value())));
+            for Fact { attr, value, time } in facts {
+                let read_by = attr.split_once('/').and_then(|(space, label)| attrs.fwd_ident(space, label));
+                let attr = &*read_by.ok_or_else(|| format!("the answer is read by no attribute {attr}"))?.id;
+                if !datoms.iter().any(|datom| named.attr_id(datom) == attr) {
+                    triples.push(triple(attr, &value, time.into()));
+                }
+            }
+        }
+        match left_out.keys().next() {
+            Some(id) => Err(format!("the answer does not name {}", id.to_value())),
+            None => Ok(Said::of(&triples, attrs, page_info.clone(), *processed_tx_id, *users)),
+        }
     }
 
     /// What it says, up to which transaction, and to which user.
