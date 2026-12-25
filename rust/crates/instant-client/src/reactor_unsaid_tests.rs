@@ -1,0 +1,338 @@
+//! What a list shows of the rows that its answer does not hold and that the
+//! server tells it nothing of.
+//!
+//! The server goes on with a question by what its last answer looked at. It
+//! tells it each change of a row that the answer holds. Of the rows that it
+//! does not hold it watches one of the question's conditions alone, for the
+//! others were looked at in the rows that met that one:
+//!
+//! ```text
+//!   my notes that say "now"             the answer holds note 1
+//!     another device makes note 3, which is mine and says "now"      told
+//!     it has note 2, which was mine before, say "now"                told to nobody
+//!   the first ten of my notes
+//!     it moves note 12 to the front                                  told to nobody
+//! ```
+//!
+//! So a frame that does not name a question says that what its answer holds
+//! is as it was, and nothing of what it lacks. Of that the question's own
+//! last word speaks alone. A row that came to be one of its rows by
+//! something the device was told since, by another question or as the server
+//! took a write of its own, is shown until the question's next word.
+
+use serde_json::{json, Value};
+
+use super::by_hand::{answer, by_place, says, Device};
+use super::tests::{note, temp_dir};
+use crate::persist::device::Scope;
+use crate::persist::page::{Page, Pred, Scalar};
+use crate::reactor::query_hash;
+
+const ME: &str = "me";
+const THEM: &str = "them";
+
+/// Every note, and all it says.
+fn every() -> Value {
+    json!({"notes": {}})
+}
+
+/// The notes that meet `conditions` by their place, and nothing else of them.
+fn by_their_place(conditions: Value) -> Value {
+    json!({"notes": {"$": {"where": conditions, "order": {"at": "asc"}, "fields": ["at"]}}})
+}
+
+/// My notes that say "now".
+fn now() -> Value {
+    by_their_place(json!({"and": [{"owner": ME}, {"text": "now"}]}))
+}
+
+fn text(of: fn(String, Scalar) -> Pred, value: &str) -> Pred {
+    of("notes/text".to_string(), Scalar::Text(value.to_string()))
+}
+
+fn is(attr: String, value: Scalar) -> Pred {
+    Pred::Eq { attr, value, one: true }
+}
+
+fn is_not(attr: String, value: Scalar) -> Pred {
+    Pred::Ne { attr, value, one: true }
+}
+
+/// How a host reads the device for `question`, which has the store say which
+/// notes of `scope` meet `pred`.
+fn listing(question: &Value, scope: Scope, pred: Option<Pred>) -> Scope {
+    let page = Page { pred, order: Some(by_place(false)), ..Page::default() };
+    scope.paged(page).for_question(&query_hash(question), Some(by_place(false)))
+}
+
+fn mine() -> Scope {
+    Scope::of("notes").with("notes/owner", json!(ME))
+}
+
+fn list_of_now() -> Scope {
+    listing(&now(), mine(), Some(text(is, "now")))
+}
+
+/// All there is of these notes: each at the place of its number, whose it is
+/// and what it says.
+fn say(notes: &[(u32, &str, &str)]) -> Value {
+    let all = |(n, owner, text): &(u32, &str, &str)| {
+        says(&note(*n), vec![("notes/owner", json!(owner)), ("notes/at", json!(n)), ("notes/text", json!(text))])
+    };
+    answer(notes.iter().map(all).collect(), None)
+}
+
+/// Notes of mine that say "now".
+fn mine_say_now(notes: &[u32]) -> Value {
+    say(&notes.iter().map(|n| (*n, ME, "now")).collect::<Vec<_>>())
+}
+
+impl Device {
+    /// `list`, which is for `question`, shows these of the notes 1 to 9,
+    /// whichever way it is read.
+    async fn lists(&self, list: &Scope, question: &Value, notes: &[u32], when: &str) {
+        assert_eq!(self.read(list.clone()).await, notes, "{when}, read by its scope");
+        let all: Vec<u32> = (1..10).collect();
+        assert_eq!(self.by_id(&all, Some(question)).await, notes, "{when}, read by their ids");
+    }
+}
+
+/// Note 2 comes to say "now". By that it meets the later of two conditions,
+/// or one of two that are as good. The question about every note is told, and
+/// the list is not. The list shows the note until it has a word of its own,
+/// and that has it or, another device having given the note away since, not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_comes_by_a_later_condition_is_shown_until_the_lists_next_word() {
+    let is_mine = is("notes/owner".to_string(), Scalar::Text(ME.to_string()));
+    let of_either = Pred::Or(vec![is_mine, text(is, "now")]);
+    for (conditions, scope, pred, owner) in [
+        (json!({"and": [{"owner": ME}, {"text": "now"}]}), mine(), text(is, "now"), ME),
+        (json!({"owner": ME, "text": {"$not": "later"}}), mine(), text(is_not, "later"), ME),
+        (json!({"or": [{"owner": ME}, {"text": "now"}]}), Scope::of("notes"), of_either, THEM),
+    ] {
+        let question = by_their_place(conditions);
+        let list = listing(&question, scope, Some(pred));
+        for is_in_it in [true, false] {
+            let device = Device::new().await;
+            let every_note = |second| say(&[(1, ME, "now"), (2, owner, second), (3, THEM, "later")]);
+            device.answered(&every(), every_note("later"), 5).await;
+            device.answered(&question, mine_say_now(&[1]), 5).await;
+            device.lists(&list, &question, &[1], "at first").await;
+            device.told().await;
+
+            device.goes_on(vec![(&every(), every_note("now"))], 8).await;
+            assert_eq!(device.told().await, Some(vec![2]), "{question}");
+            for upto in [9, 12] {
+                device.lists(&list, &question, &[1, 2], &format!("{question} up to {upto}")).await;
+                device.goes_on(vec![], upto).await;
+                assert_eq!(device.told().await, Some(vec![]), "{question}, up to {upto}");
+            }
+            device.lists(&list, &question, &[1, 2], "still").await;
+
+            // Nobody asks for every note any more. Note 4 is another one that
+            // is mine and says "now": of that the list is told.
+            device.closes(&every()).await;
+            let next: &[(u32, &str, &str)] = match is_in_it {
+                true => &[(1, ME, "now"), (2, owner, "now"), (4, ME, "now")],
+                false => &[(1, ME, "now"), (4, ME, "now")],
+            };
+            device.goes_on(vec![(&question, say(next))], 14).await;
+            assert_eq!(device.told().await, Some(vec![2, 4]), "{question}");
+            let shown: &[u32] = if is_in_it { &[1, 2, 4] } else { &[1, 4] };
+            device.lists(&list, &question, shown, "by its own word").await;
+        }
+    }
+}
+
+/// This device itself has a note of mine say "now". The server takes the
+/// write, and goes on, and tells the list nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_a_write_brings_in_by_a_later_condition_stays_when_it_is_taken() {
+    let (list, question) = (list_of_now(), now());
+    // It may not say as which transaction.
+    for taken_as in [Some(8), None] {
+        let device = Device::new().await;
+        device.answered(&every(), say(&[(1, ME, "now"), (2, ME, "later")]), 5).await;
+        device.closes(&every()).await;
+        device.answered(&question, mine_say_now(&[1]), 5).await;
+        device.lists(&list, &question, &[1], "at first").await;
+        device.told().await;
+
+        device.writes(json!([["add-triple", note(2), "notes/text", "now"]])).await;
+        assert_eq!(device.told().await, Some(vec![2]));
+        device.lists(&list, &question, &[1, 2], "written").await;
+        device.takes(taken_as).await;
+        device.told().await;
+        device.lists(&list, &question, &[1, 2], "taken").await;
+        for upto in [6, 7, 8, 9] {
+            device.goes_on(vec![], upto).await;
+            assert_eq!(device.told().await, Some(vec![]), "up to {upto}");
+            device.lists(&list, &question, &[1, 2], &format!("taken as {taken_as:?}, up to {upto}")).await;
+        }
+    }
+}
+
+/// Another device gave note 2 away. The answer that let go of it says no
+/// more of that than that the note is not there, and the device's row says
+/// still that it is mine. A new place of the note is no news of whose it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_question_does_not_ask_for_brings_no_row_back() {
+    let one = json!({"notes": {"$": {"where": {"id": note(2)}, "fields": ["at"]}}});
+    let stands_at = |at: u32| answer(vec![says(&note(2), vec![("notes/at", json!(at))])], None);
+    let my_notes = by_their_place(json!({"owner": ME}));
+    let list_of_mine = listing(&my_notes, mine(), None);
+    for (question, list) in [(my_notes, list_of_mine), (now(), list_of_now())] {
+        for is_asked_before in [true, false] {
+            let device = Device::new().await;
+            device.answered(&every(), mine_say_now(&[1, 2, 3]), 5).await;
+            device.closes(&every()).await;
+            if is_asked_before {
+                device.answered(&one, stands_at(2), 5).await;
+            }
+            device.answered(&question, mine_say_now(&[1, 2, 3]), 5).await;
+            device.lists(&list, &question, &[1, 2, 3], "at first").await;
+            device.told().await;
+            device.goes_on(vec![(&question, mine_say_now(&[1, 3]))], 6).await;
+            assert_eq!(device.told().await, Some(vec![2]));
+
+            match is_asked_before {
+                true => device.goes_on(vec![(&one, stands_at(20))], 8).await,
+                false => device.answered(&one, stands_at(20), 8).await,
+            }
+            assert_eq!(device.told().await, Some(vec![2]));
+            assert_eq!(device.row(&note(2)).await["at"], [json!(20)]);
+            device.lists(&list, &question, &[1, 3], &format!("{question} once it is moved")).await;
+        }
+    }
+}
+
+/// Which rows a page holds is decided by what it is ordered by too. Of a row
+/// that is moved to before its end the server tells it nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_is_moved_into_a_page_is_shown_until_its_next_word() {
+    let mut question = by_their_place(json!({"owner": ME}));
+    question["notes"]["$"]["limit"] = json!(2);
+    let list = listing(&question, mine(), None);
+    let standing = |n: u32, place: u32| {
+        says(&note(n), vec![("notes/owner", json!(ME)), ("notes/at", json!(place)), ("notes/text", json!("a text"))])
+    };
+    // Notes 1 and 5 are the page, and more follow.
+    let page = |second: u32| {
+        let at = |n: u32| json!([note(n), "notes/at", n, 1]);
+        let ends = json!({"start-cursor": at(1), "end-cursor": at(second),
+                          "has-next-page?": true, "has-previous-page?": false});
+        answer(vec![standing(1, 1), standing(second, second)], Some(ends))
+    };
+    let every_note = |ninth: u32| answer(vec![standing(1, 1), standing(5, 5), standing(9, ninth)], None);
+    let device = Device::new().await;
+    device.answered(&every(), every_note(9), 5).await;
+    device.answered(&question, page(5), 5).await;
+    device.lists(&list, &question, &[1, 5, 9], "9 lies past the end").await;
+    device.told().await;
+
+    device.goes_on(vec![(&every(), every_note(3))], 8).await;
+    assert_eq!(device.told().await, Some(vec![9]));
+    device.goes_on(vec![], 9).await;
+    assert_eq!(device.told().await, Some(vec![]));
+    device.lists(&list, &question, &[1, 5, 9], "9 lies before the end").await;
+
+    // Another device takes it away again, and makes note 4: the page's next
+    // word lets go of it.
+    device.closes(&every()).await;
+    device.goes_on(vec![(&question, page(4))], 10).await;
+    device.told().await;
+    device.lists(&list, &question, &[1, 4, 5], "5 lies past the end").await;
+}
+
+/// A row that says nothing of what a condition asks for is as new as
+/// anything of it. For the server tells a question that asks for what is not
+/// there of each row that comes to meet it: a frame that names no such row
+/// says that there is none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_lost_what_a_condition_asks_for_goes_when_the_answer_has_passed_it() {
+    let question = by_their_place(json!({"and": [{"owner": ME}, {"text": {"$isNull": true}}]}));
+    let list = listing(&question, mine(), Some(Pred::Null { attr: "notes/text".to_string(), one: true }));
+    let one = json!({"notes": {"$": {"where": {"id": note(2)}}}});
+    let without_a_text = |n: u32| says(&note(n), vec![("notes/owner", json!(ME)), ("notes/at", json!(n))]);
+    let device = Device::new().await;
+    device.answered(&every(), mine_say_now(&[1, 2]), 4).await;
+    device.closes(&every()).await;
+    device.answered(&question, answer(vec![], None), 5).await;
+    device.lists(&list, &question, &[], "at first").await;
+    device.told().await;
+
+    device.answered(&one, answer(vec![without_a_text(2)], None), 8).await;
+    assert_eq!(device.told().await, Some(vec![2]));
+    device.lists(&list, &question, &[2], "its text is gone").await;
+    device.goes_on(vec![], 7).await;
+    assert_eq!(device.told().await, Some(vec![]));
+    device.goes_on(vec![], 8).await;
+    assert_eq!(device.told().await, Some(vec![2]));
+    device.lists(&list, &question, &[], "the server had it to tell, and did not").await;
+}
+
+/// With no server to ask, a list shows what it showed: its last word and
+/// since when the device has each fact are on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_list_was_not_told_of_is_known_at_the_next_launch() {
+    let dir = temp_dir("not-told");
+    let path = dir.join("store.sqlite");
+    let (list, question) = (list_of_now(), now());
+    {
+        let device = Device::online(&path).await;
+        device.answered(&every(), say(&[(1, ME, "now"), (2, ME, "now"), (3, ME, "later")]), 5).await;
+        device.answered(&question, mine_say_now(&[1, 2]), 5).await;
+        device.closes(&every()).await;
+        // Note 2 is given away, and then note 3 says "now".
+        device.goes_on(vec![(&question, mine_say_now(&[1]))], 6).await;
+        let third = json!({"notes": {"$": {"where": {"id": note(3)}}}});
+        device.answered(&third, mine_say_now(&[3]), 8).await;
+        device.goes_on(vec![], 9).await;
+        device.lists(&list, &question, &[1, 3], "with a server").await;
+        device.settles().await;
+        device.reactor.stop().await;
+    }
+    let device = Device::offline(&path).await;
+    device.lists(&list, &question, &[1, 3], "with none").await;
+    device.reactor.subscribe(question.clone()).await;
+    device.lists(&list, &question, &[1, 3], "with none, and asked").await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A new connection may lead to a server that is behind the one before. What
+/// it answers is of an earlier moment, and rules out less: a row that the
+/// device was told of since may be one of the list's when it has caught up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_of_an_earlier_moment_leaves_out_less() {
+    let dir = temp_dir("of-an-earlier-moment");
+    let (list, question) = (list_of_now(), now());
+    for is_shown in [true, false] {
+        let path = dir.join(format!("store-{is_shown}.sqlite"));
+        {
+            let device = Device::online(&path).await;
+            let every_note = |second| say(&[(1, ME, "now"), (2, ME, second)]);
+            device.answered(&every(), every_note("later"), 5).await;
+            device.answered(&question, mine_say_now(&[1]), 5).await;
+            device.goes_on(vec![(&every(), every_note("now"))], 8).await;
+            device.closes(&every()).await;
+            device.goes_on(vec![(&question, mine_say_now(&[1, 4]))], 9).await;
+            device.lists(&list, &question, &[1, 4], "by the word up to 9").await;
+            device.settles().await;
+            device.reactor.stop().await;
+        }
+        let device = Device::online(&path).await;
+        if is_shown {
+            device.lists(&list, &question, &[1, 4], "by that word at the next launch").await;
+        }
+        device.told().await;
+        device.answered(&question, mine_say_now(&[1, 4]), 6).await;
+        if is_shown {
+            assert_eq!(device.told().await, None, "nobody remembers what was left out");
+        }
+        device.lists(&list, &question, &[1, 2, 4], "by the word up to 6").await;
+        device.goes_on(vec![(&question, mine_say_now(&[1]))], 10).await;
+        device.told().await;
+        device.lists(&list, &question, &[1], "by the word up to 10").await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
