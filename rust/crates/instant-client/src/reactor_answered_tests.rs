@@ -515,6 +515,13 @@ fn a_board(n: u32, pins: &[u32]) -> Vec<Value> {
     says(&board(n), facts)
 }
 
+/// The same board, called something else.
+fn called(name: u32, mut board: Vec<Value>) -> Vec<Value> {
+    let of_it = board.iter_mut().find(|fact| fact[1] == "boards/name").expect("it is called something");
+    of_it[2] = json!(name);
+    board
+}
+
 impl Device {
     /// The notes `scope` reaches across its link.
     async fn across(&self, scope: Scope) -> Vec<u32> {
@@ -1165,9 +1172,9 @@ struct World {
     notes: BTreeMap<u32, Note>,
     /// Each with the notes pinned to it.
     boards: BTreeMap<u32, BTreeSet<u32>>,
-    /// Those of them that nobody here knows the name of: this device linked
-    /// something to a board it has not met.
-    nameless: BTreeSet<u32>,
+    /// What each is called: a number, its own at first. None for one that
+    /// this device linked something to and has not met.
+    names: BTreeMap<u32, u32>,
     /// The server's clock. Two of its transactions are often of one moment,
     /// and none is of the moment 0, which stands for one that nobody knows.
     clock: i64,
@@ -1195,8 +1202,8 @@ impl World {
             };
             if is_board(id) {
                 world.boards.insert(number_of(id), linked("boards/pins"));
-                if said("boards/name").is_none() {
-                    world.nameless.insert(number_of(id));
+                if said("boards/name").is_some() {
+                    world.names.insert(number_of(id), number("boards/name"));
                 }
             } else {
                 let on: BTreeSet<u32> = linked("notes/board");
@@ -1213,6 +1220,11 @@ impl World {
         }
         world
     }
+
+    /// The boards that are called `name`.
+    fn called(&self, name: u32) -> impl Iterator<Item = u32> + '_ {
+        self.boards.keys().copied().filter(move |board| self.names.get(board) == Some(&name))
+    }
 }
 
 /// What one write does, of this device's or another's.
@@ -1225,6 +1237,7 @@ enum Change {
     Put { n: u32, on: u32 },
     Delete { n: u32 },
     Hang { board: u32 },
+    Name { board: u32, name: u32 },
     Clear { board: u32 },
     Pin { board: u32, n: u32 },
     Unpin { board: u32, n: u32 },
@@ -1242,8 +1255,13 @@ impl Change {
         }
         match *self {
             Change::Make { .. } => true,
-            Change::Hang { board } => world.boards.insert(board, BTreeSet::new()).is_none(),
+            Change::Hang { board } => {
+                world.names.insert(board, board);
+                world.boards.insert(board, BTreeSet::new()).is_none()
+            }
+            Change::Name { board, name } => world.names.get_mut(&board).map(|held| *held = name).is_some(),
             Change::Clear { board } => {
+                world.names.remove(&board);
                 for note in world.notes.values_mut().filter(|note| note.on == Some(board)) {
                     note.on = None;
                 }
@@ -1282,7 +1300,7 @@ impl Change {
     /// The note it changes.
     fn of_note(&self) -> Option<u32> {
         match *self {
-            Change::Hang { .. } | Change::Clear { .. } => None,
+            Change::Hang { .. } | Change::Name { .. } | Change::Clear { .. } => None,
             Change::Make { n, .. }
             | Change::Give { n, .. }
             | Change::Move { n, .. }
@@ -1316,6 +1334,7 @@ impl Change {
             Change::Hang { board: n } => {
                 json!([["add-triple", board(n), "boards/id", board(n)], ["add-triple", board(n), "boards/name", n]])
             }
+            Change::Name { board: n, name } => json!([["add-triple", board(n), "boards/name", name]]),
             Change::Clear { board: n } => json!([["delete-entity", board(n), "boards"]]),
             Change::Pin { board: on, n } => json!([["add-triple", board(on), "boards/pins", note(n)]]),
             Change::Unpin { board: on, n } => json!([["retract-triple", board(on), "boards/pins", note(n)]]),
@@ -1354,6 +1373,8 @@ enum Question {
     Pinned,
     /// The notes on a board, found by what the board is called.
     On(u32),
+    /// Those of them that are mine, which is asked for first.
+    MineOn(u32),
     /// The boards that a note of mine is pinned to.
     WithMine,
     /// Every board, and mine of the notes pinned to it.
@@ -1391,6 +1412,7 @@ impl Question {
             Question::OnBoards => boards(),
             Question::Pinned => pinned(),
             Question::On(n) => json!({"notes": {"$": {"where": {"board.name": n}}}}),
+            Question::MineOn(n) => json!({"notes": {"$": {"where": {"and": [{"owner": "me"}, {"board.name": n}]}}}}),
             Question::WithMine => json!({"boards": {"$": {"where": {"pins.owner": "me"}}}}),
             Question::MyPins => json!({"boards": {"pins": {"$": {"where": {"owner": "me"}, "fields": ["at"]}}}}),
             Question::Round(n) => json!({"boards": {
@@ -1429,6 +1451,7 @@ impl Question {
             Question::OnBoards => (Scope::of("boards").following(Follow::reverse("notes/board")), None),
             Question::Pinned | Question::MyPins => (Scope::of("boards").following(its_pins), None),
             Question::On(_) => (Scope::of("notes").following(its_board.to_filter()), None),
+            Question::MineOn(_) => (my_notes().following(its_board.to_filter()), None),
             Question::WithMine => (Scope::of("boards").following(its_pins.to_filter()), None),
             Question::Round(n) => {
                 let called = Scope::of("boards").with("boards/name", json!(n));
@@ -1456,7 +1479,7 @@ impl Question {
     fn says_all_of(&self) -> &'static [&'static str] {
         match self {
             Question::Mine | Question::MySays(_) | Question::Page { .. } | Question::Made { .. } => &["notes/at"],
-            Question::Every | Question::One(_) | Question::On(_) => {
+            Question::Every | Question::One(_) | Question::On(_) | Question::MineOn(_) => {
                 &["notes/owner", "notes/at", "notes/text", "notes/board"]
             }
             Question::Pinned => &["boards/name", "boards/pins", "notes/at"],
@@ -1476,6 +1499,7 @@ impl Question {
             Question::Made { .. } => (&["notes/owner", "notes/id"], None),
             Question::Every | Question::One(_) => (&["notes/id"], None),
             Question::On(_) => (&["notes/board"], Some(("notes/board", &["boards/name"]))),
+            Question::MineOn(_) => (&["notes/owner", "notes/board"], Some(("notes/board", &["boards/name"]))),
             Question::WithMine => (&["boards/pins"], Some(("boards/pins", &["notes/owner"]))),
             Question::OnBoards | Question::Pinned | Question::MyPins => (&["boards/id"], None),
             Question::Round(_) | Question::Elsewhere(_) => (&["boards/name"], None),
@@ -1483,13 +1507,24 @@ impl Question {
     }
 
     /// Whether the server looks at the question again for this change, when
-    /// its last answer holds the notes `held`. Of a note that is none of them
-    /// it watches the first thing that is asked for, and not the next, nor
-    /// what a page is ordered by.
-    fn is_looked_at_for(&self, change: &Change, held: &[u32]) -> bool {
+    /// its last answer is that of `then`. Of a note that the answer does not
+    /// hold it watches the first thing that is asked for, and not the next,
+    /// nor what a page is ordered by. Across a link the first thing is what
+    /// is asked of the far end, and the link is watched from those far ends
+    /// that the answer came by.
+    fn is_looked_at_for(&self, change: &Change, then: &World) -> bool {
+        let held = self.notes(then).0;
         match (self, change) {
             (Question::MySays(_), Change::Say { n, .. }) => held.contains(n),
             (Question::Page { .. }, Change::Move { n, .. }) => held.contains(n),
+            (Question::MineOn(_), Change::Put { n, .. }) => held.contains(n),
+            (Question::On(_), Change::Put { n, on } | Change::Make { n, on: Some(on), .. }) => {
+                held.iter().any(|held| held == n || then.notes[held].on == Some(*on))
+            }
+            (Question::WithMine, Change::Pin { n, .. }) => {
+                self.boards(then).iter().any(|board| self.across(then, *board).contains(n))
+            }
+            (Question::MineOn(_), Change::Name { board, .. }) => held.iter().any(|n| then.notes[n].on == Some(*board)),
             _ => true,
         }
     }
@@ -1516,8 +1551,11 @@ impl Question {
             }
             Question::One(n) => (world.notes.contains_key(n).then_some(*n).into_iter().collect(), false),
             Question::Every => (world.notes.keys().copied().collect(), false),
-            Question::On(on) if world.boards.contains_key(on) && !world.nameless.contains(on) => {
-                (world.notes.iter().filter(|(_, note)| note.on == Some(*on)).map(|(n, _)| *n).collect(), false)
+            Question::On(name) | Question::MineOn(name) => {
+                let boards: Vec<u32> = world.called(*name).collect();
+                let is_there = |note: &Note| note.on.is_some_and(|on| boards.contains(&on));
+                let is_meant = |note: &Note| is_there(note) && (note.mine || matches!(self, Question::On(_)));
+                (world.notes.iter().filter(|(_, note)| is_meant(note)).map(|(n, _)| *n).collect(), false)
             }
             _ => (Vec::new(), false),
         }
@@ -1527,9 +1565,7 @@ impl Question {
     fn boards(&self, world: &World) -> Vec<u32> {
         let boards = world.boards.keys().copied();
         match self {
-            Question::Round(n) | Question::Elsewhere(n) => {
-                boards.filter(|board| board == n && !world.nameless.contains(board)).collect()
-            }
+            Question::Round(name) | Question::Elsewhere(name) => world.called(*name).collect(),
             Question::WithMine => boards.filter(|board| !self.across(world, *board).is_empty()).collect(),
             _ => boards.collect(),
         }
@@ -1555,7 +1591,7 @@ impl Question {
             Question::Mine | Question::MySays(_) | Question::Page { .. } | Question::Made { .. } => {
                 self.notes(world).0.iter().map(|n| format!("note {n} at {}", world.notes[n].at)).collect()
             }
-            Question::Every | Question::One(_) | Question::On(_) => {
+            Question::Every | Question::One(_) | Question::On(_) | Question::MineOn(_) => {
                 let line = |n: &u32| {
                     let Note { mine, at, text, .. } = &world.notes[n];
                     format!("note {n} at {at} says {text}, mine: {mine}")
@@ -1584,11 +1620,6 @@ impl Question {
                 lines
             }
         }
-    }
-
-    /// Whether a line of its screen is there because of a link.
-    fn is_by_a_link(&self, line: &str) -> bool {
-        matches!(self, Question::On(_) | Question::WithMine) || line.contains(": note ")
     }
 
     /// Whether `line` may stand on its screen beside all that is `right`.
@@ -1628,6 +1659,7 @@ impl Question {
             all[0][3] = json!(world.notes[n].made);
             all
         };
+        let a_board = |on: u32, pins: &[u32]| called(world.names[&on], a_board(on, pins));
         match self {
             Question::Mine | Question::Page { .. } | Question::Made { .. } => {
                 let (notes, more) = self.notes(world);
@@ -1647,7 +1679,7 @@ impl Question {
                 let all = |n: &u32| says(n, vec![whose(n), at(n), ("notes/text", json!(text))]);
                 answer(self.notes(world).0.iter().map(all).collect(), None)
             }
-            Question::Every | Question::One(_) | Question::On(_) => {
+            Question::Every | Question::One(_) | Question::On(_) | Question::MineOn(_) => {
                 let all = |n: &u32| {
                     let Note { text, on, .. } = &world.notes[n];
                     let mut facts = vec![whose(n), at(n), ("notes/text", json!(text))];
@@ -1655,10 +1687,12 @@ impl Question {
                     facts.extend(on.map(|on| ("notes/board", json!(board(on)))));
                     says(n, facts)
                 };
-                let mut rows: Vec<Vec<Value>> = self.notes(world).0.iter().map(all).collect();
-                if let (Question::On(on), false) = (self, rows.is_empty()) {
-                    // The filter looked at the board, and at no more of it.
-                    rows.push(vec![json!([board(*on), "boards/name", on, 1])]);
+                let notes = self.notes(world).0;
+                let mut rows: Vec<Vec<Value>> = notes.iter().map(all).collect();
+                if let Question::On(name) | Question::MineOn(name) = self {
+                    // The filter looked at the boards, and at no more of them.
+                    let boards: BTreeSet<u32> = notes.iter().filter_map(|n| world.notes[n].on).collect();
+                    rows.extend(boards.into_iter().map(|on| vec![json!([board(on), "boards/name", name, 1])]));
                 }
                 answer(rows, None)
             }
@@ -1780,9 +1814,9 @@ impl Server {
         let mut others = Vec::new();
         for (question, told) in std::mem::take(&mut self.open) {
             let state = self.some_state_since(rng, told.state.max(self.reached));
-            let held = question.notes(&self.worlds[told.state]).0;
+            let then = &self.worlds[told.state];
             let mut since = self.changes[told.state..state].iter();
-            if !self.looks_for_all && !since.any(|change| question.is_looked_at_for(change, &held)) {
+            if !self.looks_for_all && !since.any(|change| question.is_looked_at_for(change, then)) {
                 self.open.insert(question, told);
                 continue;
             }
@@ -2017,7 +2051,7 @@ impl Story {
     fn a_change(&mut self) -> Change {
         let new = |all: &[u32]| all.len() as u32 + 1;
         let (n, board) = (self.rng.of(&self.notes), self.rng.of(&self.boards));
-        let (chance, mine) = (self.rng.below(20), self.rng.one_in(2));
+        let (chance, mine) = (self.rng.below(22), self.rng.one_in(2));
         match (chance, n, board) {
             (0..=2, Some(n), _) => Change::Give { n, mine },
             (3..=4, Some(n), _) => Change::Move { n, at: self.a_place(n) },
@@ -2027,6 +2061,8 @@ impl Story {
             (11, _, Some(board)) if self.rng.one_in(2) => Change::Clear { board },
             (12..=13, Some(n), Some(board)) => Change::Pin { board, n },
             (14, Some(n), Some(board)) => Change::Unpin { board, n },
+            // It is called what another is, or was.
+            (20..=21, _, Some(board)) => Change::Name { board, name: self.rng.of(&self.boards).unwrap_or(board) },
             (15, _, _) => {
                 let board = new(&self.boards);
                 self.boards.push(board);
@@ -2137,7 +2173,7 @@ impl Story {
 
     async fn a_screen_opens(&mut self) {
         let board = self.rng.of(&self.boards).unwrap_or(1);
-        let question = match self.rng.below(17) {
+        let question = match self.rng.below(19) {
             0..=1 => Question::Mine,
             2..=3 => Question::Page { most: self.rng.below(3) as usize + 1, last: self.rng.one_in(2) },
             4..=5 => Question::Made { most: self.rng.below(3) as usize + 1, last: self.rng.one_in(2) },
@@ -2150,6 +2186,7 @@ impl Story {
             12 => Question::Round(board),
             13 => Question::Elsewhere(board),
             14..=15 => Question::MySays(self.rng.below(2) as u32 + 1),
+            16..=17 => Question::MineOn(board),
             _ => Question::One(self.rng.of(&self.notes).unwrap_or(1)),
         };
         if self.screens.iter().any(|screen| screen.question == question) {
@@ -2281,7 +2318,8 @@ impl Story {
             let question = screen.question;
             let fresh = Screen::as_of_now(question, &self.device).await;
             let (now, held) = (fresh.shows(), screen.shows());
-            let named = |line: &&String| !question.is_by_a_link(line) || self.is_so(question, line);
+            let is_across_a_link = |line: &str| line.contains(": note ");
+            let named = |line: &&String| !is_across_a_link(line) || self.is_so(question, line);
             let lacks: Vec<&String> = now.iter().filter(|line| !held.contains(line)).filter(named).collect();
             let has: Vec<&String> = held.iter().filter(|line| !now.contains(line)).collect();
             assert!(
@@ -2339,7 +2377,8 @@ impl Story {
     /// at each question for every change. But a row that the device knows
     /// better of, by another question or from its own hand, is shown.
     async fn the_screens_show_what_is_so(&self) {
-        let every: Vec<String> = self.notes.iter().map(|n| note(*n)).collect();
+        let every: Vec<String> =
+            self.notes.iter().map(|n| note(*n)).chain(self.boards.iter().map(|n| board(*n))).collect();
         let here = World::of(by_text(self.device.reads_by_id(every, Vec::new()).await).iter());
         for screen in &self.screens {
             let question = screen.question;

@@ -19,10 +19,16 @@
 //! last word speaks alone. A row that came to be one of its rows by
 //! something the device was told since, by another question or as the server
 //! took a write of its own, is shown until the question's next word.
+//!
+//! What a question asks for may lie in another row than its own. That row
+//! changes then, and the question's says what it said. A host reads again
+//! what it is told of: so it is told of both.
+
+use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
-use super::by_hand::{answer, board, by_place, says, Device};
+use super::by_hand::{answer, board, by_place, is_board, number_of, says, Device};
 use super::tests::{note, temp_dir};
 use crate::persist::device::Scope;
 use crate::persist::page::{Page, Pred, Scalar};
@@ -304,6 +310,230 @@ async fn a_row_that_lost_its_only_link_is_shown_until_the_server_speaks() {
             device.answers(&question, mine_say_now(notes), 9).await;
         }
         device.lists(&list, &question, shown, &format!("answered with {its_answer:?}")).await;
+    }
+}
+
+/// What a device does to a note or a board.
+#[derive(Clone, Debug)]
+enum News {
+    Says(String, &'static str, Value),
+    /// It says a value of an attribute no more.
+    Drops(String, &'static str, Value),
+    Goes(String),
+}
+
+impl News {
+    fn of(&self) -> &str {
+        match self {
+            News::Says(id, ..) | News::Drops(id, ..) | News::Goes(id) => id,
+        }
+    }
+
+    /// As a write of this device's.
+    fn steps(&self) -> Value {
+        match self {
+            News::Says(id, attr, value) => json!([["add-triple", id, attr, value]]),
+            News::Drops(id, attr, value) => json!([["retract-triple", id, attr, value]]),
+            News::Goes(id) => json!([["delete-entity", id, if is_board(id) { "boards" } else { "notes" }]]),
+        }
+    }
+
+    /// As it is told of `rows`.
+    fn over(&self, rows: &mut Vec<(String, Vec<(&'static str, Value)>)>) {
+        for (id, facts) in rows.iter_mut() {
+            match self {
+                News::Says(of, attr, value) if of == id => {
+                    facts.retain(|(held, _)| held != attr || *attr == "boards/pins");
+                    facts.push((*attr, value.clone()));
+                }
+                News::Drops(of, attr, value) if of == id => facts.retain(|fact| *fact != (*attr, value.clone())),
+                News::Goes(of) => facts.retain(|(_, value)| value != of),
+                _ => {}
+            }
+        }
+        rows.retain(|(id, _)| !matches!(self, News::Goes(of) if of == id));
+    }
+}
+
+/// The question about all notes and the one about all boards, with their
+/// answers once `news` came. Notes 1 and 2 are mine. Note 1 is on board 8 and
+/// pinned to it, which is called "first". Notes 2 and 3 are on board 9, the
+/// "second", and 2 and 5 are pinned to that. On board 7 there is nothing.
+/// All notes but 1 say "later".
+fn notes_and_boards(news: &[News]) -> [(Value, Value); 2] {
+    let a_note = |n: u32, owner, text, on: Option<u32>| {
+        let mut facts = vec![("notes/owner", json!(owner)), ("notes/at", json!(n)), ("notes/text", json!(text))];
+        facts.extend(on.map(|on| ("notes/board", json!(board(on)))));
+        (note(n), facts)
+    };
+    let a_board = |n, name, pins: &[u32]| {
+        let pins = pins.iter().map(|n| ("boards/pins", json!(note(*n))));
+        (board(n), std::iter::once(("boards/name", json!(name))).chain(pins).collect())
+    };
+    let mut rows = vec![
+        a_note(1, ME, "now", Some(8)),
+        a_note(2, ME, "later", Some(9)),
+        a_note(3, THEM, "later", Some(9)),
+        a_note(5, THEM, "later", None),
+        a_board(7, "third", &[]),
+        a_board(8, "first", &[1]),
+        a_board(9, "second", &[2, 5]),
+    ];
+    news.iter().for_each(|news| news.over(&mut rows));
+    let of = |boards| rows.iter().filter(move |(id, _)| is_board(id) == boards).map(|(id, facts)| says(id, facts.clone()));
+    [(every(), answer(of(false).collect(), None)), (json!({"boards": {"pins": {}}}), answer(of(true).collect(), None))]
+}
+
+/// Note 2 is mine. It comes to meet the other condition by what a board is
+/// called or who is pinned to that, or by what another note says that a board
+/// leads to; and it comes to meet it no more. So it does by the word of
+/// another device, that the questions about all notes and boards are told and
+/// the list is not, and by this device's own. Whoever is told of the change
+/// is told of note 2 with it, and of the others that lie as it does. By that
+/// a host shows it, or finds by what the rows say that it is not one of them
+/// any more. A change that nobody asks for is told alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_comes_or_goes_by_what_another_one_says_is_named_with_it() {
+    type Story = (Value, Vec<(News, &'static [u32], Option<&'static [u32]>)>);
+    let called = |n, name: &str| News::Says(board(n), "boards/name", json!(name));
+    let says_now = |n| News::Says(note(n), "notes/text", json!("now"));
+    let pins = |on, n| News::Says(board(on), "boards/pins", json!(note(n)));
+    let unpins = |on, n| News::Drops(board(on), "boards/pins", json!(note(n)));
+    let is_on = |n, on| News::Says(note(n), "notes/board", json!(board(on)));
+    let is_first = || called(9, "first");
+    const COMES: Option<&[u32]> = Some(&[1, 2]);
+    const STAYS_AWAY: Option<&[u32]> = Some(&[1]);
+    // The rows say it, and the store does not have to.
+    const GOES: Option<&[u32]> = None;
+    // What is asked beside "mine". Of each change: who is told of, and what
+    // the store lets the list show from then on.
+    let stories: Vec<Story> = vec![
+        (json!({"board.name": "first"}), vec![(is_first(), &[2, 3, 9], COMES), (called(9, "last"), &[2, 3, 9], GOES)]),
+        (json!({"board.name": "first"}), vec![(is_first(), &[2, 3, 9], COMES), (News::Goes(board(9)), &[2, 3, 9], GOES)]),
+        (json!({"pinnedTo.name": "first"}), vec![(is_first(), &[2, 5, 9], COMES), (unpins(9, 2), &[2, 5, 9], GOES)]),
+        (json!({"pinnedTo.name": "first"}), vec![(is_first(), &[2, 5, 9], COMES), (News::Goes(board(9)), &[2, 3, 5, 9], GOES)]),
+        (json!({"pinnedTo.name": "first"}), vec![(pins(7, 2), &[2, 7], GOES), (called(7, "first"), &[2, 7], COMES)]),
+        (json!({"board.pins.text": "now"}), vec![(says_now(5), &[2, 3, 5], COMES), (unpins(9, 5), &[2, 3, 9], GOES)]),
+        (json!({"pinnedTo.notes.text": "now"}), vec![(says_now(3), &[2, 3, 5], COMES), (News::Goes(note(3)), &[2, 3, 5], GOES)]),
+        (
+            json!({"pinnedTo.notes.text": "now"}),
+            vec![(is_on(5, 9), &[2, 5], GOES), (says_now(5), &[2, 5], COMES), (News::Goes(note(5)), &[2, 5, 9], GOES)],
+        ),
+        (json!({"board.notes.text": "now"}), vec![(is_on(1, 9), &[1, 2, 3], COMES), (is_on(1, 7), &[1, 2, 3], GOES)]),
+        (json!({"board.name": "first"}), vec![(News::Says(note(5), "notes/at", json!(20)), &[5], STAYS_AWAY)]),
+        (json!({"pinnedTo.notes.text": "now"}), vec![(is_first(), &[9], STAYS_AWAY)]),
+    ];
+    let differs: Mutex<Vec<String>> = Mutex::default();
+    let is_right = |is: String, is_meant: String, when: String| {
+        if is != is_meant {
+            differs.lock().unwrap().push(format!("{when}: {is}, not {is_meant}"));
+        }
+    };
+    for (asked, story) in stories {
+        let question = by_their_place(json!({"and": [{"owner": ME}, asked]}));
+        // The store says who may be shown, and the host who is on what.
+        let list = listing(&question, mine(), None);
+        let begins = || async {
+            let device = Device::new().await;
+            for (asked, result) in notes_and_boards(&[]) {
+                device.answered(&asked, result, 5).await;
+            }
+            device.answered(&question, mine_say_now(&[1]), 5).await;
+            device.lists(&list, &question, &[1], "at first").await;
+            device.told().await;
+            device
+        };
+        let is_so = |device: Device, told: &'static [u32], shown: Option<&'static [u32]>, when: String| {
+            let (list, question, is_right) = (list.clone(), question.clone(), &is_right);
+            async move {
+                let when = format!("{question}, {when}");
+                let is_told = device.told().await.expect("each by itself");
+                is_right(format!("{is_told:?}"), format!("{told:?}"), format!("{when}, told"));
+                if let Some(shown) = shown {
+                    let (by_scope, by_id) = (device.read(list).await, device.by_id(&[1, 2], Some(&question)).await);
+                    is_right(format!("{by_scope:?}"), format!("{shown:?}"), format!("{when}, by its scope"));
+                    is_right(format!("{by_id:?}"), format!("{shown:?}"), format!("{when}, by their ids"));
+                }
+                device
+            }
+        };
+        // As of each change: what the answers are that it makes others.
+        let news: Vec<News> = story.iter().map(|(news, ..)| news.clone()).collect();
+        let made_others: Vec<Vec<(Value, Value)>> = (0..story.len())
+            .map(|at| {
+                let (before, after) = (notes_and_boards(&news[..at]), notes_and_boards(&news[..=at]));
+                after.into_iter().zip(before).filter(|(after, before)| after != before).map(|(after, _)| after).collect()
+            })
+            .collect();
+        let others = |at: usize| made_others[at].iter().map(|(asked, result)| (asked, result.clone())).collect();
+
+        let mut device = begins().await;
+        for (at, (what, told, shown)) in story.iter().enumerate() {
+            let upto = 8 + 2 * at as i64;
+            device.goes_on(others(at), upto).await;
+            device = is_so(device, *told, *shown, format!("{what:?} by another question's word")).await;
+            device.goes_on(vec![], upto + 1).await;
+            let told = device.told().await.expect("each by itself");
+            is_right(format!("{told:?}"), "[]".into(), format!("{question}, after {what:?} by another question's word"));
+        }
+
+        let mut device = begins().await;
+        for (at, (what, told, shown)) in story.iter().enumerate() {
+            let upto = 8 + 2 * at as i64;
+            device.writes(what.steps()).await;
+            device = is_so(device, *told, *shown, format!("{what:?} written")).await;
+            device.takes(Some(upto)).await;
+            device = is_so(device, *told, *shown, format!("{what:?} taken")).await;
+            // That read found the write gone from the line, and says so once.
+            device.told().await;
+            device.goes_on(others(at), upto + 1).await;
+            // The server says when it was made, which is the row's alone.
+            let mut told = device.told().await.expect("each by itself");
+            told.retain(|n| *n != number_of(what.of()));
+            is_right(format!("{told:?}"), "[]".into(), format!("{question}, after {what:?} written here"));
+        }
+
+        // All of them wait. The last is taken back first.
+        let mut device = begins().await;
+        let mut waiting = Vec::new();
+        for (what, told, shown) in &story {
+            waiting.push(device.writes(what.steps()).await);
+            device = is_so(device, *told, *shown, format!("{what:?} waiting")).await;
+        }
+        for at in (0..story.len()).rev() {
+            let (what, told, _) = &story[at];
+            let shown = if at == 0 { STAYS_AWAY } else { story[at - 1].2 };
+            device.reactor.discard_waiting(&[waiting.remove(at)]).await.expect("taken back");
+            device = is_so(device, *told, shown, format!("{what:?} taken back")).await;
+        }
+    }
+    let differs = differs.into_inner().unwrap();
+    assert!(differs.is_empty(), "{}", differs.join("\n"));
+}
+
+/// A first answer can hold more than its number says. What it links to, and
+/// the last one of that number did not, comes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_linked_to_under_the_same_number_is_named_too() {
+    let question = by_their_place(json!({"and": [{"owner": ME}, {"pinnedTo.name": "first"}]}));
+    let list = listing(&question, mine(), None);
+    let device = Device::new().await;
+    for (asked, result) in notes_and_boards(&[]) {
+        device.answered(&asked, result, 5).await;
+    }
+    device.answered(&question, mine_say_now(&[1]), 5).await;
+    device.lists(&list, &question, &[1], "at first").await;
+    device.told().await;
+
+    let pins = |n| News::Says(board(8), "boards/pins", json!(note(n)));
+    let first_pinned: [(&[News], &[u32], &[u32]); 2] =
+        [(&[pins(5)], &[1, 5, 8], &[1]), (&[pins(5), pins(2)], &[1, 2, 5, 8], &[1, 2])];
+    for (news, told, shown) in first_pinned {
+        let [_, (boards, result)] = notes_and_boards(news);
+        device.answered(&boards, result, 8).await;
+        assert_eq!(device.told().await.as_deref(), Some(told), "{news:?}");
+        assert_eq!(device.read(list.clone()).await, shown, "{news:?}, by its scope");
+        assert_eq!(device.by_id(&[1, 2], Some(&question)).await, shown, "{news:?}, by their ids");
     }
 }
 
