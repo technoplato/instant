@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use instant_client::persist::device::{Fact, Rows};
-use instant_client::{Joined, ListWord, ListsTold, SavedRow, ServerAnswer};
+use instant_client::{Join, Joined, ListWord, ListsTold, SavedRow, ServerAnswer};
 use instant_core::compact::SVal;
 
 use crate::{
@@ -129,6 +129,26 @@ impl FfiServerAnswer {
 }
 
 /// What came of [`FfiStore::join_list`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiJoin {
+    pub joined: FfiJoined,
+    /// The rows that stayed out, by their ids: another open question was told
+    /// something else of each, and nothing says that this is the newer word.
+    /// Each has a number for what is said of it elsewhere.
+    ///
+    /// The keeper asks for such a row by its id. That answer is newer than
+    /// both, and joins with this number among those `decided`, unless
+    /// something else has been said since.
+    pub left_out: HashMap<String, i64>,
+}
+
+impl From<Join> for FfiJoin {
+    fn from(Join { joined, left_out }: Join) -> FfiJoin {
+        FfiJoin { joined: joined.into(), left_out }
+    }
+}
+
+/// What became of the rows that joined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiJoined {
     /// The list holds the rows as they were said, and shows them.
@@ -337,6 +357,9 @@ impl FfiStore {
     ///
     /// The answer has to say of a row all that the list shows of it.
     ///
+    /// `decided` are rows that stayed out before ([`FfiJoin::left_out`]) and
+    /// were asked for by their ids since.
+    ///
     /// `notes` are kept for the host by their names
     /// ([`FfiStore::keep_host_note`]) in the transaction that writes the rows,
     /// so they cost no commit, and one is never on disk without the rows it
@@ -347,14 +370,16 @@ impl FfiStore {
         said: Arc<FfiServerAnswer>,
         rows: Vec<String>,
         leaving: Vec<String>,
+        decided: HashMap<String, i64>,
         notes: HashMap<String, String>,
-    ) -> Result<FfiJoined, FfiError> {
+    ) -> Result<FfiJoin, FfiError> {
         self.called();
         let kept = self.kept(list)?;
         let notes = Vec::from_iter(notes);
-        let joined =
-            self.block(async { self.reactor.join(&kept.opened().await, &said.0, &rows, &leaving, notes).await })?;
-        Ok(joined.into())
+        let join = self.block(async {
+            self.reactor.join(&kept.opened().await, &said.0, &rows, &leaving, &decided, notes).await
+        })?;
+        Ok(join.into())
     }
 
     /// The rows of one table that this device holds of a list, each with the

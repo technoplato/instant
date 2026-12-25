@@ -107,7 +107,7 @@ pub use presence::{
 pub use protocol::{ClientMessage, ServerMessage};
 pub use query_data::{QueryData, ResultInfo};
 pub use reactor::{
-    query_hash, Answer, Answered, Clock, ConnectionEvent, ConnectionStatus, Counters, Joined, ListWord, ListsTold,
+    query_hash, Answer, Answered, Clock, ConnectionEvent, ConnectionStatus, Counters, Join, Joined, ListWord, ListsTold,
     Liveness, MutationError, Progress, QueryLiveness, QueryState, QueuedWrite, Reactor, SavedRow, ServerAnswer,
     TakenBack, Waiting,
 };

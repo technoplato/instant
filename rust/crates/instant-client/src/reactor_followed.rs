@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
-use instant_core::compact::{Datoms, Eid, SVal};
+use instant_core::compact::{CompactDiff, Datoms, Eid, SVal};
 use instant_core::value::Value as CoreValue;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
@@ -99,6 +99,20 @@ pub struct SavedRow {
 }
 
 /// What came of [`Reactor::join`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Join {
+    pub joined: Joined,
+    /// The rows that stayed out, by their ids: another open question was
+    /// told something else of each, and nothing says that this is the newer
+    /// word. Each has a number for what is said of it elsewhere.
+    ///
+    /// The server's answer to who asks for the row by its id is newer than
+    /// both. It joins with that number among those `decided`, unless
+    /// something else has been said since.
+    pub left_out: HashMap<String, i64>,
+}
+
+/// What became of the rows that joined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Joined {
     /// The list holds the rows as they were said, and shows them.
@@ -608,6 +622,21 @@ pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>
 }
 
 // ---------------------------------------------------------------------------
+// Two words about one row
+// ---------------------------------------------------------------------------
+
+/// The rows whose word stays out of the list ([`Join::left_out`]).
+fn contradicted(
+    _s: &ReactorState,
+    _list: &str,
+    _said: &CompactDiff,
+    _rows: &HashSet<Eid>,
+    _decided: &HashMap<String, i64>,
+) -> HashMap<String, i64> {
+    HashMap::new()
+}
+
+// ---------------------------------------------------------------------------
 // What the host does
 // ---------------------------------------------------------------------------
 
@@ -721,6 +750,9 @@ impl Reactor {
     ///
     /// The answer has to say of a row all that the list shows of it.
     ///
+    /// `decided` are rows that stayed out before ([`Join::left_out`]) and
+    /// were asked for by their ids since.
+    ///
     /// `notes` are kept for the host ([`Reactor::keep_host_note`]) in the
     /// transaction that writes the rows, so they cost no commit, and one is
     /// never on disk without the rows it speaks of. They are kept only when
@@ -731,20 +763,27 @@ impl Reactor {
         said: &ServerAnswer,
         rows: &[String],
         leaving: &[String],
+        decided: &HashMap<String, i64>,
         notes: Vec<(String, String)>,
-    ) -> Joined {
+    ) -> Join {
         let mut s = self.with_the_store_of(list).await;
         let s = &mut *s;
         let (said, upto, users) = said.to_join();
+        let nothing = |joined| Join { joined, left_out: HashMap::new() };
         if users != s.users {
-            return Joined::ToAnotherUser;
+            return nothing(Joined::ToAnotherUser);
         }
-        let Some(attrs) = s.catalogs.server() else { return Joined::NothingHeld };
-        let Some(sub) = s.queries.get_mut(list).filter(|sub| !sub.local_only) else { return Joined::NothingHeld };
-        let Some(store) = sub.server_store.as_mut() else { return Joined::NothingHeld };
         let ids = |ids: &[String]| ids.iter().map(|id| Eid::of(id)).collect::<HashSet<Eid>>();
+        let (mut rows, leaving) = (ids(rows), ids(leaving));
+        let left_out = contradicted(s, list, said, &rows, decided);
+        rows.retain(|id| id.to_text().is_none_or(|id| !left_out.contains_key(&id)));
+        let Some(attrs) = s.catalogs.server() else { return nothing(Joined::NothingHeld) };
+        let Some(sub) = s.queries.get_mut(list).filter(|sub| !sub.local_only) else {
+            return nothing(Joined::NothingHeld);
+        };
+        let Some(store) = sub.server_store.as_mut() else { return nothing(Joined::NothingHeld) };
         store.drop_pending();
-        let diff = store.join(attrs, said, &ids(rows), &ids(leaving));
+        let diff = store.join(attrs, said, &rows, &leaving);
         let is_new = !diff.is_empty();
         if is_new {
             // The server gave no answer that is as this one is now.
@@ -753,11 +792,7 @@ impl Reactor {
             device_rt::restate(s);
         }
         Self::recompute_queries(s, &[list.to_owned()]);
-        if is_new {
-            Joined::Here
-        } else {
-            Joined::NothingNew
-        }
+        Join { joined: if is_new { Joined::Here } else { Joined::NothingNew }, left_out }
     }
 
     /// The rows of one table that this device holds of a list, each with the

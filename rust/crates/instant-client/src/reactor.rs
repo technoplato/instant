@@ -149,7 +149,7 @@ pub use writes::{Answer, QueuedWrite, TakenBack, Waiting};
 /// Lists that their host keeps by small questions. In its own file.
 #[path = "reactor_followed.rs"]
 mod followed;
-pub use followed::{Joined, ListWord, ListsTold, SavedRow};
+pub use followed::{Join, Joined, ListWord, ListsTold, SavedRow};
 use followed::Followed;
 
 /// Who waits for which stream frame. In its own file.

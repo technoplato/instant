@@ -4,7 +4,7 @@
 //! That nothing newer is taken in while the host is at something is the
 //! session loop's, and is tested over a socket (`tests/followed.rs`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -13,13 +13,13 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::sync::watch;
 
-use super::askings_tests::{heard, list, Server};
+use super::askings_tests::{heard, list, mine, Server};
 use super::by_hand::{answer, board, catalog, number_of, numbers, says, Device};
 use super::tests::{alone_keeping, hello, note, temp_dir};
 use crate::connection::{ClientOptions, NativeTransport, ServerFrame};
 use crate::persist::KeptResults;
 use crate::protocol::ServerMessage;
-use crate::reactor::followed::{self, Joined, ListWord, ListsTold, SavedRow};
+use crate::reactor::followed::{self, Join, Joined, ListWord, ListsTold, SavedRow};
 use crate::reactor::tests::{deliver, session_of};
 use crate::reactor::{query_hash, send, QueryState, Reactor, ServerAnswer};
 
@@ -220,7 +220,33 @@ impl Kept {
     ) -> Joined {
         let ids = |notes: &[u32]| notes.iter().map(|n| note(*n)).collect::<Vec<String>>();
         let kept = kept.iter().map(|(name, text)| ((*name).to_owned(), (*text).to_owned())).collect();
-        self.reactor.join(&notes(), said, &ids(rows), &ids(leaving), kept).await
+        self.joins_to(&notes(), said, &ids(rows), &ids(leaving), kept).await
+    }
+
+    /// The same for any list and any rows. All of them join.
+    async fn joins_to(
+        &self,
+        list: &str,
+        said: &ServerAnswer,
+        rows: &[String],
+        leaving: &[String],
+        kept: Vec<(String, String)>,
+    ) -> Joined {
+        let Join { joined, left_out } = self.reactor.join(list, said, rows, leaving, &HashMap::new(), kept).await;
+        assert!(left_out.is_empty(), "{left_out:?}");
+        joined
+    }
+
+    /// The host joins these rows, of which some were asked for since they
+    /// stayed out.
+    async fn takes(&self, said: &ServerAnswer, rows: &[u32], decided: &HashMap<String, i64>) -> Join {
+        let rows: Vec<String> = rows.iter().map(|n| note(*n)).collect();
+        self.reactor.join(&notes(), said, &rows, &[], decided, vec![]).await
+    }
+
+    /// What other screens show of a note.
+    async fn text_elsewhere(&self, n: u32) -> Option<Value> {
+        self.server.device.row(&note(n)).await.remove("text")?.pop()
     }
 
     /// The rows it is told that the device holds, each with its stamp.
@@ -356,17 +382,17 @@ async fn a_list_holds_what_its_rows_link_to_beside_them() {
     let ids = |ids: &[String]| ids.to_vec();
     kept.server.answers(&board_one, answer(vec![named(1, "renamed")], None)).await;
     let said = kept.said();
-    assert_eq!(kept.reactor.join(&list, &said, &ids(&[board(1)]), &[], vec![]).await, Joined::Here);
+    assert_eq!(kept.joins_to(&list, &said, &ids(&[board(1)]), &[], vec![]).await, Joined::Here);
     assert_eq!(boards(), [(1, Some(json!("renamed"))), (2, Some(json!("renamed")))]);
 
     kept.server.restates(&since(1), &answer(vec![on(2, 5, 2), named(2, "new")], None)).await;
     let said = kept.said();
-    assert_eq!(kept.reactor.join(&list, &said, &ids(&[note(2), board(2)]), &[], vec![]).await, Joined::Here);
+    assert_eq!(kept.joins_to(&list, &said, &ids(&[note(2), board(2)]), &[], vec![]).await, Joined::Here);
     assert_eq!(boards(), [(1, Some(json!("renamed"))), (2, Some(json!("new")))]);
 
     kept.server.restates(&board_one, &answer(vec![], None)).await;
     let said = kept.said();
-    assert_eq!(kept.reactor.join(&list, &said, &[], &ids(&[board(1)]), vec![]).await, Joined::Here);
+    assert_eq!(kept.joins_to(&list, &said, &[], &ids(&[board(1)]), vec![]).await, Joined::Here);
     assert_eq!(boards(), [(1, None), (2, Some(json!("new")))]);
 }
 
@@ -406,7 +432,7 @@ async fn a_row_that_leaves_goes_though_this_device_changed_it_beside_the_list() 
     kept.goes_on(20).await;
     assert_eq!(kept.waiting().await, 0, "both lists have gone past the save");
     assert_eq!(kept.server.device.row(&note(1)).await["text"], [json!("mine")]);
-    kept.reactor.join(&query_hash(&times), &said, &[], &[note(1)], vec![]).await;
+    kept.joins_to(&query_hash(&times), &said, &[], &[note(1)], vec![]).await;
     assert_eq!(kept.server.device.row(&note(1)).await, BTreeMap::new());
 }
 
@@ -423,9 +449,9 @@ async fn a_row_goes_with_the_last_list_that_holds_it() {
         let said = kept.changes(&[(2, 8)]).await;
         let whole = kept.server.device.row(&note(1)).await;
         assert_eq!(whole["text"], [json!("1 at 1")]);
-        kept.reactor.join(&query_hash(&first), &said, &[], &[note(1)], vec![]).await;
+        kept.joins_to(&query_hash(&first), &said, &[], &[note(1)], vec![]).await;
         assert_eq!(kept.server.device.row(&note(1)).await, whole, "{last} holds it");
-        kept.reactor.join(&query_hash(&last), &said, &[], &[note(1)], vec![]).await;
+        kept.joins_to(&query_hash(&last), &said, &[], &[note(1)], vec![]).await;
         assert_eq!(kept.server.device.row(&note(1)).await, BTreeMap::new(), "{last} let go of it");
     }
 }
@@ -682,6 +708,141 @@ async fn a_list_does_not_go_on_past_what_the_server_gave_up_on() {
 }
 
 // ---------------------------------------------------------------------------
+// Two words about one row
+// ---------------------------------------------------------------------------
+
+/// The rows that stayed out, by their numbers.
+fn left_out(join: &Join) -> Vec<u32> {
+    let mut rows: Vec<u32> = join.left_out.keys().map(|id| number_of(id)).collect();
+    rows.sort();
+    rows
+}
+
+/// Note 1 is changed at time 6, and a screen of my notes hears of it first.
+/// What the list is told of it next was worked out before that. Its number
+/// does not say so: it is what an answer holds at least. The note would go
+/// back to what it was, until the server's next word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_word_that_another_answer_contradicts_stays_out() {
+    let mut kept = Kept::new().await;
+    kept.server.opens(&mine(), are(&[(1, 6), (4, 6)])).await;
+    let said = kept.changes(&[(1, 5), (3, 5), (4, 5)]).await;
+    let join = kept.takes(&said, &[1, 3], &HashMap::new()).await;
+    assert_eq!((join.joined, left_out(&join)), (Joined::Here, vec![1]), "the others join, and note 4 is not asked of");
+    assert_eq!(texts(&kept.shown), ["1 at 1", "2 at 1", "3 at 5"]);
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 6")));
+}
+
+/// Every change of a row moves its stamp, so the later stamp is the newer
+/// word. Of two with one stamp nothing says which, unless they say the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_words_the_one_with_the_later_stamp_is_newer() {
+    let text = |at: i64, text: &str| says(&note(1), vec![("notes/at", json!(at)), ("notes/text", json!(text))]);
+    for (elsewhere, stays_out) in [((4, "another"), false), ((5, "1 at 5"), false), ((5, "another"), true)] {
+        let mut kept = Kept::new().await;
+        kept.server.opens(&mine(), answer(vec![text(elsewhere.0, elsewhere.1)], None)).await;
+        let said = kept.changes(&[(1, 5)]).await;
+        let join = kept.takes(&said, &[1], &HashMap::new()).await;
+        assert_eq!(!join.left_out.is_empty(), stays_out, "beside {elsewhere:?}");
+    }
+}
+
+/// A device whose clock is behind changes a row, and gives it an earlier
+/// stamp than it had. A list's answers come in their order, so what it held
+/// of the row is older than its next word, whoever says the same as it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_list_held_is_not_held_against_its_next_word() {
+    let mut kept = Kept::new().await;
+    let said = kept.changes(&[(1, 9)]).await;
+    kept.joins(&said, &[1], &[]).await;
+    kept.server.opens(&mine(), are(&[(1, 9)])).await;
+    let said = kept.changes(&[(1, 5)]).await;
+    assert_eq!(kept.joins(&said, &[1], &[]).await, Joined::Here);
+    assert_eq!(texts(&kept.shown), ["1 at 5", "2 at 1"]);
+}
+
+/// An answer that has gone further than the word is newer by its number. The
+/// device shows the row as it says. The list takes its word all the same: it
+/// is still told of what came after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_word_is_not_held_against_an_answer_that_has_gone_further() {
+    let mut kept = Kept::new().await;
+    kept.asks("more", &since(3)).await;
+    kept.server.upto = 8;
+    kept.server.opens(&mine(), are(&[(1, 6)])).await;
+    kept.server.upto = 4;
+    kept.server.answers(&since(3), are(&[(1, 5)])).await;
+    let said = kept.said();
+    assert_eq!(said.processed_tx_id(), Some(5));
+    assert_eq!(kept.joins(&said, &[1], &[]).await, Joined::Here);
+    assert_eq!(texts(&kept.shown), ["1 at 5", "2 at 1"]);
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 6")));
+}
+
+/// A row that stayed out is asked for by its id. That was worked out after
+/// the other answer had come, so it joins as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_was_asked_for_since_joins() {
+    let mut kept = Kept::new().await;
+    kept.server.opens(&mine(), are(&[(1, 6)])).await;
+    let said = kept.changes(&[(1, 5)]).await;
+    let Join { left_out: decided, .. } = kept.takes(&said, &[1], &HashMap::new()).await;
+    assert_eq!(decided.keys().collect::<Vec<_>>(), [&note(1)]);
+
+    kept.asks("note 1", &one(1)).await;
+    kept.server.answers(&one(1), are(&[(1, 5)])).await;
+    let said = kept.said();
+    let join = kept.takes(&said, &[1], &decided).await;
+    assert_eq!((join.joined, left_out(&join)), (Joined::Here, vec![]));
+    assert_eq!(texts(&kept.shown), ["1 at 5", "2 at 1"]);
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 5")));
+}
+
+/// Something else was said of it while it was asked for. It is not known
+/// which of the two is newer, so it is asked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_was_asked_for_stays_out_when_another_answer_changed_since() {
+    let mut kept = Kept::new().await;
+    kept.server.opens(&mine(), are(&[(1, 6)])).await;
+    let said = kept.changes(&[(1, 5)]).await;
+    let Join { left_out: decided, .. } = kept.takes(&said, &[1], &HashMap::new()).await;
+
+    kept.asks("note 1", &one(1)).await;
+    kept.server.restates(&mine(), &are(&[(1, 8)])).await;
+    kept.server.answers(&one(1), are(&[(1, 5)])).await;
+    let said = kept.said();
+    let join = kept.takes(&said, &[1], &decided).await;
+    assert_eq!((join.joined, left_out(&join)), (Joined::NothingNew, vec![1]));
+    assert_ne!(join.left_out, decided, "it goes by what is said now");
+    assert_eq!(texts(&kept.shown), ["1 at 1", "2 at 1"]);
+    let join = kept.takes(&said, &[1], &join.left_out).await;
+    assert_eq!((join.joined, left_out(&join)), (Joined::Here, vec![]));
+}
+
+/// A field that holds many values has no newer or older one: a value is
+/// there or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fields_of_many_values_do_not_contradict() {
+    let mut kept = Kept::new().await;
+    let boards = json!({"boards": {"pins": {}}});
+    let pins = |pinned: &[u32]| {
+        let pinned = pinned.iter().map(|n| ("boards/pins", json!(note(*n))));
+        let board = says(&board(1), [("boards/name", json!("a"))].into_iter().chain(pinned).collect());
+        answer(vec![board], None)
+    };
+    kept.reactor.follow(boards.clone(), "name", false).await;
+    kept.server.answers(&boards, pins(&[1])).await;
+    let shown_too = json!({"boards": {"$": {"where": {"name": "a"}}, "pins": {}}});
+    kept.server.opens(&shown_too, pins(&[1, 2])).await;
+    let changes = json!({"boards": {"$": {"where": {"name": {"$gte": "a"}}}, "pins": {}}});
+    let list = query_hash(&boards);
+    kept.reactor.ask_beside(&list, "changes", changes.clone()).await;
+    kept.server.answers(&changes, pins(&[3])).await;
+    let said = kept.said();
+    assert_eq!(kept.joins_to(&list, &said, &[board(1)], &[], vec![]).await, Joined::Here);
+}
+
+// ---------------------------------------------------------------------------
 // What is saved here
 // ---------------------------------------------------------------------------
 
@@ -818,7 +979,7 @@ async fn nothing_is_joined_to_a_list_that_is_not_held() {
     let shown = kept.reactor.follow(of_mine.clone(), "at", true).await;
     let list = query_hash(&of_mine);
     assert_eq!(kept.reactor.held_rows(&list, "at", "notes").await.map(|rows| rows.len()), None);
-    assert_eq!(kept.reactor.join(&list, &said, &[note(1)], &[], vec![]).await, Joined::NothingHeld);
+    assert_eq!(kept.joins_to(&list, &said, &[note(1)], &[], vec![]).await, Joined::NothingHeld);
     assert!(texts(&shown).is_empty());
     assert!(kept.sent(&of_mine).await.is_empty(), "it is its host's to have it asked for whole");
 }

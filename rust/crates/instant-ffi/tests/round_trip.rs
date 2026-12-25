@@ -36,9 +36,9 @@ use instant_core::value::Value;
 use instant_ffi::wire::{self, DecodedChange, DecodedPage, DecodedPatch, DecodedRow, WriteBuffer};
 use instant_ffi::{
     FfiAnswer, FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiFailure,
-    FfiHeldFrame, FfiJoined, FfiListWord, FfiLogLevel, FfiLogLine, FfiMutationState, FfiOpenOptions, FfiPageInfo,
-    FfiPageOrder, FfiQueryFailure, FfiRefusal, FfiSaid, FfiSavedRow, FfiSignals, FfiSocketFailure,
-    FfiSocketTotals, FfiStore, FfiTransportMode,
+    FfiHeldFrame, FfiJoin, FfiJoined, FfiListWord, FfiLogLevel, FfiLogLine, FfiMutationState, FfiOpenOptions,
+    FfiPageInfo, FfiPageOrder, FfiQueryFailure, FfiRefusal, FfiSaid, FfiSavedRow, FfiServerAnswer, FfiSignals,
+    FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -4256,7 +4256,10 @@ fn a_host_keeps_a_list_by_what_it_asks_beside_it() {
     shows(&[("t1", "one"), ("t2", "two")]);
     let joins = |note: &str| {
         let notes = HashMap::from([("the list".into(), note.into())]);
-        store.join_list(list, said.clone(), vec!["t1".into(), "t3".into()], vec!["t2".into()], notes).unwrap()
+        let (rows, leaving) = (vec!["t1".into(), "t3".into()], vec!["t2".into()]);
+        let join = store.join_list(list, said.clone(), rows, leaving, HashMap::new(), notes).unwrap();
+        assert!(join.left_out.is_empty(), "{join:?}");
+        join.joined
     };
     assert_eq!(joins("up to 90"), FfiJoined::Here);
     shows(&[("t1", "ONE"), ("t3", "three")]);
@@ -4311,6 +4314,55 @@ fn a_host_keeps_a_list_by_what_it_asks_beside_it() {
     assert!(matches!(store.ask_whole(list), Err(FfiError::BadInput { .. })));
     store.close();
     assert!(matches!(store.follow(every.to_string(), "title".into(), true), Err(FfiError::Unavailable { .. })));
+}
+
+/// Another screen was told something else of a row, by an answer that is as
+/// new. The keeper hears that the row stayed out. It asks for the row by
+/// itself, and what it is told then joins.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_keeper_is_named_the_rows_that_stay_out() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let todo = |title: &str| mock.put("todos", "t1", json!({"title": title, "status": "new"}));
+    todo("1");
+    let path = temp_store("stays-out");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let (tell, told) = std::sync::mpsc::channel();
+    let hears = || told.recv_timeout(Duration::from_secs(60)).expect("the keeper is told");
+    assert!(store.keep_lists(Arc::new(Keeper(tell))).unwrap());
+    store.connect().unwrap();
+    store.lists_heard(hears().0);
+    let list = store.follow(json!({"todos": {}}).to_string(), "title".into(), false).unwrap();
+    store.lists_heard(hears().0);
+    todo("3");
+    let other = store.subscribe(json!({"todos": {"$": {"limit": 5}}}).to_string()).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("the other screen is told", || {
+        mirror.pull(&store, other);
+        mirror.titles() == pairs(&[("t1", "3")])
+    });
+
+    let asks = |name: &str, question: serde_json::Value| {
+        store.ask_beside(list, name.into(), question.to_string()).unwrap();
+        let (number, words) = hears();
+        let [FfiListWord::Answers { said, .. }] = &words[..] else { panic!("{words:?}") };
+        (number, said[0].answer.clone())
+    };
+    let joins = |said: &Arc<FfiServerAnswer>, decided: &HashMap<String, i64>| {
+        let rows = vec!["t1".into()];
+        store.join_list(list, said.clone(), rows, vec![], decided.clone(), HashMap::new()).unwrap()
+    };
+    todo("2");
+    let (number, said) = asks("what is new", json!({"todos": {"$": {"where": {"status": "new"}}}}));
+    let FfiJoin { joined, left_out } = joins(&said, &HashMap::new());
+    assert_eq!(joined, FfiJoined::NothingNew, "the row stays out");
+    assert!(left_out.contains_key("t1"), "{left_out:?}");
+    store.lists_heard(number);
+    let (number, said) = asks("the row", json!({"todos": {"$": {"where": {"title": "2"}}}}));
+    assert_eq!(joins(&said, &left_out), FfiJoin { joined: FfiJoined::Here, left_out: HashMap::new() });
+    store.lists_heard(number);
+    store.close();
 }
 
 #[derive(Default)]
