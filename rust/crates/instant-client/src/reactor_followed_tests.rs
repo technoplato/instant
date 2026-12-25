@@ -917,6 +917,256 @@ async fn a_join_waits_for_the_answers_that_are_being_computed() {
 }
 
 // ---------------------------------------------------------------------------
+// How old a list's word about a row is
+// ---------------------------------------------------------------------------
+
+/// Another text of note 1, under the stamp that it had.
+fn reworded() -> Value {
+    answer(vec![says(&note(1), vec![("notes/at", json!(1)), ("notes/text", json!("reworded"))])], None)
+}
+
+/// A list goes on with every frame, by the answers to its host's questions.
+/// Those tell nothing of a change that left the stamp alone, and the list has
+/// of the note what it had. That is as old as the answer it came with. It is
+/// not said over what a screen was told since, however late that came, nor
+/// when the screen lets go of the note or closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_list_has_of_a_row_is_as_old_as_the_answer_it_came_with() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Screen {
+        Closes,
+        LetsGoOfTheNote,
+        IsToldLate,
+        IsToldLateWhileTheListIsAskedFor,
+    }
+    use Screen::*;
+    let mut went_back = Vec::new();
+    for screen in [Closes, LetsGoOfTheNote, IsToldLate, IsToldLateWhileTheListIsAskedFor] {
+        let mut kept = Kept::new().await;
+        if matches!(screen, IsToldLate | IsToldLateWhileTheListIsAskedFor) {
+            kept.goes_on(20).await;
+            kept.server.upto = 14;
+        }
+        if screen == IsToldLateWhileTheListIsAskedFor {
+            kept.reactor.ask_whole(&notes()).await;
+        }
+        kept.server.opens(&mine(), reworded()).await;
+        match screen {
+            Closes => kept.server.closes(&mine()).await,
+            LetsGoOfTheNote => assert!(kept.server.restates(&mine(), &are(&[])).await),
+            IsToldLate | IsToldLateWhileTheListIsAskedFor => {}
+        }
+        for upto in [30, 40, 50] {
+            let text = kept.text_elsewhere(1).await;
+            if text != Some(json!("reworded")) {
+                went_back.push((screen, upto, text));
+            }
+            kept.goes_on(upto).await;
+        }
+    }
+    assert!(went_back.is_empty(), "{went_back:?}");
+}
+
+/// What comes late is older than what the list was joined since. It is older
+/// than what the list was answered before its host kept it, too: the server
+/// told it each change until then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_answer_is_not_said_over_what_a_list_has_since() {
+    let mut kept = Kept::new().await;
+    kept.server.upto = 17;
+    let said = kept.changes(&[(1, 9)]).await;
+    kept.joins(&said, &[1], &[]).await;
+    kept.server.upto = 14;
+    kept.server.opens(&mine(), are(&[(1, 5)])).await;
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 9")), "it was joined as of 18");
+
+    let mut server = Server::new().await;
+    server.opens_a_session().await;
+    let mut kept = Kept::opens(server, false).await;
+    kept.server.answers(&list(), are(&[(1, 1), (2, 1)])).await;
+    kept.is_done().await;
+    kept.goes_on(12).await;
+    kept.asks("changes", &since(1)).await;
+    kept.is_current(1).await;
+    kept.server.upto = 7;
+    kept.server.opens(&mine(), are(&[(1, 0)])).await;
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 1")), "it stood until 12");
+}
+
+/// Note 1 was reworded, and is again as it was. Its host asks for it by its
+/// id, and is told what the list has. That is newer than what others show of
+/// it, so it is said to them, and it is newer than what comes late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_joins_as_the_list_has_it_is_said_to_the_others() {
+    for by_this_device in [false, true] {
+        let mut kept = Kept::new().await;
+        if by_this_device {
+            kept.server.device.writes(json!([["add-triple", note(1), "notes/text", "reworded"]])).await;
+            kept.server.device.takes(Some(10)).await;
+            assert_eq!(kept.hears(), ["saved 1"]);
+        } else {
+            kept.server.opens(&mine(), reworded()).await;
+            kept.server.closes(&mine()).await;
+        }
+        kept.asks("note 1", &one(1)).await;
+        kept.is_done().await;
+        kept.goes_on(20).await;
+        let when = |then: &str| format!("by this device: {by_this_device}, {then}");
+        assert_eq!(kept.text_elsewhere(1).await, Some(json!("reworded")), "{}", when("before it is answered"));
+
+        kept.server.answers(&one(1), are(&[(1, 1)])).await;
+        let said = kept.said();
+        kept.server.device.told().await;
+        assert_eq!(kept.joins(&said, &[1], &[]).await, Joined::NothingNew);
+        assert_eq!(kept.server.device.told().await, Some(vec![1]), "{}", when("who shows it reads it again"));
+        assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 1")), "{}", when("it joined"));
+        kept.is_done().await;
+        kept.server.upto = 14;
+        kept.server.opens(&mine(), reworded()).await;
+        assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 1")), "{}", when("an answer came late"));
+    }
+}
+
+/// Two lists hold note 1, and each is joined what changed for itself. What
+/// one of them has still is older than what the other was joined, and it is
+/// no newer answer than the next word for that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_one_list_has_is_not_said_over_what_another_was_joined() {
+    let mut kept = Kept::new().await;
+    let of_mine = query_hash(&mine());
+    kept.reactor.follow(mine(), "at", false).await;
+    kept.server.answers(&mine(), are(&[(1, 1)])).await;
+    kept.reactor.ask_beside(&of_mine, "changes of mine", since(2)).await;
+    kept.server.answers(&since(2), are(&[])).await;
+    kept.reactor.stand_by(&of_mine).await;
+    kept.reactor.is_current(&of_mine, 1).await;
+    kept.is_done().await;
+
+    let said = kept.changes(&[(1, 5)]).await;
+    kept.joins(&said, &[1], &[]).await;
+    kept.is_done().await;
+    kept.server.opens(&one(1), are(&[(1, 5)])).await;
+    kept.server.closes(&one(1)).await;
+    kept.goes_on(20).await;
+    let text = kept.text_elsewhere(1).await;
+
+    // Now the other is joined a change, as of 21. What the first is told next
+    // holds everything up to 25, and was worked out before that change.
+    assert!(kept.server.restates(&since(2), &are(&[(1, 8)])).await);
+    let said = kept.said();
+    kept.joins_to(&of_mine, &said, &[note(1)], &[], vec![]).await;
+    kept.is_done().await;
+    kept.asks("more", &since(3)).await;
+    kept.goes_on(30).await;
+    kept.server.upto = 24;
+    kept.server.answers(&since(3), are(&[(1, 5)])).await;
+    let said = kept.said();
+    let join = kept.takes(&said, &[1], &HashMap::new()).await;
+    assert_eq!((text, left_out(&join)), (Some(json!("1 at 5")), vec![1]));
+}
+
+/// The server answers a list whole, and tells it each change from then on.
+/// What it has is as new as the last frame again. When it stands by once more
+/// it has what the last whole answer brought, which is as old as that says:
+/// it can have come late, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_is_answered_whole_goes_on_with_every_frame_again() {
+    let mut kept = Kept::new().await;
+    kept.server.opens(&mine(), reworded()).await;
+    kept.server.closes(&mine()).await;
+    kept.reactor.ask_whole(&notes()).await;
+    kept.server.answers(&list(), are(&[(1, 1), (2, 1)])).await;
+    kept.is_done().await;
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 1")), "as the whole answer says");
+    kept.goes_on(40).await;
+    kept.server.upto = 34;
+    kept.server.opens(&mine(), reworded()).await;
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 1")), "it stands until 40");
+
+    let mut kept = Kept::new().await;
+    kept.goes_on(20).await;
+    kept.reactor.ask_whole(&notes()).await;
+    kept.server.upto = 17;
+    kept.server.answers(&list(), are(&[(1, 1), (2, 1)])).await;
+    kept.is_current(1).await;
+    kept.is_done().await;
+    kept.server.opens(&mine(), reworded()).await;
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("reworded")), "this is as of 19, and that as of 18");
+
+    let mut kept = Kept::new().await;
+    kept.goes_on(20).await;
+    kept.server.opens(&mine(), reworded()).await;
+    kept.reactor.ask_whole(&notes()).await;
+    kept.server.upto = 17;
+    kept.server.answers(&list(), are(&[(1, 1), (2, 1)])).await;
+    kept.is_current(1).await;
+    kept.is_done().await;
+    kept.server.upto = 21;
+    kept.server.opens(&one(1), reworded()).await;
+    kept.server.closes(&one(1)).await;
+    kept.goes_on(30).await;
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("reworded")), "no frame said more of what is as of 18");
+}
+
+/// On disk a list is as of its last count. That says which rows are in it,
+/// and nothing of what is in them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_list_has_at_a_launch_is_no_newer_than_its_last_whole_answer() {
+    let dir = temp_dir("followed-how-old-at-a-launch");
+    let path = dir.join("store.sqlite");
+    let mut kept = Kept::on(Device::online(&path).await).await;
+    kept.goes_on(20).await;
+    kept.reactor.is_counted(&notes(), 20).await;
+    let said = kept.changes(&[(3, 6)]).await;
+    kept.joins(&said, &[3], &[]).await;
+    kept.server.device.durable.close().await;
+
+    let mut server = Server::of(Device::offline(&path).await);
+    server.upto = 14;
+    let mut kept = Kept::opens(server, true).await;
+    assert_eq!(kept.upto().await, Some(20), "as of its count");
+    kept.server.opens_a_session().await;
+    kept.asks("changes", &since(6)).await;
+    kept.server.opens(&mine(), reworded()).await;
+    let at_first = kept.text_elsewhere(1).await;
+    kept.server.closes(&mine()).await;
+    kept.server.answers(&since(6), are(&[])).await;
+    kept.is_current(1).await;
+    kept.is_done().await;
+    kept.goes_on(30).await;
+    let after_a_frame = kept.text_elsewhere(1).await;
+    assert_eq!([at_first, after_a_frame], [Some(json!("reworded")), Some(json!("reworded"))]);
+    kept.server.device.durable.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// This device renames the board of a note. The list is of notes, so its host
+/// is told of no save, and the list goes on past it. That the list has the
+/// name from before is no word of somebody who wrote later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_saved_of_a_row_beside_a_list_is_not_undone_by_what_the_list_has() {
+    let mut kept = Kept::new().await;
+    let with_boards = json!({"notes": {"board": {}}});
+    let list = query_hash(&with_boards);
+    kept.reactor.follow(with_boards.clone(), "at", false).await;
+    let note_1 = says(&note(1), vec![("notes/at", json!(1)), ("notes/board", json!(board(1)))]);
+    let its_board = says(&board(1), vec![("boards/name", json!("old"))]);
+    kept.server.answers(&with_boards, answer(vec![note_1, its_board], None)).await;
+    kept.reactor.ask_beside(&list, "changes", since(2)).await;
+    kept.server.answers(&since(2), are(&[])).await;
+    kept.reactor.stand_by(&list).await;
+    kept.reactor.is_current(&list, 1).await;
+    kept.is_done().await;
+
+    kept.server.device.writes(json!([["add-triple", board(1), "boards/name", "mine"]])).await;
+    kept.server.device.takes(Some(10)).await;
+    assert!(kept.hears().is_empty(), "no list of boards is followed");
+    kept.goes_on(20).await;
+    assert_eq!(kept.upto_of(&list).await, Some(20));
+    assert_eq!(kept.server.device.row(&board(1)).await["name"], [json!("mine")]);
+}
+
+// ---------------------------------------------------------------------------
 // What is saved here
 // ---------------------------------------------------------------------------
 
@@ -1095,9 +1345,10 @@ async fn a_save_is_shown_in_a_list_until_its_count_has_passed_it() {
 
 /// A board of a list comes to have another note under it, and the board is as
 /// it was. Its host asks by the boards' stamps and counts the boards: it is
-/// told nothing of the note, and no count of its says that there is none. So
-/// the note is shown there until the list is answered whole. One that the last
-/// whole answer left out stays out meanwhile.
+/// told nothing of the note, and no count of its says that there is none. Nor
+/// does another board that joins. So the note is shown there until the list is
+/// answered whole, at the next launch too. One that the last whole answer left
+/// out stays out meanwhile.
 ///
 /// ```text
 ///   5 on the second board                2 is there no more, and says it is
@@ -1116,10 +1367,12 @@ async fn what_comes_under_a_row_of_a_list_is_shown_until_the_list_is_answered_wh
         ("pins", json!({}), &[(1, 8), (2, 9), (5, 9)], pinned_to_nine, 3),
         ("pins", those_that_say_now, &[(1, 8)], says_now, 5),
     ];
-    for (label, asked, at_first, news, comes) in stories {
+    let dir = temp_dir("followed-under-its-rows");
+    for (at, (label, asked, at_first, news, comes)) in stories.into_iter().enumerate() {
+        let path = dir.join(format!("{at}.sqlite"));
         let (question, list) = boards_with(label, &asked);
         let hash = query_hash(&question);
-        let mut server = Server::new().await;
+        let mut server = Server::of(Device::online(&path).await);
         server.opens_a_session().await;
         for (asked, result) in notes_and_boards(&[]) {
             server.opens(&asked, result).await;
@@ -1148,13 +1401,35 @@ async fn what_comes_under_a_row_of_a_list_is_shown_until_the_list_is_answered_wh
             kept.reactor.is_counted(&hash, upto).await;
             kept.server.device.lists_under(&list, &question, &shown, &format!("counted at {upto}")).await;
         }
+        let another = answer(vec![says(&board(7), vec![("boards/name", json!("other"))])], None);
+        kept.server.restates(&renamed, &another).await;
+        let said = kept.said();
+        assert_eq!(kept.joins_to(&hash, &said, &[board(7)], &[], vec![]).await, Joined::Here);
+        kept.is_done().await;
+        kept.server.device.lists_under(&list, &question, &shown, "another board joined").await;
+        kept.server.device.durable.close().await;
+
+        let mut server = Server::of(Device::offline(&path).await);
+        server.upto = 40;
+        server.device.lists_under(&list, &question, &shown, "before the list opens again").await;
+        let mut kept = Kept::opens_list(server, question.clone(), true).await;
+        kept.server.device.lists_under(&list, &question, &shown, "at the next launch").await;
+        kept.server.opens_a_session().await;
+        kept.reactor.ask_beside(&hash, "changes", renamed.clone()).await;
+        kept.server.answers(&renamed, answer(vec![], None)).await;
+        kept.reactor.is_current(&hash, 1).await;
+        kept.reactor.is_counted(&hash, 40).await;
+        kept.is_done().await;
+        kept.server.device.lists_under(&list, &question, &shown, "counted there").await;
         kept.server.device.told().await;
         kept.reactor.ask_whole(&hash).await;
         kept.server.answers(&question, under_boards(label, at_first)).await;
         let told = kept.server.device.told().await;
         assert!(told.is_none_or(|told| told.contains(&comes)), "{question}: the host reads it again");
         kept.server.device.lists_under(&list, &question, &before, "answered whole").await;
+        kept.server.device.durable.close().await;
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
