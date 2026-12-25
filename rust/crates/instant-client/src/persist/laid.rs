@@ -1131,8 +1131,8 @@ impl Tx<'_> {
         // kept would not hear of it. After an error it may be laid in part.
         let mut laid = std::mem::take(&mut *self.laid);
         let read = laid.follow(self, waiting).and_then(|()| {
-            let said = std::mem::take(&mut laid.said);
-            let decided = self.decided_by(&laid, &said)?;
+            let decided = self.decided_by(&laid, &laid.said)?;
+            laid.said.clear();
             laid.reached.extend(decided);
             read(self, &mut laid)
         });

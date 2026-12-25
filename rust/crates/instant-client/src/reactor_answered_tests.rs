@@ -810,8 +810,9 @@ async fn an_answer_the_disk_refused_hides_nothing_newer_than_the_one_it_holds() 
 }
 
 /// Board 3 is shown beside the answer, and note 2 for its sake. The next
-/// answer takes both back, and the disk refuses it: they are shown still.
-/// Then the note changes, and is read by its id for what it is shown for.
+/// answer takes both back. Once that is worked out the disk refuses it: they
+/// are shown still, and nobody knows any more what was. Then the note changes,
+/// and is read by its id for what it is shown for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_an_answer_the_disk_refused_would_have_taken_back_is_shown_still() {
     let device = Device::new().await;
@@ -821,13 +822,13 @@ async fn what_an_answer_the_disk_refused_would_have_taken_back_is_shown_still() 
     device.answered(&three, answer(vec![a_board(3, &[2]), note_2(0)], None), 7).await;
     assert_eq!(device.read(boards_and_pins()).await, [1, 2, 3, 9]);
 
-    let refused = format!(
-        "CREATE TEMP TRIGGER no BEFORE UPDATE ON main.queries WHEN OLD.hash = '{}' \
-         BEGIN SELECT RAISE(ABORT, 'no'); END",
-        query_hash(&pinned())
-    );
-    device.durable.run(move |tx| tx.exec(&refused, ()).map(|_| ())).await.expect("a trigger");
-    device.goes_on(vec![(&pinned(), pins_are(&[1, 4]))], 8).await;
+    let key = query_hash(&pinned());
+    let refused = device.durable.run(move |tx| {
+        tx.exec("UPDATE queries SET processed_tx_id = 8 WHERE hash = ?1", [&key])?;
+        tx.answered(&key, &Answered::Anew, &Waiting::none())?;
+        tx.exec("INSERT INTO nowhere DEFAULT VALUES", ())
+    });
+    refused.await.expect_err("there is no such table");
     device.answered(&Question::One(2).asks(), answer(vec![note_2(1)], None), 9).await;
     assert_eq!(device.by_id(&[2], Some(&pinned())).await, [2]);
 }
@@ -947,6 +948,8 @@ async fn a_newer_note_that_nothing_leads_to_leads_nowhere() {
     device.answered(&Question::One(2).asks(), answer(vec![says_new], None), 7).await;
     screen.is_told(&device).await;
     assert_eq!(screen.shows(), ["board 9"], "note 2 says something else");
+    let by_its_id = device.reads_by_id(vec![note(2)], vec![question.key()]).await;
+    assert_eq!(shown(&by_its_id), Vec::<u32>::new(), "nothing that is shown leads to it");
 
     device.goes_on(vec![(&pinned(), pinned_to_8(8))], 8).await;
     let is_on_9 = vec![note_2(vec![("notes/board", json!(board(9)))]), nine()];
@@ -1065,6 +1068,37 @@ async fn one_that_is_led_to_no_longer_leads_nowhere() {
     device.answered(&boards(), all(&[]), 8).await;
     assert_eq!(shown(&reads(vec![board(3)]).await), Vec::<u32>::new());
     assert_eq!(shown(&reads(vec![board(1), board(3), note(5)]).await), [1]);
+}
+
+/// Note 2 is shown for the sake of board 8, which it was pinned to since the
+/// answer. Then it is taken off. A host is told of the board, and reads the
+/// note with it. That is pinned to board 9 all along, and the answer has
+/// passed it: a read that goes on from board 9 does not find it for what it
+/// was shown for before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_row_was_shown_for_is_forgotten_with_that() {
+    let question = Question::MyPins;
+    let note_2 = || says(&note(2), vec![("notes/at", json!(2))]);
+    let device = Device::new().await;
+    let known = vec![a_board(8, &[]), a_board(9, &[2]), note_2()];
+    device.answered(&pinned(), answer(known, None), 4).await;
+    device.closes(&pinned()).await;
+    device.answered(&question.asks(), answer(vec![a_board(8, &[]), a_board(9, &[])], None), 5).await;
+    assert_eq!(device.read(question.scope()).await, [8, 9]);
+
+    // Two answers with one number, of which the second was worked out later.
+    let eight = |pins: Value| json!({"boards": {"$": {"where": {"id": board(8)}}, "pins": pins}});
+    device.answered(&eight(json!({})), answer(vec![a_board(8, &[2]), note_2()], None), 7).await;
+    assert_eq!(device.read(question.scope()).await, [2, 8, 9]);
+    device.told().await;
+    let without = answer(vec![a_board(8, &[])], None);
+    device.answered(&eight(json!({"$": {"fields": ["at"]}})), without, 7).await;
+    assert_eq!(device.told().await, Some(vec![8]));
+    let both = device.reads_by_id(vec![note(2), board(8)], vec![question.key()]).await;
+    assert_eq!(shown(&both), [8]);
+    let its_pins = [Follow::forward("boards/pins")];
+    let from_nine = what_these_lead_to("boards", &[board(9)], &its_pins, &question.asks());
+    assert_eq!(device.read(from_nine).await, [9]);
 }
 
 // ---------------------------------------------------------------------------

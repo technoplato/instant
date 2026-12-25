@@ -26,10 +26,11 @@
 
 use std::sync::Mutex;
 
+use instant_core::compact::Eid;
 use serde_json::{json, Value};
 
 use super::by_hand::{answer, board, by_place, is_board, number_of, says, Device};
-use super::tests::{note, temp_dir};
+use super::tests::{fact, note, temp_dir};
 use crate::persist::device::Scope;
 use crate::persist::page::{Page, Pred, Scalar};
 use crate::reactor::query_hash;
@@ -38,12 +39,12 @@ pub(super) const ME: &str = "me";
 pub(super) const THEM: &str = "them";
 
 /// Every note, and all it says.
-fn every() -> Value {
+pub(super) fn every() -> Value {
     json!({"notes": {}})
 }
 
 /// The notes that meet `conditions` by their place, and nothing else of them.
-fn by_their_place(conditions: Value) -> Value {
+pub(super) fn by_their_place(conditions: Value) -> Value {
     json!({"notes": {"$": {"where": conditions, "order": {"at": "asc"}, "fields": ["at"]}}})
 }
 
@@ -66,12 +67,12 @@ fn is_not(attr: String, value: Scalar) -> Pred {
 
 /// How a host reads the device for `question`, which has the store say which
 /// notes of `scope` meet `pred`.
-fn listing(question: &Value, scope: Scope, pred: Option<Pred>) -> Scope {
+pub(super) fn listing(question: &Value, scope: Scope, pred: Option<Pred>) -> Scope {
     let page = Page { pred, order: Some(by_place(false)), ..Page::default() };
     scope.paged(page).for_question(&query_hash(question), Some(by_place(false)))
 }
 
-fn mine() -> Scope {
+pub(super) fn mine() -> Scope {
     Scope::of("notes").with("notes/owner", json!(ME))
 }
 
@@ -535,6 +536,58 @@ async fn what_is_linked_to_under_the_same_number_is_named_too() {
         assert_eq!(device.read(list.clone()).await, shown, "{news:?}, by its scope");
         assert_eq!(device.by_id(&[1, 2], Some(&question)).await, shown, "{news:?}, by their ids");
     }
+}
+
+/// What boards are called decides about a list, and a host has the name of
+/// one by itself, out of a file. That is older than every answer: the list is
+/// as it was, and nobody is named for the board's sake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_host_has_by_itself_decides_about_nobody() {
+    let question = by_their_place(json!({"and": [{"owner": ME}, {"board.name": "first"}]}));
+    let list = listing(&question, mine(), None);
+    let device = Device::new().await;
+    let [(all, result), _] = notes_and_boards(&[]);
+    device.answered(&all, result, 5).await;
+    device.answered(&question, mine_say_now(&[1]), 5).await;
+    device.lists(&list, &question, &[1], "at first").await;
+    device.told().await;
+
+    let nine = (Eid::of(&board(9)), vec![fact("boards/name", json!("first"))]);
+    assert_eq!(device.reactor.take_rows(vec![nine]).await.expect("taken").len(), 1);
+    assert_eq!(device.told().await, Some(vec![9]), "notes 2 and 3 are on it");
+    // Nor with what comes next.
+    let [(_, result), _] = notes_and_boards(&[News::Says(note(5), "notes/at", json!(20))]);
+    device.goes_on(vec![(&all, result)], 8).await;
+    assert_eq!(device.told().await, Some(vec![5]), "what the server says is of note 5");
+    device.lists(&list, &question, &[1], "with the board").await;
+}
+
+/// This device gives a board its name, and just then the store cannot be
+/// read. Whoever is on the board is named with the next read that can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whom_a_write_decides_about_is_named_once_the_store_can_be_read() {
+    let question = by_their_place(json!({"and": [{"owner": ME}, {"board.name": "first"}]}));
+    let list = listing(&question, mine(), None);
+    let device = Device::new().await;
+    for (asked, result) in notes_and_boards(&[]) {
+        device.answered(&asked, result, 5).await;
+    }
+    device.answered(&question, mine_say_now(&[1]), 5).await;
+    device.lists(&list, &question, &[1], "at first").await;
+    device.told().await;
+
+    let runs = |sql: &'static str| device.durable.run(move |tx| tx.exec(sql, ()));
+    let view = "SELECT sql FROM temp.sqlite_schema WHERE name = 'found_values'";
+    let view = device.durable.read(move |tx| tx.row(view, (), |r| r.get::<_, String>(0))).await;
+    let view = view.expect("read").expect("what finds a row by what it links to");
+    runs("DROP VIEW temp.found_values").await.expect("it is gone");
+    device.writes(json!([["add-triple", board(9), "boards/name", "first"]])).await;
+    assert_eq!(device.told().await, Some(vec![9]), "nobody knows who is on it");
+    let view = view.replacen("CREATE VIEW", "CREATE TEMP VIEW", 1);
+    device.durable.run(move |tx| tx.exec(&view, ())).await.expect("it is back");
+    device.reads_by_id(vec![board(9)], vec![query_hash(&question)]).await;
+    assert_eq!(device.told().await, Some(vec![2, 3]), "note 3 is not mine, which is the host's to see");
+    assert_eq!(device.read(list).await, [1, 2]);
 }
 
 /// With no server to ask, a list shows what it showed: its last word and

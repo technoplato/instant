@@ -1102,7 +1102,6 @@ impl Tx<'_> {
         let mut answer = self.answer(key, question, stands)?;
         if let Some(answer) = &mut answer {
             answer.is_heard = true;
-            question.decides(self, Some(&waiting.attrs), answer.q_id)?;
             if stands.is_none() && answer.said < question.left_out_to {
                 // The server is behind the one that answered before. Nobody
                 // knows what was left out by that one's word.
