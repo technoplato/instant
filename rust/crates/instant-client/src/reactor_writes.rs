@@ -43,7 +43,7 @@ use crate::protocol::ClientMessage;
 use crate::reactor::{Clock, ConnectionStatus, Later};
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
 use instant_core::compact::{CompactDiff, CompactStore, Eid};
-use crate::persist::answered::{Answered, Stands};
+use crate::persist::answered::{Answered, Stands, Word};
 use crate::persist::{now_ms, EncodedDiff, EntityRows, Made, NewWrite, QueryMeta, Refusal, Slot, WriteState};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2789,10 +2789,14 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
     // What it says it says as of its own number, also when frames about
     // other queries were ahead of that.
     let come_to = s.queries.get(hash).and_then(|sub| sub.heard.said).unwrap_or(0);
-    let lists_all = join.is_some();
+    let word = match &join {
+        Some(_) => Word::OfSome,
+        None if asked => Word::First,
+        None => Word::Next,
+    };
     let join = join.unwrap_or_default();
     let upto = join.upto.filter(|_| whole.is_none()).unwrap_or(come_to);
-    let device = super::device_rt::gather(s, hash, says, &left, upto, lists_all);
+    let device = super::device_rt::gather(s, hash, says, &left, upto, word);
     let Some(durable) = &s.writes.durable else { return };
     let Some(sub) = s.queries.get_mut(hash) else { return };
     let (version, processed_tx_id) = (sub.version, sub.heard.said);
@@ -2964,5 +2968,7 @@ pub(super) fn show_stored(s: &mut ReactorState, hash: &str, stored: Stored) {
     if loaded.whole() {
         sub.on_disk.sent = Some((meta.version, meta.processed_tx_id));
     }
-    Reactor::recompute_queries(s, &[hash.to_string()]);
+    let opened = [hash.to_string()];
+    super::device_rt::spoke(s, &opened, None);
+    Reactor::recompute_queries(s, &opened);
 }

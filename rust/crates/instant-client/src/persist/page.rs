@@ -542,6 +542,11 @@ impl Page {
     fn passes(&self, id: &Eid, facts: &[Fact]) -> Passes {
         self.pred.as_ref().map_or(Passes::Yes, |pred| passes(pred, id, facts))
     }
+
+    /// Whether its filter keeps an entity, or only the host can say.
+    pub(super) fn may_keep(&self, id: &Eid, facts: &[Fact]) -> bool {
+        self.passes(id, facts) != Passes::No
+    }
 }
 
 fn passes(pred: &Pred, id: &Eid, facts: &[Fact]) -> Passes {

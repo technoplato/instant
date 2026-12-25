@@ -43,6 +43,7 @@ use tokio::sync::Notify;
 
 use super::device_rt::kind_of;
 use super::*;
+use crate::persist::answered::OfSome;
 use crate::persist::ClockFn;
 
 /// What the host of the followed lists is told at once, in the order in
@@ -288,6 +289,7 @@ fn go_on(cx: &SessionCtx<'_>, s: &mut ReactorState) {
     }
     if !moved.is_empty() {
         device_rt::went_on(s, from, to, |hash| moved.iter().any(|moved| moved == hash));
+        device_rt::spoke(s, &moved, None);
     }
     // A list may have become current, or shown what a write says.
     writes::twice::the_rows_came(cx, s);
@@ -847,6 +849,12 @@ impl Reactor {
         let Some(store) = sub.server_store.as_mut() else { return nothing(Joined::NothingHeld) };
         store.drop_pending();
         let diff = store.join(attrs, said, &rows, &leaving);
+        let of_some = {
+            let has = said.upserted.iter().map(|(id, _)| id).filter(|id| rows.contains(*id) && !leaving.contains(*id));
+            let has: HashSet<Eid> = has.cloned().collect();
+            let left = rows.difference(&has).chain(&leaving).cloned().collect();
+            OfSome { upto, joined: has.into_iter().collect(), left }
+        };
         let is_new = !diff.is_empty();
         if is_new {
             // The server gave no answer that is as this one is now.
@@ -854,7 +862,9 @@ impl Reactor {
             writes::base_joined(s, list, diff, writes::Join { upto, notes });
             device_rt::restate(s);
         }
-        Self::recompute_queries(s, &[list.to_owned()]);
+        let list = [list.to_owned()];
+        device_rt::spoke(s, &list, Some(of_some));
+        Self::recompute_queries(s, &list);
         Join { joined: if is_new { Joined::Here } else { Joined::NothingNew }, left_out }
     }
 

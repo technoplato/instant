@@ -56,7 +56,7 @@ use instant_core::compact::{CompactDiff, Datom, Eid, SVal};
 use instant_core::value::Value;
 use rusqlite::params;
 
-use super::answered::{Asking, Judge, Stands};
+use super::answered::{Asking, Judge, Open, Stands};
 use super::codec::{
     decode_eid, encode_eid, put_sval, put_varint, read_sval, skip_sval, unzigzag, zigzag, Reader, SortedKeys,
 };
@@ -1613,9 +1613,9 @@ impl Tx<'_> {
     /// ([`part_tests`]).
     #[cfg(test)]
     pub(crate) fn device_entities(&mut self, ids: &[Eid], waiting: &Arc<Waiting>) -> Result<Rows> {
-        let whole = self.device_entities_for(ids, None, &[], waiting)?;
+        let whole = self.device_entities_for(ids, None, &[], &Arc::default(), waiting)?;
         let fields = part_tests::a_choice(&whole);
-        let part = self.device_entities_for(ids, Some(&fields), &[], waiting)?;
+        let part = self.device_entities_for(ids, Some(&fields), &[], &Arc::default(), waiting)?;
         part_tests::hold(&whole, &fields, &Default::default(), &part, || "by ids".to_string());
         Ok(whole)
     }
@@ -1624,15 +1624,16 @@ impl Tx<'_> {
     /// `waiting`, each with the facts of `fields` or, with none, all it
     /// holds; and which of them each of the questions `asked` leaves out. A
     /// question is named by what it is kept under, with what is known of its
-    /// answer ([`Asking::stands`]).
+    /// answer ([`Asking::stands`]). These are `open`.
     pub(crate) fn device_entities_for(
         &mut self,
         ids: &[Eid],
         fields: Option<&[String]>,
         asked: &[(String, Option<Stands>)],
+        open: &Arc<Vec<Open>>,
         waiting: &Arc<Waiting>,
     ) -> Result<Rows> {
-        let mut judges = self.judges_by_id(asked);
+        let mut judges = self.judges_by_id(asked, open);
         let read = self.under(waiting, |tx, laid| {
             let part = match fields {
                 Some(fields) => Some(tx.part(fields.to_vec(), &judges.tells(), false)?),

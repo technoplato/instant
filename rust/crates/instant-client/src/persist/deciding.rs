@@ -27,7 +27,7 @@ use instant_core::attrs::AttrsStore;
 use instant_core::compact::Eid;
 use serde_json::Value;
 
-use super::device::{name_of, Fact, Held};
+use super::device::{name_of, Coverage, Fact, Held};
 use super::laid::Laid;
 use super::{Result, Tx};
 
@@ -152,6 +152,17 @@ impl Decides {
     /// Whether the row alone says all of it.
     pub(super) fn is_of_the_row(&self) -> bool {
         self.across.is_empty()
+    }
+
+    /// Whether an answer can tell all of it of an entity in it. What lies in
+    /// other rows no answer says of one.
+    pub(super) fn can_be_told(&self) -> bool {
+        self.is_of_the_row() && !self.is_unknown
+    }
+
+    /// Whether an answer that `says` so much of each entity in it does.
+    pub(super) fn is_told_by(&self, says: &Coverage) -> bool {
+        self.can_be_told() && self.own.iter().all(|name| says.says_all_of(name))
     }
 
     /// Those of its attributes that lie in other rows.

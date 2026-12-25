@@ -592,7 +592,7 @@ fn column_projection_filters_facts_while_preserving_predicates_order_and_links()
     // By their ids, the same.
     let fields = ["items/id".to_string(), "notes/title".to_string()];
     let by_ids = store
-        .read(|tx| tx.device_entities_for(&[eid(&item(0)), eid(&note(0))], Some(&fields), &[], &Waiting::none()))
+        .read(|tx| tx.device_entities_for(&[eid(&item(0)), eid(&note(0))], Some(&fields), &[], &Arc::default(), &Waiting::none()))
         .expect("read by ids");
     assert_eq!(by_ids.entities.len(), 2);
     assert_eq!(by_ids.entities[0].1.len(), 1);

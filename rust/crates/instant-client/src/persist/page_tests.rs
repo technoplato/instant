@@ -799,7 +799,7 @@ fn check_for(store: &mut Store, scope: &Json, question: Option<&mut Question>, w
         let leaves_out = (can_tell || got.entities.is_empty()).then(Vec::new);
         let ids: Vec<Eid> = got.entities.iter().map(|(id, _)| id.clone()).collect();
         let by_ids = [(key(&question.asks), asking.stands)];
-        let again = store.read(|tx| tx.device_entities_for(&ids, None, &by_ids, waiting)).expect("read by ids");
+        let again = store.read(|tx| tx.device_entities_for(&ids, None, &by_ids, &asking.open, waiting)).expect("read by ids");
         assert_eq!((again.gone, again.left_out), (Vec::new(), vec![leaves_out]), "{when}: {scope}");
         assert_eq!(again.entities, got.entities, "{when}: {scope}");
         // And what the rows it found by themselves lead to, for a host that
@@ -875,7 +875,7 @@ fn check_in_part(
     let asked: Vec<(String, Option<Stands>)> =
         question.iter().map(|question| (key(&question.asks), asking.stands)).collect();
     let mut by_ids = |fields: Option<&[String]>| {
-        store.read(|tx| tx.device_entities_for(&ids, fields, &asked, waiting)).expect("read by ids")
+        store.read(|tx| tx.device_entities_for(&ids, fields, &asked, &asking.open, waiting)).expect("read by ids")
     };
     let (whole, part) = (by_ids(None), by_ids(Some(&named)));
     part_tests::hold(&whole, &named, &BTreeSet::new(), &part, || format!("{when}, by ids: {scope}"));
@@ -1295,7 +1295,7 @@ fn an_item_a_link_led_to_is_looked_at_by_itself_too() {
     let ids = [1, 2, 4].map(|n| eid(&item(n)));
     let asked = [(key(&asks), None)];
     for _ in 0..2 {
-        let rows = store.read(|tx| tx.device_entities_for(&ids, None, &asked, &none)).expect("read by ids");
+        let rows = store.read(|tx| tx.device_entities_for(&ids, None, &asked, &asking.open, &none)).expect("read by ids");
         assert_eq!(rows.left_out, [Some(vec![1])], "2 alone, which stands before the end");
     }
 }

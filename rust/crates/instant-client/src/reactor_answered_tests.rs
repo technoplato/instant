@@ -207,7 +207,7 @@ async fn a_row_the_answer_let_go_of_is_in_its_list_no_more() {
 /// Another question was asked later, and brought notes that the answer to
 /// my list is too old to hold. A frame that does not name my list says no
 /// more of them, however far the server is by then: they are shown until the
-/// list has a word of its own.
+/// list has a word of its own, and nobody tells of them any more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_newer_than_the_answer_is_shown_until_the_answer_has_passed_it() {
     let (every, mine) = (json!({"notes": {}}), mine());
@@ -229,6 +229,7 @@ async fn a_row_newer_than_the_answer_is_shown_until_the_answer_has_passed_it() {
             assert_eq!(device.read(my_list()).await, [1, 2, 3]);
         }
 
+        device.closes(&every).await;
         device.goes_on(vec![(&mine, next)], 13).await;
         assert_eq!(device.told().await, Some(vec![2, 3]));
         assert_eq!(device.by_id(&[1, 2, 3], Some(&mine)).await, left);
@@ -546,8 +547,9 @@ async fn a_row_across_a_link_is_shown_only_as_the_answer_has_it() {
     device.told().await;
 
     // Note 2 is taken off its board. Board 2 goes with its note, but for
-    // what another screen says of both.
+    // what another screen was told of both, which is closed.
     device.answered(&every, answer(vec![a_board(1, &[]), a_board(2, &[])], None), 5).await;
+    device.closes(&every).await;
     let on_board = |n: u32, on: u32| {
         let mut all = whole(n);
         all.push(json!([note(n), "notes/board", board(on), 1]));
@@ -559,8 +561,8 @@ async fn a_row_across_a_link_is_shown_only_as_the_answer_has_it() {
     assert_eq!(device.across(across(on_it())).await, [1]);
     assert_eq!(device.by_id(&[1, 2, 3], Some(&question)).await, [1]);
 
-    // The other screen brings board 2 again, at a later time.
-    device.goes_on(vec![(&every, answer(vec![a_board(1, &[]), a_board(3, &[])], None))], 7).await;
+    // The other screen opens, and brings board 2 again at a later time.
+    device.answered(&every, answer(vec![a_board(1, &[]), a_board(3, &[])], None), 7).await;
     device.reactor.unsubscribe(&question).await;
     device.goes_on(vec![(&every, answer(vec![a_board(1, &[]), a_board(2, &[]), a_board(3, &[])], None))], 8).await;
     assert_eq!(device.across(across(on_it())).await, [1, 3], "what is on a board the answer does not hold");
@@ -713,7 +715,8 @@ async fn a_frame_that_leaves_every_row_shown_asks_the_store_nothing() {
 /// Notes that nobody has. That a note has no owner is said by nothing on the
 /// device, which knows since when the row is as it is and no more. The server
 /// tells such a list of whatever comes to lack one: once it is as far, a note
-/// the list does not hold has an owner that nobody told this device of.
+/// the list does not hold, and that no other question is told of, has an owner
+/// that nobody told this device of.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_a_row_lacks_is_held_to_the_last_frame_and_not_to_the_last_word() {
     let (every, nobodys) = (json!({"notes": {}}), json!({"notes": {"$": {"where": {"owner": {"$isNull": true}}}}}));
@@ -724,6 +727,7 @@ async fn what_a_row_lacks_is_held_to_the_last_frame_and_not_to_the_last_word() {
     let list = || Scope::of("notes").paged(page.clone()).for_question(&query_hash(&nobodys), None);
     assert_eq!(device.read(list()).await, [1]);
     device.answered(&every, answer(vec![at(1), at(2)], None), 9).await;
+    device.closes(&every).await;
     assert_eq!(device.read(list()).await, [1, 2]);
     device.told().await;
 
@@ -745,6 +749,7 @@ async fn a_read_made_once_is_followed_by_nobody() {
     device.answered(&mine, mine_are(&[1, 2]), 5).await;
     device.answered(&every, answer(vec![whole(1), whole(2), whole(3)], None), 9).await;
     assert_eq!(device.read(my_list().once()).await, [1, 2, 3]);
+    device.closes(&every).await;
     device.told().await;
     device.goes_on(vec![(&mine, mine_are(&[1, 2]))], 10).await;
     assert_eq!(device.told().await, Some(vec![]), "nobody holds note 3 for the list");
@@ -803,6 +808,7 @@ async fn an_answer_the_disk_refused_hides_nothing_newer_than_the_one_it_holds() 
     device.told().await;
 
     // It takes the next one, whole.
+    device.closes(&every).await;
     device.durable.run(|tx| tx.exec("DROP TRIGGER temp.no", ()).map(|_| ())).await.expect("no trigger");
     device.goes_on(vec![(&mine, mine_are(&[1, 3]))], 8).await;
     assert_ne!(device.told().await, Some(vec![]));
@@ -825,7 +831,7 @@ async fn what_an_answer_the_disk_refused_would_have_taken_back_is_shown_still() 
     let key = query_hash(&pinned());
     let refused = device.durable.run(move |tx| {
         tx.exec("UPDATE queries SET processed_tx_id = 8 WHERE hash = ?1", [&key])?;
-        tx.answered(&key, &Answered::Anew, &Waiting::none())?;
+        tx.answered(&key, &Answered::Anew, Word::Next, &Waiting::none())?;
         tx.exec("INSERT INTO nowhere DEFAULT VALUES", ())
     });
     refused.await.expect_err("there is no such table");
@@ -915,6 +921,7 @@ async fn a_note_that_the_question_never_comes_to_leads_it_nowhere() {
     let question = Question::Round(1);
     let device = Device::new().await;
     device.answered(&boards(), answer(vec![a_board(1, &[])], None), 4).await;
+    device.closes(&boards()).await;
     device.answered(&question.asks(), answer(Vec::new(), None), 5).await;
     assert_eq!(device.read(question.scope()).await, Vec::<u32>::new());
     device.writes(json!([["add-triple", note(7), "notes/board", board(1)]])).await;
@@ -939,6 +946,7 @@ async fn a_newer_note_that_nothing_leads_to_leads_nowhere() {
     let pinned_to_8 = |name: u32| answer(vec![called(name, a_board(8, &[2])), note_2(Vec::new())], None);
     let nine = || called(1, a_board(9, &[]));
     device.answered(&pinned(), pinned_to_8(1), 4).await;
+    device.closes(&pinned()).await;
     device.answered(&question.asks(), answer(vec![nine()], None), 5).await;
     let mut screen = Screen::opens(question, &device).await;
     assert_eq!(screen.shows(), ["board 9"]);
@@ -951,7 +959,7 @@ async fn a_newer_note_that_nothing_leads_to_leads_nowhere() {
     let by_its_id = device.reads_by_id(vec![note(2)], vec![question.key()]).await;
     assert_eq!(shown(&by_its_id), Vec::<u32>::new(), "nothing that is shown leads to it");
 
-    device.goes_on(vec![(&pinned(), pinned_to_8(8))], 8).await;
+    device.answered(&pinned(), pinned_to_8(8), 8).await;
     let is_on_9 = vec![note_2(vec![("notes/board", json!(board(9)))]), nine()];
     device.answered(&Question::On(1).asks(), answer(is_on_9, None), 9).await;
     screen.is_told(&device).await;
@@ -1037,6 +1045,7 @@ async fn two_that_lead_to_each_other_do_not_keep_each_other() {
     let both = || answer(vec![a_board(1, &[5]), placed(5, 1)], None);
     let device = Device::new().await;
     device.answered(&boards(), both(), 4).await;
+    device.closes(&boards()).await;
     device.answered(&question.asks(), both(), 5).await;
     assert_eq!(device.read(question.scope()).await, [1, 5]);
     let write = device.writes(json!([["add-triple", board(1), "boards/pins", note(2)]])).await;
@@ -1055,17 +1064,20 @@ async fn two_that_lead_to_each_other_do_not_keep_each_other() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_that_is_led_to_no_longer_leads_nowhere() {
     let question = Question::Round(1);
-    let called_the_same = || says(&board(3), vec![("boards/name", json!(1))]);
-    let all = |pins: &[u32]| answer(vec![a_board(1, pins), placed(5, 3), called_the_same()], None);
+    let called_the_same = says(&board(3), vec![("boards/name", json!(1))]);
+    let all = || answer(vec![a_board(1, &[5]), placed(5, 3), called_the_same.clone()], None);
     let device = Device::new().await;
-    device.answered(&boards(), all(&[5]), 4).await;
-    device.answered(&question.asks(), all(&[5]), 5).await;
+    device.answered(&boards(), all(), 4).await;
+    device.closes(&boards()).await;
+    device.answered(&question.asks(), all(), 5).await;
     assert_eq!(device.read(question.scope()).await, [1, 3, 5]);
     device.writes(json!([["add-triple", board(1), "boards/pins", note(2)]])).await;
     device.answered(&question.asks(), answer(Vec::new(), None), 7).await;
     let reads = |ids| device.reads_by_id(ids, vec![question.key()]);
     assert_eq!(shown(&reads(vec![board(1), board(3), note(5)]).await), [1, 3, 5]);
-    device.answered(&boards(), all(&[]), 8).await;
+    // What the board is called is not asked for.
+    let its_pins = json!({"boards": {"$": {"where": {"id": board(1)}, "fields": ["id"]}, "pins": {}}});
+    device.answered(&its_pins, answer(vec![says(&board(1), Vec::new())], None), 8).await;
     assert_eq!(shown(&reads(vec![board(3)]).await), Vec::<u32>::new());
     assert_eq!(shown(&reads(vec![board(1), board(3), note(5)]).await), [1]);
 }

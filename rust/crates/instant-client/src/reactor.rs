@@ -84,7 +84,7 @@ use crate::frames::{ResultFrame, ResultKind};
 use crate::error::{ClientError, Result};
 use crate::failing::{self, Cause, Failure, Interruption, QueryFailure, ServerError};
 use crate::listener::Listener;
-use crate::persist::device::Facts;
+use crate::persist::device::{Coverage, Facts};
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::query_data::QueryData;
 use instant_core::attrs::{AttrsStore, InstantDBAttr};
@@ -352,6 +352,8 @@ struct QuerySub {
     readers: once::Readers,
     /// [`QuerySub::shape`].
     shape: ReadBy<Arc<Shape>>,
+    /// [`QuerySub::coverage`].
+    coverage: ReadBy<Arc<Coverage>>,
     /// Rows that the server's last answer let go of, as it had them until
     /// then: those a waiting write brings back ([`beneath::let_go`]).
     last_word: HashMap<compact::Eid, Facts>,
@@ -428,6 +430,7 @@ impl QuerySub {
             owed: false,
             readers: once::Readers::default(),
             shape: ReadBy::default(),
+            coverage: ReadBy::default(),
             last_word: HashMap::new(),
         }
     }
@@ -437,6 +440,11 @@ impl QuerySub {
             let reads = touch::Reads::of(&self.query, attrs);
             Arc::new(Shape { reads, plain: beneath::Plain::of(&self.query, attrs) })
         })
+    }
+
+    /// What the server's answer to it says of each row in it.
+    fn coverage(&self, attrs: &AttrsStore) -> Arc<Coverage> {
+        self.coverage.get(attrs, || Arc::new(Coverage::of(&self.query, attrs)))
     }
 
     /// Start over from nothing: what was shown for want of the server's
@@ -3887,6 +3895,7 @@ impl Reactor {
             writes::base_changed(s, &hash, diff, true);
             writes::twice::query_answered(cx, s, &hash);
             device_rt::restate(s);
+            device_rt::spoke(s, std::slice::from_ref(&hash), None);
 
             // Clean up confirmed mutations.
             let cleaned = Self::cleanup_confirmed_mutations(s);
@@ -4065,8 +4074,8 @@ impl Reactor {
                 sub.note_isn(Some(&isn));
             }
         }
+        let named = updated.len();
         if let Some(ptx) = processed_tx_id {
-            let named = updated.len();
             // The confirmed writes this transaction passes. A quiet query is
             // recomputed only when its store holds one of them on top: one
             // that never read what they wrote holds none of them, and its
@@ -4094,6 +4103,7 @@ impl Reactor {
             let others = |hash: &str| updated[..named].iter().chain(&stands_by).any(|other| other == hash);
             device_rt::went_on(s, i64::MAX, ptx, |hash| !others(hash));
         }
+        device_rt::spoke(s, &updated[..named], None);
         s.followed.is_answered(whole, said, processed_tx_id);
 
         writes::twice::the_rows_came(cx, s);

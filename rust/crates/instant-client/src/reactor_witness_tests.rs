@@ -594,7 +594,8 @@ async fn a_count_does_not_bring_back_a_row_that_just_left() {
 
 /// Two lists were told of note 2 by words of one number: that it is in the
 /// one, as it was, and that it left the other. It is shown, whichever word
-/// comes first, and whether the first list is counted since or not.
+/// comes first, and whether the first list is counted since or not. Of note 3
+/// that one tells as far as it is counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn of_two_words_about_a_row_the_one_that_has_it_is_believed() {
     let hash = query_hash(&now());
@@ -626,7 +627,8 @@ async fn of_two_words_about_a_row_the_one_that_has_it_is_believed() {
             }
         }
         let when = format!("the one that has it comes first: {comes_first}, and is counted: {counted}");
-        list.shows(&kept.server.device, &[1, 2], &when).await;
+        let shown: &[u32] = if counted { &[1, 2, 3] } else { &[1, 2] };
+        list.shows(&kept.server.device, shown, &when).await;
     }
 }
 

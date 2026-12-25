@@ -270,6 +270,7 @@ async fn a_row_that_lost_what_a_condition_asks_for_goes_when_the_answer_has_pass
 
     device.answered(&one, answer(vec![without_a_text(2)], None), 8).await;
     assert_eq!(device.told().await, Some(vec![2]));
+    device.closes(&one).await;
     device.lists(&list, &question, &[2], "its text is gone").await;
     device.goes_on(vec![], 7).await;
     assert_eq!(device.told().await, Some(vec![]));
