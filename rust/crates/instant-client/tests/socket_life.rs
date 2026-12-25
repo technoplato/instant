@@ -18,7 +18,7 @@ mod support;
 
 use futures_util::StreamExt;
 use instant_client::reactor::ConnectionStatus;
-use instant_client::{ClientOptions, ConnectionConfig, InstantAsync, Reactor};
+use instant_client::{ClientOptions, ConnectionConfig, ConnectionEvent, InstantAsync, Reactor};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use support::*;
@@ -530,6 +530,49 @@ async fn a_route_that_returns_ends_the_wait_after_a_failure() {
     reactor.set_route(true);
     let up = statuses_until(&mut status, 2000, |s| *s == ConnectionStatus::Authenticated).await;
     assert_eq!(up.last(), Some(&ConnectionStatus::Authenticated), "{up:?}");
+    assert_eq!(mock.conn_count(), 1);
+    reactor.stop().await;
+}
+
+/// The socket is open, and its server has yet to say that the session is.
+/// Over a route that is gone it never will, so the attempt begins again. It
+/// waited out its deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socket_that_nobody_answered_is_made_again_once_the_route_returns() {
+    let mock = Mock::start(Opts { drop_init_ok: true, ..Opts::default() }).await;
+    let reactor = slow_to_retry(&mock.url());
+    let mut told = reactor.connection_events().expect("nobody listens yet");
+    let mut status = reactor.subscribe_connection_status();
+    reactor.start().await.expect("start");
+    let open = statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Opened).await;
+    assert_eq!(open.last(), Some(&ConnectionStatus::Opened), "{open:?}");
+
+    reactor.set_route(false);
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(mock.conn_count(), 1, "an attempt was made with no network to make it over");
+    reactor.set_route(true);
+    let m = mock.clone();
+    let again = wait_until(2000, move || m.conn_count() == 2).await;
+    assert!(again.is_some(), "it waits for an answer over a route that is gone");
+    // Nothing failed, so nothing is waited for and nobody is told of a failure.
+    assert_eq!(told.recv().await, Some(ConnectionEvent::Opening { again: false }));
+    assert_eq!(told.recv().await, Some(ConnectionEvent::Opening { again: true }));
+    reactor.stop().await;
+}
+
+/// What the server answered over an open session says that its route is
+/// there, whatever the host was told meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_session_outlives_a_route_that_went_and_came_back() {
+    let mock = Mock::start(Opts::default()).await;
+    let reactor = slow_to_retry(&mock.url());
+    let mut status = reactor.subscribe_connection_status();
+    reactor.start().await.expect("start");
+    statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Authenticated).await;
+    reactor.set_route(false);
+    reactor.set_route(true);
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(reactor.connection_status(), ConnectionStatus::Authenticated);
     assert_eq!(mock.conn_count(), 1);
     reactor.stop().await;
 }
