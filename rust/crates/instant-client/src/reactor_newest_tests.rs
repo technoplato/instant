@@ -234,6 +234,108 @@ async fn a_question_that_lets_go_of_a_note_takes_its_older_words_along() {
     }
 }
 
+/// The server reads an answer's number before it works the answer out. So of
+/// two answers the one with the lower number can know of a change that the
+/// other one lacks. But an open question is told of each change of a row that
+/// it holds: what the one says that keeps the note is so, whatever its number
+/// was, once the other one lets go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_question_that_keeps_a_note_says_how_it_is_whatever_its_number() {
+    for upto in 5..=7 {
+        let device = Device::new().await;
+        device.answered(&every(), is(1, 2, "a"), upto).await;
+        device.answered(&mine(), mine_are(&[(1, 1)]), 6).await;
+        device.goes_on(vec![(&mine(), mine_are(&[]))], 8).await;
+        assert_eq!(device.place_of(1).await, Some(json!(2)), "it was answered as of {upto}");
+    }
+
+    // Both showed the note before the connection was lost, and the one that
+    // lets go of it says once more what it said then.
+    let device = Device::new().await;
+    device.answered(&every(), is(1, 1, "a"), 5).await;
+    device.answered(&mine(), mine_are(&[(1, 1)]), 5).await;
+    device.answered_anew(&every(), is(1, 2, "a"), 7).await;
+    device.answers(&mine(), mine_are(&[(1, 1)]), 7).await;
+    device.goes_on(vec![(&mine(), mine_are(&[]))], 8).await;
+    assert_eq!(device.place_of(1).await, Some(json!(2)));
+}
+
+/// The question that keeps the note is not told of its changes: it has no
+/// answer over this connection yet, or nobody shows it any more. What it has
+/// of the note is from before what the other one said, which stays until the
+/// server answers the question again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_later_word_stays_where_nothing_tells_the_question_that_keeps_the_note() {
+    for is_closed in [false, true] {
+        let device = Device::new().await;
+        device.answered(&every(), is(1, 1, "a"), 5).await;
+        if is_closed {
+            device.closes(&every()).await;
+        } else {
+            device.opens_a_session().await;
+        }
+        device.answered(&mine(), mine_are(&[(1, 2)]), 6).await;
+        device.goes_on(vec![(&mine(), mine_are(&[]))], 7).await;
+        assert_eq!(device.place_of(1).await, Some(json!(2)), "nobody shows it: {is_closed}");
+        assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+        device.goes_on(vec![], 8).await;
+        assert_eq!(device.place_of(1).await, Some(json!(2)), "nobody shows it: {is_closed}");
+
+        if is_closed {
+            device.answered(&every(), is(1, 1, "a"), 8).await;
+        } else {
+            device.answers(&every(), is(1, 1, "a"), 8).await;
+        }
+        assert_eq!(device.place_of(1).await, Some(json!(1)), "nobody showed it: {is_closed}");
+    }
+}
+
+/// What the question that keeps a row has of it no more is a word as well: a
+/// text, a board, a pin that only the other one had go with it. It says
+/// nothing of a field that it does not ask for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_row_lost_goes_with_the_older_words_about_it() {
+    let on_boards = json!({"notes": {"board": {}}});
+    let mine_on_boards = json!({"notes": {"$": {"where": {"owner": "me"}}, "board": {}}});
+    let on_board_1 = || {
+        let mut row = whole(1, 1, "a");
+        row.push(json!([note(1), "notes/board", board(1), 1]));
+        answer(vec![row, says(&board(1), vec![("boards/name", json!("a board"))])], None)
+    };
+    let nothing = || answer(Vec::new(), None);
+    for waits in [false, true] {
+        let device = Device::new().await;
+        device.answered(&on_boards, answer(vec![says(&note(1), vec![("notes/at", json!(2))])], None), 5).await;
+        device.answered(&mine_on_boards, on_board_1(), 5).await;
+        assert_eq!(device.text_of(1).await.as_deref(), Some("a"), "the later of two that have come as far");
+        assert_eq!(device.says(1, "board").await, Some(json!(board(1))));
+        if waits {
+            device.writes(json!([["add-triple", note(1), "notes/at", 3]])).await;
+        }
+        device.goes_on(vec![(&mine_on_boards, nothing())], 6).await;
+        assert_eq!(device.place_of(1).await, Some(json!(if waits { 3 } else { 2 })));
+        assert_eq!((device.text_of(1).await, device.says(1, "board").await), (None, None), "a write waits: {waits}");
+    }
+
+    let by_name = json!({"boards": {"$": {"where": {"name": "a board"}}, "pins": {}}});
+    let device = Device::new().await;
+    let with_pin_2 = says(&board(1), vec![("boards/pins", json!(note(2)))]);
+    device.answered(&pinned(), answer(vec![with_pin_2, whole(2, 2, "pinned")], None), 5).await;
+    device.answered(&by_name, board_is("a board", &[1, 2]), 5).await;
+    assert!(device.has_pinned(&[1, 2]).await, "the later of two that have come as far");
+    device.goes_on(vec![(&by_name, nothing())], 6).await;
+    assert!(device.has_pinned(&[2]).await);
+    assert_eq!(device.row(&board(1)).await.get("name"), None);
+
+    let device = Device::new().await;
+    device.answered(&on_boards, on_board_1(), 5).await;
+    device.answered(&mine(), mine_are(&[(1, 2)]), 6).await;
+    device.goes_on(vec![(&on_boards, nothing())], 7).await;
+    assert_eq!(device.place_of(1).await, Some(json!(2)));
+    assert_eq!(device.text_of(1).await.as_deref(), Some("a"), "my notes are asked for with their places alone");
+    assert_eq!(device.says(1, "board").await, Some(json!(board(1))));
+}
+
 // ---------------------------------------------------------------------------
 // Which of an answer and a write is the newer
 // ---------------------------------------------------------------------------

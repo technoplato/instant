@@ -158,9 +158,16 @@ impl Device {
         deliver(&self.reactor, message).await;
     }
 
+    /// Another session opens. Each question that is open is asked over it, as
+    /// the client's own loop does, and its server has answered none.
+    pub async fn opens_a_session(&self) {
+        deliver(&self.reactor, hello(catalog())).await;
+        self.reactor.state.write().await.asks_all();
+    }
+
     /// Another session opens, and its server answers a question that is open.
     pub async fn answered_anew(&self, question: &Value, result: Value, upto: i64) {
-        deliver(&self.reactor, hello(catalog())).await;
+        self.opens_a_session().await;
         self.answers(question, result, upto).await;
     }
 
