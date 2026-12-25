@@ -19,8 +19,6 @@ use tokio::sync::watch;
 
 use super::by_hand::{answer, board, number_of, says, whole, Device};
 use super::tests::{note, temp_dir};
-use crate::protocol::ServerMessage;
-use crate::reactor::tests::{deliver_over, session_of};
 use crate::reactor::QueryState;
 
 fn every() -> Value {
@@ -119,19 +117,6 @@ impl Device {
         let screen = Screen(self.reactor.subscribe(question.clone()).await);
         self.answers(question, result, upto).await;
         screen
-    }
-
-    /// The server refuses a write, by its name.
-    async fn is_refused(&self, write: &str) {
-        let error = ServerMessage::Error {
-            message: Some("it is not yours to give".into()),
-            hint: None,
-            original_event: None,
-            status: Some(400),
-            kind: Some("permission-denied".into()),
-            trace_id: None,
-        };
-        deliver_over(&session_of(&self.reactor).await, Some(write), error).await;
     }
 }
 

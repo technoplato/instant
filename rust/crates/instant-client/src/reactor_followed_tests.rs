@@ -19,6 +19,7 @@ use super::tests::{alone_keeping, hello, note, temp_dir};
 use super::unsaid_tests::{boards_with, by_their_place, list_of_now, listing, mine as my_notes, mine_say_now};
 use super::unsaid_tests::{notes_and_boards, now, say, under_boards, News, ME, THEM};
 use crate::connection::{ClientOptions, NativeTransport, ServerFrame};
+use crate::persist::device::Scope;
 use crate::persist::KeptResults;
 use crate::protocol::ServerMessage;
 use crate::reactor::followed::{self, Join, Joined, ListChange, ListWord, ListsTold, SavedRow};
@@ -45,6 +46,35 @@ fn are(notes: &[(u32, i64)]) -> Value {
         says(&note(*n), vec![("notes/at", json!(at)), ("notes/text", json!(format!("{n} at {at}")))])
     };
     answer(notes.iter().map(row).collect(), None)
+}
+
+/// Every note, with its board.
+fn with_boards() -> Value {
+    json!({"notes": {"board": {}}})
+}
+
+fn board_1() -> Value {
+    json!({"boards": {"$": {"where": {"id": board(1)}}}})
+}
+
+/// Note `n`, when it last changed, and which board it is on.
+fn on(n: u32, at: i64, its_board: u32) -> Vec<Value> {
+    says(&note(n), vec![("notes/at", json!(at)), ("notes/board", json!(board(its_board)))])
+}
+
+fn named(n: u32, name: &str) -> Vec<Value> {
+    says(&board(n), vec![("boards/name", json!(name))])
+}
+
+/// The notes a screen shows, each with the name of its board.
+fn names_of_boards(shown: &watch::Receiver<QueryState>) -> Vec<(u32, Option<Value>)> {
+    let state = shown.borrow();
+    let rows = state.data().and_then(|data| data["notes"].as_array().cloned()).unwrap_or_default();
+    let name = |row: &Value| row["board"].pointer("/0/name").or(row["board"].get("name")).cloned();
+    let mut names: Vec<(u32, Option<Value>)> =
+        rows.iter().map(|row| (number_of(row["id"].as_str().expect("an id")), name(row))).collect();
+    names.sort_by_key(|(n, _)| *n);
+    names
 }
 
 /// The texts a screen shows.
@@ -397,49 +427,103 @@ async fn a_joined_row_is_the_devices_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_holds_what_its_rows_link_to_beside_them() {
     let mut kept = Kept::new().await;
-    let with_boards = json!({"notes": {"board": {}}});
-    let list = query_hash(&with_boards);
-    let on =
-        |n: u32, at: i64, on: u32| says(&note(n), vec![("notes/at", json!(at)), ("notes/board", json!(board(on)))]);
-    let named = |n: u32, name: &str| says(&board(n), vec![("boards/name", json!(name))]);
-    let shown = kept.reactor.follow(with_boards.clone(), "at", false).await;
-    kept.server.answers(&with_boards, answer(vec![on(1, 1, 1), on(2, 1, 1), named(1, "old")], None)).await;
-    let boards = || {
-        let state = shown.borrow();
-        let rows = state.data().and_then(|data| data["notes"].as_array().cloned()).unwrap_or_default();
-        let name = |row: &Value| row["board"].pointer("/0/name").or(row["board"].get("name")).cloned();
-        let mut boards: Vec<(u32, Option<Value>)> =
-            rows.iter().map(|row| (number_of(row["id"].as_str().expect("an id")), name(row))).collect();
-        boards.sort_by_key(|(n, _)| *n);
-        boards
-    };
-    assert_eq!(boards(), [(1, Some(json!("old"))), (2, Some(json!("old")))]);
+    let list = query_hash(&with_boards());
+    let shown = kept.reactor.follow(with_boards(), "at", false).await;
+    kept.server.answers(&with_boards(), answer(vec![on(1, 1, 1), on(2, 1, 1), named(1, "old")], None)).await;
+    assert_eq!(names_of_boards(&shown), [(1, Some(json!("old"))), (2, Some(json!("old")))]);
     let held = kept.reactor.held_rows(&list, "at", "notes").await.expect("an answer of the list");
     assert_eq!(numbers(held.iter().map(|(id, _)| id)), [1, 2], "the board is no note");
     assert!(held.iter().all(|(_, at)| at.is_some()), "{held:?}");
     let held = kept.reactor.held_rows(&list, "id", "boards").await.expect("an answer of the list");
     assert_eq!(numbers(held.iter().map(|(id, _)| id)), [1]);
 
-    let board_one = json!({"boards": {"$": {"where": {"id": board(1)}}}});
-    kept.reactor.ask_beside(&list, "the boards", board_one.clone()).await;
+    kept.reactor.ask_beside(&list, "the boards", board_1()).await;
     kept.reactor.ask_beside(&list, "changes", since(1)).await;
     kept.reactor.stand_by(&list).await;
     kept.is_done().await;
     let ids = |ids: &[String]| ids.to_vec();
-    kept.server.answers(&board_one, answer(vec![named(1, "renamed")], None)).await;
+    kept.server.answers(&board_1(), answer(vec![named(1, "renamed")], None)).await;
     let said = kept.said();
     assert_eq!(kept.joins_to(&list, &said, &ids(&[board(1)]), &[], vec![]).await, Joined::Here);
-    assert_eq!(boards(), [(1, Some(json!("renamed"))), (2, Some(json!("renamed")))]);
+    assert_eq!(names_of_boards(&shown), [(1, Some(json!("renamed"))), (2, Some(json!("renamed")))]);
 
     kept.server.restates(&since(1), &answer(vec![on(2, 5, 2), named(2, "new")], None)).await;
     let said = kept.said();
     assert_eq!(kept.joins_to(&list, &said, &ids(&[note(2), board(2)]), &[], vec![]).await, Joined::Here);
-    assert_eq!(boards(), [(1, Some(json!("renamed"))), (2, Some(json!("new")))]);
+    assert_eq!(names_of_boards(&shown), [(1, Some(json!("renamed"))), (2, Some(json!("new")))]);
 
-    kept.server.restates(&board_one, &answer(vec![], None)).await;
+    kept.server.restates(&board_1(), &answer(vec![], None)).await;
     let said = kept.said();
     assert_eq!(kept.joins_to(&list, &said, &[], &ids(&[board(1)]), vec![]).await, Joined::Here);
-    assert_eq!(boards(), [(1, None), (2, Some(json!("new")))]);
+    assert_eq!(names_of_boards(&shown), [(1, None), (2, Some(json!("new")))]);
+}
+
+/// The host keeps that list, which stands by, and asks for its one board by
+/// its id. Notes 1 and 2 are on it.
+async fn of_notes_on_a_board() -> Kept {
+    let mut server = Server::new().await;
+    server.opens_a_session().await;
+    let mut kept = Kept::opens_list(server, with_boards(), false).await;
+    let list = query_hash(&with_boards());
+    kept.server.answers(&with_boards(), answer(vec![on(1, 1, 1), on(2, 1, 1), named(1, "a board")], None)).await;
+    kept.reactor.ask_beside(&list, "the boards", board_1()).await;
+    kept.server.answers(&board_1(), answer(vec![named(1, "a board")], None)).await;
+    kept.reactor.stand_by(&list).await;
+    kept.reactor.is_current(&list, 1).await;
+    kept.is_done().await;
+    kept
+}
+
+/// The board is deleted elsewhere. A write of this device reaches it only as
+/// the other end of a link, and says nothing of it: one that deletes a note
+/// which is on it, or one that takes a note off it, which the server refuses.
+/// The board goes, and no note goes on showing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_board_that_is_gone_goes_though_a_write_reaches_it() {
+    let deletes = json!([["delete-entity", note(2), "notes"]]);
+    let takes_off = json!([["retract-triple", note(2), "notes/board", board(1)]]);
+    for (steps, taken, is_refused) in [(&deletes, None, false), (&deletes, Some(10), false), (&takes_off, None, true)] {
+        let mut kept = of_notes_on_a_board().await;
+        let write = kept.server.device.writes(steps.clone()).await;
+        if taken.is_some() {
+            kept.server.device.takes(taken).await;
+        }
+        kept.server.restates(&board_1(), &answer(vec![], None)).await;
+        let said = kept.said();
+        assert_eq!(kept.joins_to(&query_hash(&with_boards()), &said, &[], &[board(1)], vec![]).await, Joined::Here);
+        if is_refused {
+            kept.server.device.is_refused(&write).await;
+        }
+        let shows = names_of_boards(&kept.shown);
+        assert_eq!(shows.len(), if is_refused { 2 } else { 1 }, "{steps}: {shows:?}");
+        assert!(shows.iter().all(|(_, name)| name.is_none()), "{steps}, taken as {taken:?}: {shows:?}");
+        assert_eq!(kept.server.device.row(&board(1)).await, BTreeMap::new(), "{steps}, taken as {taken:?}");
+    }
+}
+
+/// This device moves a note to another board, and somebody takes it off at
+/// once. The first answer that knows of the one knows of the other, so none
+/// ever held the link. It speaks of that note alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_made_here_and_undone_elsewhere_goes_with_the_next_word_on_its_row() {
+    let mut kept = of_notes_on_a_board().await;
+    let list = query_hash(&with_boards());
+    let moved = json!([["add-triple", note(2), "notes/at", 7], ["add-triple", note(2), "notes/board", board(2)]]);
+    kept.server.device.writes(moved).await;
+    kept.server.device.takes(Some(10)).await;
+    let note_2 = json!({"notes": {"$": {"where": {"id": note(2)}}, "board": {}}});
+    kept.reactor.ask_beside(&list, "what was saved", note_2.clone()).await;
+    kept.is_done().await;
+    assert_eq!(kept.server.device.row(&note(2)).await["board"], [json!(board(2))]);
+
+    kept.server.upto = 20;
+    kept.server.answers(&note_2, answer(vec![says(&note(2), vec![("notes/at", json!(8))])], None)).await;
+    let said = kept.said();
+    assert_eq!(kept.joins_to(&list, &said, &[note(2)], &[], vec![]).await, Joined::Here);
+    kept.is_done().await;
+    assert_eq!(names_of_boards(&kept.shown), [(1, Some(json!("a board"))), (2, None)]);
+    let row = kept.server.device.row(&note(2)).await;
+    assert_eq!((row["at"].clone(), row.get("board")), (vec![json!(8)], None));
 }
 
 /// A row that leaves was deleted, or meets the list's conditions no more. It
@@ -530,6 +614,22 @@ async fn what_was_saved_after_the_word_that_lets_a_row_go_stays() {
         let stays = (taken > 20).then(|| json!("mine"));
         assert_eq!(kept.text_elsewhere(1).await, stays, "taken as {taken}, and the list is past it: {is_past}");
     }
+}
+
+/// Note 1 leaves its list while a write of this device about it waits. The
+/// device keeps it as it is, whole, and hands it over with the list: whoever
+/// has it open goes on showing it until the server answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_leaves_while_a_write_of_it_waits_stays_whole() {
+    let every_note = listing(&list(), Scope::of("notes"), None);
+    let mut kept = Kept::new().await;
+    kept.server.device.lists(&every_note, &list(), &[1, 2], "at first").await;
+    kept.server.device.writes(json!([["add-triple", note(1), "notes/text", "mine"]])).await;
+    let said = kept.changes(&[(2, 8)]).await;
+    assert_eq!(kept.joins(&said, &[2], &[1]).await, Joined::Here);
+    let row = kept.server.device.row(&note(1)).await;
+    assert_eq!((row["at"].clone(), row["text"].clone()), (vec![json!(1)], vec![json!("mine")]));
+    kept.server.device.lists(&every_note, &list(), &[1, 2], "while the write waits").await;
 }
 
 /// The disk refuses a list that note 2 has left, which this device had
@@ -1269,12 +1369,9 @@ async fn what_a_list_has_at_a_launch_is_no_newer_than_its_last_whole_answer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_is_saved_of_a_row_beside_a_list_is_not_undone_by_what_the_list_has() {
     let mut kept = Kept::new().await;
-    let with_boards = json!({"notes": {"board": {}}});
-    let list = query_hash(&with_boards);
-    kept.reactor.follow(with_boards.clone(), "at", false).await;
-    let note_1 = says(&note(1), vec![("notes/at", json!(1)), ("notes/board", json!(board(1)))]);
-    let its_board = says(&board(1), vec![("boards/name", json!("old"))]);
-    kept.server.answers(&with_boards, answer(vec![note_1, its_board], None)).await;
+    let list = query_hash(&with_boards());
+    kept.reactor.follow(with_boards(), "at", false).await;
+    kept.server.answers(&with_boards(), answer(vec![on(1, 1, 1), named(1, "old")], None)).await;
     kept.reactor.ask_beside(&list, "changes", since(2)).await;
     kept.server.answers(&since(2), are(&[])).await;
     kept.reactor.stand_by(&list).await;
@@ -1560,15 +1657,14 @@ async fn a_row_goes_when_the_count_has_passed_what_its_board_lacks() {
     let has_none = json!({"$isNull": true});
     let question = by_their_place(json!({"and": [{"owner": ME}, {"board.name": has_none}]}));
     let (list, hash) = (listing(&question, my_notes(), None), query_hash(&question));
-    let with_boards = json!({"notes": {"board": {}}});
     let at_first = vec![
         says(&note(2), vec![("notes/owner", json!(ME)), ("notes/at", json!(2)), ("notes/board", json!(board(8)))]),
         says(&board(8), vec![("boards/name", json!("first"))]),
     ];
     let mut server = Server::new().await;
     server.opens_a_session().await;
-    server.opens(&with_boards, answer(at_first, None)).await;
-    server.closes(&with_boards).await;
+    server.opens(&with_boards(), answer(at_first, None)).await;
+    server.closes(&with_boards()).await;
     let mut kept = Kept::opens_list(server, question.clone(), false).await;
     kept.server.answers(&question, answer(vec![], None)).await;
     kept.stands_by_as_of(&hash, 20).await;

@@ -401,6 +401,19 @@ async fn an_answer_from_before_a_save_puts_nothing_old_back() {
     assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
 }
 
+/// The same of a link, which no answer from before it can have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_from_before_a_link_does_not_undo_it() {
+    let device = Device::new().await;
+    device.answered(&pinned(), board_is("one", &[1, 2]), 5).await;
+    device.saves(json!([["add-triple", board(1), "boards/pins", note(3)]]), 8).await;
+    device.goes_on(vec![(&pinned(), board_is("two", &[1, 2]))], 7).await;
+    assert_eq!(device.row(&board(1)).await["name"], [json!("two")]);
+    assert!(device.has_pinned(&[1, 2, 3]).await);
+    device.goes_on(vec![(&pinned(), board_is("two", &[1, 2, 3]))], 8).await;
+    assert!(device.has_pinned(&[1, 2, 3]).await);
+}
+
 /// The same when what was saved is that the note is no more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_from_before_a_delete_brings_nothing_back() {
@@ -523,8 +536,27 @@ async fn a_pin_taken_off_elsewhere_goes_though_a_write_of_the_board_waits() {
     }
 }
 
+/// The server refuses such a write. What the other device did is all that is
+/// left: the pin that it took off stays off, whether this one had put it on
+/// again or had taken it off too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_another_device_did_is_left_when_a_write_is_refused() {
+    for (op, pins) in [("add-triple", vec![1, 2]), ("retract-triple", vec![2])] {
+        let device = Device::new().await;
+        device.answered(&pinned(), board_is("one", &[1, 2]), 5).await;
+        let name = json!(["add-triple", board(1), "boards/name", "mine"]);
+        let write = device.writes(json!([name, [op, board(1), "boards/pins", note(1)]])).await;
+        device.goes_on(vec![(&pinned(), board_is("two", &[2]))], 6).await;
+        assert!(device.has_pinned(&pins).await, "{op}");
+        device.is_refused(&write).await;
+        assert!(device.has_pinned(&[2]).await, "{op}");
+        assert_eq!(device.row(&board(1)).await["name"], [json!("two")]);
+    }
+}
+
 /// The same of a link of which a note has one, taken away with no other in
-/// its place.
+/// its place. When the server refuses the write, which may have put another
+/// there, the note is on no board.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_note_taken_off_its_board_elsewhere_is_on_none_though_a_write_of_it_waits() {
     let on_boards = json!({"notes": {"board": {}}});
@@ -536,13 +568,36 @@ async fn a_note_taken_off_its_board_elsewhere_is_on_none_though_a_write_of_it_wa
         }
         answer(rows, None)
     };
+    for moves_to in [None, Some(board(2))] {
+        let device = Device::new().await;
+        device.answered(&on_boards, is_on(true, "a"), 5).await;
+        assert_eq!(device.says(1, "board").await, Some(json!(board(1))));
+        let mut steps = vec![json!(["add-triple", note(1), "notes/text", "mine"])];
+        steps.extend(moves_to.iter().map(|to| json!(["add-triple", note(1), "notes/board", to])));
+        let write = device.writes(json!(steps)).await;
+        device.goes_on(vec![(&on_boards, is_on(false, "b"))], 6).await;
+        assert_eq!(device.says(1, "board").await, moves_to.map(|to| json!(to)));
+        assert_eq!(device.text_of(1).await.as_deref(), Some("mine"));
+
+        device.is_refused(&write).await;
+        assert_eq!(device.says(1, "board").await, None);
+        assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
+    }
+}
+
+/// A question that does not ask for a board's pins says nothing of them. One
+/// that this device put on stays, though the server's answer has passed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_question_does_not_ask_for_stays_as_it_was_written_here() {
+    let boards = json!({"boards": {}});
+    let named = |name: &str| answer(vec![says(&board(1), vec![("boards/name", json!(name))])], None);
     let device = Device::new().await;
-    device.answered(&on_boards, is_on(true, "a"), 5).await;
-    assert_eq!(device.says(1, "board").await, Some(json!(board(1))));
-    device.writes(text(1, "mine")).await;
-    device.goes_on(vec![(&on_boards, is_on(false, "b"))], 6).await;
-    assert_eq!(device.says(1, "board").await, None);
-    assert_eq!(device.text_of(1).await.as_deref(), Some("mine"));
+    device.answered(&boards, named("one"), 5).await;
+    let name = json!(["add-triple", board(1), "boards/name", "mine"]);
+    device.saves(json!([name, ["add-triple", board(1), "boards/pins", note(1)]]), 6).await;
+    device.goes_on(vec![(&boards, named("two"))], 7).await;
+    assert_eq!(device.row(&board(1)).await["name"], [json!("two")]);
+    assert!(device.has_pinned(&[1]).await);
 }
 
 /// The server answers with what this device wrote: a pin that it put on, then

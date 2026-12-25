@@ -14,7 +14,7 @@ use crate::persist::device::part_tests;
 use crate::persist::page::Order;
 use crate::protocol::ServerMessage;
 use crate::reactor::query_hash;
-use crate::reactor::tests::deliver;
+use crate::reactor::tests::{deliver, deliver_over, session_of};
 
 pub(super) fn board(n: u32) -> String {
     format!("00000000-0000-4000-a000-{n:012}")
@@ -196,6 +196,19 @@ impl Device {
     /// The server took the oldest write that waits.
     pub async fn takes(&self, tx_id: Option<i64>) {
         deliver(&self.reactor, ServerMessage::TransactOk { tx_id, isn: None }).await;
+    }
+
+    /// The server refuses a write, by its name.
+    pub async fn is_refused(&self, write: &str) {
+        let error = ServerMessage::Error {
+            message: Some("it is not yours to give".into()),
+            hint: None,
+            original_event: None,
+            status: Some(400),
+            kind: Some("permission-denied".into()),
+            trace_id: None,
+        };
+        deliver_over(&session_of(&self.reactor).await, Some(write), error).await;
     }
 
     pub async fn writes(&self, steps: Value) -> String {
