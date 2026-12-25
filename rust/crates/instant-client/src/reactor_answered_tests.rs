@@ -1017,6 +1017,97 @@ async fn what_a_row_led_to_goes_with_the_row() {
     assert_eq!(shown(&rows), [1, 8]);
 }
 
+/// As above, until the note is shown with the board it is on. Then it is
+/// unpinned here: the board's row says that pin still, and the write that
+/// waits says otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_that_is_taken_away_here_leads_nowhere() {
+    let question = Question::Round(1);
+    let device = Device::new().await;
+    device.answered(&boards(), answer(vec![a_board(1, &[]), a_board(9, &[])], None), 4).await;
+    device.answered(&question.asks(), answer(vec![a_board(1, &[])], None), 5).await;
+    let by_its_id = json!({"boards": {"$": {"where": {"id": board(1)}}, "pins": {}}});
+    device.answered(&by_its_id, answer(vec![a_board(1, &[7]), placed(7, 9)], None), 7).await;
+    assert_eq!(device.read(question.scope()).await, [1, 7, 9]);
+    device.writes(json!([["retract-triple", board(1), "boards/pins", note(7)]])).await;
+    for named in [[board(9), note(7), board(1)], [board(1), note(7), board(9)]] {
+        let rows = device.reads_by_id(named.to_vec(), vec![question.key()]).await;
+        assert_eq!(shown(&rows), [1], "{named:?}");
+    }
+    assert_eq!(device.read(question.scope()).await, [1]);
+}
+
+/// The boards that are called 1, my notes pinned to them, and the boards
+/// those are on. Note 5 is pinned to board 1 by what the device knows from
+/// before, and the answer has left it out. A write that says something of the
+/// note shows it, and the board it is on with it. So does one that pins it
+/// there again. When either is taken back, the note leads there no more, also
+/// for a host that reads the other board alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_the_answer_left_out_leads_on_while_a_write_shows_it() {
+    let question = json!({"boards": {
+        "$": {"where": {"name": 1}},
+        "pins": {"$": {"where": {"owner": "me"}}, "board": {}},
+    }});
+    let called_1 = Scope::of("boards").with("boards/name", json!(1));
+    let their_boards = Follow::forward("boards/pins").then(Follow::forward("notes/board"));
+    let scope = called_1.following(their_boards).for_question(&query_hash(&question), None);
+    let mut note_5 = of_mine(5);
+    note_5.push(json!([note(5), "notes/board", board(3), 1]));
+    let device = Device::new().await;
+    let every = json!({"boards": {"pins": {}}});
+    device.answered(&every, answer(vec![a_board(1, &[5]), a_board(3, &[]), note_5], None), 4).await;
+    device.closes(&every).await;
+    device.answered(&question, answer(vec![a_board(1, &[])], None), 5).await;
+    assert_eq!(device.read(scope.clone()).await, [1]);
+
+    let reads = |ids: Vec<String>| device.reads_by_id(ids, vec![query_hash(&question)]);
+    for steps in [
+        json!([["add-triple", note(5), "notes/text", 1]]),
+        json!([["add-triple", board(1), "boards/pins", note(5)]]),
+    ] {
+        let write = device.writes(steps.clone()).await;
+        assert_eq!(device.read(scope.clone()).await, [1, 3, 5], "{steps}");
+        assert_eq!(shown(&reads(vec![board(3), note(5), board(1)]).await), [1, 3, 5], "{steps}");
+        device.reactor.discard_waiting(&[write]).await.expect("taken back");
+        assert_eq!(shown(&reads(vec![board(3)]).await), Vec::<u32>::new(), "{steps}");
+        assert_eq!(device.read(scope.clone()).await, [1], "{steps}");
+    }
+}
+
+/// Note 4 is on board 1 by what the device knows from before, and the answer
+/// has left it out. Then another device takes the board away, and it is shown
+/// still for what this one writes to it. The answer says nothing of what lies
+/// under a board that it lacks. So a screen that opens now shows the note
+/// there again, for as long as the write waits. One that was open holds what
+/// the answer said when it had the board.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_lies_under_a_board_that_a_write_alone_keeps_goes_with_the_write() {
+    let (question, one) = (Question::OnBoards, Question::One(4).asks());
+    let device = Device::new().await;
+    device.answered(&one, answer(vec![placed(4, 1)], None), 4).await;
+    device.closes(&one).await;
+    device.answered(&question.asks(), answer(vec![a_board(1, &[])], None), 5).await;
+    let mut open = Screen::opens(question, &device).await;
+    let write = device.writes(json!([["add-triple", board(1), "boards/name", 7]])).await;
+    open.is_told(&device).await;
+    assert_eq!(open.shows(), ["board 1"]);
+
+    device.goes_on(vec![(&question.asks(), answer(vec![a_board(2, &[])], None))], 6).await;
+    open.is_told(&device).await;
+    assert_eq!(open.shows(), ["board 1", "board 2"]);
+    let mut opened_now = Screen::opens(question, &device).await;
+    assert_eq!(opened_now.shows(), ["board 1", "board 1: note 4 at 4", "board 2"]);
+
+    device.reactor.discard_waiting(&[write]).await.expect("taken back");
+    let changed = device.reactor.settled_device_changes().await.expect("told");
+    for screen in [&mut open, &mut opened_now] {
+        screen.hears(&changed, &device).await;
+        assert_eq!(screen.shows(), ["board 2"]);
+    }
+    assert_eq!(device.read(question.scope()).await, [2]);
+}
+
 /// A question that nobody had open is asked again, and its answer is what is
 /// kept of it. Another answer had taken a note off the board meanwhile, and a
 /// screen that opened then has read the board without it.
@@ -1190,6 +1281,24 @@ async fn a_read_of_what_a_row_leads_to_does_not_say_what_is_asked_for() {
     device.writes(json!([["add-triple", note(5), "notes/board", board(9)]])).await;
     let rows = device.reads_by_id(vec![board(9)], vec![query_hash(&question)]).await;
     assert_eq!(shown(&rows), Vec::<u32>::new());
+}
+
+/// My notes, each with its board, and the server has not answered yet: all
+/// that the device has of them is shown. A host reads two boards by their
+/// ids. No note of mine is on board 9, so the question does not come to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_nothing_leads_to_is_not_shown_before_the_first_answer() {
+    let question = json!({"notes": {"$": {"where": {"owner": "me"}}, "board": {}}});
+    let mine = Scope::of("notes").with("notes/owner", json!("me")).following(Follow::forward("notes/board"));
+    let mut note_1 = of_mine(1);
+    note_1.push(json!([note(1), "notes/board", board(8), 1]));
+    let device = Device::new().await;
+    device.knows_all(vec![note_1], 3).await;
+    device.answered(&boards(), answer(vec![a_board(8, &[]), a_board(9, &[])], None), 4).await;
+    device.reactor.subscribe(question.clone()).await;
+    assert_eq!(device.read(mine.for_question(&query_hash(&question), None)).await, [1, 8]);
+    let rows = device.reads_by_id(vec![board(9), board(8), note(1)], vec![query_hash(&question)]).await;
+    assert_eq!(shown(&rows), [1, 8]);
 }
 
 /// My notes and hers, each with its board. A host reads them by whose they
@@ -2526,9 +2635,12 @@ impl Story {
     }
 
     /// A screen that followed what it was told holds what one that opens now
-    /// would read. But that one may show, by a pin of a board that has another
-    /// one since the answer, what the answer left out: all the pins of a board
-    /// are as new as the last. One that is open was told which ones came.
+    /// would read. But that one may show what the answer left out, though it is
+    /// not so: by a pin of a board that has another one since the answer, for
+    /// all the pins of a board are as new as the last; and under a board that
+    /// is in the answer no more and is shown for a write that waits, say, of
+    /// which the answer says nothing by now. One that is open was told which
+    /// ones came.
     async fn the_screens_missed_nothing(&mut self) {
         for screen in &self.screens {
             let question = screen.question;
@@ -2539,7 +2651,13 @@ impl Story {
                 Question::Elsewhere(_) => line.contains(" is pinned to "),
                 _ => is_across_a_link(line),
             };
-            let named = |line: &&String| !is_by_a_pin(line) || self.is_so(question, line);
+            let last = self.had.get(&question).map(|state| question.holds(&self.server.worlds[*state]));
+            let is_under_one_it_lacks = |line: &str| {
+                is_across_a_link(line) && last.as_ref().is_some_and(|last| !last.contains(&row_of(line)))
+            };
+            let named = |line: &&String| {
+                !(is_by_a_pin(line) || is_under_one_it_lacks(line)) || self.is_so(question, line)
+            };
             let lacks: Vec<&String> = now.iter().filter(|line| !held.contains(line)).filter(named).collect();
             let has: Vec<&String> = held.iter().filter(|line| !now.contains(line)).collect();
             assert!(
