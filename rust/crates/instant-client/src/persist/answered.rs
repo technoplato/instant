@@ -54,19 +54,23 @@
 //! text say, may lie past the cut and is handed over. One that nobody was
 //! told the making of has no place in a list by that, and 4 lets none in.
 //!
-//! An entity across a link is held to the same, and handed over besides when
-//! the answer says nothing of its link:
+//! An entity that a question shows under another one is held to the same, by
+//! what the question asks for there. It comes by a link besides, and is handed
+//! over when the answer says nothing of that:
 //!
 //! ```text
 //!   6  the entity it was found from is not in the answer
-//!   7  the link lies in that entity's row, and is newer than the answer: a
-//!      write the server has not answered made it, or 3 is so of that row
+//!   7  the link is newer than the answer, or a write the server has not
+//!      answered made it
 //! ```
 //!
-//! A change to a row lets in what it links to from then on, and nothing else
-//! the row linked to all along. Of a row that is only known to be newer
-//! nobody can say which of its links are, and all are let in: until the
-//! answer has gone as far, which is a moment.
+//! The server watches the links of each entity that the answer holds. What is
+//! asked for at their far end comes behind them, and of that it says as little
+//! as of any later condition. So for 7 the answer is as new as it stands.
+//!
+//! What else a row says is no news of its links. But those by one attribute
+//! have one number: with a new one the others that the row had all along are
+//! let in too, until the answer has gone as far, which is a moment.
 //!
 //! By 6 and 7 an entity is shown for another one's sake, and that one has to
 //! be shown itself. A row that a write links to something leads there only a
@@ -77,8 +81,8 @@
 //! question, and is named to nobody then. A host reads it for the rows it is
 //! handed by their ids ([`Asked::shown`]).
 //!
-//! For 7 the answer is as new as it stands. A list that its host keeps by
-//! questions of its own has one number, the host's count ([`Stands`]).
+//! A list that its host keeps by questions of its own has one number for all
+//! of this, the host's count ([`Stands`]).
 //!
 //! What came by 2 to 7 may have to go when the server says more, and no row
 //! of it changes then. So the store remembers what it handed over beside an
@@ -95,7 +99,7 @@ use instant_core::compact::{CompactDiff, Eid, SVal};
 use instant_core::paging::{Cursor, PageInfo};
 use rusqlite::params;
 
-use super::deciding::{Beyond, Decides, Since};
+use super::deciding::{Beyond, Decides, Deciding, Since};
 use super::device::{key_of, namespace_of, Asked, Fact, Facts, Scope};
 use super::laid::{Laid, Waiting};
 use super::page::{place, place_of, Order, Page, Place};
@@ -187,9 +191,18 @@ pub(super) enum Way {
     /// in the question's order ([`Question::stands`]). `None` when the store
     /// cannot say where.
     Itself(Option<Place>),
-    /// Across a link from these, which are shown, each with whether the link
-    /// lies in that one's row.
-    Links(Vec<(Eid, bool)>),
+    /// Under these, which are shown.
+    Links(Vec<Via>),
+}
+
+/// A link to an entity, by which a read came to it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Via {
+    pub from: Eid,
+    /// `namespace/label`, its forward name.
+    pub link: Arc<str>,
+    /// It lies in the row of the entity it leads to.
+    pub reverse: bool,
 }
 
 /// An entity handed over that the answer does not hold.
@@ -265,9 +278,9 @@ struct Question {
     order: Option<Order>,
     spaces: Option<HashMap<Arc<str>, Spoken>>,
     links: Vec<Link>,
-    /// What brings in one it asks for by itself, by the attributes it was
-    /// worked out from. `None` until it is asked for.
-    decides: Option<(Arc<HashMap<String, InstantDBAttr>>, Arc<Decides>)>,
+    /// What brings in the entities it shows, by the attributes it was worked
+    /// out from. `None` until it is asked for.
+    decides: Option<(Arc<HashMap<String, InstantDBAttr>>, Arc<Deciding>)>,
     shown: HashMap<Eid, Shown>,
     /// Entities that the answer lacks and that look like its own, or did when
     /// the server said that they left. Each with the number of that word, or
@@ -349,18 +362,23 @@ impl Question {
         }
     }
 
-    /// What brings in one it asks for by itself. It is kept under `q_id`.
-    /// From here on the store names whom that decides about ([`Beyond`]).
-    fn decides(&mut self, tx: &mut Tx<'_>, attrs: Option<&AttrsStore>, q_id: i64) -> Result<Arc<Decides>> {
-        let Some(attrs) = attrs else { return Ok(Arc::new(Decides::unknown())) };
+    /// What brings in the entities it shows. It is kept under `q_id`. From
+    /// here on the store names whom that decides about ([`Beyond`]).
+    fn decides(&mut self, tx: &mut Tx<'_>, attrs: Option<&AttrsStore>, q_id: i64) -> Result<Arc<Deciding>> {
+        let Some(attrs) = attrs else { return Ok(Arc::new(Deciding::unknown())) };
         if let Some((_, decides)) = self.decides.as_ref().filter(|(by, _)| Arc::ptr_eq(by, &attrs.attrs)) {
             return Ok(decides.clone());
         }
         let asked: Option<String> = tx.row("SELECT query FROM queries WHERE q_id = ?1", [q_id], |r| r.get(0))?;
-        let decides = Arc::new(Decides::of(&asked.unwrap_or_default(), self.root(), attrs));
+        let decides = Arc::new(Deciding::of(&asked.unwrap_or_default(), self.root(), attrs));
         tx.beside.beyond.learns(&decides);
         self.decides = Some((attrs.attrs.clone(), decides.clone()));
         Ok(decides)
+    }
+
+    /// There was nothing newer than this to say for one that is left out.
+    fn leaves_out(&mut self, newest: i64) {
+        self.left_out_to = self.left_out_to.max(newest);
     }
 
     /// Remember that the entity is shown beside the answer.
@@ -548,7 +566,7 @@ impl Answer {
         id: &Eid,
         way: &Way,
     ) -> Result<Allowed> {
-        let newest = match way {
+        let until = match way {
             Way::Itself(place) => {
                 match self.cut.as_ref().map_or(Past::No, |cut| cut.hides(id, *place)) {
                     Past::Yes => return Ok(Allowed::Until(Until::Another)),
@@ -557,46 +575,89 @@ impl Answer {
                 }
                 let decides = question.decides(tx, laid.attrs(), self.members.q_id)?;
                 let left = question.outside.get(id).copied().unwrap_or(i64::MIN);
-                let (said, upto) = (self.said.max(left), self.upto.max(left));
-                let number = tx.device_number(id)?;
-                if number <= said && decides.is_of_the_row() {
-                    // No fact of a row is newer than the row.
-                    number
-                } else {
-                    let Since { told, lacks, is_unsaid } = tx.since(laid, id, &decides)?;
-                    if told > said {
-                        return Ok(Allowed::Until(Until::Says(told)));
-                    }
-                    if let Some(newest) = lacks.filter(|newest| *newest > upto) {
-                        return Ok(Allowed::Until(Until::Stands(newest)));
-                    }
-                    if is_unsaid && !self.is_heard {
-                        return Ok(Allowed::Until(Until::Another));
-                    }
-                    told.max(lacks.unwrap_or(told))
-                }
+                self.decided_since(tx, laid, question, id, &decides.itself, left)?
             }
             Way::Links(from) => {
-                let mut newest = tx.device_number(id)?;
-                for (parent, holds_the_link) in from {
-                    if !self.members.include(tx, parent)? {
-                        return Ok(Allowed::Until(Until::Another));
-                    }
-                    if *holds_the_link {
-                        newest = newest.max(tx.device_number(parent)?);
-                        if laid.gives(parent, id) {
-                            newest = newest.max(self.upto.saturating_add(1));
-                        }
+                let mut until = None;
+                for via in from {
+                    until = match self.members.include(tx, &via.from)? {
+                        true => self.linked_since(tx, laid, question, id, via)?,
+                        false => Some(Until::Another),
+                    };
+                    if until.is_some() {
+                        break;
                     }
                 }
-                if newest > self.upto {
-                    return Ok(Allowed::Until(Until::Stands(newest)));
-                }
-                newest
+                until
             }
         };
-        question.left_out_to = question.left_out_to.max(newest);
-        Ok(Allowed::No)
+        Ok(until.map_or(Allowed::No, Allowed::Until))
+    }
+
+    /// Until when an entity that the answer lacks may be shown under one that
+    /// it holds, for the link `via` which it was found, or for what is asked
+    /// for there. `None` when the answer has the last word on both.
+    fn linked_since(
+        &self,
+        tx: &mut Tx<'_>,
+        laid: &Laid,
+        question: &mut Question,
+        id: &Eid,
+        via: &Via,
+    ) -> Result<Option<Until>> {
+        let (holder, to) = if via.reverse { (id, &via.from) } else { (&via.from, id) };
+        let mut newest = tx.device_number(holder)?;
+        if laid.gives(holder, to) {
+            newest = self.upto.saturating_add(1);
+        } else if newest > self.upto {
+            // Something of the row is newer: the link, or something else.
+            let (_, told) = tx.device_told(holder, &[&via.link])?;
+            newest = told[0].unwrap_or(newest);
+        }
+        if newest > self.upto {
+            return Ok(Some(Until::Stands(newest)));
+        }
+        for decides in question.decides(tx, laid.attrs(), self.members.q_id)?.across(&via.link, via.reverse) {
+            let until = self.decided_since(tx, laid, question, id, &decides, i64::MIN)?;
+            if until.is_some() {
+                return Ok(until);
+            }
+        }
+        question.leaves_out(newest);
+        Ok(None)
+    }
+
+    /// Until when an entity that the answer lacks may be shown for what
+    /// `decides` about it. It `left` by a word of this number about it alone.
+    /// `None` when the answer has the last word on all of that.
+    fn decided_since(
+        &self,
+        tx: &mut Tx<'_>,
+        laid: &Laid,
+        question: &mut Question,
+        id: &Eid,
+        decides: &Decides,
+        left: i64,
+    ) -> Result<Option<Until>> {
+        let (said, upto) = (self.said.max(left), self.upto.max(left));
+        let number = tx.device_number(id)?;
+        if number <= said && decides.is_of_the_row() {
+            // No fact of a row is newer than the row.
+            question.leaves_out(number);
+            return Ok(None);
+        }
+        let Since { told, lacks, is_unsaid } = tx.since(laid, id, decides)?;
+        if told > said {
+            return Ok(Some(Until::Says(told)));
+        }
+        if let Some(newest) = lacks.filter(|newest| *newest > upto) {
+            return Ok(Some(Until::Stands(newest)));
+        }
+        if is_unsaid && !self.is_heard {
+            return Ok(Some(Until::Another));
+        }
+        question.leaves_out(told.max(lacks.unwrap_or(told)));
+        Ok(None)
     }
 }
 
@@ -747,16 +808,16 @@ impl Judge {
         Ok(is_shown)
     }
 
-    /// The same of one found across a link from `parents`.
+    /// The same of one found across a link: `from` these.
     pub(super) fn lets_across(
         &mut self,
         tx: &mut Tx<'_>,
         laid: &Laid,
         id: &Eid,
-        parents: impl FnOnce() -> Vec<(Eid, bool)>,
+        from: impl FnOnce() -> Vec<Via>,
     ) -> Result<bool> {
         let Some(judged) = &mut self.judged else { return Ok(true) };
-        judged.judge(tx, laid, id, |_| Way::Links(parents()))
+        judged.judge(tx, laid, id, |_| Way::Links(from()))
     }
 }
 
@@ -900,53 +961,51 @@ impl Judged {
         Ok(())
     }
 
-    /// What is shown and leads to the entity `id` by a link that the answer
-    /// says nothing of: what a read of the question's scopes would find it
-    /// from.
-    ///
-    /// Of a link in the row of `id` itself to one that the answer holds, the
-    /// number of `id` says as much.
-    fn leading_to(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, id: &Eid, facts: &[Fact]) -> Result<Vec<(Eid, bool)>> {
-        let mut from: Vec<(Eid, bool)> = Vec::new();
-        for link in self.links_to(facts) {
-            for holder in holders(tx, laid, &link, id, facts)? {
-                let is_new = !from.iter().any(|(other, _)| *other == holder);
-                if is_new && self.leads(tx, laid, &link, &holder, id, &mut HashSet::from([id.clone()]))? {
-                    from.push((holder, !link.reverse));
-                }
+    /// What is shown and leads to the entity `id`, though the answer lacks
+    /// that: by what a read of the question's scopes would find it.
+    fn leading_to(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, id: &Eid, facts: &[Fact]) -> Result<Vec<Via>> {
+        let mut from: Vec<Via> = Vec::new();
+        for via in self.links_to(tx, laid, id, facts)? {
+            if !from.contains(&via) && self.leads(tx, laid, &via, id, &mut HashSet::from([id.clone()]))? {
+                from.push(via);
             }
         }
         Ok(from)
     }
 
-    /// Whether `holder`, one of the [`holders`], is shown and leads to the
-    /// entity `id`, which the answer does not hold. Of a link of one that it
-    /// does hold the answer has the last word, up to its number.
+    /// Whether what `via` comes from is shown and leads to the entity `id`,
+    /// which the answer does not hold. Under one that it does hold the answer
+    /// has the last word, as far as it goes.
     fn leads(
         &mut self,
         tx: &mut Tx<'_>,
         laid: &mut Laid,
-        link: &Link,
-        holder: &Eid,
+        via: &Via,
         id: &Eid,
         asked: &mut HashSet<Eid>,
     ) -> Result<bool> {
-        if !still_links(tx, laid, link, holder, id)? {
+        if !still_links(tx, laid, via, id)? {
             return Ok(false);
         }
-        if !self.is_held(tx, holder)? {
-            return self.is_beside(tx, laid, holder, asked);
+        if !self.is_held(tx, &via.from)? {
+            return self.is_beside(tx, laid, &via.from, asked);
         }
-        let upto = self.answer.as_ref().map_or(i64::MAX, |answer| answer.upto);
-        Ok(laid.touches(id)
-            || (!link.reverse && (laid.gives(holder, id) || tx.device_number(holder)? > upto))
-            || tx.device_number(id)? > upto)
+        let Judged { answer: Some(answer), question, .. } = self else { return Ok(true) };
+        Ok(laid.touches(id) || answer.linked_since(tx, laid, question, id, via)?.is_some())
     }
 
-    /// The question's links that lead to an entity which holds `facts`.
-    fn links_to(&self, facts: &[Fact]) -> Vec<Link> {
-        let spaces = spaces_of(facts);
-        self.question.links.iter().filter(|link| spaces.contains(&&*link.to)).cloned().collect()
+    /// By what the question may come to the entity `id`, which holds `facts`,
+    /// from another one.
+    fn links_to(&self, tx: &mut Tx<'_>, laid: &Laid, id: &Eid, facts: &[Fact]) -> Result<Vec<Via>> {
+        let (spaces, mut all) = (spaces_of(facts), Vec::new());
+        for Link { name, reverse, .. } in self.question.links.iter().filter(|link| spaces.contains(&&*link.to)) {
+            let from: Vec<Eid> = match *reverse {
+                true => facts.iter().filter(|fact| fact.attr == *name).map(|fact| fact.value.to_eid()).collect(),
+                false => tx.device_linking(name, id)?.into_iter().chain(laid.valued(id).cloned()).collect(),
+            };
+            all.extend(from.into_iter().map(|from| Via { from, link: name.clone(), reverse: *reverse }));
+        }
+        Ok(all)
     }
 
     /// Whether the entity `id` is shown: by the answer, or beside it.
@@ -984,14 +1043,12 @@ impl Judged {
         if !(is_touched || by_a_link) {
             return Ok(false);
         }
-        for link in self.links_to(&facts) {
-            for holder in holders(tx, laid, &link, id, &facts)? {
-                if self.leads(tx, laid, &link, &holder, id, asked)? {
-                    if by_a_link {
-                        self.now.insert(id.clone());
-                    }
-                    return Ok(true);
+        for via in self.links_to(tx, laid, id, &facts)? {
+            if self.leads(tx, laid, &via, id, asked)? {
+                if by_a_link {
+                    self.now.insert(id.clone());
                 }
+                return Ok(true);
             }
         }
         Ok(false)
@@ -1006,35 +1063,25 @@ impl Judged {
 
     /// Of those an entity was shown for the sake of, the ones that are shown
     /// still.
-    fn still_shown(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, from: &[(Eid, bool)]) -> Result<Vec<(Eid, bool)>> {
+    fn still_shown(&mut self, tx: &mut Tx<'_>, laid: &mut Laid, from: &[Via]) -> Result<Vec<Via>> {
         let mut still = Vec::new();
-        for (parent, holds_the_link) in from {
-            if self.is_shown(tx, laid, parent)? {
-                still.push((parent.clone(), *holds_the_link));
+        for via in from {
+            if self.is_shown(tx, laid, &via.from)? {
+                still.push(via.clone());
             }
         }
         Ok(still)
     }
 }
 
-/// What may link to the entity `id`, which holds `facts`, by `link`.
-fn holders(tx: &mut Tx<'_>, laid: &Laid, link: &Link, id: &Eid, facts: &[Fact]) -> Result<Vec<Eid>> {
-    if link.reverse {
-        return Ok(facts.iter().filter(|fact| fact.attr == link.name).map(|fact| fact.value.to_eid()).collect());
-    }
-    let mut holders = tx.device_linking(&link.name, id)?;
-    holders.extend(laid.valued(id).cloned());
-    Ok(holders)
-}
-
-/// Whether `holder`, one of the [`holders`], links to `id` under the writes:
-/// it may do so no longer, or by something else.
-fn still_links(tx: &mut Tx<'_>, laid: &mut Laid, link: &Link, holder: &Eid, id: &Eid) -> Result<bool> {
-    if link.reverse || !laid.touches(holder) {
+/// Whether `via` leads to `id` under the writes. The row it lies in may say so
+/// no longer, or something else by a value that a write gave it.
+fn still_links(tx: &mut Tx<'_>, laid: &mut Laid, via: &Via, id: &Eid) -> Result<bool> {
+    if via.reverse || !laid.touches(&via.from) {
         return Ok(true);
     }
-    let leads = |fact: &Fact| fact.attr == link.name && fact.value.to_eid() == *id;
-    Ok(laid.state(tx, holder)?.is_some_and(|facts| facts.iter().any(leads)))
+    let leads = |fact: &Fact| fact.attr == via.link && fact.value.to_eid() == *id;
+    Ok(laid.state(tx, &via.from)?.is_some_and(|facts| facts.iter().any(leads)))
 }
 
 impl Tx<'_> {

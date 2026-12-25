@@ -104,8 +104,8 @@ impl Beside {
         let contested = self.questions.values().filter(|question| question.is_contested());
         let mut by: Vec<Arc<Decides>> = Vec::new();
         for (_, decides) in contested.flat_map(|question| &question.decides) {
-            if !by.contains(decides) {
-                by.push(decides.clone());
+            if !by.contains(&decides.itself) {
+                by.push(decides.itself.clone());
             }
         }
         Contested(by)
@@ -185,7 +185,7 @@ impl Question {
     }
 
     fn can_be_told(&self) -> bool {
-        self.decides.as_ref().is_some_and(|(_, decides)| decides.can_be_told())
+        self.decides.as_ref().is_some_and(|(_, decides)| decides.itself.can_be_told())
     }
 
     /// Whether one of the others at the places `spoke` can tell it of an
@@ -193,7 +193,7 @@ impl Question {
     fn may_hear(&self, spoke: &[usize], others: &Others, attrs: Option<&AttrsStore>) -> bool {
         match &self.decides {
             Some((by, decides)) if attrs.is_some_and(|attrs| Arc::ptr_eq(by, &attrs.attrs)) => {
-                spoke.iter().any(|at| decides.is_told_by(&others.open[*at].says))
+                spoke.iter().any(|at| decides.itself.is_told_by(&others.open[*at].says))
             }
             _ => true,
         }
@@ -216,7 +216,7 @@ impl Judged {
             }
             // It would be believed, were the question's own word an older one.
             let newest = upto.max(of_it).saturating_add(1);
-            self.question.left_out_to = self.question.left_out_to.max(newest);
+            self.question.leaves_out(newest);
         }
         if self.question.can_be_told() {
             self.question.outside.entry(id.clone()).or_insert(i64::MIN);
@@ -240,7 +240,7 @@ impl Judged {
             return Ok(who_tell.clone());
         }
         let who_tell = match &self.answer {
-            Some(answer) => others.who_tell(&*self.question.decides(tx, laid.attrs(), answer.members.q_id)?),
+            Some(answer) => others.who_tell(&self.question.decides(tx, laid.attrs(), answer.members.q_id)?.itself),
             None => Arc::default(),
         };
         self.who_tell = Some(who_tell.clone());

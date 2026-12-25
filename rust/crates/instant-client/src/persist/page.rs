@@ -69,7 +69,7 @@ use std::sync::Arc;
 use instant_core::compact::{Eid, SVal};
 use rusqlite::params;
 
-use super::answered::Judge;
+use super::answered::{Judge, Via};
 use super::device::{namespace_of, Fact, Facts, Follow, Met, Part, Reading, Scope, Seen};
 use super::laid::Laid;
 use super::{found, Result, Tx};
@@ -1079,23 +1079,18 @@ impl Full {
 enum Also<'a> {
     /// It is one the scope names.
     Root(&'a Scope),
-    /// It still links to this parent, under the writes.
-    Reverse {
-        attr: &'a str,
-        parent: &'a Eid,
-    },
-    /// This parent links to it, as was read already.
-    Forward { parent: &'a Eid },
+    /// The link still leads to it, under the writes.
+    Across(&'a Via),
 }
 
 impl Also<'_> {
     fn holds(&self, id: &Eid, facts: &[Fact]) -> bool {
         match self {
             Also::Root(scope) => scope.names(id, facts),
-            Also::Reverse { attr, parent } => facts
-                .iter()
-                .any(|fact| &*fact.attr == *attr && fact.value.to_eid() == **parent),
-            Also::Forward { .. } => true,
+            // What lies in the row it comes from was read there.
+            Also::Across(Via { from, link, reverse }) => {
+                !reverse || facts.iter().any(|fact| fact.attr == *link && fact.value.to_eid() == *from)
+            }
         }
     }
 
@@ -1103,8 +1098,7 @@ impl Also<'_> {
     fn lets_in(&self, judge: &mut Judge, tx: &mut Tx<'_>, laid: &mut Laid, id: &Eid, facts: &[Fact]) -> Result<bool> {
         match self {
             Also::Root(_) => judge.lets_in(tx, laid, id, facts),
-            Also::Reverse { parent, .. } => judge.lets_across(tx, laid, id, || vec![((*parent).clone(), false)]),
-            Also::Forward { parent } => judge.lets_across(tx, laid, id, || vec![((*parent).clone(), true)]),
+            Also::Across(via) => judge.lets_across(tx, laid, id, || vec![(*via).clone()]),
         }
     }
 }
@@ -1459,6 +1453,7 @@ impl Tx<'_> {
             };
             let mut children: Vec<usize> = Vec::new();
             let mut among: HashSet<usize> = HashSet::new();
+            let link: Arc<str> = Arc::from(follow.attr.as_str());
             for parent in parents {
                 let parent_id = reading.entities[*parent].0.clone();
                 let candidates: Vec<Met> = if follow.reverse {
@@ -1467,15 +1462,8 @@ impl Tx<'_> {
                     let links = reading.entities[*parent].1.iter().filter(|fact| *fact.attr == *follow.attr);
                     links.map(|fact| Met::Id(fact.value.to_eid())).collect()
                 };
-                let also = if follow.reverse {
-                    Also::Reverse {
-                        attr: &follow.attr,
-                        parent: &parent_id,
-                    }
-                } else {
-                    Also::Forward { parent: &parent_id }
-                };
-                for (id, facts) in self.keep(candidates, page, &also, there, laid, judge)? {
+                let via = Via { from: parent_id, link: link.clone(), reverse: follow.reverse };
+                for (id, facts) in self.keep(candidates, page, &Also::Across(&via), there, laid, judge)? {
                     let at = reading.take(id, facts, there.is_none());
                     if among.insert(at) {
                         children.push(at);

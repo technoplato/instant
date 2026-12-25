@@ -16,6 +16,10 @@
 //! Of a page, what it is ordered by decides too. Of a question that asks for
 //! every row it is the row's id: that it is there.
 //!
+//! A question may show rows under others. What it asks for at such a place
+//! decides about those in the same way, beside the link that leads there
+//! ([`Deciding::across`]).
+//!
 //! What lies in another row brings one in though that one is as it was. So
 //! the store knows what the questions look at there ([`Beyond`]), and names
 //! the rows that this decides about when it changes.
@@ -38,6 +42,24 @@ pub(crate) const CUTS: [&str; 6] = ["limit", "first", "last", "offset", "after",
 /// Whether one of a question's `options` cuts its answer.
 pub(crate) fn is_cut_by(options: &Value) -> bool {
     CUTS.iter().any(|cut| options.get(cut).is_some_and(|by| !by.is_null()))
+}
+
+/// What decides about the rows that a question shows, at each of its places.
+#[derive(Debug)]
+pub(super) struct Deciding {
+    /// About those that it asks for by themselves.
+    pub itself: Arc<Decides>,
+    across: Vec<There>,
+}
+
+/// A place of a question that a link leads to.
+#[derive(Debug)]
+struct There {
+    /// `namespace/label`, its forward name.
+    link: Arc<str>,
+    /// It lies in the rows it leads to.
+    reverse: bool,
+    decides: Arc<Decides>,
 }
 
 /// What decides about the rows of one namespace.
@@ -75,20 +97,62 @@ pub(super) struct Since {
     pub is_unsaid: bool,
 }
 
-impl Decides {
-    /// What decides which rows of `root` are in the answer to `question`,
-    /// read by `attrs`.
-    pub(super) fn of(question: &str, root: &str, attrs: &AttrsStore) -> Decides {
+impl Deciding {
+    /// What decides which rows of `root` are in the answer to `question`, and
+    /// which are under those, read by `attrs`.
+    pub(super) fn of(question: &str, root: &str, attrs: &AttrsStore) -> Deciding {
         let question: Value = serde_json::from_str(question).unwrap_or_default();
-        let Some(asked) = question.get(root) else { return Decides::unknown() };
+        let Some(asked) = question.get(root) else { return Deciding::unknown() };
+        let mut deciding = Deciding { itself: Arc::new(Decides::of(root, asked, attrs)), across: Vec::new() };
+        deciding.goes_on(root, asked, attrs);
+        deciding
+    }
+
+    /// Nobody here can say what does.
+    pub(super) fn unknown() -> Deciding {
+        Deciding { itself: Arc::new(Decides::unknown()), across: Vec::new() }
+    }
+
+    /// Across each link that is `asked` for beside the rows of `space`.
+    fn goes_on(&mut self, space: &str, asked: &Value, attrs: &AttrsStore) {
+        for (label, asked) in asked.as_object().into_iter().flatten().filter(|(label, _)| *label != "$") {
+            let (link, reverse) = match attrs.fwd_ident(space, label) {
+                Some(link) => (Some(link), false),
+                None => (attrs.rev_ident(space, label), true),
+            };
+            let Some(link) = link else { continue };
+            let Some(there) = (if reverse { Some(link.fwd_etype()) } else { link.rev_etype() }) else { continue };
+            let mut decides = Decides::of(there, asked, attrs);
+            // That a row is there, and since when, is said with the link.
+            decides.own.retain(|name| name.strip_prefix(there) != Some("/id"));
+            self.across.push(There { link: name_of(link).into(), reverse, decides: Arc::new(decides) });
+            self.goes_on(there, asked, attrs);
+        }
+    }
+
+    /// What decides, beside the link itself, about a row that a link leads
+    /// to: at each place where the question follows it.
+    pub(super) fn across(&self, link: &str, reverse: bool) -> Vec<Arc<Decides>> {
+        let there = self.across.iter().filter(|there| *there.link == *link && there.reverse == reverse);
+        let mut decides: Vec<Arc<Decides>> = there.map(|there| there.decides.clone()).collect();
+        if decides.is_empty() {
+            decides.push(Arc::new(Decides::unknown()));
+        }
+        decides
+    }
+}
+
+impl Decides {
+    /// What decides which rows of `space` stand where all this is `asked`.
+    fn of(space: &str, asked: &Value, attrs: &AttrsStore) -> Decides {
         let (options, mut decides) = (&asked["$"], Decides::default());
-        decides.conditions(root, &options["where"], attrs);
+        decides.conditions(space, &options["where"], attrs);
         let is_every = decides == Decides::default();
         if is_every || is_cut_by(options) {
             // When a row was made is said with its id.
             let order = options["order"].as_object().and_then(|order| order.keys().next());
             let by_a_field = order.filter(|label| *label != "serverCreatedAt" && is_cut_by(options));
-            decides.path(root, by_a_field.map_or("id", String::as_str), attrs);
+            decides.path(space, by_a_field.map_or("id", String::as_str), attrs);
         }
         decides
     }
@@ -203,12 +267,14 @@ pub(super) struct Said {
 
 impl Beyond {
     /// A question that reads are for is decided so.
-    pub(super) fn learns(&mut self, decides: &Arc<Decides>) {
-        if decides.is_of_the_row() || self.ways.contains(decides) {
-            return;
+    pub(super) fn learns(&mut self, deciding: &Deciding) {
+        let there = deciding.across.iter().map(|there| &there.decides);
+        for decides in std::iter::once(&deciding.itself).chain(there) {
+            if !decides.is_of_the_row() && !self.ways.contains(decides) {
+                decides.beyond(Arc::make_mut(&mut self.attrs));
+                self.ways.push(decides.clone());
+            }
         }
-        decides.beyond(Arc::make_mut(&mut self.attrs));
-        self.ways.push(decides.clone());
     }
 
     pub(super) fn attrs(&self) -> &Arc<HashSet<Arc<str>>> {
@@ -419,9 +485,39 @@ mod tests {
             (json!({"where": {"owner": "me", "owner.name": 1}}), "notes/owner ?"),
         ] {
             let question = json!({"notes": {"$": options}}).to_string();
-            assert_eq!(text(&Decides::of(&question, "notes", &attrs)), decides, "{question}");
+            assert_eq!(text(&Deciding::of(&question, "notes", &attrs).itself), decides, "{question}");
         }
-        assert_eq!(text(&Decides::of(r#"{"notes": {}}"#, "notes", &attrs)), "notes/id");
-        assert_eq!(text(&Decides::of(r#"{"notes": {}}"#, "boards", &attrs)), "?");
+        assert_eq!(text(&Deciding::of(r#"{"notes": {}}"#, "notes", &attrs).itself), "notes/id");
+        assert_eq!(text(&Deciding::of(r#"{"notes": {}}"#, "boards", &attrs).itself), "?");
+    }
+
+    /// And so it does of the rows that are shown under others, at each place
+    /// a link leads to.
+    #[test]
+    fn what_a_question_asks_for_under_a_row_decides_there() {
+        let attrs = catalog();
+        let mine = json!({"$": {"where": {"owner": "me"}, "fields": ["at"]}});
+        let first = json!({"$": {"where": {"owner": "me"}, "order": {"at": "asc"}, "first": 1}});
+        for (question, pins, notes, board, pinned_to) in [
+            (json!({"boards": {}}), "?", "?", "?", "?"),
+            (json!({"boards": {"pins": {}}}), "", "?", "?", "?"),
+            (json!({"boards": {"$": {"where": {"name": 1}}, "pins": mine}}), "notes/owner", "?", "?", "?"),
+            (json!({"boards": {"notes": first}}), "?", "notes/owner notes/at", "?", "?"),
+            (json!({"boards": {"notes": {"$": {"where": {"at": 1}, "first": 1}}}}), "?", "notes/at", "?", "?"),
+            (json!({"boards": {"notes": {"$": {"where": {"pinnedTo.name": 1}}}}}), "?",
+             "boards/pins<(boards/pins boards/name)", "?", "?"),
+            // At two places of the question.
+            (json!({"boards": {"pins": {"board": {"pins": mine}}}}), ", notes/owner", "?", "", "?"),
+            (json!({"boards": {"notes": {"pinnedTo": {}}, "nobody knows": {}}}), "?", "", "?", ""),
+        ] {
+            let deciding = Deciding::of(&question.to_string(), "boards", &attrs);
+            let across = |link, reverse| {
+                let there = deciding.across(link, reverse);
+                there.iter().map(|decides| text(decides)).collect::<Vec<_>>().join(", ")
+            };
+            let is = [("boards/pins", false), ("notes/board", true), ("notes/board", false), ("boards/pins", true)];
+            let is = is.map(|(link, reverse)| across(link, reverse));
+            assert_eq!(is, [pins, notes, board, pinned_to], "{question}");
+        }
     }
 }

@@ -56,7 +56,7 @@ use instant_core::compact::{CompactDiff, Datom, Eid, SVal};
 use instant_core::value::Value;
 use rusqlite::params;
 
-use super::answered::{Asking, Judge, Open, Stands};
+use super::answered::{Asking, Judge, Open, Stands, Via};
 use super::codec::{
     decode_eid, encode_eid, put_sval, put_varint, read_sval, skip_sval, unzigzag, zigzag, Reader, SortedKeys,
 };
@@ -1813,6 +1813,8 @@ impl Tx<'_> {
         reading: &mut Reading,
     ) -> Result<Vec<usize>> {
         let there = Part::at(part, &follow.fields);
+        let link: Arc<str> = Arc::from(follow.attr.as_str());
+        let via = |from: Eid| Via { from, link: link.clone(), reverse: follow.reverse };
         let mut next: Vec<Met> = Vec::new();
         let mut parent_ids: HashSet<Eid> = HashSet::new();
         // Which of the parents link to an entity, for who asks: a link that
@@ -1866,13 +1868,13 @@ impl Tx<'_> {
                                 .filter(|fact| *fact.attr == *follow.attr)
                                 .map(|fact| fact.value.to_eid())
                                 .filter(|parent| parent_ids.contains(parent))
-                                .map(|parent| (parent, false))
+                                .map(via)
                                 .collect(),
                             false => linked_by
                                 .get(&id)
                                 .into_iter()
                                 .flatten()
-                                .map(|parent| (reading.entities[*parent].0.clone(), true))
+                                .map(|parent| via(reading.entities[*parent].0.clone()))
                                 .collect(),
                         };
                         if !judge.lets_across(self, laid, &id, from)? {
