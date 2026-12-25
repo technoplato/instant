@@ -59,7 +59,11 @@ fn mine_are(notes: &[(u32, u32)]) -> Value {
 
 /// Board 1, with these notes pinned to it.
 fn pins_are(pins: &[u32]) -> Value {
-    let mut of_board = vec![("boards/name", json!("a board"))];
+    board_is("a board", pins)
+}
+
+fn board_is(name: &str, pins: &[u32]) -> Value {
+    let mut of_board = vec![("boards/name", json!(name))];
     of_board.extend(pins.iter().map(|n| ("boards/pins", json!(note(*n)))));
     let mut rows = vec![says(&board(1), of_board)];
     rows.extend(pins.iter().map(|n| whole(*n, *n, "pinned")));
@@ -209,6 +213,25 @@ async fn what_a_closed_question_said_stands_until_another_has_come_as_far() {
     assert_eq!(device.text_of(1).await.as_deref(), Some("b"));
     device.goes_on(vec![], 8).await;
     assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+}
+
+/// A question's first answer can be from before another's, though it says that
+/// it has come as far. The next one lets go of the note, which takes along
+/// what the question said of it. What this device writes stands over both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_that_lets_go_of_a_note_takes_its_older_words_along() {
+    for writes in [false, true] {
+        let device = Device::new().await;
+        device.answered(&every(), is(1, 2, "a"), 5).await;
+        device.answered(&mine(), mine_are(&[(1, 1)]), 5).await;
+        assert_eq!(device.place_of(1).await, Some(json!(1)), "the later of two that have come as far");
+        if writes {
+            device.writes(json!([["add-triple", note(1), "notes/at", 3]])).await;
+        }
+        device.goes_on(vec![(&mine(), mine_are(&[]))], 5).await;
+        assert_eq!(device.place_of(1).await, Some(json!(if writes { 3 } else { 2 })));
+        assert_eq!(device.text_of(1).await.as_deref(), Some("a"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -372,4 +395,50 @@ async fn of_two_answers_that_have_come_as_far_the_later_one_stands() {
         device.goes_on(Vec::new(), 6).await;
         assert!(device.has_pinned(&[1, 2]).await, "{last} was answered last");
     }
+}
+
+// ---------------------------------------------------------------------------
+// What a write that waits says, and what it does not
+// ---------------------------------------------------------------------------
+
+/// Another device takes a pin off while a write of this one about the board
+/// waits. The pin goes with the server's word: the write says nothing of it,
+/// also where it pins another note. What it does say of a pin stands until the
+/// server knows of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pin_taken_off_elsewhere_goes_though_a_write_of_the_board_waits() {
+    for (pin, pins) in [(3, [2, 3]), (1, [1, 2])] {
+        let device = Device::new().await;
+        device.answered(&pinned(), board_is("one", &[1, 2]), 5).await;
+        let name = json!(["add-triple", board(1), "boards/name", "mine"]);
+        device.writes(json!([name, ["add-triple", board(1), "boards/pins", note(pin)]])).await;
+        device.goes_on(vec![(&pinned(), board_is("two", &[2]))], 6).await;
+        assert!(device.has_pinned(&pins).await, "note {pin} is pinned here");
+        assert_eq!(device.row(&board(1)).await["name"], [json!("mine")]);
+        device.takes(Some(7)).await;
+        device.goes_on(vec![(&pinned(), board_is("mine", &pins))], 7).await;
+        assert!(device.has_pinned(&pins).await, "note {pin} is pinned everywhere");
+    }
+}
+
+/// The same of a link of which a note has one, taken away with no other in
+/// its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_taken_off_its_board_elsewhere_is_on_none_though_a_write_of_it_waits() {
+    let on_boards = json!({"notes": {"board": {}}});
+    let is_on = |on: bool, text: &str| {
+        let mut rows = vec![says(&note(1), vec![("notes/text", json!(text))])];
+        if on {
+            rows[0].push(json!([note(1), "notes/board", board(1), 1]));
+            rows.push(says(&board(1), vec![("boards/name", json!("a board"))]));
+        }
+        answer(rows, None)
+    };
+    let device = Device::new().await;
+    device.answered(&on_boards, is_on(true, "a"), 5).await;
+    assert_eq!(device.says(1, "board").await, Some(json!(board(1))));
+    device.writes(text(1, "mine")).await;
+    device.goes_on(vec![(&on_boards, is_on(false, "b"))], 6).await;
+    assert_eq!(device.says(1, "board").await, None);
+    assert_eq!(device.text_of(1).await.as_deref(), Some("mine"));
 }

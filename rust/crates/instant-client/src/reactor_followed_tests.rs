@@ -833,13 +833,31 @@ async fn fields_of_many_values_do_not_contradict() {
     kept.reactor.follow(boards.clone(), "name", false).await;
     kept.server.answers(&boards, pins(&[1])).await;
     let shown_too = json!({"boards": {"$": {"where": {"name": "a"}}, "pins": {}}});
-    kept.server.opens(&shown_too, pins(&[1, 2])).await;
+    kept.server.opens(&shown_too, pins(&[2])).await;
     let changes = json!({"boards": {"$": {"where": {"name": {"$gte": "a"}}}, "pins": {}}});
     let list = query_hash(&boards);
     kept.reactor.ask_beside(&list, "changes", changes.clone()).await;
     kept.server.answers(&changes, pins(&[3])).await;
     let said = kept.said();
     assert_eq!(kept.joins_to(&list, &said, &[board(1)], &[], vec![]).await, Joined::Here);
+}
+
+/// A long answer is computed with the reactor free to go on, and nobody can
+/// say meanwhile what it holds. A join waits for the list's own, and for any
+/// other that may say something else of a row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_waits_for_the_answers_that_are_being_computed() {
+    for computed in [list(), mine()] {
+        let mut kept = Kept::new().await;
+        kept.server.opens(&mine(), are(&[(1, 6)])).await;
+        let said = kept.changes(&[(1, 5), (3, 5)]).await;
+        let state = &kept.reactor.state;
+        let lent = Reactor::lend_queries(&mut *state.write().await, &[query_hash(&computed)]);
+        assert_eq!(lent.len(), 1, "{computed} is out");
+        let decided = HashMap::new();
+        let (join, ()) = tokio::join!(kept.takes(&said, &[1, 3], &decided), Reactor::finish_lent(state, lent));
+        assert_eq!((join.joined, left_out(&join)), (Joined::Here, vec![1]), "while {computed} was out");
+    }
 }
 
 // ---------------------------------------------------------------------------

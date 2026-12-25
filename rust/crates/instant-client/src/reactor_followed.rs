@@ -29,12 +29,14 @@
 //! This is a part of the reactor, and a child of its module to reach the
 //! state of a query.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
-use instant_core::compact::{CompactDiff, Datoms, Eid, SVal};
+use instant_core::compact::{CompactDiff, Datom, Datoms, Eid, SVal};
 use instant_core::value::Value as CoreValue;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
@@ -625,15 +627,72 @@ pub(super) fn saved(s: &mut ReactorState, members: &[String], taken: Option<i64>
 // Two words about one row
 // ---------------------------------------------------------------------------
 
-/// The rows whose word stays out of the list ([`Join::left_out`]).
+/// The rows whose word stays out of the list ([`Join::left_out`]), of an
+/// answer that holds everything up to `upto`.
+///
+/// The server works out each answer by itself, and its number is what it
+/// holds at least. So the later of two words can be the older one, and would
+/// put the row back to what it was. What tells them apart is the row's stamp,
+/// which every change of it moves. A word stays out when an open answer says
+/// something else of the row, in a field of one value, under a stamp that is
+/// as late. But for two:
+///
+/// - An answer with a higher number is newer. The device shows the row as it
+///   says, whatever the list holds, and the list is still told of the change.
+/// - What the list held until now is older than its next word, whoever says
+///   the same. A device whose clock is behind gives a row an earlier stamp
+///   than it had.
+///
+/// What a query that was closed said last is on disk, and is not looked at.
 fn contradicted(
-    _s: &ReactorState,
-    _list: &str,
-    _said: &CompactDiff,
-    _rows: &HashSet<Eid>,
-    _decided: &HashMap<String, i64>,
+    s: &ReactorState,
+    list: &str,
+    (said, upto): (&CompactDiff, i64),
+    rows: &HashSet<Eid>,
+    decided: &HashMap<String, i64>,
 ) -> HashMap<String, i64> {
-    HashMap::new()
+    let mut left_out = HashMap::new();
+    let ReactorState { catalogs, followed, queries, .. } = s;
+    let (Some(attrs), Some(of)) = (catalogs.server(), followed.lists.get(list)) else { return left_out };
+    let Some(stamp) = attrs.fwd_ident(&of.table, &of.stamp).map(|attr| &*attr.id) else { return left_out };
+    let own = queries.get(list).and_then(|sub| sub.server_store.as_ref());
+    let others = || queries.iter().filter(|(hash, _)| *hash != list).map(|(_, sub)| sub);
+    for (id, facts) in said.upserted.iter().filter(|(id, _)| rows.contains(id)) {
+        let has_one = |fact: &&Datom| attrs.get_attr(said.attr_id(fact)).is_some_and(|attr| attr.has_ea());
+        let word: Vec<(&str, &SVal)> = facts.iter().filter(has_one).map(|fact| (said.attr_id(fact), &fact.v)).collect();
+        let Some((_, stamped)) = word.iter().find(|(attr, _)| *attr == stamp) else { continue };
+        let contradicts = |sub: &QuerySub| {
+            let Some(store) = &sub.server_store else { return false };
+            sub.processed_tx_id.unwrap_or(0) <= upto
+                && says(store, id, stamp).is_some_and(|its| its >= stamped)
+                && word.iter().any(|(attr, value)| {
+                    says(store, id, attr)
+                        .is_some_and(|its| its != *value && own.and_then(|own| says(own, id, attr)) != Some(its))
+                })
+        };
+        if !others().any(contradicts) {
+            continue;
+        }
+        // All that the others say of it, in one order.
+        let of_word = |store| word.iter().filter_map(move |(attr, _)| Some((*attr, says(store, id, attr)?)));
+        let all = others().filter_map(|sub| sub.server_store.as_ref()).flat_map(of_word);
+        let all: BTreeSet<(&str, String)> = all.map(|(attr, value)| (attr, value.to_json().to_string())).collect();
+        let mut number = DefaultHasher::new();
+        all.hash(&mut number);
+        // It fits the integers of a 32-bit host.
+        let number = (number.finish() >> 33) as i64;
+        if let Some(id) = id.to_text().filter(|id| decided.get(id) != Some(&number)) {
+            left_out.insert(id, number);
+        }
+    }
+    left_out
+}
+
+/// The value an answer has for a field of a row, without this device's own
+/// writes.
+fn says<'a>(store: &'a CompactStore, id: &Eid, attr: &str) -> Option<&'a SVal> {
+    let (store, facts) = store.confirmed(id)?;
+    CompactStore::values_of(facts, store.attr_sym(attr)?).first().map(|fact| &fact.v)
 }
 
 // ---------------------------------------------------------------------------
@@ -766,7 +825,8 @@ impl Reactor {
         decided: &HashMap<String, i64>,
         notes: Vec<(String, String)>,
     ) -> Join {
-        let mut s = self.with_the_store_of(list).await;
+        // Any query may say otherwise of a row.
+        let mut s = self.with_the_stores_of(|_| true).await;
         let s = &mut *s;
         let (said, upto, users) = said.to_join();
         let nothing = |joined| Join { joined, left_out: HashMap::new() };
@@ -775,7 +835,8 @@ impl Reactor {
         }
         let ids = |ids: &[String]| ids.iter().map(|id| Eid::of(id)).collect::<HashSet<Eid>>();
         let (mut rows, leaving) = (ids(rows), ids(leaving));
-        let left_out = contradicted(s, list, said, &rows, decided);
+        let held = s.queries.get(list).and_then(|sub| sub.processed_tx_id);
+        let left_out = contradicted(s, list, (said, upto.or(held).unwrap_or(0)), &rows, decided);
         rows.retain(|id| id.to_text().is_none_or(|id| !left_out.contains_key(&id)));
         let Some(attrs) = s.catalogs.server() else { return nothing(Joined::NothingHeld) };
         let Some(sub) = s.queries.get_mut(list).filter(|sub| !sub.local_only) else {
@@ -802,7 +863,7 @@ impl Reactor {
     ///
     /// `None` when it holds no answer of the list.
     pub async fn held_rows(&self, list: &str, field: &str, table: &str) -> Option<Vec<(Eid, Option<SVal>)>> {
-        let s = self.with_the_store_of(list).await;
+        let s = self.with_the_stores_of(|hash| hash == list).await;
         if !s.followed.is_followed(list) {
             return None;
         }
@@ -822,12 +883,12 @@ impl Reactor {
         Some(rows.upserted.iter().filter_map(row).collect())
     }
 
-    /// The state, with this query's store in it. While that is out being
-    /// computed, it is waited for.
-    async fn with_the_store_of(&self, hash: &str) -> RwLockWriteGuard<'_, ReactorState> {
+    /// The state, with the stores of these queries in it. While one is out
+    /// being computed, it is waited for.
+    async fn with_the_stores_of(&self, is_one: impl Fn(&str) -> bool) -> RwLockWriteGuard<'_, ReactorState> {
         loop {
             let s = self.state.write().await;
-            if s.queries.get(hash).is_none_or(|sub| sub.lent.is_none()) {
+            if !s.queries.iter().any(|(hash, sub)| sub.lent.is_some() && is_one(hash)) {
                 return s;
             }
             // Made while the lock is held, it misses none that come back.
