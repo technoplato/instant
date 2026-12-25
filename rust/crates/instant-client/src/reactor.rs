@@ -3866,8 +3866,9 @@ impl Reactor {
             });
         // Not one to a request that was dropped since.
         let is_awaited = requested_hash.is_some() || client_event_id.is_none();
-        let asked = requested_hash.filter(|h| s.question(h).is_some()).map(|hash| Named { hash, is_last: true });
-        let Some(Named { hash, is_last }) = asked.or_else(|| s.rows_for(q, processed_tx_id)) else { return };
+        let asked = requested_hash.filter(|h| s.question(h).is_some()).map(|hash| s.askings.last_of(hash));
+        let Some(named) = asked.or_else(|| s.rows_for(q, processed_tx_id)) else { return };
+        let (hash, is_last) = (named.hash.clone(), named.is_last);
         if is_awaited && is_last {
             s.is_not_asked(&hash);
             if let Some(once) = s.once.remove(&hash) {
@@ -3891,9 +3892,10 @@ impl Reactor {
             if held.zip(version).is_some_and(|(held, said)| said < held) {
                 return;
             }
-            let said = s.is_answered_beside(&hash, result, version, processed_tx_id);
-            s.followed.is_answered(s.followed.whole(&hash), said, processed_tx_id);
         }
+        let said = s.is_answered_beside(&named, result, version, processed_tx_id);
+        let whole = s.followed.whole(&hash).filter(|_| is_last);
+        s.followed.is_answered(whole, said, processed_tx_id);
         // All the rest is for who shows its rows.
         if !s.is_shown(&hash) {
             return;
@@ -3977,7 +3979,7 @@ impl Reactor {
         for comp in &comps {
             let query = comp.query;
             let named = match (comp.key, query) {
-                (Some(k), _) if s.is_open(k) => Some(Named { hash: k.to_string(), is_last: true }),
+                (Some(k), _) if s.is_open(k) => Some(s.askings.last_of(k.to_string())),
                 (_, Some(q)) => {
                     send(cx.outgoing_tx, s.askings.ends_again(q));
                     // Of an asking before the last, whole rows are all that
@@ -3989,7 +3991,7 @@ impl Reactor {
                 _ => None,
             };
             let is_last = named.as_ref().is_none_or(|named| named.is_last);
-            let hash = named.map(|named| named.hash);
+            let hash = named.as_ref().map(|named| named.hash.clone());
             // A delta for the version this query holds patches its store in
             // place. Any other delta falls through to the branch below,
             // which asks for the query again. So does one for a question
@@ -4037,7 +4039,7 @@ impl Reactor {
                     continue;
                 }
             };
-            let Some(hash) = hash else {
+            let Some(named) = named else {
                 if let Ok(mut l) = link.lock() {
                     l.counters.computations_without_result += 1;
                 }
@@ -4050,13 +4052,14 @@ impl Reactor {
             let version = comp.version;
             let want_diff = s.writes.keeps_results();
             let mut diff = None;
-            if is_last && s.is_open(&hash) {
-                s.askings.is_answered(&hash);
+            if is_last && s.is_open(&named.hash) {
+                s.askings.is_answered(&named.hash);
                 // Whatever a refresh before this one lost is in it.
-                s.asked_for(&hash).for_each(|sub| sub.given_up = None);
-                said.extend(s.is_answered_beside(&hash, result, version, processed_tx_id));
-                whole.extend(s.followed.whole(&hash));
+                s.asked_for(&named.hash).for_each(|sub| sub.given_up = None);
+                whole.extend(s.followed.whole(&named.hash));
             }
+            said.extend(s.is_answered_beside(&named, result, version, processed_tx_id));
+            let hash = named.hash;
             // All the rest is for who shows its rows.
             if !s.is_shown(&hash) {
                 continue;

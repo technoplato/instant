@@ -189,8 +189,19 @@ struct Beside {
     /// It is asked, answered and failed as an open query is. No rows stay in
     /// it, and nobody watches it.
     sub: QuerySub,
-    /// Each list that asks it, and the name it does so under.
-    asked_by: Vec<(String, String)>,
+    asked_by: Vec<Asker>,
+}
+
+/// A list that asks a question.
+struct Asker {
+    list: String,
+    /// What its host is told the answers under.
+    name: String,
+    /// The number of the asking that it waits for ([`askings`]). An answer to
+    /// one before that is none to it.
+    ///
+    /// [`askings`]: super::askings
+    number: usize,
 }
 
 /// What the client knows of its followed lists.
@@ -204,6 +215,8 @@ pub(super) struct Followed {
     session: Option<u64>,
     /// How many have opened.
     sessions: u64,
+    /// The newest transaction it has told the host of.
+    told: Option<i64>,
     /// What the host is to be told when the frame is over ([`lists_go_on`]).
     words: Vec<ListWord>,
     /// Says that stores which were out being computed are back.
@@ -373,7 +386,13 @@ impl Beside {
     }
 
     fn names(&self) -> Vec<String> {
-        self.asked_by.iter().map(|(_, name)| name.clone()).collect()
+        self.asked_by.iter().map(|asker| asker.name.clone()).collect()
+    }
+
+    /// Of those, the names of whoever asked it by the asking of this number.
+    fn names_by(&self, number: usize) -> Vec<String> {
+        let by_then = self.asked_by.iter().filter(|asker| asker.number <= number);
+        by_then.map(|asker| asker.name.clone()).collect()
     }
 }
 
@@ -405,7 +424,7 @@ impl Followed {
     /// What every question beside this list is answered up to. `None` while
     /// one of them is not, and for a list with none.
     fn all_answered_up_to(&self, list: &str) -> Option<i64> {
-        let its = self.beside.values().filter(|beside| beside.asked_by.iter().any(|(of, _)| of == list));
+        let its = self.beside.values().filter(|beside| beside.asked_by.iter().any(|asker| asker.list == list));
         // An answer without a number may be as old as any.
         its.map(|Beside { sub, .. }| sub.served.then_some(sub.processed_tx_id.unwrap_or(0))).min().flatten()
     }
@@ -433,17 +452,29 @@ impl Followed {
     ) {
         let (whole, said) = (Vec::from_iter(whole), Vec::from_iter(said));
         if !whole.is_empty() || !said.is_empty() {
+            self.told = self.told.max(upto);
             self.words.push(ListWord::Answers { whole, said, upto });
         }
+    }
+
+    /// The newest transaction that the host was told of over this session, or
+    /// is to be told of next.
+    pub(super) fn told(&self) -> Option<i64> {
+        self.told
     }
 
     pub(super) fn session_ended(&mut self) {
         self.session = None;
     }
 
-    /// The server of a new session gave up on nothing.
+    /// The server of a new session gave up on nothing, has numbers of its own
+    /// and is asked everything for the first time.
     pub(super) fn begins_anew(&mut self) {
-        self.beside.values_mut().for_each(|beside| beside.sub.given_up = None);
+        self.told = None;
+        for Beside { sub, asked_by } in self.beside.values_mut() {
+            sub.given_up = None;
+            asked_by.iter_mut().for_each(|asker| asker.number = 0);
+        }
     }
 
     /// Stores that were out being computed are back.
@@ -489,19 +520,28 @@ impl ReactorState {
 
     /// The server answered this question. When it is asked beside a list,
     /// what its host is to be told of that: the rows are kept nowhere here.
+    ///
+    /// An answer to an asking before the last says nothing of that one, which
+    /// is still to be answered. It is told to whoever asked by then.
     pub(super) fn is_answered_beside(
         &mut self,
-        hash: &str,
+        Named { hash, number, is_last }: &Named,
         result: ResultSource<'_>,
         version: Option<i64>,
         processed_tx_id: Option<i64>,
     ) -> Option<(Vec<String>, ServerAnswer)> {
         let beside = self.followed.beside.get_mut(hash)?;
         let attrs = self.catalogs.server()?;
-        beside.sub.set_server_result(attrs, result, version, processed_tx_id, false);
-        let said = beside.sub.said(attrs, self.users)?;
-        beside.sub.server_store = None;
-        Some((beside.names(), said))
+        let names = if *is_last { beside.names() } else { beside.names_by(*number) };
+        if names.is_empty() {
+            return None;
+        }
+        let mut earlier = (!is_last).then(|| Beside::new(beside.sub.query.clone()));
+        let sub = &mut earlier.as_mut().unwrap_or(beside).sub;
+        sub.set_server_result(attrs, result, version, processed_tx_id, false);
+        let said = sub.said(attrs, self.users);
+        sub.server_store = None;
+        Some((names, said?))
     }
 
     /// The server failed this question.
@@ -525,7 +565,7 @@ impl ReactorState {
     }
 
     /// Those of whom `is_over` is true ask their questions no more.
-    fn lets_go(&mut self, is_over: impl Fn(&(String, String)) -> bool) -> Vec<Outgoing> {
+    fn lets_go(&mut self, is_over: impl Fn(&Asker) -> bool) -> Vec<Outgoing> {
         let mut over: Vec<(String, Value)> = Vec::new();
         self.followed.beside.retain(|hash, beside| {
             beside.asked_by.retain(|asked| !is_over(asked));
@@ -578,7 +618,7 @@ impl ReactorState {
     /// ends the questions that are left of it.
     pub(super) fn is_followed_no_more(&mut self, hash: &str) -> (bool, Vec<Outgoing>) {
         let Some(list) = self.followed.lists.remove(hash) else { return (false, Vec::new()) };
-        (list.stands_by, self.lets_go(|(of, _)| of == hash))
+        (list.stands_by, self.lets_go(|asker| asker.list == hash))
     }
 
     /// Whoever kept the lists has gone. Each is a query like any other.
@@ -866,15 +906,18 @@ impl Reactor {
             return;
         }
         let hash = query_hash(&question);
-        let beside = s.followed.beside.entry(hash.clone()).or_insert_with(|| Beside::new(question));
-        beside.asked_by.push((list.to_owned(), name.to_owned()));
+        s.followed.beside.entry(hash.clone()).or_insert_with(|| Beside::new(question));
         send(&self.outgoing_tx, s.asks_whole(&hash));
+        let (list, name, number) = (list.to_owned(), name.to_owned(), s.askings.number(&hash));
+        if let Some(beside) = s.followed.beside.get_mut(&hash) {
+            beside.asked_by.push(Asker { list, name, number });
+        }
     }
 
     /// The question of this name is asked no more.
     pub async fn let_go(&self, name: &str) {
         let mut s = self.state.write().await;
-        send(&self.outgoing_tx, s.lets_go(|(_, asked_as)| asked_as == name));
+        send(&self.outgoing_tx, s.lets_go(|asker| asker.name == name));
     }
 
     /// The server is asked for this list no more.

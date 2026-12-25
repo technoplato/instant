@@ -65,6 +65,9 @@ struct Asking {
     text: Text,
     /// Rows came under it.
     is_answered: bool,
+    /// The newest transaction that the host of the followed lists had been
+    /// told of as it went out.
+    told: Option<i64>,
 }
 
 /// What the server does with the text of an asking.
@@ -81,6 +84,8 @@ enum Text {
 /// The question a text asks.
 pub(super) struct Named {
     pub(super) hash: String,
+    /// The number of the asking it is the text of.
+    pub(super) number: usize,
     /// Under the text it was asked under last.
     pub(super) is_last: bool,
 }
@@ -100,8 +105,9 @@ fn text_of(mut question: Value, number: usize) -> Value {
 }
 
 impl Askings {
-    /// The text a question goes to the server under now.
-    fn asks(&mut self, hash: &str, question: Value) -> Value {
+    /// The text a question goes to the server under now, when the host of the
+    /// followed lists has been told of this transaction.
+    fn asks(&mut self, hash: &str, question: Value, told: Option<i64>) -> Value {
         let number = match self.last.get(hash) {
             None => 0,
             Some(asking) if asking.text == Text::Followed => asking.number,
@@ -110,13 +116,23 @@ impl Askings {
                 self.numbered.len()
             }
         };
-        self.last.insert(hash.to_owned(), Asking { number, text: Text::Followed, is_answered: false });
+        self.last.insert(hash.to_owned(), Asking { number, text: Text::Followed, is_answered: false, told });
         text_of(question, number)
+    }
+
+    /// The number of its last asking.
+    pub(super) fn number(&self, hash: &str) -> usize {
+        self.last.get(hash).map_or(0, |asking| asking.number)
+    }
+
+    /// The question with this hash, by its last asking.
+    pub(super) fn last_of(&self, hash: String) -> Named {
+        Named { number: self.number(&hash), hash, is_last: true }
     }
 
     /// The text it was asked under last.
     pub(super) fn text(&self, hash: &str, question: &Value) -> Value {
-        text_of(question.clone(), self.last.get(hash).map_or(0, |asking| asking.number))
+        text_of(question.clone(), self.number(hash))
     }
 
     /// The server need not go on with this question.
@@ -157,7 +173,7 @@ impl Askings {
     }
 
     fn becomes(&mut self, hash: &str, text: Text) {
-        let as_it_is = Asking { number: 0, text, is_answered: false };
+        let as_it_is = Asking { number: 0, text, is_answered: false, told: None };
         let asking = self.last.entry(hash.to_owned()).or_insert(as_it_is);
         // One that was ended is of no more use, whatever comes.
         if asking.text != Text::Ended {
@@ -192,7 +208,7 @@ impl Askings {
         let last = self.last.get(&hash);
         let is_last = last.is_none_or(|asking| asking.number == number);
         let is_over = !is_last && last.is_some_and(|asking| asking.is_answered);
-        (!is_over).then_some(Named { hash, is_last })
+        (!is_over).then_some(Named { hash, number, is_last })
     }
 }
 
@@ -221,7 +237,7 @@ impl ReactorState {
         self.is_not_asked(hash);
         let is_spent = self.askings.last.get(hash).is_some_and(|asking| asking.text == Text::Spent);
         let over = is_spent.then(|| self.askings.ends(hash, &question));
-        let (id, q) = (new_event_id(), self.askings.asks(hash, question));
+        let (id, q) = (new_event_id(), self.askings.asks(hash, question, self.followed.told()));
         self.requests.insert(id.clone(), Request::AddQuery(hash.to_owned()));
         let asked = Outgoing { id, msg: ClientMessage::AddQuery { q, return_type: None } };
         over.into_iter().chain([asked]).collect()
@@ -235,12 +251,21 @@ impl ReactorState {
     }
 
     /// What asks this question so that a whole answer comes. One that is on
-    /// its way will do.
+    /// its way will do, but for two:
+    ///
+    /// - A refresh has overtaken it. It is the older one of the two, and is
+    ///   told to nobody.
+    /// - The host of the followed lists was told of something newer since it
+    ///   was asked for. The server reads how far it is before it works an
+    ///   answer out, so this one can be from before that. The number of one
+    ///   that is asked for now is not lower: the server's never goes back.
     pub(super) fn asks_whole(&mut self, hash: &str) -> Vec<Outgoing> {
-        if self.is_asked(hash) {
-            Vec::new()
-        } else if self.askings.goes_on(hash) {
+        let is_on_its_way = self.is_asked(hash);
+        let can_be_older = self.askings.last.get(hash).is_some_and(|asking| asking.told < self.followed.told());
+        if self.askings.goes_on(hash) || (is_on_its_way && can_be_older) {
             self.asks_anew(hash)
+        } else if is_on_its_way {
+            Vec::new()
         } else {
             self.asks(hash)
         }
@@ -342,7 +367,7 @@ impl Reactor {
         let (now, now_ms) = (s.clock.now(), crate::persist::now_ms());
         let (mut asked, mut longest) = (0, Duration::ZERO);
         for text in texts {
-            let Some(Named { hash, is_last: true }) = s.askings.named(text) else { continue };
+            let Some(Named { hash, is_last: true, .. }) = s.askings.named(text) else { continue };
             // Who shows it and who asks it beside a list wait for one asking.
             let is_next = |before: &&GivenUp| now.saturating_duration_since(before.asked_at) < A_RUN_ENDS_AFTER;
             let (mut is_open, mut waits, mut before) = (false, false, 0);
@@ -409,16 +434,16 @@ mod tests {
         let (of_notes, of_boards) = (query_hash(&notes), query_hash(&boards));
         let says = |askings: &Askings, text: &Value| askings.named(text).map(|named| (named.hash, named.is_last));
 
-        let first = askings.asks(&of_notes, notes.clone());
+        let first = askings.asks(&of_notes, notes.clone(), None);
         assert_eq!(first, notes);
         askings.is_answered(&of_notes);
         assert_eq!(says(&askings, &first), Some((of_notes.clone(), true)));
 
         askings.ends(&of_notes, &notes);
-        let second = askings.asks(&of_notes, notes.clone());
-        askings.asks(&of_boards, boards.clone());
+        let second = askings.asks(&of_notes, notes.clone(), None);
+        askings.asks(&of_boards, boards.clone(), None);
         askings.ends(&of_boards, &boards);
-        let other = askings.asks(&of_boards, boards.clone());
+        let other = askings.asks(&of_boards, boards.clone(), None);
         assert!(second != first && other != boards && second != other);
         assert_eq!(says(&askings, &second), Some((of_notes.clone(), true)));
         assert_eq!(says(&askings, &other), Some((of_boards, true)));
@@ -429,7 +454,7 @@ mod tests {
         // Rows that were on their way when it was ended give no text back.
         askings.ends(&of_notes, &notes);
         askings.is_answered(&of_notes);
-        assert_ne!(askings.asks(&of_notes, notes.clone()), second);
+        assert_ne!(askings.asks(&of_notes, notes.clone(), None), second);
 
         // The app's own words to its rules are none of ours.
         for own in [json!(0), json!(9), json!(-1), json!("again"), json!(null)] {

@@ -943,6 +943,56 @@ async fn an_answer_that_a_refresh_overtook_is_not_told() {
     assert!(kept.hears().is_empty());
 }
 
+/// Whoever asks the question by then is told all there is to it all the same:
+/// that answer is still on its way, and is none any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_that_joins_one_which_a_refresh_answered_is_asked_anew() {
+    let mut kept = Kept::new().await;
+    kept.asks("a", &one(1)).await;
+    kept.server.hears().await;
+    let first = kept.server.asking(&one(1));
+    assert!(kept.server.restates(&one(1), &are(&[(1, 5)])).await);
+    assert_eq!(kept.hears(), ["a: [1]"]);
+    kept.asks("b", &one(1)).await;
+    assert_eq!(kept.sent(&one(1)).await, ["asked", "ended", "asked"]);
+    kept.server.answers_asking(&first, are(&[(1, 1)])).await;
+    kept.server.answers(&one(1), are(&[(1, 5)])).await;
+    assert_eq!(kept.hears().last().map(String::as_str), Some("a and b: [1]"));
+}
+
+/// The server reads how far it is before it works an answer out. So one that
+/// was asked for before the host heard of something newer can be older than
+/// that, and is none to a question that the host asks after: the server is
+/// asked once more. Whoever asked before takes that one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_waits_for_an_answer_on_its_way_unless_that_can_be_too_old() {
+    for is_older in [false, true] {
+        let mut kept = Kept::new().await;
+        kept.asks("a", &one(1)).await;
+        kept.server.hears().await;
+        let (first, before) = (kept.server.asking(&one(1)), kept.server.upto);
+        if is_older {
+            kept.changes(&[(1, 5)]).await;
+        }
+        kept.asks("b", &one(1)).await;
+        let sent: &[&str] = if is_older { &["asked", "ended", "asked"] } else { &["asked"] };
+        assert_eq!(kept.sent(&one(1)).await, sent, "older: {is_older}");
+
+        let now = std::mem::replace(&mut kept.server.upto, before - 1);
+        kept.server.answers_asking(&first, are(&[(1, 1)])).await;
+        kept.server.upto = now;
+        assert_eq!(kept.hears(), [if is_older { "a: [1]" } else { "a and b: [1]" }]);
+        kept.is_done().await;
+        if is_older {
+            assert_eq!(kept.upto().await, Some(before), "the list goes on once its questions are answered");
+            kept.server.answers(&one(1), are(&[(1, 5)])).await;
+            assert_eq!(kept.hears(), ["a and b: [1]"]);
+            kept.is_done().await;
+        }
+        assert_eq!(kept.upto().await, Some(now));
+    }
+}
+
 /// A question that may yet be answered is asked again by itself. One that
 /// the server will not answer is asked no more, over no session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
