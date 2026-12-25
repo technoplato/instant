@@ -101,13 +101,20 @@ impl Contested {
 
 impl Beside {
     pub(crate) fn contested(&self) -> Contested {
+        let contested = self.questions.values().filter(|question| question.is_contested());
         let mut by: Vec<Arc<Decides>> = Vec::new();
-        for (_, decides) in self.questions.values().filter(|question| question.is_contested()).flat_map(|question| &question.decides) {
+        for (_, decides) in contested.flat_map(|question| &question.decides) {
             if !by.contains(decides) {
                 by.push(decides.clone());
             }
         }
         Contested(by)
+    }
+
+    /// How many words about single entities are remembered.
+    #[cfg(test)]
+    pub(crate) fn words_of_one(&self) -> usize {
+        self.joined.values().map(HashMap::len).sum()
     }
 }
 
@@ -384,9 +391,6 @@ impl Tx<'_> {
             its.extend(joined.iter().map(|id| (id.clone(), *upto)));
         }
         let Some(mut question) = self.beside.take(key) else { return Ok(Told::These(Vec::new())) };
-        for id in joined {
-            question.outside.remove(id);
-        }
         let mut gone = Vec::new();
         for id in left {
             if let Some(upto) = upto {

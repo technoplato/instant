@@ -223,21 +223,22 @@ async fn a_late_answer_brings_a_row_back_until_the_servers_next_word() {
 }
 
 /// Without a connection an answer on disk is a witness too, when it is no
-/// older than the list's. A screen may read the device before it asks for its
-/// list, and another ask for every note before, after or in between.
+/// older than the list's, which holds everything up to 5. A screen may read the
+/// device before it asks for its list, and another ask for every note before,
+/// after or in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_on_disk_is_believed_unless_it_is_older() {
     let dir = temp_dir("stored-witness");
     let orders = ["reads, list, every", "reads, every, list", "list, reads, every", "list, every, reads",
                   "every, reads, list", "every, list, reads"];
     for (at, order) in orders.iter().enumerate() {
-        for (is_older, is_alone) in [(true, true), (true, false), (false, true), (false, false)] {
-            let path = dir.join(format!("{at}-{is_older}-{is_alone}.sqlite"));
+        for (upto, is_alone) in [(1, true), (1, false), (5, true), (5, false), (6, true), (6, false)] {
+            let path = dir.join(format!("{at}-{upto}-{is_alone}.sqlite"));
             let device = Device::online(&path).await;
             without_note_2(&device).await;
             device.closes(&now()).await;
-            if !is_older {
-                device.answered(&every(), mine_say_now(&[1, 2, 3]), 6).await;
+            if upto > 1 {
+                device.answered(&every(), mine_say_now(&[1, 2, 3]), upto).await;
             }
             device.settles().await;
             device.durable.close().await;
@@ -255,13 +256,29 @@ async fn an_answer_on_disk_is_believed_unless_it_is_older() {
                     list.shows(&next, &[1, 3], &format!("{order}: nobody asks for every note")).await;
                 }
             }
-            let shown: &[u32] = if is_older { &[1, 3] } else { &[1, 2, 3] };
+            let shown: &[u32] = if upto < 5 { &[1, 3] } else { &[1, 2, 3] };
             let mut list = list.expect("a screen reads");
-            list.shows(&next, shown, &format!("{order}: all are open, and every note is older: {is_older}")).await;
+            list.shows(&next, shown, &format!("{order}: all are open, and every note is of {upto}")).await;
             next.durable.close().await;
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The server follows a question from when it was asked, and a frame about it
+/// can come before its first answer. This one says what the disk has, word for
+/// word. What is news is that the server follows the question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_that_comes_before_the_first_answer_tells_as_much() {
+    for is_alone in [true, false] {
+        let device = Device::new().await;
+        without_note_2(&device).await;
+        let mut list = Reader::opens(&device, is_alone).await;
+        device.reactor.subscribe(every()).await;
+        list.shows(&device, &[1, 3], "every note is asked for, and the disk's answer is older").await;
+        device.goes_on(vec![(&every(), mine_say_now(&[1, 2, 3]))], 6).await;
+        list.shows(&device, &[1, 2, 3], "a frame has it").await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -458,11 +475,19 @@ async fn an_answer_says_nothing_of_what_it_was_not_asked_for() {
     }
 }
 
-/// No answer says of a note how the board is that it is on. So a list by what
-/// lies in other rows has no witness.
+/// No answer says of a note how the board is that it is on. And of a field
+/// that nobody here has heard of nobody can tell whether one says it. So a list
+/// by either has no witness.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_list_by_what_lies_in_other_rows_has_no_witness() {
-    let question = by_their_place(json!({"and": [{"owner": ME}, {"board.name": "a board"}]}));
+async fn a_list_by_what_no_answer_says_of_a_row_has_no_witness() {
+    for second in [json!({"board.name": "a board"}), json!({"colour": "red"})] {
+        has_no_witness(second).await;
+    }
+}
+
+/// A list of my notes that meet this `second` condition.
+async fn has_no_witness(second: Value) {
+    let question = by_their_place(json!({"and": [{"owner": ME}, second]}));
     let list = listing(&question, mine(), None);
     let with_boards = json!({"notes": {"board": {}}});
     let on_it = |n: u32| {
@@ -474,9 +499,9 @@ async fn a_list_by_what_lies_in_other_rows_has_no_witness() {
     device.answered(&with_boards, all(), 1).await;
     device.closes(&with_boards).await;
     device.answered(&question, answer(vec![on_it(1), board_9(vec![])], None), 5).await;
-    device.lists(&list, &question, &[1], "at first").await;
+    device.lists(&list, &question, &[1], &format!("{question} at first")).await;
     device.answered(&with_boards, all(), 5).await;
-    device.lists(&list, &question, &[1], "every note and its board are asked for").await;
+    device.lists(&list, &question, &[1], &format!("{question}, and every note with its board is asked for")).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -564,6 +589,8 @@ async fn a_counted_list_is_a_witness_as_far_as_it_is_counted() {
         list.shows(&kept.server.device, &[1, 2], "counted by the same number").await;
         is_counted(&mut kept, 8).await;
         list.shows(&kept.server.device, &[1, 2, 3], "counted by a later one").await;
+        let words = kept.server.device.durable.read(|tx| Ok(tx.beside.words_of_one())).await;
+        assert_eq!(words.expect("read"), 0, "the count says more than the word about note 2");
     }
 }
 
@@ -667,6 +694,30 @@ async fn what_a_list_told_of_one_row_stands_when_it_closes() {
     }
 }
 
+/// The host of a list has looked at all that changed until the list is counted.
+/// So a later count ends what a witness told as well, once that has closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_count_ends_what_a_witness_told() {
+    let all_but = json!({"notes": {"$": {"where": {"text": {"$not": "never"}}}}});
+    for is_alone in [true, false] {
+        let mut kept = of_every_note().await;
+        let _shown = keeps_now_too(&mut kept, &[1]).await;
+        let mut list = Reader::opens(&kept.server.device, is_alone).await;
+        let witness = kept.server.opens(&all_but, mine_say_now(&[1, 2, 3])).await;
+        list.shows(&kept.server.device, &[1, 2, 3], "a screen has them all").await;
+        kept.server.closes(&all_but).await;
+        kept.server.closes(&every()).await;
+        drop(witness);
+        for (upto, question) in [(8, since(3)), (9, one(2)), (10, one(3))] {
+            is_answered(&mut kept, &question, answer(vec![], None), upto).await;
+            list.shows(&kept.server.device, &[1, 2, 3], &format!("{question} is answered")).await;
+        }
+        kept.reactor.is_current(&query_hash(&now()), 1).await;
+        is_counted(&mut kept, 11).await;
+        list.shows(&kept.server.device, &[1], "the list is counted").await;
+    }
+}
+
 /// The word about one row ends what a witness told of that row before it
 /// closed, and nothing of the others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -713,10 +764,10 @@ async fn a_lists_own_word_about_a_row_is_held_against_what_was_told_before() {
 /// The server of a new session can be behind the last one. A list that it
 /// answers is as old as it says, and one that was counted since then knows
 /// more. What the last server said as of a later number was the word of a
-/// connection that is over.
+/// connection that is over. The first word of this one can be a frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_that_is_behind_a_count_goes_by_it() {
-    for is_alone in [true, false] {
+    for (by_a_frame, is_alone) in [(false, true), (false, false), (true, true), (true, false)] {
         let mut kept = of_every_note().await;
         is_counted(&mut kept, 105).await;
         kept.server.upto = 107;
@@ -729,7 +780,92 @@ async fn an_answer_that_is_behind_a_count_goes_by_it() {
         kept.server.opens_a_session().await;
         list.shows(&kept.server.device, &[1, 3], "over the next connection").await;
         kept.server.upto = 103;
-        kept.server.answers(&now(), mine_say_now(&[1, 3])).await;
-        list.shows(&kept.server.device, &[1, 2, 3], "up to 104").await;
+        match by_a_frame {
+            true => assert!(kept.server.restates(&now(), &mine_say_now(&[1, 3])).await),
+            false => kept.server.answers(&now(), mine_say_now(&[1, 3])).await,
+        }
+        list.shows(&kept.server.device, &[1, 2, 3], &format!("up to 104, by a frame: {by_a_frame}")).await;
     }
+}
+
+/// The numbers of two connections are not of one count. As of 110 note 2 left
+/// the list, which was that server's word. The next one is behind it. The
+/// list's answer lacks the note as of 107, and every note is counted up to 108
+/// there: that is the later word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_last_connection_said_has_other_numbers() {
+    for is_alone in [true, false] {
+        let mut kept = of_every_note().await;
+        is_counted(&mut kept, 105).await;
+        kept.server.upto = 107;
+        let _shown = kept.server.opens(&now(), mine_say_now(&[1, 2, 3])).await;
+        let mut list = Reader::opens(&kept.server.device, is_alone).await;
+        note_2_comes_as_it_was(&mut kept, 109).await;
+        assert!(kept.server.restates(&now(), &mine_say_now(&[1, 3])).await);
+        list.shows(&kept.server.device, &[1, 3], "up to 110").await;
+        assert_eq!(kept.upto().await, Some(105), "the host of every note is at something");
+
+        kept.server.opens_a_session().await;
+        kept.server.upto = 106;
+        kept.server.answers(&now(), mine_say_now(&[1, 3])).await;
+        list.shows(&kept.server.device, &[1, 3], "up to 107").await;
+        is_answered(&mut kept, &since(1), answer(vec![], None), 108).await;
+        kept.is_current(2).await;
+        kept.is_done().await;
+        assert_eq!(kept.upto().await, Some(108));
+        list.shows(&kept.server.device, &[1, 2, 3], "every note is counted up to 108").await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What is remembered
+// ---------------------------------------------------------------------------
+
+impl Device {
+    /// Whether a list leaves out a row that a word about `other` may tell of,
+    /// for all that is known without a look. If so each one costs a look.
+    async fn is_looked_to(&self, other: &Value) -> bool {
+        self.settles().await;
+        let s = self.reactor.state.read().await;
+        let says = s.queries[&query_hash(other)].coverage(s.catalogs.server().expect("a catalog"));
+        let known = super::lock(&s.device.asked.known);
+        known.contested.hears(&says)
+    }
+}
+
+/// A list is looked at for the rows that it leaves out, and for no longer than
+/// that: until it has the row again, or the row does not look like one of its
+/// own any more, or is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_list_lacks_no_more_is_forgotten() {
+    let (own, all) = (now(), every());
+    let device = Device::new().await;
+    without_note_2(&device).await;
+    let mut list = Reader::opens(&device, true).await;
+    device.answered(&all, mine_say_now(&[1, 2, 3]), 6).await;
+    list.shows(&device, &[1, 2, 3], "every note is asked for").await;
+    assert!(device.is_looked_to(&all).await, "the list's own answer lacks note 2");
+
+    // It has the note again.
+    device.goes_on(vec![(&own, mine_say_now(&[1, 2, 3]))], 7).await;
+    list.shows(&device, &[1, 2, 3], "the list's own answer has it").await;
+    assert!(!device.is_looked_to(&all).await, "the list has all that is its own");
+    let and_theirs = say(&[(1, ME, "now"), (2, ME, "now"), (3, ME, "now"), (15, THEM, "now")]);
+    device.goes_on(vec![(&all, and_theirs)], 8).await;
+    assert_eq!(device.told().await, Some(vec![15]), "nothing is news of note 2");
+
+    // The note is given away.
+    let given_away = say(&[(1, ME, "now"), (2, THEM, "now"), (3, ME, "now")]);
+    device.goes_on(vec![(&own, mine_say_now(&[1, 3])), (&all, given_away)], 9).await;
+    list.shows(&device, &[1, 3], "it is given away").await;
+    assert!(!device.is_looked_to(&all).await, "it does not look like one of the list's");
+
+    // Note 3 is no more, and a host that reads the list whole asks for no
+    // note by its id.
+    device.goes_on(vec![(&own, mine_say_now(&[1])), (&all, mine_say_now(&[1]))], 10).await;
+    assert_eq!(device.read(list_of_now()).await, [1]);
+    assert!(device.is_looked_to(&all).await, "nobody has looked");
+    device.goes_on(vec![(&own, mine_say_now(&[1, 4])), (&all, mine_say_now(&[1, 4]))], 11).await;
+    assert_eq!(device.read(list_of_now()).await, [1, 4]);
+    assert!(!device.is_looked_to(&all).await, "nothing is left of it here");
 }

@@ -199,7 +199,8 @@ async fn a_list_shows_what_its_last_answer_held() {
 
 /// Note 2 came with the answer to another question. When that is the later
 /// of the two, my list is too old to have it, and shows it. When it is the
-/// earlier, or as old, the note has left my list since.
+/// earlier, or as old, the note has left my list since. While a screen asks the
+/// other question too, one that is as old tells of the note.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_shows_what_a_later_answer_held_too() {
     let every = json!({"notes": {}});
@@ -210,6 +211,13 @@ async fn a_list_shows_what_a_later_answer_held_too() {
             older.kept(&every, at, vec![whole(1), whole(2)], None);
             let device = older.opened(size).await;
             assert_eq!(device.read(my_list()).await, shows, "the other at {at}, {size:?}");
+            // Whether or not a list without an answer shows this device's own.
+            device.reactor.state.write().await.local_answers = size == Size::Large;
+            for question in [mine(), every.clone()] {
+                device.reactor.subscribe(question).await;
+            }
+            let shows: &[u32] = if at < 200 { &[1] } else { &[1, 2] };
+            assert_eq!(device.read(my_list()).await, shows, "the other at {at}, and open, {size:?}");
         }
     }
 }
