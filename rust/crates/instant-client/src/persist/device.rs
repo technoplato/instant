@@ -44,7 +44,9 @@
 //! It may say which question it is for, and is then held to what the server
 //! last answered that question ([`super::answered`]). For that a row has a
 //! number beside its facts: the server's transaction that last changed it,
-//! as far as this device was told.
+//! as far as this device was told. And it says since which of them the device
+//! has each attribute as it is ([`Tx::device_told`]): a new title is no news
+//! of whose the note is.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -64,8 +66,12 @@ use super::older_rows::OlderRow;
 use super::page::{held, Order, Page};
 use super::{Result, Tx};
 
-/// The first byte of an entity's stored facts.
-const FORMAT: u8 = 1;
+/// The first byte of an entity's stored facts. The device has each of them
+/// since the transaction the row is numbered by,
+const TOLD_AS_ONE: u8 = 1;
+/// or some since an earlier one, and which is said behind the facts
+/// ([`put_told`]).
+const TOLD_APART: u8 = 2;
 
 /// The key of [`Tx::device_note`] that says whether an older store's rows
 /// are still being brought over.
@@ -718,15 +724,50 @@ impl Part {
     }
 }
 
+/// Write since when the device has each fact, `told`, behind the facts of a
+/// row that is numbered `upto`: how many one after another it has since the
+/// same transaction, and by how much that is before `upto`.
+///
+/// ```text
+///   notes/at 5   notes/id 5   notes/owner 5   notes/text 9     the row is of 9
+///   ───────────────── 3, 4 ────────────────   ──── 1, 0 ──
+/// ```
+///
+/// Whoever reads the facts alone stops before it.
+fn put_told(data: &mut Vec<u8>, told: &[i64], upto: i64) {
+    for since in told.chunk_by(|x, y| x == y) {
+        put_varint(data, since.len() as u64);
+        put_varint(data, upto.saturating_sub(since[0]).max(0) as u64);
+    }
+}
+
+/// What [`put_told`] wrote of `n` facts.
+fn read_told(r: &mut Reader<'_>, n: usize, upto: i64) -> Option<Vec<i64>> {
+    let mut told = Vec::with_capacity(n);
+    while told.len() < n {
+        let (many, before) = (r.varint()? as usize, r.varint()?);
+        if many == 0 || many > n - told.len() {
+            return None;
+        }
+        told.resize(told.len() + many, upto.saturating_sub_unsigned(before));
+    }
+    Some(told)
+}
+
 /// The entity a row's bytes say, or as much of it as `part` looks at. `None`
 /// when this build cannot read them.
 fn decode(data: &[u8], local: i64, names: &Names, part: Option<&Part>) -> Option<Entity> {
+    decode_from(&mut Reader::new(data), local, names, part)
+}
+
+/// The same, up to what lies behind the facts.
+fn decode_from(r: &mut Reader<'_>, local: i64, names: &Names, part: Option<&Part>) -> Option<Entity> {
     fn fact(attr: &Arc<str>, r: &mut Reader<'_>) -> Option<Fact> {
         let value = read_sval(r)?;
         Some(Fact { attr: attr.clone(), value, time: unzigzag(r.varint()?) })
     }
-    let mut r = Reader::new(data);
-    if r.byte()? != FORMAT {
+    let told = r.byte()?;
+    if !matches!(told, TOLD_AS_ONE | TOLD_APART) {
         return None;
     }
     let n = r.count()?;
@@ -754,20 +795,20 @@ fn decode(data: &[u8], local: i64, names: &Names, part: Option<&Part>) -> Option
         };
         attr = Some((number, name, is_taken));
         if is_taken {
-            facts.push(fact(name, &mut r)?);
+            facts.push(fact(name, r)?);
             (is_said, first) = (true, None);
             continue;
         }
         if !is_said && first.is_none() {
             first = Some((name, r.clone()));
         }
-        skip_sval(&mut r)?;
+        skip_sval(r)?;
         r.varint()?;
     }
     if let Some((name, mut r)) = first {
         facts.push(fact(name, &mut r)?);
     }
-    r.is_empty().then_some(Entity { facts, local: local & CHANGED_HERE != 0 })
+    (told == TOLD_APART || r.is_empty()).then_some(Entity { facts, local: local & CHANGED_HERE != 0 })
 }
 
 pub(super) fn key_of(id: &Eid) -> Vec<u8> {
@@ -822,19 +863,30 @@ impl Tx<'_> {
     /// its number. A row this build cannot read holds nothing it can say:
     /// the next statement of the entity writes it again, in its place.
     pub(crate) fn device_held(&mut self, key: &[u8]) -> Result<Option<Held>> {
-        self.device_held_part(key, None)
-    }
-
-    /// The same, with as much of the entity as `part` looks at.
-    fn device_held_part(&mut self, key: &[u8], part: Option<&Part>) -> Result<Option<Held>> {
         self.load_names()?;
         self.row(
             "SELECT n, local, tx, data FROM device_entities WHERE n = (SELECT n FROM found_ids WHERE e = ?1)",
             params![key],
             |r| {
-                let data = r.get_ref(3)?.as_blob().unwrap_or_default();
-                Ok(Held { n: r.get(0)?, upto: r.get(2)?, entity: decode(data, r.get(1)?, self.names, part) })
+                let upto = r.get(2)?;
+                let mut data = Reader::new(r.get_ref(3)?.as_blob().unwrap_or_default());
+                let entity = decode_from(&mut data, r.get(1)?, self.names, None);
+                let facts = entity.as_ref().map_or(0, |entity| entity.facts.len());
+                // Nothing lies behind facts that are all of one time.
+                let told = if data.is_empty() { None } else { read_told(&mut data, facts, upto) };
+                Ok(Held { n: r.get(0)?, upto, entity, told })
             },
+        )
+    }
+
+    /// As much of the entity under `key` as `part` looks at; `None` within
+    /// for a row this build cannot read.
+    fn device_part(&mut self, key: &[u8], part: Option<&Part>) -> Result<Option<Option<Entity>>> {
+        self.load_names()?;
+        self.row(
+            "SELECT local, data FROM device_entities WHERE n = (SELECT n FROM found_ids WHERE e = ?1)",
+            params![key],
+            |r| Ok(decode(r.get_ref(1)?.as_blob().unwrap_or_default(), r.get(0)?, self.names, part)),
         )
     }
 
@@ -849,9 +901,43 @@ impl Tx<'_> {
             params![key_of(id)],
             |r| r.get(0),
         )?;
-        // 0 takes no room in the file, and nearly every row of an older
-        // store's has it.
-        Ok(number.filter(|number| *number != 0).unwrap_or(i64::MIN))
+        Ok(number.map_or(i64::MIN, or_never))
+    }
+
+    /// Since which of the server's transactions the device has the entity's
+    /// facts of each of these attributes as they are, and `None` for an
+    /// attribute it holds nothing of. With the number of the row, as
+    /// [`Tx::device_number`] has it.
+    pub(crate) fn device_told(&mut self, id: &Eid, attrs: &[&str]) -> Result<(i64, Vec<Option<i64>>)> {
+        self.load_names()?;
+        let numbers: Vec<Option<i64>> = attrs.iter().map(|attr| self.names.by_name.get(*attr).copied()).collect();
+        let since = |data: &[u8], upto: i64| -> Option<Vec<Option<i64>>> {
+            let mut r = Reader::new(data);
+            let is_apart = r.byte()? == TOLD_APART;
+            let n = r.count()?;
+            let mut held = Vec::with_capacity(n);
+            for _ in 0..n {
+                held.push(r.varint()? as i64);
+                skip_sval(&mut r)?;
+                r.varint()?;
+            }
+            let told = if is_apart { read_told(&mut r, n, upto)? } else { vec![upto; n] };
+            let of = |attr: &Option<i64>| {
+                let all = held.iter().zip(&told).filter(|(held, _)| Some(**held) == *attr);
+                all.map(|(_, told)| or_never(*told)).max()
+            };
+            Some(numbers.iter().map(of).collect())
+        };
+        let told = self.row(
+            "SELECT tx, data FROM device_entities WHERE n = (SELECT n FROM found_ids WHERE e = ?1)",
+            params![key_of(id)],
+            |r| {
+                let upto = r.get(0)?;
+                Ok((or_never(upto), since(r.get_ref(1)?.as_blob().unwrap_or_default(), upto)))
+            },
+        )?;
+        let (upto, told) = told.unwrap_or((i64::MIN, None));
+        Ok((upto, told.unwrap_or_else(|| vec![None; attrs.len()])))
     }
 
     /// What the device holds of `id`, wherever it is: in its rows, or still
@@ -863,8 +949,8 @@ impl Tx<'_> {
     /// The same, or at least as much of it as `part` looks at.
     pub(super) fn device_entity_part(&mut self, id: &Eid, part: Option<&Part>) -> Result<Option<Entity>> {
         let key = key_of(id);
-        match self.device_held_part(&key, part)? {
-            Some(held) => Ok(held.entity),
+        match self.device_part(&key, part)? {
+            Some(entity) => Ok(entity),
             None => self.still_behind(&key, id),
         }
     }
@@ -895,8 +981,10 @@ impl Tx<'_> {
     }
 
     /// Write an entity's row, which is `by` this one's word: over the one
-    /// numbered `held`, or a new one under the number `new` gives. Returns
-    /// its number. What finds it is not written.
+    /// numbered `held`, or a new one under the number `new` gives. The device
+    /// has each of its facts since `told`, or with none all of them since
+    /// that word. Returns its number. What finds it is not written.
+    #[allow(clippy::too_many_arguments)]
     fn write_entity(
         &mut self,
         held: Option<i64>,
@@ -905,10 +993,16 @@ impl Tx<'_> {
         id: &Eid,
         entity: &Entity,
         by: Word,
+        told: &[i64],
     ) -> Result<i64> {
         self.laid.row_changed(id, &entity.facts);
+        let (since, upto) = match by {
+            Word::OfTheOlder(upto) => (0, upto),
+            Word::Since(upto) => (SINCE_THE_COPY, upto),
+        };
+        let is_apart = told.iter().any(|told| *told != upto);
         let mut data = Vec::with_capacity(8 + entity.facts.len() * 24);
-        data.push(FORMAT);
+        data.push(if is_apart { TOLD_APART } else { TOLD_AS_ONE });
         put_varint(&mut data, entity.facts.len() as u64);
         for fact in &entity.facts {
             let name = self.name_id(&fact.attr)?;
@@ -916,10 +1010,9 @@ impl Tx<'_> {
             put_sval(&mut data, &fact.value);
             put_varint(&mut data, zigzag(fact.time));
         }
-        let (since, upto) = match by {
-            Word::OfTheOlder(upto) => (0, upto),
-            Word::Since(upto) => (SINCE_THE_COPY, upto),
-        };
+        if is_apart {
+            put_told(&mut data, told, upto);
+        }
         let local = since | if entity.local { CHANGED_HERE } else { 0 };
         match held {
             Some(n) => {
@@ -950,22 +1043,24 @@ impl Tx<'_> {
     }
 
     /// Write `new` under `key`, in place of `old` (what the device held, as
-    /// just read), as the server's transaction `upto` left it, and leave in
-    /// `rows` how what it is found by changed.
+    /// just read), as `news` left it, and leave in `rows` how what it is
+    /// found by changed.
     ///
     /// The row's number never goes back: an answer worked out before a write
-    /// of this device's was taken may come after it.
+    /// of this device's was taken may come after it. And what is said again
+    /// is no newer for it.
     fn device_put(
         &mut self,
         key: &[u8],
         id: &Eid,
         old: Option<&Held>,
         new: &Entity,
-        upto: i64,
+        news: News<'_>,
         rows: &mut found::Rows,
     ) -> Result<()> {
-        let upto = old.map_or(upto, |old| old.upto.max(upto));
-        let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, id, new, Word::Since(upto))?;
+        let upto = old.map_or(news.upto, |old| old.upto.max(news.upto));
+        let told = news.told(old, &new.facts);
+        let n = self.write_entity(old.map(|old| old.n), Tx::next_own, key, id, new, Word::Since(upto), &told)?;
         let was = match old.and_then(|old| old.entity.as_ref()) {
             Some(old) => self.finds(id, old)?,
             None => Default::default(),
@@ -984,7 +1079,10 @@ impl Tx<'_> {
         let mut rows = found::Rows::default();
         match facts.is_empty() {
             true => self.device_drop(&key, id, old.as_ref(), &mut rows)?,
-            false => self.device_put(&key, id, old.as_ref(), &Entity { facts, local: false }, 0, &mut rows)?,
+            false => {
+                let entity = Entity { facts, local: false };
+                self.device_put(&key, id, old.as_ref(), &entity, News::up_to(0), &mut rows)?
+            }
         }
         self.write_rows(&mut rows)
     }
@@ -1143,6 +1241,7 @@ impl Tx<'_> {
         let (mut changed, mut linked) = (Vec::new(), Vec::new());
         let mut covered = false;
         let mut rows = found::Rows::default();
+        let written = since.attrs_named();
         // In the order the rows lie in, not the order a hash map gave: an
         // answer of thousands then writes each page of them once.
         let upserted = &brought.diff.upserted;
@@ -1185,7 +1284,7 @@ impl Tx<'_> {
                     // It comes now, as it is: whoever reads the rows finds
                     // what the server just stated.
                     let by = Word::OfTheOlder(brought.upto);
-                    let n = self.write_entity(None, Tx::next_older, key, id, &entity, by)?;
+                    let n = self.write_entity(None, Tx::next_older, key, id, &entity, by, &[])?;
                     rows.put_all(n, self.finds(id, &entity)?);
                     linked.extend(led_to(&[], &entity.facts, brought.leads));
                     changed.push(id.clone());
@@ -1194,7 +1293,11 @@ impl Tx<'_> {
             }
             let in_the_rows = old.as_ref().and_then(|old| old.entity.as_ref());
             linked.extend(led_to(in_the_rows.map_or(&[], |old| &old.facts), &entity.facts, brought.leads));
-            self.device_put(key, id, old.as_ref(), &entity, brought.upto, &mut rows)?;
+            // The writes that stand over the answer are in the row, so they
+            // were taken no later than it says.
+            let taken = old.as_ref().map_or(brought.upto, |old| old.upto.max(brought.upto));
+            let news = News { upto: brought.upto, written: written.get(id).map(|attrs| (taken, attrs)) };
+            self.device_put(key, id, old.as_ref(), &entity, news, &mut rows)?;
             self.device_back(key)?;
             // What this device had written can be the server's word now, and
             // say nothing else: whoever read it has it.
@@ -1302,6 +1405,7 @@ impl Tx<'_> {
         let mut laid = Laid::default();
         laid.follow(self, taken)?;
         let touched = laid.touched();
+        let written = laid.attrs_named();
         let mut changed = Vec::new();
         let mut rows = found::Rows::default();
         let keys = SortedKeys::of(touched.iter());
@@ -1315,16 +1419,11 @@ impl Tx<'_> {
             match laid.lay(id, held.map(Arc::new), 0) {
                 Some(facts) => {
                     let entity = Entity { facts: Arc::unwrap_or_clone(facts), local: true };
-                    match &old {
-                        // It says what the row said. Its number is newer all
-                        // the same: until now the write alone showed it to a
-                        // question whose answer leaves it out.
-                        Some(old) if old.entity.as_ref() == Some(&entity) => {
-                            let newer = "UPDATE device_entities SET tx = ?2 WHERE n = ?1 AND tx < ?2";
-                            self.exec(newer, params![old.n, upto])?;
-                        }
-                        old => self.device_put(key, id, old.as_ref(), &entity, upto, &mut rows)?,
-                    }
+                    // Though it says what the row said, it is newer: until
+                    // now the write alone showed it to a question whose
+                    // answer leaves it out.
+                    let news = News { upto, written: written.get(id).map(|attrs| (upto, attrs)) };
+                    self.device_put(key, id, old.as_ref(), &entity, news, &mut rows)?;
                     changed.push(id.clone());
                     self.device_back(key)?;
                 }
@@ -1390,7 +1489,8 @@ impl Tx<'_> {
             sort(&mut facts);
             let key = key_of(&id);
             let unread = self.device_held(&key)?;
-            self.device_put(&key, &id, unread.as_ref(), &Entity { facts, local: false }, 0, &mut rows)?;
+            let entity = Entity { facts, local: false };
+            self.device_put(&key, &id, unread.as_ref(), &entity, News::up_to(0), &mut rows)?;
             self.device_back(&key)?;
             taken.push(id);
         }
@@ -1447,8 +1547,8 @@ impl Tx<'_> {
         }
         sort(&mut facts);
         let entity = Entity { facts, local: false };
-        let n = self.write_entity(unread, Tx::next_older, key, id, &entity, Word::OfTheOlder(number))?;
-        Ok(Some(Held { n, upto: number, entity: Some(entity) }))
+        let n = self.write_entity(unread, Tx::next_older, key, id, &entity, Word::OfTheOlder(number), &[])?;
+        Ok(Some(Held { n, upto: number, entity: Some(entity), told: None }))
     }
 
     // -----------------------------------------------------------------------
@@ -1803,6 +1903,61 @@ pub(crate) struct Held {
     upto: i64,
     /// `None` when this build cannot read the row.
     pub(super) entity: Option<Entity>,
+    /// Since which of them the device has each fact, one for one, and the
+    /// same of all facts of an attribute. `None`: all since the row's.
+    told: Option<Vec<i64>>,
+}
+
+/// A number of a row or a fact as it is compared: one that no transaction
+/// brought is older than them all. 0 takes no room in the file, and nearly
+/// every row of an older store's has it.
+fn or_never(number: i64) -> i64 {
+    if number == 0 {
+        i64::MIN
+    } else {
+        number
+    }
+}
+
+/// What a row is written anew by.
+struct News<'a> {
+    /// The server's transaction up to which the answer that says so holds
+    /// all, or as which the server took the write that does.
+    upto: i64,
+    /// The writes of this device's among it: as which transaction the last of
+    /// them was taken, and the attributes they set or take a value of. The
+    /// server has those so since then, though the device may have held the
+    /// same before.
+    written: Option<(i64, &'a HashSet<Arc<str>>)>,
+}
+
+impl News<'_> {
+    fn up_to(upto: i64) -> Self {
+        News { upto, written: None }
+    }
+
+    /// Since when the device has each of `facts`, where it held `old`. Both
+    /// are in the order of [`sort`].
+    ///
+    /// It goes by the attribute: where one of several values went, those that
+    /// stay say something new too. A question may ask for who lacks the one.
+    fn told(&self, old: Option<&Held>, facts: &[Fact]) -> Vec<i64> {
+        let held = old.and_then(|old| Some((old, &old.entity.as_ref()?.facts)));
+        let mut told = Vec::with_capacity(facts.len());
+        for new in facts.chunk_by(|x, y| x.attr == y.attr) {
+            let attr = &new[0].attr;
+            let before = held.and_then(|(old, held)| {
+                let at = held.partition_point(|fact| fact.attr < *attr);
+                let was = held[at..].iter().take_while(|fact| fact.attr == *attr);
+                let is_as_it_was = was.map(|fact| &fact.value).eq(new.iter().map(|fact| &fact.value));
+                is_as_it_was.then(|| old.told.as_ref().map_or(old.upto, |told| told[at]))
+            });
+            let taken = self.written.filter(|(_, attrs)| attrs.contains(attr)).map(|(taken, _)| taken);
+            let since = before.unwrap_or(self.upto).max(taken.unwrap_or(i64::MIN));
+            told.resize(told.len() + new.len(), since);
+        }
+        told
+    }
 }
 
 /// Whose word a row is, and up to which of the server's transactions
@@ -2155,6 +2310,63 @@ mod tests {
         store.names.forget();
         let rows = store.device_read(&Scope::of("segments")).expect("read");
         assert_eq!(ids(&rows), [SEG_B], "a row is under names the file holds");
+    }
+
+    /// Since when the device has the id, the recording and the text of a
+    /// segment, and the number of its row.
+    fn since(store: &mut Store, id: &str) -> (i64, Vec<Option<i64>>) {
+        let attrs = ["segments/id", "segments/recording", "segments/text"];
+        store.read(|tx| tx.device_told(&eid(id), &attrs)).unwrap()
+    }
+
+    /// The text of the first segment set, and taken by the server as `upto`.
+    fn set_text(store: &mut Store, text: &str, upto: i64) {
+        let step = ["add-triple", SEG_A, "a-seg-text", text].map(|part| Value::from_json(&serde_json::json!(part)));
+        let taken = Waiting::of(&catalog(false), &[vec![step.to_vec()]]);
+        store.write(|tx| tx.device_apply(&taken, upto)).unwrap();
+    }
+
+    #[test]
+    fn a_row_says_since_when_it_has_what_is_older_than_itself() {
+        let never = Some(i64::MIN);
+        let mut store = seeded();
+        assert_eq!(since(&mut store, SEG_A), (i64::MIN, vec![never; 3]));
+        set_text(&mut store, "new", 9);
+        assert_eq!(since(&mut store, SEG_A), (9, vec![never, never, Some(9)]));
+        assert_eq!(since(&mut store, SEG_B), (i64::MIN, vec![never; 3]));
+        // And with one more it is still what it was of the rest.
+        set_text(&mut store, "newer", 12);
+        assert_eq!(since(&mut store, SEG_A), (12, vec![never, never, Some(12)]));
+        let rows = store.device_read(&Scope::of("segments").with("segments/id", serde_json::json!(SEG_A))).unwrap();
+        assert_eq!(links(&rows, SEG_A), [serde_json::json!(REC)]);
+        assert_eq!(rows.entities[0].1.len(), 3);
+    }
+
+    /// As a build wrote it that had no more to say than the row's number.
+    #[test]
+    fn a_row_that_says_no_more_than_its_number_has_all_of_it_since_then() {
+        let mut store = seeded();
+        let of_one = "UPDATE device_entities SET tx = 7 WHERE tx <> 7";
+        store.write(|tx| tx.exec(of_one, ())).unwrap();
+        assert_eq!(since(&mut store, SEG_A), (7, vec![Some(7); 3]));
+        set_text(&mut store, "new", 9);
+        assert_eq!(since(&mut store, SEG_A), (9, vec![Some(7), Some(7), Some(9)]));
+    }
+
+    #[test]
+    fn what_is_said_behind_the_facts_reads_as_it_was_written() {
+        let upto = 40;
+        for told in [vec![], vec![40], vec![3], vec![3, 3, 40, 3], vec![-9, 0, 0, 40, 40, 1], vec![5; 300]] {
+            let mut data = Vec::new();
+            put_told(&mut data, &told, upto);
+            let mut r = Reader::new(&data);
+            assert_eq!(read_told(&mut r, told.len(), upto), Some(told));
+            assert!(r.is_empty());
+        }
+        // Of more facts than there are, or of none.
+        for data in [&[2, 0][..], &[0, 0], &[1]] {
+            assert_eq!(read_told(&mut Reader::new(data), 1, upto), None, "{data:?}");
+        }
     }
 
     #[test]

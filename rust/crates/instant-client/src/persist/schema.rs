@@ -10,8 +10,12 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, TransactionBehavior};
 use std::collections::BTreeMap;
 
-/// The newest schema this build writes.
-const VERSION: i64 = 13;
+/// The newest schema this build writes. The tables of 14 are those of 13. What
+/// is new is in the rows of `device_entities`: one of which not everything
+/// came with one transaction says so behind its facts, and since when it has
+/// each ([`super::device`]). A build of 13 would take that for a row it cannot
+/// read, which holds nothing, so it must not open the file.
+const VERSION: i64 = 14;
 
 const V1: &str = r#"
 CREATE TABLE meta (

@@ -563,6 +563,20 @@ impl Laid {
         self.line.iter().flat_map(|entry| entry.steps()).map(Vec::as_slice)
     }
 
+    /// Of each entity, the attributes that the writes set or take a value of,
+    /// by name.
+    pub(super) fn attrs_named(&mut self) -> HashMap<Eid, HashSet<Arc<str>>> {
+        let mut named: HashMap<Eid, HashSet<Arc<str>>> = HashMap::new();
+        let Laid { reader: Some(reader), line, .. } = self else { return named };
+        for step in line.iter().flat_map(|entry| entry.steps()).filter(|step| is_of_a_fact(step)) {
+            let Some(attr) = text(step, 2).and_then(|id| reader.attr(id)) else { continue };
+            if let Some(id) = text(step, 1) {
+                named.entry(Eid::of(id)).or_default().insert(attr.name.clone());
+            }
+        }
+        named
+    }
+
     // -----------------------------------------------------------------------
     // Following the line
     // -----------------------------------------------------------------------
