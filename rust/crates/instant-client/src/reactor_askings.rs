@@ -27,9 +27,9 @@
 //! A question's end can also come in while a refresh of it is worked out. The
 //! server marks what it has worked out, and puts back what is gone: it
 //! confirms the end, and answers the question all the same at every change,
-//! for as long as the connection lasts. So a text that is answered after its
-//! end is ended once more ([`Askings::ends_again`]). The server may have
-//! written that answer before it heard of the end. Then this changes nothing.
+//! for as long as the connection lasts. So a text that is answered after the
+//! server confirmed its end is ended once more ([`Askings::ends_again`]). What
+//! comes before that was on its way.
 //!
 //! This is a part of the reactor, and a child of its module to reach the
 //! state of a query.
@@ -54,6 +54,9 @@ pub(super) struct Askings {
     last: HashMap<String, Asking>,
     /// The question that was asked under each number, from one on.
     numbered: Vec<String>,
+    /// The askings whose end the server has not confirmed yet, each as
+    /// [`Askings::asked_by`] names it.
+    ending: HashSet<(usize, String)>,
 }
 
 struct Asking {
@@ -120,7 +123,14 @@ impl Askings {
     pub(super) fn ends(&mut self, hash: &str, question: &Value) -> Outgoing {
         let q = self.text(hash, question);
         self.becomes(hash, Text::Ended);
+        self.ending.insert((self.last[hash].number, hash.to_owned()));
         Outgoing { id: new_event_id(), msg: ClientMessage::RemoveQuery { q } }
+    }
+
+    /// The server confirms the end of a text.
+    pub(super) fn has_ended(&mut self, text: &Value) {
+        let asking = self.asked_by(text);
+        self.ending.remove(&asking);
     }
 
     /// The server failed to answer it. That ends it there, and may do so only
@@ -163,13 +173,15 @@ impl Askings {
     }
 
     /// What ends a text once more that the server answers after its end.
-    /// `None` for one that goes on, and for one that was never asked.
-    pub(super) fn ends_again(&self, text: &Value) -> Option<Outgoing> {
-        let (number, hash) = self.asked_by(text);
+    /// `None` for one that goes on, for one that was never asked, and until
+    /// the end is confirmed.
+    pub(super) fn ends_again(&mut self, text: &Value) -> Option<Outgoing> {
+        let asking = self.asked_by(text);
+        let last = self.last.get(&asking.1)?;
         // An asking is ended before the next one goes out.
-        let was_ended = |last: &Asking| last.number != number || last.text == Text::Ended;
-        let q = self.last.get(&hash).filter(|last| was_ended(last)).map(|_| text.clone())?;
-        Some(Outgoing { id: new_event_id(), msg: ClientMessage::RemoveQuery { q } })
+        let was_ended = last.number != asking.0 || last.text == Text::Ended;
+        let ends = || Outgoing { id: new_event_id(), msg: ClientMessage::RemoveQuery { q: text.clone() } };
+        (was_ended && self.ending.insert(asking)).then(ends)
     }
 
     /// Which question a frame speaks of, by the text in it. `None` when that

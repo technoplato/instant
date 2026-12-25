@@ -4448,8 +4448,10 @@ impl Reactor {
                 }
             }
 
+            ServerMessage::RemoveQueryOk { q: Some(q) } => state.write().await.askings.has_ended(&q),
+
             // Acknowledgement messages — no action needed.
-            ServerMessage::RemoveQueryOk { .. }
+            ServerMessage::RemoveQueryOk { q: None }
             | ServerMessage::ClientBroadcastOk { .. }
             | ServerMessage::AppStatusChanged { .. }
             | ServerMessage::StartSyncOk { .. }

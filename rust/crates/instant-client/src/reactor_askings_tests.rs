@@ -137,7 +137,7 @@ impl Server {
         self.frames.push((is_asked, (text, out.id)));
     }
 
-    /// Takes in what has come.
+    /// Takes in what has come, and confirms each end.
     pub async fn hears(&mut self) {
         let mut come = Vec::new();
         {
@@ -147,7 +147,12 @@ impl Server {
                 come.push(out);
             }
         }
+        let heard = self.frames.len();
         come.into_iter().for_each(|out| self.hear(out));
+        let ended = self.frames[heard..].iter().filter(|(is_asked, _)| !is_asked);
+        for q in ended.map(|(_, (text, _))| Some(text.clone())) {
+            self.says(None, ServerMessage::RemoveQueryOk { q }).await;
+        }
     }
 
     /// Waits until it is asked something more.
@@ -328,6 +333,18 @@ async fn a_list_that_is_answered_after_its_end_is_ended_once_more() {
     server.restates(&list(), &are(&[1, 2])).await;
     assert_eq!(server.sent(&list()), ["asked", "ended", "ended"]);
     assert!(!server.restates(&list(), &are(&[1, 2, 3])).await, "nobody waits for this");
+}
+
+/// A list is closed while answers to it are on their way. The server has not
+/// heard of the end when it writes them, so they call for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_was_on_its_way_ends_nothing_once_more() {
+    let (mut server, _) = Server::with_a_list().await;
+    let text = server.texts(&list()).remove(0);
+    server.device.closes(&list()).await;
+    let restated = |notes: &[u32]| json!({"instaql-query": text, "instaql-result": are(notes)});
+    server.refreshes(vec![restated(&[1, 2]), restated(&[1, 2, 3])]).await;
+    assert_eq!(server.sent(&list()), ["asked", "ended"]);
 }
 
 /// The list was opened again by then. What stands under the text before is
