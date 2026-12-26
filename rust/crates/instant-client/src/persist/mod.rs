@@ -931,3 +931,30 @@ pub(crate) fn optional<T>(result: rusqlite::Result<T>) -> Result<Option<T>> {
         Err(e) => Err(e.into()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Store;
+    use rusqlite::StatementStatus;
+
+    /// A kept statement is compiled once, whatever is bound to it. SQLite's
+    /// planner looks at a value that is compared with a partial index's
+    /// column, and since 3.47 at a limit. The plan it then makes is void as
+    /// soon as another value is bound, or the same one again.
+    #[test]
+    fn a_kept_statement_is_compiled_once() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute_batch("CREATE TEMP TABLE some (n); CREATE INDEX temp.few ON some (n) WHERE n < 10")
+            .unwrap();
+        for sql in ["SELECT n FROM some WHERE n < ?1", "SELECT n FROM some LIMIT ?1"] {
+            for most in 1..=5 {
+                let mut kept = store.conn.prepare_cached(sql).unwrap();
+                assert_eq!(kept.query_row([most], |r| r.get::<_, i64>(0)).ok(), None);
+                assert_eq!(kept.get_status(StatementStatus::RePrepare), 0, "{sql}, use {most}");
+                assert_eq!(kept.get_status(StatementStatus::Run), most, "{sql} is not the one that was kept");
+            }
+        }
+    }
+}
