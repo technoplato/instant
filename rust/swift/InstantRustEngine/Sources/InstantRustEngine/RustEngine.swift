@@ -74,12 +74,16 @@ public final class RustEngine: Sendable {
     /// hello. Nil: the client's own. A host that has another way to its server when one leads nowhere says how soon
     /// it wants to hear of that.
     public var connectTimeout: Duration?
+    /// The file system SQLite goes through for the store, by the name the host registered it under in the SQLite this
+    /// package runs on (`sqlite3_vfs_register`): one that counts what is read and written, say. Nil, or a name SQLite
+    /// does not know: its own.
+    public var sqliteVFS: String?
 
     public init(
       appID: String, websocketURI: URL, sqlitePath: String, transport: Transport = .platformDefault,
       refreshDelta: Bool = true, emitWholeResult: Bool = false, refreshToken: String? = nil,
       socketCompression: Bool = true, localAnswers: Bool = false, declaredAttributes: String? = nil,
-      retiresSupersededRefusals: Bool = false, connectTimeout: Duration? = nil
+      retiresSupersededRefusals: Bool = false, connectTimeout: Duration? = nil, sqliteVFS: String? = nil
     ) {
       self.appID = appID
       self.websocketURI = websocketURI
@@ -93,6 +97,7 @@ public final class RustEngine: Sendable {
       self.declaredAttributes = declaredAttributes
       self.retiresSupersededRefusals = retiresSupersededRefusals
       self.connectTimeout = connectTimeout
+      self.sqliteVFS = sqliteVFS
     }
 
     /// The limit as the client takes it: whole milliseconds, and 0 for its own.
@@ -158,7 +163,8 @@ public final class RustEngine: Sendable {
         socketCompression: options.socketCompression,
         localAnswers: options.localAnswers,
         declaredAttrs: options.declaredAttributes,
-        retireSupersededRefusals: options.retiresSupersededRefusals
+        retireSupersededRefusals: options.retiresSupersededRefusals,
+        sqliteVfs: options.sqliteVFS
       ),
       signals: Signals(events: events, socket: socket)
     )
