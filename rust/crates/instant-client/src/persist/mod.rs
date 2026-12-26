@@ -528,6 +528,10 @@ impl Store {
         // fewer syncs for the same writes.
         conn.pragma_update(None, "wal_autocheckpoint", CHECKPOINT_PAGES)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        // A kept statement is compiled once. SQLite would else make its plan
+        // by what is bound to it, by a limit too since 3.47, and make it anew
+        // at the next use. No partial index here is found by a bound value.
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
         conn.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
         let mut store = Store {
             conn,

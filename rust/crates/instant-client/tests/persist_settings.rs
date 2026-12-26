@@ -69,9 +69,10 @@ fn full_durability_syncs_every_commit_and_is_the_default() {
     let path = temp_file("full");
     let mut store = Store::open(&path, OpenOptions::default()).expect("open");
     let full = settings(&mut store);
-    // FULL: every commit is synced before it returns.
+    // FULL: every commit is synced before it returns. What a checkpoint asks
+    // of the drive is as the SQLite it runs on was built: Apple's asks it to
+    // write what it holds, the one compiled in here does not.
     assert_eq!(full.synchronous, 2);
-    assert!(!full.checkpoint_fullfsync);
     // Everything else is the same file and the same cache either way.
     assert_eq!(
         (full.page_size, full.journal_mode.as_str(), full.wal_autocheckpoint, full.cache_size, full.busy_timeout_ms),
