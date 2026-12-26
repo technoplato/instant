@@ -572,28 +572,37 @@ async fn a_row_that_leaves_goes_though_this_device_changed_it_beside_the_list() 
     assert_eq!(kept.server.device.row(&note(1)).await, BTreeMap::new());
 }
 
-/// This device makes a note, and another deletes it before any answer had it.
-/// The list has nothing to let go of. Its host asks for the note by its id, and
-/// is told that there is none: it goes from the device as well.
+/// This device makes two notes, and another deletes them before any answer had
+/// them. The list has nothing to let go of. Its host asks for each by its id,
+/// and is told that there is none: it goes from the device as well, also when
+/// that is all there is to write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_that_the_list_never_held_goes_by_its_word() {
     let mut kept = Kept::new().await;
-    let made = json!([["add-triple", note(5), "notes/id", note(5)], ["add-triple", note(5), "notes/at", 7]]);
+    let made = json!([
+        ["add-triple", note(5), "notes/id", note(5)],
+        ["add-triple", note(5), "notes/at", 7],
+        ["add-triple", note(6), "notes/id", note(6)],
+        ["add-triple", note(6), "notes/at", 7],
+    ]);
     kept.server.device.writes(made).await;
     kept.server.device.takes(Some(10)).await;
-    assert_eq!(kept.hears(), ["saved 5 at 7"]);
-    kept.asks("what was saved", &one(5)).await;
+    assert_eq!(kept.hears(), ["saved 5 at 7, 6 at 7"]);
+    kept.asks("the first", &one(5)).await;
+    kept.asks("the second", &one(6)).await;
     kept.is_done().await;
     kept.goes_on(20).await;
-    assert_eq!(kept.server.device.row(&note(5)).await["at"], [json!(7)]);
 
-    kept.server.answers(&one(5), are(&[])).await;
-    let said = kept.said();
-    kept.server.device.told().await;
-    assert_eq!(kept.joins(&said, &[5], &[]).await, Joined::NothingNew);
-    assert_eq!(kept.server.device.told().await, Some(vec![5]), "whoever shows it is told");
-    assert_eq!(kept.server.device.row(&note(5)).await, BTreeMap::new());
-    kept.is_done().await;
+    for n in [5, 6] {
+        assert_eq!(kept.server.device.row(&note(n)).await["at"], [json!(7)]);
+        kept.server.answers(&one(n), are(&[])).await;
+        let said = kept.said();
+        kept.server.device.told().await;
+        assert_eq!(kept.joins(&said, &[n], &[]).await, Joined::NothingNew);
+        assert_eq!(kept.server.device.told().await, Some(vec![n]), "whoever shows it is told");
+        assert_eq!(kept.server.device.row(&note(n)).await, BTreeMap::new());
+        kept.is_done().await;
+    }
     assert_eq!(texts(&kept.shown), ["1 at 1", "2 at 1"]);
 }
 
@@ -621,6 +630,51 @@ async fn what_was_saved_after_the_word_that_lets_a_row_go_stays() {
     }
 }
 
+/// One frame can answer several questions, each as of the same transaction.
+/// One brings a note, and by another the note is not in the list any more.
+/// The word it leaves by is no older than the one it came with, and it goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_goes_by_a_word_as_old_as_the_one_it_came_with() {
+    let mut kept = Kept::new().await;
+    let said = kept.changes(&[(1, 5)]).await;
+    assert_eq!(kept.joins(&said, &[1], &[]).await, Joined::Here);
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 5")));
+    assert_eq!(kept.joins(&said, &[], &[1]).await, Joined::Here);
+    assert_eq!(kept.server.device.row(&note(1)).await, BTreeMap::new());
+}
+
+/// A server need not say up to which transaction its answers hold. Nothing is
+/// known to be newer than such an answer: a note that leaves a list by it is
+/// gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_goes_by_a_word_that_does_not_say_its_number() {
+    let mut kept = Kept::new().await;
+    kept.server.says_its_number = false;
+    kept.asks("note 2", &one(2)).await;
+    kept.server.answers(&one(2), are(&[(2, 8)])).await;
+    let said = kept.said();
+    assert_eq!(said.processed_tx_id(), None);
+    assert_eq!(kept.joins(&said, &[2], &[1]).await, Joined::Here);
+    assert_eq!(kept.server.device.row(&note(1)).await, BTreeMap::new());
+}
+
+/// Nor is anything known to be newer than the answer of a list, when the
+/// server never said how far that goes: a note that it lacks goes, though
+/// another question that brought it did say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_an_answer_without_a_number_lacks_goes() {
+    let mut server = Server::of(Device::new().await);
+    let _note = server.opens(&one(1), are(&[(1, 1)])).await;
+    server.says_its_number = false;
+    let _list = server.opens(&list(), are(&[(1, 1), (2, 1)])).await;
+    assert!(server.restates(&one(1), &are(&[])).await);
+    assert_eq!(server.device.row(&note(1)).await["at"], [json!(1)], "the list has it still");
+
+    assert!(server.restates(&list(), &are(&[(2, 1)])).await);
+    assert_eq!(server.device.row(&note(1)).await, BTreeMap::new());
+    assert_eq!(server.device.row(&note(2)).await["at"], [json!(1)]);
+}
+
 /// Note 1 leaves its list while a write of this device about it waits. The
 /// device keeps it as it is, whole, and hands it over with the list: whoever
 /// has it open goes on showing it until the server answers.
@@ -640,11 +694,12 @@ async fn a_row_that_leaves_while_a_write_of_it_waits_stays_whole() {
 /// The disk refuses a list that note 2 has left, which this device had
 /// changed. The device has the note still, and what was said of it goes with
 /// the next write: that it was deleted. When it was changed once more since,
-/// it takes the next word about the note, which counts before the refused one.
+/// it stays, for the refused word is the older one. It takes the next word
+/// about the note, which counts before the refused one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_that_the_disk_kept_goes_with_the_next_write() {
     let changed = json!([["add-triple", note(2), "notes/text", "mine"]]);
-    for is_changed_since in [false, true] {
+    for (is_changed_since, leaves_again) in [(false, false), (true, false), (true, true)] {
         let mut kept = Kept::new().await;
         kept.server.device.writes(changed.clone()).await;
         kept.server.device.takes(Some(10)).await;
@@ -664,10 +719,42 @@ async fn a_row_that_the_disk_kept_goes_with_the_next_write() {
             kept.goes_on(40).await;
         }
         let said = kept.changes(&[(1, 5)]).await;
-        let leaving: &[u32] = if is_changed_since { &[2] } else { &[] };
+        let leaving: &[u32] = if leaves_again { &[2] } else { &[] };
         assert_eq!(kept.joins(&said, &[1], leaving).await, Joined::Here);
-        assert_eq!(kept.text_elsewhere(2).await, None, "changed since: {is_changed_since}");
+        let stays = (is_changed_since && !leaves_again).then(|| json!("mine"));
+        assert_eq!(kept.text_elsewhere(2).await, stays, "changed: {is_changed_since}, leaves again: {leaves_again}");
     }
+}
+
+/// Two changes of a list are on their way to the disk, and it refuses both.
+/// What left with either goes with the next write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_left_goes_though_the_disk_refused_two_changes_in_a_row() {
+    let mut kept = Kept::new().await;
+    let changed = |n: u32| json!(["add-triple", note(n), "notes/text", "mine"]);
+    kept.server.device.writes(json!([changed(1), changed(2)])).await;
+    kept.server.device.takes(Some(10)).await;
+    kept.is_done().await;
+    kept.goes_on(20).await;
+    let said = kept.changes(&[(3, 8)]).await;
+    kept.server.device.disk_refuses(&notes()).await;
+    // The store is at something else while both are sent.
+    let (is_free, waits) = std::sync::mpsc::channel::<()>();
+    kept.server.device.durable.submit("wait", move |_| {
+        let _ = waits.recv();
+        Ok(())
+    });
+    for n in [1, 2] {
+        assert_eq!(kept.joins(&said, &[], &[n]).await, Joined::Here);
+    }
+    is_free.send(()).expect("the store waits");
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("mine")), "the disk refused it");
+    assert_eq!(kept.text_elsewhere(2).await, Some(json!("mine")), "the disk refused it");
+
+    kept.server.device.disk_takes_all_again().await;
+    assert_eq!(kept.joins(&said, &[3], &[]).await, Joined::Here);
+    assert_eq!((kept.text_elsewhere(1).await, kept.text_elsewhere(2).await), (None, None));
+    assert_eq!(texts(&kept.shown), ["3 at 8"]);
 }
 
 /// A row stays whole while another list holds it, with what only the first
@@ -1697,6 +1784,21 @@ async fn the_host_is_told_what_a_save_left_its_rows_with() {
         "6: boards/name \"a board\"",
     ];
     assert_eq!(facts(said), left);
+}
+
+/// Where a note stands and which of two words is the newer can go by when it
+/// was written. What a save says is as old as the save, not as its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_save_says_is_as_old_as_the_save() {
+    let mut kept = Kept::new().await;
+    let steps = json!([["add-triple", note(1), "notes/text", "mine"]]);
+    let made = kept.reactor.enqueue_named_as("a save".into(), steps, None, Some(5_000)).await;
+    made.expect("a write that waits");
+    kept.server.device.takes(Some(10)).await;
+    let words = kept.looks();
+    let [ListWord::Saved { said, .. }] = &words[..] else { panic!("{words:?}") };
+    let times = said.entities().iter().flat_map(|(_, facts)| facts.iter().map(|fact| fact.time)).collect::<Vec<i64>>();
+    assert_eq!(times, [5_000]);
 }
 
 /// A save can find a row by a value. It is not known here which that is, so

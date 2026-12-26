@@ -89,6 +89,8 @@ pub(super) struct Server {
     /// Every frame about a question, and whether it was asked with it.
     frames: Vec<(bool, Asking)>,
     pub upto: i64,
+    /// It says with each answer up to which transaction that holds.
+    pub says_its_number: bool,
 }
 
 impl Server {
@@ -102,7 +104,7 @@ impl Server {
         let _ = device.reactor.status_tx.send(ConnectionStatus::Authenticated);
         let an_hour = Duration::from_secs(3_600);
         let options = ClientOptions::default().with_retry(an_hour, an_hour);
-        Server { device, options, follows: Vec::new(), frames: Vec::new(), upto: 1 }
+        Server { device, options, follows: Vec::new(), frames: Vec::new(), upto: 1, says_its_number: true }
     }
 
     /// The device shows the list, and has its first answer: note 1.
@@ -191,6 +193,12 @@ impl Server {
 
     // What the server says
 
+    /// It comes to its next transaction. The number of it, as it says that.
+    fn goes_on(&mut self) -> Option<i64> {
+        self.upto += 1;
+        self.says_its_number.then_some(self.upto)
+    }
+
     pub async fn says(&self, to: Option<&str>, message: ServerMessage) {
         let session = SessionCtx { options: &self.options, ..session_of(&self.device.reactor).await };
         deliver_over(&session, to, message).await;
@@ -205,8 +213,7 @@ impl Server {
 
     /// Each answer is the first version of what its asking brings.
     pub async fn answers_asking(&mut self, (text, id): &Asking, result: Value) {
-        self.upto += 1;
-        let (q, processed_tx_id) = (text.clone(), Some(self.upto));
+        let (q, processed_tx_id) = (text.clone(), self.goes_on());
         let message = ServerMessage::AddQueryOk { q, result, processed_tx_id, version: Some(1), processed_isn: None };
         self.says(Some(id), message).await;
     }
@@ -224,12 +231,11 @@ impl Server {
     }
 
     pub async fn refreshes(&mut self, computations: Vec<Value>) {
-        self.upto += 1;
         let message = ServerMessage::RefreshOk {
             computations: Some(Value::Array(computations)),
             attrs: None,
             attrs_hash: None,
-            processed_tx_id: Some(self.upto),
+            processed_tx_id: self.goes_on(),
             processed_isn: None,
         };
         self.says(None, message).await;
