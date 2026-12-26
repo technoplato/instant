@@ -10,10 +10,11 @@
 use instant_core::compact::SVal;
 use serde_json::{json, Value};
 
-use super::by_hand::{answer, board, says, Device};
+use super::by_hand::{answer, board, number_of, says, Device};
 use super::tests::{note, temp_dir};
 use super::*;
-use crate::persist::device::Fact;
+use crate::persist::device::{Fact, Facts};
+use crate::reactor::QueryState;
 
 /// Every note, and all it says.
 fn every() -> Value {
@@ -95,6 +96,20 @@ impl Device {
         let mut pins = self.row(&board(1)).await.remove("pins").unwrap_or_default();
         pins.sort_by_key(Value::to_string);
         pins == notes.iter().map(|n| json!(note(*n))).collect::<Vec<_>>()
+    }
+
+    /// The notes that are here, by when the server took each: the times that
+    /// come with their ids.
+    async fn as_they_were_taken(&self) -> Vec<u32> {
+        self.settles().await;
+        let rows = self.reads_scope(Scope::of("notes")).await;
+        let when = |facts: &[Fact]| facts.iter().find(|fact| &*fact.attr == "notes/id").map(|fact| fact.time);
+        let place = |(id, facts): &(Eid, Facts)| {
+            (when(facts).expect("a note says which it is"), number_of(&id.to_text().expect("an id made here")))
+        };
+        let mut notes: Vec<(i64, u32)> = rows.entities.iter().map(place).collect();
+        notes.sort();
+        notes.into_iter().map(|(_, n)| n).collect()
     }
 
     /// Something this device writes, and the server takes as `upto`.
@@ -619,4 +634,83 @@ async fn an_answer_that_holds_what_this_device_wrote_names_what_reads_differentl
         assert_eq!(device.told().await, Some(again), "{op}");
         assert!(device.has_pinned(&pins).await, "{op}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Where a row stands in a list that names no order
+// ---------------------------------------------------------------------------
+
+/// Notes of mine, each with the time at which the server took it.
+fn taken_at(notes: &[(u32, i64)]) -> Value {
+    let at = |(n, time): &(u32, i64)| {
+        let facts = whole(*n, *n, "a note").into_iter();
+        facts.map(|fact| json!([fact[0], fact[1], fact[2], time])).collect()
+    };
+    answer(notes.iter().map(at).collect(), None)
+}
+
+/// Every fact of a note, as a save that makes it.
+fn makes(n: u32) -> Value {
+    whole(n, n, "a note").into_iter().map(|fact| json!(["add-triple", fact[0], fact[1], fact[2]])).collect()
+}
+
+/// The notes a list shows, from its first to its last.
+fn from_the_first(list: &watch::Receiver<QueryState>) -> Vec<u32> {
+    let shown = list.borrow().data().cloned().expect("an answer");
+    let notes = shown["notes"].as_array().expect("its notes").iter();
+    notes.map(|note| number_of(note["id"].as_str().expect("an id"))).collect()
+}
+
+/// A list that names no order has its rows in the order in which the server
+/// took them. Another device deletes the first note, and a save of this one
+/// brings it back: for the server that is a new note, and it stands at the
+/// end. So it does here once the server has said so, in the list's own rows
+/// and in the device's, whether another save of the note waits then or none,
+/// and at the next launch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_that_a_save_brings_back_stands_where_the_server_took_it() {
+    for another_waits in [false, true] {
+        let dir = temp_dir(&format!("newest-place-{another_waits}"));
+        let path = dir.join("store.sqlite");
+        let device = Device::online(&path).await;
+        let list = device.reactor.subscribe(every()).await;
+        device.answers(&every(), taken_at(&[(1, 10), (2, 20), (3, 30)]), 5).await;
+        assert_eq!(from_the_first(&list), [1, 2, 3]);
+        assert_eq!(device.as_they_were_taken().await, [1, 2, 3]);
+
+        device.saves(makes(1), 7).await;
+        if another_waits {
+            device.writes(text(1, "a newer text")).await;
+        }
+        let _ = device.told().await;
+        device.goes_on(vec![(&every(), taken_at(&[(2, 20), (3, 30), (1, 40)]))], 7).await;
+        assert_eq!(from_the_first(&list), [2, 3, 1], "another save waits: {another_waits}");
+        assert_eq!(device.told().await, Some(vec![1]), "its host is told, though no value is another");
+        assert_eq!(device.as_they_were_taken().await, [2, 3, 1], "another save waits: {another_waits}");
+        device.durable.close().await;
+
+        let device = Device::offline(&path).await;
+        let list = device.reactor.subscribe(every()).await;
+        assert_eq!(from_the_first(&list), [2, 3, 1], "at the next launch");
+        assert_eq!(device.as_they_were_taken().await, [2, 3, 1], "at the next launch");
+        device.durable.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A note that this device makes stands where its own clock puts it, at the
+/// end, until the server says when it took the note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_made_here_stands_at_the_end_until_the_server_says_when_it_took_it() {
+    let device = Device::new().await;
+    let list = device.reactor.subscribe(every()).await;
+    device.answers(&every(), taken_at(&[(1, 10), (2, 20)]), 5).await;
+    device.saves(makes(3), 7).await;
+    assert_eq!(from_the_first(&list), [1, 2, 3]);
+    assert_eq!(device.as_they_were_taken().await, [1, 2, 3]);
+    // Another device made note 4 after the server took note 3, and before
+    // this one heard of either.
+    device.goes_on(vec![(&every(), taken_at(&[(1, 10), (3, 15), (2, 20), (4, 30)]))], 8).await;
+    assert_eq!(from_the_first(&list), [1, 3, 2, 4]);
+    assert_eq!(device.as_they_were_taken().await, [1, 3, 2, 4]);
 }
