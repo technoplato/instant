@@ -133,11 +133,12 @@ pub fn sqlite_version() -> &'static str {
 /// How long a statement waits for another connection's lock: 10 s.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-use rusqlite::{Connection, TransactionBehavior};
+use crate::counts::function_of;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// What can go wrong in the store.
 #[derive(Debug, thiserror::Error)]
@@ -338,6 +339,9 @@ pub struct Written {
 /// whoever reads them from another thread. Added to once per commit.
 #[derive(Debug, Default)]
 pub(crate) struct Meters {
+    /// What each kind of work wrote, under the name of the function it is
+    /// written in.
+    written: Mutex<BTreeMap<String, Written>>,
     commits: AtomicU64,
     entity_upserts: AtomicU64,
     entity_deletes: AtomicU64,
@@ -361,6 +365,20 @@ impl Meters {
         add(&self.outbox_enqueues, n.outbox_enqueues);
         add(&self.outbox_confirms, n.outbox_confirms);
         add(&self.outbox_removals, n.outbox_removals);
+    }
+
+    /// A transaction of this work's is over, and SQLite wrote these pages for
+    /// it.
+    fn wrote(&self, work: &str, pages: u64) {
+        let mut written = self.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let of_this = crate::counts::under(&mut written, work);
+        of_this.transactions += 1;
+        of_this.pages += pages;
+    }
+
+    /// What each kind of work wrote.
+    pub(crate) fn written(&self) -> BTreeMap<String, Written> {
+        self.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
     pub(crate) fn read(&self) -> PersistMetrics {
@@ -437,6 +455,8 @@ pub struct Store {
     seen: Option<i64>,
     known: Known,
     meters: Arc<Meters>,
+    /// How many pages SQLite had written when that was last counted.
+    pages_counted: i64,
     /// Where a peer's large frames are kept ([`peer`]): a folder beside the
     /// file. `None` for a store in memory.
     peer_dir: Option<PathBuf>,
@@ -462,6 +482,15 @@ fn version(conn: &Connection) -> Result<i64> {
     Ok(conn.prepare_cached("PRAGMA data_version")?.query_row((), |r| r.get(0))?)
 }
 
+/// Whether SQLite has a file system of this name in this process.
+fn is_registered(vfs: &str) -> bool {
+    std::ffi::CString::new(vfs).is_ok_and(|name| {
+        // SAFETY: the name ends in a zero byte and lives through the call,
+        // which only compares it with the names it has.
+        !unsafe { rusqlite::ffi::sqlite3_vfs_find(name.as_ptr()) }.is_null()
+    })
+}
+
 /// The first dozen of these writes' ids, for a line of the log: enough to
 /// find the rest by.
 pub(crate) fn a_dozen<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
@@ -480,12 +509,23 @@ impl Store {
     /// Open the file at `path`, creating it and its tables when it is new.
     pub fn open(path: impl AsRef<Path>, options: OpenOptions) -> Result<Store> {
         let peer_dir = peer::frames_dir(path.as_ref());
-        let conn = Connection::open(path)?;
+        let conn = Self::connect(path.as_ref(), options.vfs.as_deref())?;
         // Before anything else is read: every table's first page, at once.
         head::read_head(&conn);
         Self::size_pages(&conn)?;
         Self::log_ahead(&conn)?;
         Self::prepare(conn, options, peer_dir)
+    }
+
+    /// Open the file, through the host's file system when it named one.
+    fn connect(path: &Path, vfs: Option<&str>) -> Result<Connection> {
+        if let Some(name) = vfs {
+            if is_registered(name) {
+                return Ok(Connection::open_with_flags_and_vfs(path, OpenFlags::default(), name)?);
+            }
+            tracing::warn!("instant-client: SQLite has no file system named {name:?}; the store opens through its own");
+        }
+        Ok(Connection::open(path)?)
     }
 
     /// A store in memory, for tests and for a client that keeps nothing.
@@ -559,6 +599,7 @@ impl Store {
             seen: None,
             known: Known::default(),
             meters: Arc::new(Meters::default()),
+            pages_counted: 0,
             peer_dir,
             durability: options.durability,
             names: device::Names::default(),
@@ -568,6 +609,7 @@ impl Store {
             run_is_long_at: found::LONG_AT_FIRST,
         };
         schema::migrate(&mut store.conn)?;
+        store.count_pages("open");
         // The first transaction works out what is kept in memory of the file.
         store.read(|_| Ok(()))?;
         // The rule may be new to this file, or stricter than the one it was
@@ -597,7 +639,7 @@ impl Store {
     /// Run `f` in one transaction. It commits when `f` returns `Ok`; any
     /// error undoes everything `f` did.
     pub fn write<T>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
-        self.write_if(|tx| match f(tx) {
+        self.write_as(function_of(&f), |tx| match f(tx) {
             Ok(value) => (Ok(value), true),
             Err(error) => (Err(error), false),
         })?
@@ -606,7 +648,39 @@ impl Store {
     /// [`Store::write`] for a caller that decides at the end: `f` returns its
     /// value and whether to keep what it did. Undoing is not an error here.
     pub fn write_if<T>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> (T, bool)) -> Result<T> {
-        self.transact(TransactionBehavior::Immediate, f)
+        self.write_as(function_of(&f), f)
+    }
+
+    /// [`Store::write_if`], with what it writes counted as this work's.
+    pub(crate) fn write_as<T>(&mut self, work: &str, f: impl FnOnce(&mut Tx<'_>) -> (T, bool)) -> Result<T> {
+        let ended = self.transact(TransactionBehavior::Immediate, f);
+        self.count_pages(work);
+        ended
+    }
+
+    /// Count the pages written since the last time as this work's.
+    fn count_pages(&mut self, work: &str) {
+        let now = self.pages_written();
+        self.meters.wrote(work, (now - self.pages_counted).try_into().unwrap_or(0));
+        self.pages_counted = now;
+    }
+
+    /// How many pages SQLite has written for this connection, to the log or to
+    /// a temporary file, since it opened (`SQLITE_DBSTATUS_CACHE_WRITE`).
+    fn pages_written(&self) -> i64 {
+        let (mut now, mut high) = (0, 0);
+        // SAFETY: the connection is open for as long as `self` is borrowed,
+        // and SQLite writes two integers through the two pointers.
+        unsafe {
+            rusqlite::ffi::sqlite3_db_status(
+                self.conn.handle(),
+                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE,
+                &mut now,
+                &mut high,
+                0,
+            );
+        }
+        i64::from(now)
     }
 
     /// Run `f` against one consistent view of the store. Nothing it does is
@@ -734,6 +808,7 @@ impl Store {
         let spill: i64 = self.conn.query_row("PRAGMA cache_spill", [], |r| r.get(0)).unwrap_or(0);
         let _ = self.conn.pragma_update(None, "cache_spill", 256);
         let done = self.conn.execute_batch("VACUUM");
+        self.count_pages("vacuum");
         if spill > 0 {
             let _ = self.conn.pragma_update(None, "cache_spill", spill);
         }
@@ -747,7 +822,7 @@ impl Store {
     /// What each kind of work has written since the store was opened, under
     /// the name of the function it is written in.
     pub fn written(&self) -> BTreeMap<String, Written> {
-        BTreeMap::new()
+        self.meters.written()
     }
 
     pub(crate) fn meters(&self) -> Arc<Meters> {

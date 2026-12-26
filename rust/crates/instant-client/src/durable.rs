@@ -34,6 +34,7 @@
 //! The tables, and what the database keeps true about them by itself, are in
 //! [`crate::persist`]. This module adds the thread and nothing else.
 
+use crate::counts::function_of;
 use crate::error::{ClientError, Result};
 pub use crate::persist::{
     Durability, KeptResults, PageLimit, PersistMetrics, RefusalKind, RefusedCounts, RefusedSummary, Retention,
@@ -41,7 +42,7 @@ pub use crate::persist::{
 };
 use crate::persist::{self, Meters, OpenOptions, Store, Tx};
 use instant_core::attrs::AttrsStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 
@@ -91,6 +92,9 @@ enum Company {
 /// A change the store's thread is sent: run in a transaction, then told how
 /// that ended, whether or not it came to run.
 trait Change: Send {
+    /// What it is called where what it wrote is counted.
+    fn is(&self) -> &'static str;
+
     /// Make it. False when it failed, and is undone.
     fn make(&mut self, tx: &mut Tx<'_>, company: Company) -> bool;
 
@@ -103,6 +107,8 @@ trait Change: Send {
 /// what `f` returned once that is on disk, or with why it is not: also when
 /// the job is dropped because the store closed before its turn.
 struct Job<T, F, E: FnOnce(std::result::Result<T, String>)> {
+    /// The function that `f` is written in.
+    is: &'static str,
     f: Option<F>,
     made: Option<persist::Result<T>>,
     tell: Option<E>,
@@ -115,7 +121,7 @@ where
     E: FnOnce(std::result::Result<T, String>) + Send + 'static,
 {
     fn work(f: F, tell: E) -> Work {
-        Work::Write(Box::new(Job { f: Some(f), made: None, tell: Some(tell) }))
+        Work::Write(Box::new(Job { is: function_of(&f), f: Some(f), made: None, tell: Some(tell) }))
     }
 }
 
@@ -125,6 +131,10 @@ where
     F: FnOnce(&mut Tx<'_>) -> persist::Result<T> + Send,
     E: FnOnce(std::result::Result<T, String>) + Send,
 {
+    fn is(&self) -> &'static str {
+        self.is
+    }
+
     fn make(&mut self, tx: &mut Tx<'_>, company: Company) -> bool {
         self.made = self.f.take().map(|f| match company {
             Company::Alone => f(tx),
@@ -301,18 +311,25 @@ impl Durable {
             [] => return,
             // One by itself needs no savepoint: its failure rolls the
             // transaction back, which undoes exactly that job.
-            [alone] => store.write_if(|tx| ((), alone.make(tx, Company::Alone))),
-            several => store.write(|tx| {
+            [alone] => store.write_as(alone.is(), |tx| ((), alone.make(tx, Company::Alone))),
+            several => store.write_as(&Self::name(several), |tx| {
                 for job in several {
                     job.make(tx, Company::Shared);
                 }
-                Ok(())
+                ((), true)
             }),
         };
         let failure = ended.err().map(|error| error.to_string());
         for job in writes.drain(..) {
             job.ended(failure.clone());
         }
+    }
+
+    /// What jobs that share a transaction are counted as, for they write their
+    /// pages together: each of them once.
+    fn name(jobs: &[Box<dyn Change>]) -> String {
+        let names: BTreeSet<_> = jobs.iter().map(|job| job.is()).collect();
+        names.into_iter().collect::<Vec<_>>().join("+")
     }
 
     /// Run `f` in the store and wait for its commit. The error of `f` undoes
@@ -426,7 +443,7 @@ impl Durable {
     /// transaction wrote their pages together, and stand together:
     /// `one+another`.
     pub fn written(&self) -> BTreeMap<String, Written> {
-        BTreeMap::new()
+        self.meters.written()
     }
 
     /// What the store has written since it was opened: commits, entities of

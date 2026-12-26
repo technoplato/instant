@@ -938,26 +938,6 @@ mod tests {
             .unwrap()
     }
 
-    /// How many pages SQLite has written out of its cache, to the log or to
-    /// the database, since the connection opened
-    /// (`SQLITE_DBSTATUS_CACHE_WRITE`).
-    fn pages_written(store: &Store) -> i64 {
-        let (mut now, mut high) = (0, 0);
-        // SAFETY: the connection is open for as long as `store` is borrowed,
-        // and SQLite writes two integers through the two pointers.
-        let status = unsafe {
-            rusqlite::ffi::sqlite3_db_status(
-                store.conn.handle(),
-                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE,
-                &mut now,
-                &mut high,
-                0,
-            )
-        };
-        assert_eq!(status, rusqlite::ffi::SQLITE_OK);
-        i64::from(now)
-    }
-
     /// A result of wide rows (a line of text with its word timings is over a
     /// thousand bytes) takes about its own size on disk, and each page of it
     /// is written once.
@@ -988,12 +968,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut store = Store::open(dir.join("store.sqlite"), Default::default()).unwrap();
-        let (written_before, pages_before) = (pages_written(&store), pages(&mut store));
+        let (written_before, pages_before) = (store.pages_written(), pages(&mut store));
         store
             .write(|tx| tx.save_query("a", &meta(), keys.iter().map(|k| (&k[..], &data[..]))))
             .unwrap();
         assert_eq!(entity_rows(&mut store), i64::from(ROWS));
-        let written = pages_written(&store) - written_before;
+        let written = store.pages_written() - written_before;
         let took = pages(&mut store) - pages_before;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
