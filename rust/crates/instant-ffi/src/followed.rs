@@ -88,6 +88,12 @@ pub enum FfiListWord {
         /// them found its row by a value, for that can be any.
         said: Arc<FfiServerAnswer>,
     },
+    /// Another query let go of rows that a list has otherwise. What that one
+    /// was told of them last stays on this device over what the list has, and
+    /// the server has nothing more to tell the list. Either can be the newer
+    /// word: the keeper asks for such a row by its id, as for one that stayed
+    /// out of a join ([`FfiJoin::left_out`]).
+    Overruled { lists: Vec<u64>, rows: HashMap<String, i64> },
     /// The server failed a question beside lists.
     Failed {
         asked_as: Vec<String>,
@@ -263,6 +269,9 @@ impl FfiListWord {
                 taken,
                 said: Arc::new(FfiServerAnswer(said)),
             },
+            ListWord::Overruled { list, rows } => {
+                FfiListWord::Overruled { lists: lists_kept_under(&[list], shared), rows }
+            }
             ListWord::Failed { asked_as, why, is_asked_again } => {
                 FfiListWord::Failed { asked_as, why: (&*why).into(), is_asked_again }
             }

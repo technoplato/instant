@@ -2806,6 +2806,9 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
             false
         }
     };
+    if let Some(diff) = &diff {
+        super::followed::left_behind(s, hash, diff, &left);
+    }
     // Written as it is, or gone along with all there is.
     let (patch, change) = if in_step { (diff, None) } else { (None, diff) };
     let base = s.queries.get(hash).and_then(|sub| sub.server_store.as_ref());

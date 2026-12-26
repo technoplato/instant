@@ -117,6 +117,11 @@ fn brief(word: &ListWord) -> String {
             };
             format!("saved {}", rows.iter().map(row).collect::<Vec<String>>().join(", "))
         }
+        ListWord::Overruled { list, rows } => {
+            let mut rows: Vec<u32> = rows.keys().map(|id| number_of(id)).collect();
+            rows.sort();
+            format!("{} has {rows:?} otherwise", if *list == notes() { "the list" } else { "another" })
+        }
         ListWord::Failed { asked_as, is_asked_again, .. } => {
             let then = if *is_asked_again { "asked again" } else { "let go of" };
             format!("{} failed, {then}", asked_as.join(" and "))
@@ -1245,6 +1250,123 @@ async fn a_join_waits_for_the_answers_that_are_being_computed() {
         let (join, ()) = tokio::join!(kept.takes(&said, &[1, 3], &decided), Reactor::finish_lent(state, lent));
         assert_eq!((join.joined, left_out(&join)), (Joined::Here, vec![1]), "while {computed} was out");
     }
+}
+
+/// Note 1 as another device left it that was slow to send: it is told as it is
+/// now, under an earlier stamp than it had.
+fn as_a_slow_device_left_it() -> Value {
+    are(&[(1, 3)])
+}
+
+/// A device that was slow to send changes note 1. The list hears of that
+/// first, by an answer that knows more than its number says. A screen is told
+/// of the note as it was before, and then that the note is not in its list any
+/// more. What it was told last stays here, and the server has nothing more to
+/// say to the list. So the list's host hears of the note, and asks for it.
+///
+/// It is so whether that screen is told whole answers, or its list is kept as
+/// this one is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_hears_of_a_row_that_another_query_left_behind_otherwise() {
+    for is_kept_too in [false, true] {
+        let mut kept = Kept::new().await;
+        let of_mine = query_hash(&mine());
+        if is_kept_too {
+            kept.reactor.follow(mine(), "at", false).await;
+            kept.server.answers(&mine(), are(&[(1, 1)])).await;
+            kept.reactor.ask_beside(&of_mine, "changes of mine", since(2)).await;
+            kept.server.answers(&since(2), are(&[])).await;
+            kept.reactor.stand_by(&of_mine).await;
+            kept.reactor.is_current(&of_mine, 1).await;
+            kept.is_done().await;
+        }
+        kept.server.upto = 9;
+        assert!(kept.server.restates(&since(1), &as_a_slow_device_left_it()).await);
+        let said = kept.said();
+        kept.joins(&said, &[1], &[]).await;
+        kept.is_done().await;
+        assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 3")));
+
+        kept.server.upto = 9;
+        if is_kept_too {
+            assert!(kept.server.restates(&since(2), &are(&[(1, 4)])).await);
+            let said = kept.said();
+            assert_eq!(kept.joins_to(&of_mine, &said, &[note(1)], &[], vec![]).await, Joined::Here);
+            kept.is_done().await;
+            assert!(kept.server.restates(&since(2), &are(&[])).await);
+            let said = kept.said();
+            assert_eq!(kept.joins_to(&of_mine, &said, &[], &[note(1)], vec![]).await, Joined::Here);
+            kept.is_done().await;
+        } else {
+            kept.server.opens(&mine(), are(&[(1, 4)])).await;
+            assert_eq!(kept.hears(), Vec::<String>::new(), "it may have to say more");
+            assert!(kept.server.restates(&mine(), &are(&[])).await);
+        }
+        let stands = Some(json!("1 at 4"));
+        assert_eq!(kept.text_elsewhere(1).await, stands, "nobody else says how it is, kept too: {is_kept_too}");
+        let words = kept.looks();
+        assert_eq!(words.iter().map(brief).collect::<Vec<_>>(), ["the list has [1] otherwise"], "{is_kept_too}");
+        let Some(ListWord::Overruled { rows: decided, .. }) = words.into_iter().next() else { unreachable!() };
+
+        kept.asks("note 1", &one(1)).await;
+        kept.server.answers(&one(1), as_a_slow_device_left_it()).await;
+        let said = kept.said();
+        let join = kept.takes(&said, &[1], &decided).await;
+        assert_eq!((join.joined, left_out(&join)), (Joined::NothingNew, vec![]));
+        assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 3")), "kept too: {is_kept_too}");
+        kept.is_done().await;
+        assert_eq!(kept.hears(), Vec::<String>::new(), "it is said once");
+    }
+}
+
+/// The host hears nothing of a row that a query lets go of when there is
+/// nothing to ask: both were told the same of it, the list was told of it as
+/// late as the query let it go, another open answer says how it is, or it is
+/// no row of the list's table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_hears_nothing_of_a_row_whose_word_is_settled() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Because {
+        BothSayTheSame,
+        TheListWasToldAsLate,
+        AnotherAnswerSaysIt,
+    }
+    use Because::*;
+    for because in [BothSayTheSame, TheListWasToldAsLate, AnotherAnswerSaysIt] {
+        let mut kept = Kept::new().await;
+        kept.server.upto = if because == TheListWasToldAsLate { 10 } else { 9 };
+        let its = if because == BothSayTheSame { are(&[(1, 4)]) } else { as_a_slow_device_left_it() };
+        assert!(kept.server.restates(&since(1), &its).await);
+        let said = kept.said();
+        kept.joins(&said, &[1], &[]).await;
+        kept.is_done().await;
+        kept.server.upto = 9;
+        kept.server.opens(&mine(), are(&[(1, 4)])).await;
+        if because == AnotherAnswerSaysIt {
+            kept.server.upto = 9;
+            kept.server.opens(&one(1), are(&[(1, 4)])).await;
+        }
+        kept.server.upto = 10;
+        assert!(kept.server.restates(&mine(), &are(&[])).await);
+        assert_eq!(kept.hears(), Vec::<String>::new(), "{because:?}");
+    }
+
+    // Board 1 goes from a screen that shows it with another name than the
+    // list's note does.
+    let mut server = Server::new().await;
+    server.opens_a_session().await;
+    let mut kept = Kept::opens_list(server, with_boards(), false).await;
+    let with_a_board = |name: &str| answer(vec![on(1, 1, 1), named(1, name)], None);
+    kept.server.answers(&with_boards(), with_a_board("one")).await;
+    let list = query_hash(&with_boards());
+    kept.reactor.ask_beside(&list, "changes", since(1)).await;
+    kept.server.answers(&since(1), are(&[])).await;
+    kept.reactor.stand_by(&list).await;
+    kept.reactor.is_current(&list, 1).await;
+    kept.is_done().await;
+    kept.server.opens(&board_1(), answer(vec![named(1, "another")], None)).await;
+    assert!(kept.server.restates(&board_1(), &are(&[])).await);
+    assert_eq!(kept.hears(), Vec::<String>::new(), "a board has no stamp");
 }
 
 // ---------------------------------------------------------------------------

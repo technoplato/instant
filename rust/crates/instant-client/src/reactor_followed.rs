@@ -98,6 +98,17 @@ pub enum ListWord {
         /// them found its row by a value, for that can be any.
         said: ServerAnswer,
     },
+    /// Another query let go of rows that a list has otherwise. What that one
+    /// was told of them last stays on this device over what the list has, and
+    /// the server has nothing more to tell the list. Either can be the newer
+    /// word: the host asks for such a row by its id.
+    Overruled {
+        /// What the list is kept under.
+        list: String,
+        /// Each row by its id, with a number for what is said of it elsewhere,
+        /// as one that stays out of a join has ([`Join::left_out`]).
+        rows: HashMap<String, i64>,
+    },
     /// The server failed a question beside lists.
     Failed {
         asked_as: Vec<String>,
@@ -804,8 +815,7 @@ fn contradicted(
     let own = queries.get(list).and_then(|sub| sub.server_store.as_ref());
     let others = || queries.iter().filter(|(hash, _)| *hash != list).map(|(_, sub)| sub);
     for (id, facts) in said.upserted.iter().filter(|(id, _)| rows.contains(id)) {
-        let has_one = |fact: &&Datom| attrs.get_attr(said.attr_id(fact)).is_some_and(|attr| attr.has_ea());
-        let word: Vec<(&str, &SVal)> = facts.iter().filter(has_one).map(|fact| (said.attr_id(fact), &fact.v)).collect();
+        let word = word_of(said, facts, attrs);
         let Some((_, stamped)) = word.iter().find(|(attr, _)| *attr == stamp) else { continue };
         let contradicts = |sub: &QuerySub| {
             let Some(store) = &sub.server_store else { return false };
@@ -819,19 +829,77 @@ fn contradicted(
         if !others().any(contradicts) {
             continue;
         }
-        // All that the others say of it, in one order.
-        let of_word = |store| word.iter().filter_map(move |(attr, _)| Some((*attr, says(store, id, attr)?)));
-        let all = others().filter_map(|sub| sub.server_store.as_ref()).flat_map(of_word);
-        let all: BTreeSet<(&str, String)> = all.map(|(attr, value)| (attr, value.to_json().to_string())).collect();
-        let mut number = DefaultHasher::new();
-        all.hash(&mut number);
-        // It fits the integers of a 32-bit host.
-        let number = (number.finish() >> 33) as i64;
+        let number = number_of_what(others(), id, word.iter().map(|(attr, _)| *attr));
         if let Some(id) = id.to_text().filter(|id| decided.get(id) != Some(&number)) {
             left_out.insert(id, number);
         }
     }
     left_out
+}
+
+/// The query `by` let go of rows, `left`, that it had as `diff` says. What it
+/// was told of one last stays on the device, unless an open answer that has
+/// come as far says the row again ([`device_rt::restate`]). None that a host
+/// keeps by small questions ever comes further by itself, but what such a list
+/// has of the row can be the newer word all the same: the number of an answer
+/// is what it holds at least, and a device that is slow to send, or whose
+/// clock is behind, gives a row an earlier stamp than it had. So where the two
+/// say something else, the list's host hears of it.
+///
+/// ```text
+///   as of            10                      10                      11
+///   the list         note 1, closed, at 503
+///   the query                                note 1, open, at 504    none
+///   the device       closed, at 503          open, at 504            open, at 504
+/// ```
+pub(super) fn left_behind(s: &mut ReactorState, by: &str, diff: &CompactDiff, left: &[Removed]) {
+    let ReactorState { catalogs, followed: Followed { lists, words, .. }, queries, .. } = s;
+    let Some(attrs) = catalogs.server().filter(|_| !lists.is_empty()) else { return };
+    let as_of: HashMap<&Eid, i64> = left.iter().map(|left| (&left.id, left.upto)).collect();
+    let mut overruled: BTreeMap<&str, HashMap<String, i64>> = BTreeMap::new();
+    for (id, had) in diff.left() {
+        let (Some(upto), Some(name)) = (as_of.get(id), id.to_text()) else { continue };
+        let has = |sub: &QuerySub| sub.server_store.as_ref().is_some_and(|store| store.confirmed(id).is_some());
+        if queries.values().any(|sub| sub.is_told_on() && has(sub)) {
+            continue;
+        }
+        let word = word_of(diff, had, attrs);
+        for (hash, list) in lists.iter().filter(|(hash, _)| *hash != by) {
+            let Some(sub) = queries.get(hash).filter(|sub| sub.said_of(id).upto < *upto) else { continue };
+            let (Some(store), Some(stamp)) = (&sub.server_store, attrs.fwd_ident(&list.table, &list.stamp)) else {
+                continue;
+            };
+            let is_otherwise = |(attr, value): &(&str, &SVal)| says(store, id, attr).is_some_and(|its| its != *value);
+            if says(store, id, &stamp.id).is_some() && word.iter().any(is_otherwise) {
+                let others = queries.iter().filter(|(other, _)| *other != hash).map(|(_, sub)| sub);
+                let number = number_of_what(others, id, word.iter().map(|(attr, _)| *attr));
+                overruled.entry(hash).or_default().insert(name.clone(), number);
+            }
+        }
+    }
+    words.extend(overruled.into_iter().map(|(list, rows)| ListWord::Overruled { list: list.to_owned(), rows }));
+}
+
+/// What an answer says in a row's fields of one value.
+fn word_of<'a>(said: &'a CompactDiff, facts: &'a [Datom], attrs: &AttrsStore) -> Vec<(&'a str, &'a SVal)> {
+    let has_one = |fact: &&Datom| attrs.get_attr(said.attr_id(fact)).is_some_and(|attr| attr.has_ea());
+    facts.iter().filter(has_one).map(|fact| (said.attr_id(fact), &fact.v)).collect()
+}
+
+/// A number for all that these say of a row in those fields, in whichever
+/// order they come.
+fn number_of_what<'a>(
+    subs: impl Iterator<Item = &'a QuerySub>,
+    id: &Eid,
+    fields: impl Iterator<Item = &'a str> + Clone,
+) -> i64 {
+    let of_fields = |store| fields.clone().filter_map(move |attr| Some((attr, says(store, id, attr)?)));
+    let all = subs.filter_map(|sub| sub.server_store.as_ref()).flat_map(of_fields);
+    let all: BTreeSet<(&str, String)> = all.map(|(attr, value)| (attr, value.to_json().to_string())).collect();
+    let mut number = DefaultHasher::new();
+    all.hash(&mut number);
+    // It fits the integers of a 32-bit host.
+    (number.finish() >> 33) as i64
 }
 
 /// The value an answer has for a field of a row, without this device's own
