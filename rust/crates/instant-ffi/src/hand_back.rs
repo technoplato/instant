@@ -174,8 +174,7 @@ impl FfiHandBack {
         Ok(writes.into_iter().map(FfiHandedWrite::from).collect())
     }
 
-    /// A write that waits or was refused, as its host made it. `None` for
-    /// any other.
+    /// A write the store holds, as its host made it. `None` for any other.
     pub fn write_body(&self, mutation_id: String) -> Result<Option<FfiWriteBody>, FfiError> {
         let held = self.store().write(&mutation_id)?;
         Ok(held.map(FfiWriteBody::from))

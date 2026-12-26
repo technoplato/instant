@@ -157,7 +157,18 @@ pub struct Resent {
     pub steps: String,
 }
 
-/// A write the store holds, waiting or refused, read back whole.
+/// What the server answered to a write that the store still holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAnswer {
+    /// It took the write, as the transaction of this number when it said
+    /// one. The write is held until every query's result has passed it.
+    Accepted { tx_id: Option<i64> },
+    /// It refused the write. What it said is with the refusal
+    /// ([`Tx::refusal`]).
+    Refused,
+}
+
+/// A write the store holds, read back whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldWrite {
     /// Its steps, as the text sent to the server.
@@ -167,8 +178,8 @@ pub struct HeldWrite {
     /// across from one.
     pub host_body: Option<String>,
     pub created_at_ms: i64,
-    /// The server refused it; else it waits in the line.
-    pub refused: bool,
+    /// `None` while the write waits for its answer.
+    pub answer: Option<WriteAnswer>,
 }
 
 /// Why the server will not take a write as written.
@@ -674,18 +685,25 @@ impl Tx<'_> {
 
     // ----- a write as its host made it ------------------------------------
 
-    /// The write made under `event_id`, when it waits in the line or is kept
-    /// as a refusal. `None` for any other: one the server took, one that was
-    /// discarded, one the store never held.
+    /// The write made under `event_id`, while it is in the line or is kept as
+    /// a refusal. `None` for any other: one the server took and every query's
+    /// result has passed, one that was discarded, one the store never held.
     pub fn held_write(&self, event_id: &str) -> Result<Option<HeldWrite>> {
-        let waiting = match self.place_of(event_id)? {
-            Some(place) => self.pending_at(place)?.map(|(_, created_at_ms)| (place, created_at_ms)),
+        let in_line: Option<(i64, i64, Option<WriteAnswer>)> = match self.place_of(event_id)? {
+            Some(place) => self.row(
+                "SELECT created_at_ms, state = 'confirmed', tx_id FROM main.outbox WHERE place = ?1",
+                [place],
+                |r| {
+                    let accepted = WriteAnswer::Accepted { tx_id: r.get(2)? };
+                    Ok((place, r.get(0)?, r.get::<_, bool>(1)?.then_some(accepted)))
+                },
+            )?,
             None => None,
         };
-        let (steps, mut host_body, created_at_ms, refused) = match waiting {
-            Some((place, created_at_ms)) => {
+        let (steps, mut host_body, created_at_ms, answer) = match in_line {
+            Some((place, created_at_ms, answer)) => {
                 let body = self.body_at(place)?;
-                (body.steps().to_owned(), body.host().map(str::to_owned), created_at_ms, false)
+                (body.steps().to_owned(), body.host().map(str::to_owned), created_at_ms, answer)
             }
             None => {
                 let kept: Option<(String, i64)> = self.row(
@@ -695,7 +713,7 @@ impl Tx<'_> {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
                 let Some((steps, created_at_ms)) = kept else { return Ok(None) };
-                (steps, self.host_body_of_refused(event_id)?, created_at_ms, true)
+                (steps, self.host_body_of_refused(event_id)?, created_at_ms, Some(WriteAnswer::Refused))
             }
         };
         if host_body.is_none() {
@@ -715,7 +733,7 @@ impl Tx<'_> {
             steps,
             host_body,
             created_at_ms,
-            refused,
+            answer,
         }))
     }
 
@@ -729,8 +747,8 @@ impl Tx<'_> {
         )
     }
 
-    /// The text a refused write's host made it from. A waiting one's is in
-    /// its row.
+    /// The text a refused write's host made it from. That of one in the line
+    /// is in its row.
     fn host_body_of_refused(&self, event_id: &str) -> Result<Option<String>> {
         self.row("SELECT body FROM host_bodies WHERE event_id = ?1", [event_id], |r| r.get(0))
     }

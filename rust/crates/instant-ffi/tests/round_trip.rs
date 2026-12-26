@@ -38,7 +38,7 @@ use instant_ffi::{
     FfiAnswer, FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiFailure,
     FfiHeldFrame, FfiJoin, FfiJoined, FfiListChange, FfiListWord, FfiLogLevel, FfiLogLine, FfiMutationState,
     FfiOpenOptions, FfiPageInfo, FfiPageOrder, FfiQueryFailure, FfiRefusal, FfiSaid, FfiSavedRow, FfiServerAnswer,
-    FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode,
+    FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode, FfiWriteAnswer,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -2138,7 +2138,7 @@ fn a_swift_client_that_returns_is_handed_what_was_done_since_its_store_was_copie
         "not the refused one nor the one held aside: they are as that store holds them"
     );
     let body = back.write_body(made_here).unwrap().expect("it waits");
-    assert!(body.steps.contains("waits") && !body.refused && body.created_at_ms == writes[0].created_at_ms);
+    assert!(body.steps.contains("waits") && body.answer.is_none() && body.created_at_ms == writes[0].created_at_ms);
     assert_eq!(back.refusal("m-1".to_owned()).unwrap(), None);
 
     let part = back.rows(None, 1_000).unwrap();
@@ -3054,7 +3054,7 @@ fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
         Some(refused_ops.as_str()),
         "the host's text, as it was"
     );
-    assert!(body.refused);
+    assert_eq!(body.answer, Some(FfiWriteAnswer::Refused));
     let steps: serde_json::Value = serde_json::from_str(&body.steps).unwrap();
     assert_eq!(
         steps,
@@ -3120,7 +3120,7 @@ fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
         .unwrap()
         .expect("a waiting write");
     assert_eq!(body.operations.as_deref(), Some(waiting_ops.as_str()));
-    assert!(!body.refused);
+    assert_eq!(body.answer, None);
     // A write made of chunks has only its steps.
     let body = store
         .write_body(plain.clone())
@@ -3143,10 +3143,14 @@ fn a_write_keeps_what_the_host_made_it_from_until_it_is_done_with() {
         [one(&plain), None, one(&waiting)]
     );
 
-    // Accepted, and with the answer of an open list come to it: nothing is
-    // kept of it.
+    // Accepted: it is kept, and says so, until the answer of an open list has
+    // come to it. Then nothing is.
     store.connect().unwrap();
     signals.until_true("the outbox is answered", || store.pending_count() == 0);
+    store.flush().unwrap();
+    let body = store.write_body(waiting.clone()).unwrap().expect("no list has it yet");
+    assert_eq!(body.operations.as_deref(), Some(waiting_ops.as_str()));
+    assert!(matches!(body.answer, Some(FfiWriteAnswer::Accepted { tx_id: Some(_) })), "{:?}", body.answer);
     store.subscribe(json!({"todos": {}}).to_string()).unwrap();
     signals.until_true("the list is asked for", || !mock.frames_with_op("add-query").is_empty());
     mock.send(Ctl::RefreshWithTx { only: vec![], tx_id: i64::MAX });
@@ -3264,7 +3268,7 @@ fn a_refusal_brought_from_a_swift_store_has_the_body_that_store_held() {
         .write_body("m-3-refused".to_owned())
         .unwrap()
         .expect("the refusal that came across");
-    assert!(body.refused);
+    assert_eq!(body.answer, Some(FfiWriteAnswer::Refused));
     let operations: serde_json::Value =
         serde_json::from_str(body.operations.as_deref().expect("the Swift store's body")).unwrap();
     assert_eq!(
@@ -3275,7 +3279,7 @@ fn a_refusal_brought_from_a_swift_store_has_the_body_that_store_held() {
         .write_body("m-1".to_owned())
         .unwrap()
         .expect("a waiting write");
-    assert!(!waiting.refused);
+    assert_eq!(waiting.answer, None);
     assert!(waiting
         .operations
         .is_some_and(|text| text.contains("\"transaction\"")));

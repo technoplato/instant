@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 
 use instant_client::persist::device::Facts;
 use instant_client::persist::{
-    self, FilePages, FileRecord, HeldAside, HeldWrite, PeerSegment, PeerView, SetAside, SwiftMigration,
+    self, FilePages, FileRecord, HeldAside, HeldWrite, PeerSegment, PeerView, SetAside, SwiftMigration, WriteAnswer,
 };
 use instant_client::{
     Answered, Cause, ClientOptions, ConnectionConfig, ConnectionEvent, ConnectionStatus, Durability, Durable,
@@ -774,7 +774,26 @@ impl From<RefusedSummary> for FfiRefusedWrite {
     }
 }
 
-/// A write the store holds, waiting or refused, as a host reads it back.
+/// What the server answered to a write that the store still holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiWriteAnswer {
+    /// It took the write, as the transaction of this number when it said
+    /// one. The write is held until every query's result has passed it.
+    Accepted { tx_id: Option<i64> },
+    /// It refused the write ([`FfiStore::failed_write`] has its words).
+    Refused,
+}
+
+impl From<WriteAnswer> for FfiWriteAnswer {
+    fn from(answer: WriteAnswer) -> FfiWriteAnswer {
+        match answer {
+            WriteAnswer::Accepted { tx_id } => FfiWriteAnswer::Accepted { tx_id },
+            WriteAnswer::Refused => FfiWriteAnswer::Refused,
+        }
+    }
+}
+
+/// A write the store holds, as a host reads it back.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiWriteBody {
     /// The text the host made the write from, exactly as it gave it to
@@ -787,8 +806,8 @@ pub struct FfiWriteBody {
     /// catalog has named as a host names it (`todos/title`).
     pub steps: String,
     pub created_at_ms: i64,
-    /// The server refused it; else it waits to be sent or answered.
-    pub refused: bool,
+    /// `None` while it waits to be sent or answered.
+    pub answer: Option<FfiWriteAnswer>,
 }
 
 impl From<HeldWrite> for FfiWriteBody {
@@ -797,7 +816,7 @@ impl From<HeldWrite> for FfiWriteBody {
             operations: held.host_body,
             steps: held.steps,
             created_at_ms: held.created_at_ms,
-            refused: held.refused,
+            answer: held.answer.map(FfiWriteAnswer::from),
         }
     }
 }
@@ -2059,9 +2078,9 @@ impl FfiStore {
         Ok(self.shown_since(&before))
     }
 
-    /// The write made under `mutation_id`, when it waits in the line or is
-    /// kept as a refusal: what it was made from and what it is sent as.
-    /// `None` for any other write.
+    /// The write made under `mutation_id`, while the store holds it: what it
+    /// was made from, what it is sent as and what the server answered to it.
+    /// `None` for one that is done with, and one that never was.
     pub fn write_body(&self, mutation_id: String) -> Result<Option<FfiWriteBody>, FfiError> {
         self.called();
         let held = self

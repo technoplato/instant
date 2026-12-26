@@ -89,7 +89,7 @@ pub use files::{bring_older_files, FileCopies, FileRecord, OlderFiles};
 pub use older_rows::{bring_older_rows, swift_operations_rows, OlderRows};
 pub use outbox::{
     Confirmed, HeldWrite, Made, NewWrite, OutboxRow, PageLimit, Refusal, RefusalKind,
-    RefusedCounts, RefusedSummary, Resent, Slot, WriteState,
+    RefusedCounts, RefusedSummary, Resent, Slot, WriteAnswer, WriteState,
 };
 
 /// The steps the Swift client would send for `operations`, a write's

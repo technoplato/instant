@@ -4,7 +4,7 @@
 
 use instant_client::persist::{
     Error, Made, NewWrite, OpenOptions, PageLimit, Refusal, RefusalKind, Retention, Slot, Store,
-    WhenFull, WriteState,
+    WhenFull, WriteAnswer, WriteState,
 };
 use rusqlite::Connection;
 use said::Said;
@@ -167,6 +167,35 @@ fn a_confirmed_write_keeps_its_tx_id_until_it_is_removed() {
 
     store.write(|tx| tx.remove_writes(&["event-1"])).unwrap();
     assert!(store.read(|tx| tx.load_outbox()).unwrap().is_empty());
+}
+
+/// Whoever asks of a write hears what the server answered to it for as long
+/// as the store holds it, and in the next process as well.
+#[test]
+fn a_held_write_says_what_the_server_answered_to_it() {
+    let path = temp_dir("answered").join("store.sqlite");
+    let mut store = Store::open(&path, OpenOptions::default()).unwrap();
+    for event in ["waits", "taken", "covered", "refused"] {
+        made(&mut store, event, event, Some(1_000));
+    }
+    store.write(|tx| tx.mark_confirmed("taken", Some(41))).unwrap();
+    store.write(|tx| tx.mark_confirmed("covered", None)).unwrap();
+    store.write(|tx| tx.refuse("refused", &permission_denied())).unwrap();
+    let held = |store: &mut Store, event: &str| {
+        let held = store.read(|tx| tx.held_write(event)).unwrap()?;
+        assert_eq!((held.host_body.as_deref(), held.created_at_ms), (Some(event), 1_000));
+        Some(held.answer)
+    };
+    for _ in 0..2 {
+        assert_eq!(held(&mut store, "waits"), Some(None));
+        assert_eq!(held(&mut store, "taken"), Some(Some(WriteAnswer::Accepted { tx_id: Some(41) })));
+        assert_eq!(held(&mut store, "covered"), Some(Some(WriteAnswer::Accepted { tx_id: None })));
+        assert_eq!(held(&mut store, "refused"), Some(Some(WriteAnswer::Refused)));
+        drop(store);
+        store = Store::open(&path, OpenOptions::default()).unwrap();
+    }
+    store.write(|tx| tx.remove_writes(&["taken"])).unwrap();
+    assert_eq!(held(&mut store, "taken"), None, "every query's result has passed it");
 }
 
 #[test]

@@ -222,7 +222,7 @@ impl HandBack {
         })
     }
 
-    /// A write that waits or was refused, as its host made it.
+    /// A write the store holds, as its host made it.
     pub fn write(&mut self, event_id: &str) -> Result<Option<HeldWrite>> {
         self.store.read(|tx| tx.held_write(event_id))
     }

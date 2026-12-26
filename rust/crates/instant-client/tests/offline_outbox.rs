@@ -9,7 +9,7 @@
 mod support;
 
 use instant_client::durable::{Durable, DurableOptions, PageLimit, RefusalKind};
-use instant_client::persist::{NewWrite, Refusal, Slot, WriteState};
+use instant_client::persist::{NewWrite, Refusal, Slot, WriteAnswer, WriteState};
 use instant_client::{
     ClientError, ClientOptions, ConnectionConfig, ConnectionStatus, Failure, QueryState, Reactor,
 };
@@ -463,9 +463,10 @@ async fn listing_the_writes_a_store_holds_commits_nothing() {
     // refused, and one the store does not hold as nothing.
     let asked = [name(4), name(1), "nobody".to_owned(), name(5)];
     let held = reactor.held_writes(&asked).await.unwrap();
-    let held: Vec<Option<(bool, String)>> =
-        held.into_iter().map(|held| held.map(|held| (held.refused, held.steps))).collect();
-    assert_eq!(held, [Some((false, steps(4))), Some((true, steps(1))), None, Some((false, steps(5)))]);
+    let held: Vec<Option<(Option<WriteAnswer>, String)>> =
+        held.into_iter().map(|held| held.map(|held| (held.answer, held.steps))).collect();
+    let refused = Some(WriteAnswer::Refused);
+    assert_eq!(held, [Some((None, steps(4))), Some((refused, steps(1))), None, Some((None, steps(5)))]);
 
     assert_eq!(durable.metrics().since(&before).commits, 0, "what is only read is not committed");
 }

@@ -841,10 +841,10 @@ impl Reactor {
         Ok(queued)
     }
 
-    /// A write the store holds, waiting or refused, read back: its steps with
-    /// each attribute the catalog has named by what it is called, and the
-    /// text its host made it from when the store has one. `None` for a write
-    /// the store does not hold so.
+    /// A write the store holds, read back: its steps with each attribute the
+    /// catalog has named by what it is called, the text its host made it from
+    /// when the store has one, and what the server answered to it. `None` for
+    /// a write the store does not hold: one that is done with, or never was.
     pub async fn held_write(&self, event_id: &str) -> Result<Option<crate::persist::HeldWrite>> {
         Ok(self.held_writes(&[event_id.to_owned()]).await?.pop().flatten())
     }
