@@ -2069,7 +2069,6 @@ impl Reactor {
             cx.options.connect_timeout,
             transport.send_with_id(&init_id, config.init_message_with(&cx.options.features(), attrs_hash)),
         );
-        let (route, renewals) = route;
         let init_sent = tokio::select! {
             res = send_init => res,
             _ = shutdown_rx.recv() => {
@@ -2079,10 +2078,6 @@ impl Reactor {
             Some(()) = reconnect_rx.recv() => {
                 let _ = transport.close().await;
                 return SessionEnd::Forced;
-            }
-            _ = renewed(route, renewals) => {
-                let _ = transport.close().await;
-                return SessionEnd::Rerouted;
             }
         };
         match init_sent {
@@ -2129,6 +2124,7 @@ impl Reactor {
 
         // Messages the host of the followed lists is still at.
         let mut unheard = 0;
+        let (route, renewals) = route;
 
         // Message processing loop
         loop {

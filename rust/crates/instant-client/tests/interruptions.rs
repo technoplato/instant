@@ -135,6 +135,8 @@ async fn a_session_the_server_limits_is_asked_for_again_when_it_says() {
     assert!((limited_at + 1_000..=now_ms() + 1_000).contains(&retry_at), "{why:?}, limited at {limited_at}");
     assert!(why.detail.contains("too many sessions"), "{why:?}");
 
+    // Another way to the same server is no reason to come any sooner.
+    reactor.reroute();
     let m = mock.clone();
     let again = wait_until(5_000, move || m.conn_count() == 2).await;
     assert!(again.is_some(), "never asked again");

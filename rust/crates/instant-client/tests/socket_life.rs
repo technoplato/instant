@@ -547,9 +547,12 @@ async fn a_socket_that_nobody_answered_is_made_again_once_the_route_returns() {
     let open = statuses_until(&mut status, 3000, |s| *s == ConnectionStatus::Opened).await;
     assert_eq!(open.last(), Some(&ConnectionStatus::Opened), "{open:?}");
 
+    // Without a network there is no other one to make it over.
     reactor.set_route(false);
+    reactor.reroute();
     tokio::time::sleep(ms(200)).await;
     assert_eq!(mock.conn_count(), 1, "an attempt was made with no network to make it over");
+    assert_eq!(reactor.connection_status(), ConnectionStatus::Opened, "it was let go of for nothing");
     reactor.set_route(true);
     let m = mock.clone();
     let again = wait_until(2000, move || m.conn_count() == 2).await;
@@ -653,6 +656,37 @@ async fn another_route_ends_the_wait_after_a_failure() {
     reactor.reroute();
     tokio::time::sleep(ms(300)).await;
     assert_eq!(reactor.connection_status(), ConnectionStatus::Authenticated);
+    assert_eq!(mock.conn_count(), 1);
+    reactor.stop().await;
+}
+
+/// How often attempts failed over the route before says nothing of this one:
+/// the next that fails is followed by the shortest wait again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_another_route_the_waits_begin_anew() {
+    let addr = Mock::free_addr().await;
+    let config = ConnectionConfig::admin("app", "tok").with_ws_uri(&format!("ws://{addr}/runtime/session"));
+    let options = ClientOptions::default().with_backoff(ms(20), Duration::from_secs(60));
+    let reactor = Reactor::with_options(config, options);
+    let mut told = reactor.connection_events().expect("nobody listens yet");
+    let mut status = reactor.subscribe_connection_status();
+    reactor.start().await.expect("start");
+    let mut failed = 0;
+    while failed < 7 {
+        let event = tokio::time::timeout(ms(5000), told.recv()).await.expect("an attempt in time");
+        failed += usize::from(matches!(event, Some(ConnectionEvent::Failed { .. })));
+    }
+
+    // 1.3 seconds later comes the next. It is made again over another route,
+    // and fails there: 2.6 seconds is what the one before would have waited.
+    let deaf = tokio::net::TcpListener::bind(addr).await.expect("the port is free");
+    let first = tokio::time::timeout(ms(5000), deaf.accept()).await.expect("an attempt").expect("a connection");
+    reactor.reroute();
+    let second = tokio::time::timeout(ms(2000), deaf.accept()).await.expect("another").expect("a connection");
+    drop((deaf, first, second));
+    let mock = Mock::start_at(addr, Opts::default()).await;
+    let up = statuses_until(&mut status, 2000, |s| *s == ConnectionStatus::Authenticated).await;
+    assert_eq!(up.last(), Some(&ConnectionStatus::Authenticated), "{up:?}");
     assert_eq!(mock.conn_count(), 1);
     reactor.stop().await;
 }
