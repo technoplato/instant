@@ -100,7 +100,7 @@ impl Device {
 
     /// The notes that are here, by when the server took each: the times that
     /// come with their ids.
-    async fn as_they_were_taken(&self) -> Vec<u32> {
+    pub(super) async fn as_they_were_taken(&self) -> Vec<u32> {
         self.settles().await;
         let rows = self.reads_scope(Scope::of("notes")).await;
         let when = |facts: &[Fact]| facts.iter().find(|fact| &*fact.attr == "notes/id").map(|fact| fact.time);

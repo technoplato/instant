@@ -1407,6 +1407,57 @@ async fn the_host_hears_of_a_row_that_another_query_left_behind_otherwise() {
     }
 }
 
+/// Two lists are kept so, and each has a note otherwise than the query that
+/// lets go of it. The host asks for the note once, and what the server says
+/// goes over all of them: the word that the first list heard says what the
+/// second has of it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_was_left_behind_is_asked_for_once_though_two_lists_have_it() {
+    let mut kept = Kept::new().await;
+    let of_mine = query_hash(&mine());
+    kept.reactor.follow(mine(), "at", false).await;
+    kept.server.answers(&mine(), are(&[(1, 1)])).await;
+    kept.reactor.ask_beside(&of_mine, "changes of mine", since(2)).await;
+    kept.server.answers(&since(2), are(&[])).await;
+    kept.reactor.stand_by(&of_mine).await;
+    kept.reactor.is_current(&of_mine, 1).await;
+    kept.is_done().await;
+
+    kept.server.upto = 9;
+    assert!(kept.server.restates(&since(1), &as_a_slow_device_left_it()).await);
+    let said = kept.said();
+    kept.joins(&said, &[1], &[]).await;
+    kept.is_done().await;
+    kept.server.upto = 9;
+    assert!(kept.server.restates(&since(2), &are(&[(1, 5)])).await);
+    let said = kept.said();
+    assert_eq!(kept.joins_to(&of_mine, &said, &[note(1)], &[], vec![]).await, Joined::Here);
+    kept.is_done().await;
+    kept.server.upto = 9;
+    kept.server.opens(&since(3), are(&[(1, 4)])).await;
+    assert!(kept.server.restates(&since(3), &are(&[])).await);
+
+    let decided: HashMap<String, HashMap<String, i64>> = kept
+        .looks()
+        .into_iter()
+        .map(|word| match word {
+            ListWord::Overruled { list, rows } => (list, rows),
+            other => unreachable!("{}", brief(&other)),
+        })
+        .collect();
+    assert_eq!(decided.len(), 2, "each of them has it otherwise");
+    kept.asks("note 1", &one(1)).await;
+    kept.server.answers(&one(1), as_a_slow_device_left_it()).await;
+    let said = kept.said();
+    let join = kept.takes(&said, &[1], &decided[&notes()]).await;
+    assert_eq!((join.joined, left_out(&join)), (Joined::NothingNew, vec![]));
+    let change = ListChange { rows: vec![note(1)], decided: decided[&of_mine].clone(), ..ListChange::default() };
+    assert_eq!(kept.changes_to(&of_mine, &said, change, vec![]).await, Joined::Here);
+    assert_eq!(kept.text_elsewhere(1).await, Some(json!("1 at 3")));
+    kept.is_done().await;
+    assert_eq!(kept.hears(), Vec::<String>::new());
+}
+
 /// The host hears nothing of a row that a query lets go of when there is
 /// nothing to ask: both were told the same of it, the list was told of it as
 /// late as the query let it go, another open answer says how it is, or it is
@@ -1455,6 +1506,24 @@ async fn the_host_hears_nothing_of_a_row_whose_word_is_settled() {
     kept.server.opens(&board_1(), answer(vec![named(1, "another")], None)).await;
     assert!(kept.server.restates(&board_1(), &are(&[])).await);
     assert_eq!(kept.hears(), Vec::<String>::new(), "a board has no stamp");
+}
+
+/// Another device deletes note 1 and makes it again, the same in every word.
+/// The list's host asks for the note and joins it. All that is new is when the
+/// server took it, and a list that names no order has it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_is_joined_as_it_was_stands_where_the_server_took_it() {
+    let mut kept = Kept::new().await;
+    assert_eq!(kept.server.device.as_they_were_taken().await, [1, 2]);
+    let mut anew = says(&note(1), vec![("notes/at", json!(1)), ("notes/text", json!("1 at 1"))]);
+    for fact in &mut anew {
+        fact[3] = json!(9);
+    }
+    kept.asks("note 1", &one(1)).await;
+    kept.server.answers(&one(1), answer(vec![anew], None)).await;
+    let said = kept.said();
+    assert_eq!(kept.joins(&said, &[1], &[]).await, Joined::Here);
+    assert_eq!(kept.server.device.as_they_were_taken().await, [2, 1]);
 }
 
 // ---------------------------------------------------------------------------

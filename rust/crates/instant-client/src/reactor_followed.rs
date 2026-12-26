@@ -837,9 +837,9 @@ fn contradicted(
     left_out
 }
 
-/// The query `by` let go of rows, `left`, that it had as `diff` says. What it
-/// was told of one last stays on the device, unless an open answer that has
-/// come as far says the row again ([`device_rt::restate`]). None that a host
+/// A query let go of rows, `left`, that it had as `diff` says. What it was
+/// told of one last stays on the device, unless an open answer that has come
+/// as far says the row again ([`device_rt::restate`]). None that a host
 /// keeps by small questions ever comes further by itself, but what such a list
 /// has of the row can be the newer word all the same: the number of an answer
 /// is what it holds at least, and a device that is slow to send, or whose
@@ -852,7 +852,7 @@ fn contradicted(
 ///   the query                                note 1, open, at 504    none
 ///   the device       closed, at 503          open, at 504            open, at 504
 /// ```
-pub(super) fn left_behind(s: &mut ReactorState, by: &str, diff: &CompactDiff, left: &[Removed]) {
+pub(super) fn left_behind(s: &mut ReactorState, diff: &CompactDiff, left: &[Removed]) {
     let ReactorState { catalogs, followed: Followed { lists, words, .. }, queries, .. } = s;
     let Some(attrs) = catalogs.server().filter(|_| !lists.is_empty()) else { return };
     let as_of: HashMap<&Eid, i64> = left.iter().map(|left| (&left.id, left.upto)).collect();
@@ -864,7 +864,7 @@ pub(super) fn left_behind(s: &mut ReactorState, by: &str, diff: &CompactDiff, le
             continue;
         }
         let word = word_of(diff, had, attrs);
-        for (hash, list) in lists.iter().filter(|(hash, _)| *hash != by) {
+        for (hash, list) in lists.iter() {
             let Some(sub) = queries.get(hash).filter(|sub| sub.said_of(id).upto < *upto) else { continue };
             let (Some(store), Some(stamp)) = (&sub.server_store, attrs.fwd_ident(&list.table, &list.stamp)) else {
                 continue;

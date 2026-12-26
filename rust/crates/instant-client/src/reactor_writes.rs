@@ -2807,7 +2807,7 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
         }
     };
     if let Some(diff) = &diff {
-        super::followed::left_behind(s, hash, diff, &left);
+        super::followed::left_behind(s, diff, &left);
     }
     // Written as it is, or gone along with all there is.
     let (patch, change) = if in_step { (diff, None) } else { (None, diff) };
