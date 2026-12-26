@@ -19,12 +19,13 @@
 //! against the names, so that what has left goes from the list and from the
 //! device.
 //!
-//! How far the server had got with an answer, that client did not write down.
-//! But it did write down when each came. So they are numbered by how new they
-//! are, back from the server's first transaction, which is 1: whatever the
-//! server says from now on is newer than all of them. A row has the number of
-//! the newest that held it ([`Tx::device_number`]), and so is newer than an
-//! answer that came before that one, as is a row the server spoke of since.
+//! How far the server had got with an answer, only a newer version of that
+//! client wrote down. But each wrote down when an answer came. So they are
+//! numbered by how new they are, back from the server's first transaction,
+//! which is 1: whatever the server says from now on is newer than all of
+//! them. A row has the number of the newest that held it
+//! ([`Tx::device_number`]), and so is newer than an answer that came before
+//! that one, as is a row the server spoke of since.
 
 use std::collections::{HashMap, HashSet};
 

@@ -44,7 +44,7 @@ use super::laid::{Laid, Wait, Waiting};
 use super::migrate_swift::{taken, Copy, Since, ALL_OF_IT};
 use super::older_answers::IS_WHOLE;
 use super::{
-    read_steps, HeldWrite, OpenOptions, RefusedSummary, Result, Store, SwiftMigration, Tx, WriteState,
+    read_steps, HeldWrite, OpenOptions, RefusedSummary, Result, Store, SwiftMigration, Tx, WriteAnswer, WriteState,
 };
 use crate::reactor::core_steps;
 
@@ -222,9 +222,12 @@ impl HandBack {
         })
     }
 
-    /// A write the store holds, as its host made it.
+    /// A write that waits or was refused, as its host made it. Not one the
+    /// server took, though the store may still hold it: what came of it is in
+    /// the rows, and nobody is to lay it over them again.
     pub fn write(&mut self, event_id: &str) -> Result<Option<HeldWrite>> {
-        self.store.read(|tx| tx.held_write(event_id))
+        let held = self.store.read(|tx| tx.held_write(event_id))?;
+        Ok(held.filter(|write| !matches!(write.answer, Some(WriteAnswer::Accepted { .. }))))
     }
 
     /// What the server said to a write it refused.
