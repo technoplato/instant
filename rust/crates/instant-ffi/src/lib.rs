@@ -42,7 +42,7 @@ pub use followed::*;
 pub use hand_back::*;
 pub use log::{FfiLogLevel, FfiLogLine};
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -190,6 +190,12 @@ pub struct FfiOpenOptions {
     /// stays until the host discards it or sends it again.
     #[uniffi(default = false)]
     pub retire_superseded_refusals: bool,
+    /// The file system SQLite goes through for the store, by the name the
+    /// host registered it under (`sqlite3_vfs_register`) in the SQLite this
+    /// library runs on: one that counts what is read and written, say.
+    /// `None`, or a name SQLite does not know: its own.
+    #[uniffi(default = None)]
+    pub sqlite_vfs: Option<String>,
 }
 
 /// What the host hears. Each call comes from one of the client's threads
@@ -1090,6 +1096,38 @@ pub struct FfiSocketTotals {
     pub text_bytes_out: u64,
 }
 
+/// Some messages of the client's connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCarried {
+    pub messages: u64,
+    /// Bytes of their text, before it is compressed and after it is inflated.
+    pub bytes: u64,
+}
+
+/// What went over the wire since the store was opened, over every connection
+/// it made and whoever owned the socket ([`instant_client::Traffic`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTraffic {
+    /// By the messages' `op`.
+    pub sent: HashMap<String, FfiCarried>,
+    /// By the messages' `op`.
+    pub received: HashMap<String, FfiCarried>,
+    /// What the answers to each question took, by the question's shape: its
+    /// namespaces, page sizes and the attributes it tests, and none of the
+    /// values it compares.
+    pub answers: HashMap<String, FfiCarried>,
+}
+
+/// What some of the client's work wrote to the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWritten {
+    /// Transactions that could write, kept or undone.
+    pub transactions: u64,
+    /// Pages SQLite wrote for them: 4,096 bytes each in a file the client
+    /// made.
+    pub pages: u64,
+}
+
 /// What crossed the boundary since the store was opened.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
 pub struct FfiTelemetry {
@@ -1656,6 +1694,7 @@ impl FfiStore {
                 } else {
                     Retention::KeepAll
                 },
+                vfs: options.sqlite_vfs.clone(),
                 ..DurableOptions::default()
             },
         )
@@ -3040,6 +3079,30 @@ impl FfiStore {
             text_bytes_in: carried.text_bytes_in,
             text_bytes_out: carried.text_bytes_out,
         }
+    }
+
+    /// What went over the wire, by the kind of message and by the question.
+    /// It reads counters: it waits for nothing, and may be called from
+    /// inside a signal.
+    pub fn traffic(&self) -> FfiTraffic {
+        let traffic = self.reactor.traffic();
+        let counts = |counts: BTreeMap<String, instant_client::Carried>| {
+            counts.into_iter().map(|(name, of)| (name, FfiCarried { messages: of.messages, bytes: of.bytes })).collect()
+        };
+        FfiTraffic {
+            sent: counts(traffic.sent),
+            received: counts(traffic.received),
+            answers: counts(traffic.answers),
+        }
+    }
+
+    /// What each kind of the client's work has written to the store, under
+    /// the name of the function that did, and of several that shared a
+    /// transaction as `one+another`. It reads counters, as
+    /// [`FfiStore::traffic`] does.
+    pub fn written(&self) -> HashMap<String, FfiWritten> {
+        let written = self.durable.written().into_iter();
+        written.map(|(work, of)| (work, FfiWritten { transactions: of.transactions, pages: of.pages })).collect()
     }
 
     pub fn telemetry(&self) -> FfiTelemetry {

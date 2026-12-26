@@ -41,6 +41,7 @@ use crate::connection::{CloseReason, Incoming};
 use crate::frames::Utf8Bytes;
 use crate::error::{ClientError, Result};
 use crate::failing::Cause;
+use crate::traffic::TrafficMeter;
 
 /// What the host does for the client. Each call comes from one of the
 /// client's threads and must return at once: start the work, do not wait
@@ -99,6 +100,8 @@ struct State {
 struct Live {
     connection: u64,
     incoming: mpsc::UnboundedSender<Incoming>,
+    /// Where what comes in is counted.
+    traffic: Arc<TrafficMeter>,
     /// Held until the host says the socket is open.
     opened: Option<oneshot::Sender<Result<()>>>,
     open: Arc<AtomicBool>,
@@ -190,10 +193,10 @@ impl HostSockets {
     /// results keeps a copy of its text. Returns `false` when the client
     /// has left that connection, and the frame was dropped.
     pub fn feed_text(&self, connection: u64, text: &str) -> bool {
-        let Some(incoming) = self.incoming(connection) else {
+        let Some((incoming, traffic)) = self.incoming(connection) else {
             return false;
         };
-        crate::frames::read_borrowed_text_frame(text)
+        crate::frames::take_borrowed_text_frame(text, &traffic)
             .into_iter()
             .all(|frame| incoming.send(frame).is_ok())
     }
@@ -205,10 +208,10 @@ impl HostSockets {
     /// ([`crate::frames::text_held_by`]). Returns `false` when the client
     /// has left that connection, and the frame was dropped.
     pub fn feed_owned(&self, connection: u64, text: Utf8Bytes) -> bool {
-        let Some(incoming) = self.incoming(connection) else {
+        let Some((incoming, traffic)) = self.incoming(connection) else {
             return false;
         };
-        crate::frames::read_text_frame(text)
+        crate::frames::take_shared_text_frame(Arc::new(text), &traffic)
             .into_iter()
             .all(|frame| incoming.send(frame).is_ok())
     }
@@ -216,7 +219,7 @@ impl HostSockets {
     /// The peer of `connection` showed it is alive without a text frame: a
     /// pong, or a binary frame.
     pub fn alive(&self, connection: u64) {
-        if let Some(incoming) = self.incoming(connection) {
+        if let Some((incoming, _)) = self.incoming(connection) {
             let _ = incoming.send(Incoming::Alive);
         }
     }
@@ -229,13 +232,13 @@ impl HostSockets {
         state.commands.drain(..).collect()
     }
 
-    fn incoming(&self, connection: u64) -> Option<mpsc::UnboundedSender<Incoming>> {
+    fn incoming(&self, connection: u64) -> Option<(mpsc::UnboundedSender<Incoming>, Arc<TrafficMeter>)> {
         let state = self.state();
         state
             .live
             .as_ref()
             .filter(|live| live.connection == connection && live.opened.is_none())
-            .map(|live| live.incoming.clone())
+            .map(|live| (live.incoming.clone(), live.traffic.clone()))
     }
 
     /// Queue a command and wake the host if it is not awake already.
@@ -260,11 +263,13 @@ impl HostSockets {
         true
     }
 
-    /// Ask the host for a socket to `uri` and wait until it is open.
+    /// Ask the host for a socket to `uri` and wait until it is open. What it
+    /// brings is counted in `traffic`.
     pub(crate) async fn connect(
         &self,
         uri: &str,
         max_message_size: usize,
+        traffic: Arc<TrafficMeter>,
     ) -> Result<(HostLink, mpsc::UnboundedReceiver<Incoming>)> {
         let (incoming, rx) = mpsc::unbounded_channel();
         let (opened, is_open) = oneshot::channel();
@@ -276,6 +281,7 @@ impl HostSockets {
             let left_behind = state.live.replace(Live {
                 connection,
                 incoming,
+                traffic,
                 opened: Some(opened),
                 open: open.clone(),
             });
@@ -378,6 +384,7 @@ mod tests {
     use super::*;
     use crate::connection::{ClientOptions, NativeTransport, Transport};
     use crate::protocol::ClientMessage;
+    use crate::traffic::Carried;
     use std::sync::Mutex as StdMutex;
 
     /// A host that writes down what it is asked.
@@ -414,7 +421,16 @@ mod tests {
         sockets: &HostSockets,
         options: &ClientOptions,
     ) -> (NativeTransport, mpsc::UnboundedReceiver<Incoming>, u64) {
-        let connecting = NativeTransport::connect_for(options, "ws://127.0.0.1:9/runtime/session");
+        connected_and_counted(recorder, sockets, options, &Arc::default()).await
+    }
+
+    async fn connected_and_counted(
+        recorder: &Arc<Recorder>,
+        sockets: &HostSockets,
+        options: &ClientOptions,
+        traffic: &Arc<TrafficMeter>,
+    ) -> (NativeTransport, mpsc::UnboundedReceiver<Incoming>, u64) {
+        let connecting = NativeTransport::connect_for(options, "ws://127.0.0.1:9/runtime/session", traffic);
         tokio::pin!(connecting);
         // Not open until the host says so.
         assert!(futures_util::poll!(&mut connecting).is_pending());
@@ -528,6 +544,47 @@ mod tests {
         );
     }
 
+    /// Lent or given away, what the host feeds is counted, and so is what it
+    /// is told to send: over all connections in one count, and nothing that
+    /// comes for one that is over.
+    #[tokio::test]
+    async fn what_crosses_the_hosts_sockets_is_counted() {
+        let (recorder, sockets, options) = host();
+        let traffic = Arc::default();
+        let (ok, answer) =
+            (r#"{"op":"transact-ok","tx-id":7}"#, r#"{"op":"add-query-ok","q":{"todos":{}},"result":[]}"#);
+        let mut sent = 0;
+        for _ in 0..2 {
+            let (transport, _rx, connection) =
+                connected_and_counted(&recorder, &sockets, &options, &traffic).await;
+            let question = ClientMessage::AddQuery { q: serde_json::json!({"todos": {}}), return_type: None };
+            transport.send_with_id("e1", question).await.unwrap();
+            sockets.feed_text(connection, ok);
+            sockets.feed_owned(connection, crate::frames::Utf8Bytes::from(answer));
+            sockets.alive(connection);
+            sent += sockets
+                .take()
+                .iter()
+                .map(|command| match command {
+                    HostCommand::Text { text, .. } => text.len() as u64,
+                    _ => 0,
+                })
+                .sum::<u64>();
+            sockets.closed(connection, None);
+            sockets.feed_text(connection, ok);
+            let _ = transport.send_with_id("e2", ClientMessage::RemoveQuery { q: serde_json::json!({}) }).await;
+        }
+        let counts = traffic.counts().clone();
+        let twice = |bytes: u64| Carried { messages: 2, bytes };
+        assert_eq!(counts.sent.into_iter().collect::<Vec<_>>(), [("add-query".to_owned(), twice(sent))]);
+        let (ok, answer) = (twice(2 * ok.len() as u64), twice(2 * answer.len() as u64));
+        assert_eq!(
+            counts.received.into_iter().collect::<Vec<_>>(),
+            [("add-query-ok".to_owned(), answer), ("transact-ok".to_owned(), ok)]
+        );
+        assert_eq!(counts.answers.into_iter().collect::<Vec<_>>(), [("todos".to_owned(), answer)]);
+    }
+
     #[tokio::test]
     async fn a_socket_the_host_lost_ends_the_connection_with_its_reason() {
         let (recorder, sockets, options) = host();
@@ -555,7 +612,8 @@ mod tests {
     #[tokio::test]
     async fn a_socket_the_host_could_not_open_fails_the_connect() {
         let (recorder, sockets, options) = host();
-        let connecting = NativeTransport::connect_for(&options, "ws://127.0.0.1:9/runtime/session");
+        let traffic = Arc::default();
+        let connecting = NativeTransport::connect_for(&options, "ws://127.0.0.1:9/runtime/session", &traffic);
         tokio::pin!(connecting);
         assert!(futures_util::poll!(&mut connecting).is_pending());
         let connection = recorder.opens.lock().unwrap()[0].0;
@@ -581,8 +639,8 @@ mod tests {
     async fn a_connect_the_client_gave_up_on_closes_what_the_host_was_opening() {
         let (recorder, sockets, options) = host();
         {
-            let connecting =
-                NativeTransport::connect_for(&options, "ws://127.0.0.1:9/runtime/session");
+            let traffic = Arc::default();
+            let connecting = NativeTransport::connect_for(&options, "ws://127.0.0.1:9/runtime/session", &traffic);
             tokio::pin!(connecting);
             assert!(futures_util::poll!(&mut connecting).is_pending());
         }

@@ -79,6 +79,7 @@ pub mod storage;
 pub mod streams;
 #[cfg(feature = "native-socket")]
 pub mod sync_api;
+mod traffic;
 pub mod watch;
 #[cfg(feature = "native-socket")]
 mod ws;
@@ -115,3 +116,4 @@ pub use reactor::{
 pub use rooms::Room;
 #[cfg(feature = "native-socket")]
 pub use sync_api::InstantSync;
+pub use traffic::{shape_of, Carried, Traffic};

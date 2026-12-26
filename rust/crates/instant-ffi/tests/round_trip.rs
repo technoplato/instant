@@ -35,7 +35,7 @@ use instant_client::{Failure, HostCommand, QueryFailure};
 use instant_core::value::Value;
 use instant_ffi::wire::{self, DecodedChange, DecodedPage, DecodedPatch, DecodedRow, WriteBuffer};
 use instant_ffi::{
-    FfiAnswer, FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiFailure,
+    FfiAnswer, FfiCarried, FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiFailure,
     FfiHeldFrame, FfiJoin, FfiJoined, FfiListChange, FfiListWord, FfiLogLevel, FfiLogLine, FfiMutationState,
     FfiOpenOptions, FfiPageInfo, FfiPageOrder, FfiQueryFailure, FfiRefusal, FfiSaid, FfiSavedRow, FfiServerAnswer,
     FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode, FfiWriteAnswer,
@@ -468,6 +468,7 @@ fn options(path: &Path, url: &str, transport: FfiTransportMode) -> FfiOpenOption
         local_answers: false,
         declared_attrs: None,
         retire_superseded_refusals: false,
+        sqlite_vfs: None,
     }
 }
 
@@ -2399,6 +2400,17 @@ fn a_host_that_owns_the_socket_carries_every_frame_both_ways() {
         FfiSocketTotals::default(),
         "a socket the host owns is the host's to count"
     );
+    // What went over it is told by the kind of message all the same.
+    let traffic = store.traffic();
+    let once = |counts: &HashMap<String, FfiCarried>| {
+        let mut names: Vec<_> = counts.iter().map(|(name, of)| (name.clone(), of.messages)).collect();
+        names.sort();
+        names
+    };
+    let named = |names: &[&str]| names.iter().map(|name| (name.to_string(), 1)).collect::<Vec<_>>();
+    assert_eq!(once(&traffic.sent), named(&["add-query", "init", "transact"]));
+    assert_eq!(once(&traffic.received), named(&["add-query-ok", "init-ok", "transact-ok"]));
+    assert_eq!(once(&traffic.answers), named(&["todos"]));
 
     // The server cuts the socket: the host says so, is asked for another,
     // and the subscription lives on over it.
@@ -2632,6 +2644,13 @@ fn the_stores_own_socket_asks_for_compressed_messages_and_says_what_it_carried()
         "rows that repeat each other take a quarter of their bytes at most: {totals:?}"
     );
     assert!(totals.text_bytes_out > 0 && totals.wire_bytes_out > 0);
+    // And what the messages were adds up to it.
+    let traffic = store.traffic();
+    let bytes = |counts: &HashMap<String, FfiCarried>| counts.values().map(|of| of.bytes).sum::<u64>();
+    assert_eq!((bytes(&traffic.received), bytes(&traffic.sent)), (totals.text_bytes_in, totals.text_bytes_out));
+    assert!(traffic.answers["todos"].bytes * 10 > totals.text_bytes_in * 9, "the rows are most of it: {traffic:?}");
+    let written = store.written();
+    assert!(written["open"].pages > 0 && written.len() > 2, "{written:?}");
     assert_eq!(
         relay.seen.plain_from_client.load(Ordering::SeqCst),
         0,
@@ -2685,6 +2704,47 @@ fn a_store_told_not_to_compress_offers_nothing_and_reads_plain_frames() {
     assert_eq!(relay.seen.compressed_from_client.load(Ordering::SeqCst), 0);
     assert_eq!(relay.seen.faults(), Vec::<String>::new());
     store.close();
+}
+
+// ---------------------------------------------------------------------------
+// The host's file layer
+// ---------------------------------------------------------------------------
+
+/// The store goes through the file layer its host names: this one opens
+/// nothing.
+#[test]
+fn a_store_goes_through_the_file_layer_its_host_names() {
+    use rusqlite::ffi;
+    unsafe extern "C" fn opens_nothing(
+        _: *mut ffi::sqlite3_vfs,
+        _: *const std::ffi::c_char,
+        file: *mut ffi::sqlite3_file,
+        _: std::ffi::c_int,
+        _: *mut std::ffi::c_int,
+    ) -> std::ffi::c_int {
+        (*file).pMethods = std::ptr::null();
+        ffi::SQLITE_CANTOPEN
+    }
+    unsafe {
+        let mut layer = *ffi::sqlite3_vfs_find(std::ptr::null());
+        layer.zName = c"opens nothing".as_ptr();
+        layer.pNext = std::ptr::null_mut();
+        layer.xOpen = Some(opens_nothing);
+        assert_eq!(ffi::sqlite3_vfs_register(Box::leak(Box::new(layer)), 0), ffi::SQLITE_OK);
+    }
+    let path = temp_store("hosts-layer");
+    let through = |vfs: Option<&str>| {
+        let nowhere = "ws://127.0.0.1:9/runtime/session";
+        let named = FfiOpenOptions {
+            sqlite_vfs: vfs.map(str::to_owned),
+            ..options(&path, nowhere, FfiTransportMode::HostTransport)
+        };
+        FfiStore::open(named, Arc::new(Recorder::default())).map(|store| store.close())
+    };
+    assert!(matches!(through(Some("opens nothing")), Err(FfiError::Store { .. })));
+    assert!(!path.exists());
+    through(None).expect("SQLite's own");
+    through(Some("nobody's")).expect("SQLite's own, for want of one of that name");
 }
 
 // ---------------------------------------------------------------------------

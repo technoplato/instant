@@ -69,6 +69,7 @@
 use crate::error::{ClientError, Result};
 use crate::failing::Cause;
 use crate::protocol::{ClientMessage, Feature, ServerMessage};
+use crate::traffic::TrafficMeter;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -634,6 +635,11 @@ pub fn parse_frame(text: &str) -> std::result::Result<ServerFrame, serde_json::E
 
 /// A client message as JSON with its `client-event-id` on it.
 pub fn frame_with_id(id: &str, msg: &ClientMessage) -> Result<String> {
+    Ok(op_and_frame(id, msg)?.1)
+}
+
+/// [`frame_with_id`], after the message's `op`.
+fn op_and_frame(id: &str, msg: &ClientMessage) -> Result<(String, String)> {
     let mut value = serde_json::to_value(msg)?;
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
@@ -641,7 +647,8 @@ pub fn frame_with_id(id: &str, msg: &ClientMessage) -> Result<String> {
             serde_json::Value::String(id.to_string()),
         );
     }
-    Ok(serde_json::to_string(&value)?)
+    let op = value["op"].as_str().unwrap_or_default().to_owned();
+    Ok((op, serde_json::to_string(&value)?))
 }
 
 /// Why a socket ended.
@@ -723,6 +730,8 @@ pub struct NativeTransport {
     host: Option<crate::host::HostLink>,
     /// What this connection has carried, when the socket is the client's.
     meter: Arc<SocketMeter>,
+    /// What every connection of the client has, by the kind of message.
+    traffic: Arc<TrafficMeter>,
     open: Arc<std::sync::atomic::AtomicBool>,
     read_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -753,6 +762,7 @@ impl NativeTransport {
             write: Arc::new(Mutex::new(None)),
             host: None,
             meter: Arc::default(),
+            traffic: Arc::default(),
             open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             read_task: std::sync::Mutex::new(None),
         }
@@ -766,25 +776,28 @@ impl NativeTransport {
     /// Connect the way `options` say: over the host's socket when they name
     /// one ([`ClientOptions::with_host_sockets`]), over this client's own
     /// otherwise. A build without the `native-socket` feature has no socket
-    /// of its own, and connects only through a host.
+    /// of its own, and connects only through a host. What goes over it is
+    /// counted in `traffic`.
     pub(crate) async fn connect_for(
         options: &ClientOptions,
         uri: &str,
+        traffic: &Arc<TrafficMeter>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
         if let Some(sockets) = &options.host_sockets {
-            let (link, rx) = sockets.connect(uri, options.max_message_size).await?;
+            let (link, rx) = sockets.connect(uri, options.max_message_size, traffic.clone()).await?;
             let transport = NativeTransport {
                 #[cfg(feature = "native-socket")]
                 write: Arc::new(Mutex::new(None)),
                 open: link.open_flag(),
                 host: Some(link),
                 meter: Arc::default(),
+                traffic: traffic.clone(),
                 read_task: std::sync::Mutex::new(None),
             };
             return Ok((transport, rx));
         }
         #[cfg(feature = "native-socket")]
-        return Self::connect_socket(uri, options.max_message_size, options.compression).await;
+        return Self::connect_socket(uri, options.max_message_size, options.compression, traffic.clone()).await;
         #[cfg(not(feature = "native-socket"))]
         return Err(ClientError::NotConnected);
     }
@@ -807,7 +820,7 @@ impl NativeTransport {
         uri: &str,
         max_message_size: usize,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
-        Self::connect_socket(uri, max_message_size, true).await
+        Self::connect_socket(uri, max_message_size, true, Arc::default()).await
     }
 
     /// Open this client's own socket. With `compression`, the server is
@@ -817,6 +830,7 @@ impl NativeTransport {
         uri: &str,
         max_message_size: usize,
         compression: bool,
+        traffic: Arc<TrafficMeter>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
         use crate::ws::{Event, ReadError, Text};
 
@@ -830,6 +844,7 @@ impl NativeTransport {
         let (tx, rx) = mpsc::unbounded_channel();
         let write = Arc::new(Mutex::new(Some(writer)));
         let answering = write.clone();
+        let counts = traffic.clone();
 
         // Spawn a task to read incoming messages. Selecting on `tx.closed()`
         // exits promptly if the receiver drops.
@@ -850,9 +865,9 @@ impl NativeTransport {
                         // again before the next read.
                         let frames = match text {
                             Text::Owned(text) => {
-                                crate::frames::read_shared_text_frame(Arc::new(text))
+                                crate::frames::take_shared_text_frame(Arc::new(text), &counts)
                             }
-                            Text::Lent(text) => crate::frames::read_borrowed_text_frame(text),
+                            Text::Lent(text) => crate::frames::take_borrowed_text_frame(text, &counts),
                         };
                         for incoming in frames {
                             if tx.send(incoming).is_err() {
@@ -897,6 +912,7 @@ impl NativeTransport {
                 write,
                 host: None,
                 meter,
+                traffic,
                 open,
                 read_task: std::sync::Mutex::new(Some(read_handle)),
             },
@@ -905,14 +921,8 @@ impl NativeTransport {
     }
 }
 
-impl Transport for NativeTransport {
-    async fn send(&self, msg: ClientMessage) -> Result<()> {
-        let id = instant_core::utils::id::uuid_v4();
-        self.send_with_id(&id, msg).await
-    }
-
-    async fn send_with_id(&self, id: &str, msg: ClientMessage) -> Result<()> {
-        let json = frame_with_id(id, &msg)?;
+impl NativeTransport {
+    async fn send_text(&self, json: String) -> Result<()> {
         if let Some(host) = &self.host {
             return host.send_text(json);
         }
@@ -927,6 +937,21 @@ impl Transport for NativeTransport {
         #[cfg(not(feature = "native-socket"))]
         drop(json);
         Err(ClientError::NotConnected)
+    }
+}
+
+impl Transport for NativeTransport {
+    async fn send(&self, msg: ClientMessage) -> Result<()> {
+        let id = instant_core::utils::id::uuid_v4();
+        self.send_with_id(&id, msg).await
+    }
+
+    async fn send_with_id(&self, id: &str, msg: ClientMessage) -> Result<()> {
+        let (op, json) = op_and_frame(id, &msg)?;
+        let bytes = json.len();
+        self.send_text(json).await?;
+        self.traffic.sent(&op, bytes);
+        Ok(())
     }
 
     fn is_open(&self) -> bool {

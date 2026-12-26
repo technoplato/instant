@@ -1669,6 +1669,8 @@ pub struct Reactor {
     options: ClientOptions,
     /// What the socket has done lately (last frame, sockets opened, last error).
     link: Arc<std::sync::Mutex<LinkStats>>,
+    /// What every connection has carried ([`Reactor::traffic`]).
+    traffic: Arc<crate::traffic::TrafficMeter>,
 }
 
 /// What one connection needs from the reactor, borrowed for its lifetime.
@@ -1745,6 +1747,7 @@ impl Reactor {
             route_tx: watch::channel(Route { there: true, renewals: 0 }).0,
             options,
             link: Arc::new(std::sync::Mutex::new(LinkStats::default())),
+            traffic: Arc::default(),
         }
     }
 
@@ -1775,6 +1778,7 @@ impl Reactor {
         let outgoing_tx = self.outgoing_tx.clone();
         let options = self.options.clone();
         let link = self.link.clone();
+        let traffic = self.traffic.clone();
         let ear = self.ear.clone();
         let mut online = self.online_tx.subscribe();
         let mut route = self.route_tx.subscribe();
@@ -1851,7 +1855,7 @@ impl Reactor {
                 again = true;
                 let connect = tokio::time::timeout(
                     options.connect_timeout,
-                    NativeTransport::connect_for(&options, &config.ws_uri),
+                    NativeTransport::connect_for(&options, &config.ws_uri, &traffic),
                 );
                 let end = tokio::select! {
                     connected = connect => match connected {
@@ -3162,6 +3166,13 @@ impl Reactor {
     /// `socket` of [`Reactor::liveness`], read without waiting for anything.
     pub fn socket_totals(&self) -> crate::connection::SocketTotals {
         self.link.lock().map(|link| link.carried()).unwrap_or_default()
+    }
+
+    /// What went over the wire by the kind of message and by the question,
+    /// over every connection and whoever owned its socket. Read without
+    /// waiting for anything.
+    pub fn traffic(&self) -> crate::traffic::Traffic {
+        self.traffic.counts().clone()
     }
 
     /// What the socket and each query have done lately.

@@ -29,10 +29,10 @@
 
 mod support;
 
-use instant_client::durable::{Durability, Durable, DurableOptions};
+use instant_client::durable::{Durability, Durable, DurableOptions, Written};
 use instant_client::persist::device::Scope;
 use instant_client::persist::page::{Order, Page};
-use instant_client::persist::{migrate_from_swift_sqlite, SwiftMigration};
+use instant_client::persist::{self, migrate_from_swift_sqlite, SwiftMigration, PAGE_SIZE};
 use instant_client::{ClientOptions, ConnectionConfig, ConnectionStatus, QueryState, Reactor};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -562,6 +562,88 @@ async fn a_saves_whole_life_is_a_few_pages() {
     assert!(a_save("outbox") <= PAGES_OF_A_SAVE, "{:.2} pages of waiting writes", a_save("outbox"));
     // And one for the row the server took, at the end of its table.
     assert!(all <= PAGES_OF_A_SAVE + 2.0, "{all:.2} pages in all");
+}
+
+/// What SQLite puts into a log for a page of a store: the page, and 24 bytes
+/// that say which it is.
+const A_LOGGED_PAGE: u64 = 24 + PAGE_SIZE as u64;
+
+/// Whoever asks what wrote so much is told by the name of the function that
+/// did, and what is told is what went into the log.
+#[tokio::test]
+async fn what_each_kind_of_work_wrote_is_told_by_the_name_of_its_function() {
+    async fn keeps(durable: &Durable) {
+        let user = "u".repeat(30_000);
+        durable.run(move |tx| tx.save_user(Some(&user))).await.expect("kept");
+    }
+    async fn gives_up(durable: &Durable) {
+        let given_up = durable.run(|tx| {
+            tx.save_user(Some("nobody"))?;
+            Err::<(), _>(persist::Error::Invariant("not after all".to_string()))
+        });
+        given_up.await.expect_err("it is undone");
+    }
+    fn begins(durable: &Durable) -> impl std::future::Future<Output = instant_client::Result<()>> {
+        durable.begin(|tx| tx.save_fence("notes", "n"))
+    }
+    fn sends(durable: &Durable) {
+        durable.submit("forget a fence", |tx| tx.remove_fence("lines"));
+    }
+
+    let _alone = disk::alone();
+    let path = temp_dir("by-name").join("store.sqlite");
+    let durable = Durable::open(&path, DurableOptions::default()).expect("open the store");
+    let opened = durable.written();
+    assert_eq!(opened.keys().collect::<Vec<_>>(), ["open"]);
+    assert!(opened["open"].pages > 0, "its tables are made");
+
+    let before = disk::written();
+    keeps(&durable).await;
+    gives_up(&durable).await;
+    // These wait together, and share a transaction. Who only reads writes
+    // nothing, and is not among them.
+    let (go_on, waits) = std::sync::mpsc::channel::<()>();
+    let reads = durable.begin_read(move |_| Ok(waits.recv().is_ok()));
+    let begun = begins(&durable);
+    sends(&durable);
+    sends(&durable);
+    go_on.send(()).expect("the store waits");
+    assert!(reads.await.expect("read"));
+    begun.await.expect("kept");
+    durable.vacuum().await.expect("written again");
+
+    let written = durable.written();
+    assert_eq!(written.keys().collect::<Vec<_>>(), ["begins+sends", "gives_up", "keeps", "open", "vacuum"]);
+    assert_eq!(written["open"], opened["open"]);
+    assert_eq!(written["gives_up"], Written { transactions: 1, pages: 0 });
+    for (work, pages) in [("keeps", 8), ("begins+sends", 1), ("vacuum", 8)] {
+        let of_this = written[work];
+        assert!(of_this.transactions == 1 && of_this.pages >= pages, "{work}: {of_this:?}");
+    }
+    let pages = written.values().map(|of_this| of_this.pages).sum::<u64>() - opened["open"].pages;
+    assert_eq!(disk::written().since(&before).log, pages * A_LOGGED_PAGE, "{written:?}");
+}
+
+/// A host that counts what its files are written has a layer of its own, and
+/// names it. One that SQLite does not know is no reason not to open.
+#[tokio::test]
+async fn a_store_goes_through_the_file_layer_its_host_names() {
+    // The one that counts is SQLite's own in this process from here on, and
+    // the system's is there under its name.
+    let _alone = disk::alone();
+    let dir = temp_dir("by-its-hosts-layer");
+    let mut counted = Vec::new();
+    for vfs in [None, Some("counting"), Some("unix"), Some("nobody's")] {
+        let path = dir.join(format!("{}.sqlite", vfs.unwrap_or("its own")));
+        let before = disk::written();
+        let options = DurableOptions { vfs: vfs.map(str::to_string), ..DurableOptions::default() };
+        let durable = Durable::open(&path, options).expect("it opens all the same");
+        durable.run(|tx| tx.save_user(Some("somebody"))).await.expect("kept");
+        durable.close().await;
+        assert!(path.exists(), "{vfs:?}");
+        counted.push((vfs, disk::written().since(&before).total() > 0));
+    }
+    assert_eq!(counted, [(None, true), (Some("counting"), true), (Some("unix"), false), (Some("nobody's"), true)]);
 }
 
 /// The attributes a real store's screens read a page by, one to a line of

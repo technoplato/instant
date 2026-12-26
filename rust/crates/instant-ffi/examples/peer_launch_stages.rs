@@ -132,6 +132,7 @@ fn main() {
                 local_answers: false,
                 declared_attrs: None,
                 retire_superseded_refusals: false,
+                sqlite_vfs: None,
             };
             let mut marks = vec![Instant::now()];
             let store = FfiStore::open(options, Arc::new(Quiet)).expect("open");

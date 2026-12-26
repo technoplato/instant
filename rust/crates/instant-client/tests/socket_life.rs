@@ -18,8 +18,10 @@ mod support;
 
 use futures_util::StreamExt;
 use instant_client::reactor::ConnectionStatus;
-use instant_client::{ClientOptions, ConnectionConfig, ConnectionEvent, InstantAsync, Reactor};
+use instant_client::{Carried, ClientOptions, ConnectionConfig, ConnectionEvent, InstantAsync, Reactor};
+use instant_core::instatx::tx;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use support::*;
 
@@ -160,6 +162,44 @@ async fn t04_forced_reconnect_asks_for_each_subscription_once() {
     if let Some(v) = after {
         assert_eq!(row_ids(&v, "todos"), vec!["t1"], "the subscriber was told its row is gone");
     }
+}
+
+/// What the client says of its traffic is what the server saw: the same
+/// messages by their kind, over both connections, and every byte of their
+/// text, which is what the client's socket counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_traffic_is_what_the_server_saw_over_every_connection() {
+    let mock = Mock::start(Opts::default()).await;
+    mock.put("todos", "t1", json!({"title": "a"}));
+    let client = connect(&mock).await;
+    let page = json!({"todos": {"$": {"limit": 5, "where": {"title": "a"}}}});
+    let mut s = client.subscribe(&page).await;
+    next_within(&mut s, 5000).await.expect("first result");
+    let write = tx("todos", "t2").update(instant_core::value::Value::from(json!({"title": "a"})));
+    client.transact_chunks(std::slice::from_ref(&write)).await.expect("the write is taken");
+    mock.send(Ctl::Refresh { only: vec![] });
+    let answers = || client.reactor().traffic().answers["todos/5[title]"].messages;
+    wait_until(3000, || answers() == 2).await.expect("a first answer and a refresh");
+    client.change_current_user(None).await.expect("reconnect");
+    wait_until(3000, || answers() == 3).await.expect("the first answer on the second connection");
+
+    let traffic = client.reactor().traffic();
+    let mut heard = BTreeMap::<String, u64>::new();
+    for (_, frame) in mock.conns().iter().flat_map(|c| &c.frames) {
+        *heard.entry(frame["op"].as_str().unwrap().to_owned()).or_default() += 1;
+    }
+    let messages = |counts: &BTreeMap<String, Carried>| {
+        counts.iter().map(|(op, carried)| (op.clone(), carried.messages)).collect::<Vec<_>>()
+    };
+    assert_eq!(messages(&traffic.sent), heard.into_iter().collect::<Vec<_>>());
+    let came = [("add-query-ok", 2), ("init-ok", 2), ("refresh-ok", 1), ("transact-ok", 1)];
+    assert_eq!(messages(&traffic.received), came.map(|(op, n)| (op.to_owned(), n)));
+
+    let bytes =
+        |counts: &BTreeMap<String, Carried>| counts.values().map(|carried| carried.bytes).sum::<u64>();
+    let socket = client.liveness().await.socket;
+    assert_eq!(bytes(&traffic.sent), socket.text_bytes_out);
+    assert_eq!(bytes(&traffic.received), socket.text_bytes_in);
 }
 
 /// A refused init (a bad or revoked admin token) is an answer, not a timeout:

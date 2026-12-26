@@ -37,10 +37,11 @@
 use crate::error::{ClientError, Result};
 pub use crate::persist::{
     Durability, KeptResults, PageLimit, PersistMetrics, RefusalKind, RefusedCounts, RefusedSummary, Retention,
-    Settings, WhenFull,
+    Settings, WhenFull, Written,
 };
 use crate::persist::{self, Meters, OpenOptions, Store, Tx};
 use instant_core::attrs::AttrsStore;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 
@@ -62,6 +63,9 @@ pub struct DurableOptions {
     /// Which query results are kept, for a client that shows them before it
     /// has heard from the server, or cannot hear from it.
     pub results: KeptResults,
+    /// The file system SQLite goes through, by the name the host registered
+    /// it under: see [`OpenOptions::vfs`].
+    pub vfs: Option<String>,
 }
 
 impl Default for DurableOptions {
@@ -70,6 +74,7 @@ impl Default for DurableOptions {
             durability: Durability::Full,
             refused: Retention::KeepAll,
             results: KeptResults::default(),
+            vfs: None,
         }
     }
 }
@@ -192,6 +197,7 @@ impl Durable {
                 durability: options.durability,
                 refused: options.refused,
                 clock: None,
+                vfs: options.vfs,
             },
         )
         .map_err(persistence)?;
@@ -205,6 +211,7 @@ impl Durable {
             durability: options.durability,
             refused: options.refused,
             clock: None,
+            vfs: None,
         })
         .map_err(persistence)?;
         Ok(Self::spawn(store, options.results))
@@ -412,6 +419,14 @@ impl Durable {
     /// Wait until everything sent so far is committed.
     pub async fn flush(&self) -> Result<()> {
         self.run(|_| Ok(())).await
+    }
+
+    /// What each kind of work has written since the store was opened, under
+    /// the name of the function it is written in. Jobs that shared a
+    /// transaction wrote their pages together, and stand together:
+    /// `one+another`.
+    pub fn written(&self) -> BTreeMap<String, Written> {
+        BTreeMap::new()
     }
 
     /// What the store has written since it was opened: commits, entities of

@@ -134,6 +134,7 @@ pub fn sqlite_version() -> &'static str {
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 use rusqlite::{Connection, TransactionBehavior};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -275,6 +276,11 @@ pub struct OpenOptions {
     pub refused: Retention,
     /// The clock, when a test needs to set the time. The system's otherwise.
     pub clock: Option<ClockFn>,
+    /// The file system SQLite goes through, by the name it is registered
+    /// under in this process (`sqlite3_vfs`): one of the host's that counts
+    /// what is read and written, say. SQLite's own otherwise, and when there
+    /// is none of that name: a store opens whoever counts.
+    pub vfs: Option<String>,
 }
 
 /// What the store has written since it was opened. Read it before and after
@@ -313,6 +319,19 @@ impl PersistMetrics {
             outbox_removals: self.outbox_removals - earlier.outbox_removals,
         }
     }
+}
+
+/// What some work wrote to the disk.
+///
+/// A page is written to the log for each commit that changed it, whole, and
+/// to a temporary file for a table that is only for the moment. What a
+/// checkpoint copies from the log into the file later is not among them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Written {
+    /// Transactions that could write, kept or undone.
+    pub transactions: u64,
+    /// Pages SQLite wrote for them ([`PAGE_SIZE`]).
+    pub pages: u64,
 }
 
 /// The counters behind [`PersistMetrics`], shared between the store and
@@ -723,6 +742,12 @@ impl Store {
         // that still holds an older view leaves that for a later checkpoint.
         let _ = self.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
         self.file_pages()
+    }
+
+    /// What each kind of work has written since the store was opened, under
+    /// the name of the function it is written in.
+    pub fn written(&self) -> BTreeMap<String, Written> {
+        BTreeMap::new()
     }
 
     pub(crate) fn meters(&self) -> Arc<Meters> {

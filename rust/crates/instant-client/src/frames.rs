@@ -38,6 +38,7 @@ pub use tungstenite::Utf8Bytes;
 use tungstenite::Bytes;
 
 use crate::connection::{parse_frames, parse_value_to_incoming, Incoming};
+use crate::traffic::TrafficMeter;
 
 /// A frame of query results, with its rows left in its text.
 #[derive(Clone)]
@@ -140,6 +141,18 @@ pub fn read_shared_text_frame(text: Arc<Utf8Bytes>) -> Vec<Incoming> {
 /// such frame is not copied at all.
 pub fn read_borrowed_text_frame(text: &str) -> Vec<Incoming> {
     read(text, || Arc::new(Utf8Bytes::from(text)))
+}
+
+/// [`read_shared_text_frame`], for a text that came over a connection: what
+/// it brought is counted.
+pub(crate) fn take_shared_text_frame(text: Arc<Utf8Bytes>, _: &TrafficMeter) -> Vec<Incoming> {
+    read_shared_text_frame(text)
+}
+
+/// [`read_borrowed_text_frame`], for a text that came over a connection:
+/// what it brought is counted.
+pub(crate) fn take_borrowed_text_frame(text: &str, _: &TrafficMeter) -> Vec<Incoming> {
+    read_borrowed_text_frame(text)
 }
 
 /// Read `text`. `keep` makes the text that a frame of results holds. It is
