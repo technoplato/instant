@@ -319,6 +319,29 @@ async fn a_row_that_lost_its_only_link_is_shown_until_the_server_speaks() {
     }
 }
 
+/// Note 2 is pinned to nothing, and another question is told of it. Its own
+/// row says as of when that is so. The list, which hears each frame, shows it
+/// until one is as new: the server had it to tell by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_nobody_links_to_is_shown_until_a_frame_is_as_new() {
+    let question = by_their_place(json!({"pinnedTo": {"$isNull": true}}));
+    let list = listing(&question, Scope::of("notes"), None);
+    let device = Device::new().await;
+    device.answered(&question, mine_say_now(&[1]), 5).await;
+    device.goes_on(vec![], 6).await;
+    device.lists(&list, &question, &[1], "at first").await;
+    device.told().await;
+
+    device.answered(&every(), mine_say_now(&[1, 2]), 8).await;
+    device.closes(&every()).await;
+    assert_eq!(device.told().await, Some(vec![2]));
+    device.lists(&list, &question, &[1, 2], "it is newer than the last frame").await;
+    device.goes_on(vec![], 7).await;
+    device.lists(&list, &question, &[1, 2], "it is newer than this one, too").await;
+    device.goes_on(vec![], 8).await;
+    device.lists(&list, &question, &[1], "the server had it to tell, and did not").await;
+}
+
 /// What a device does to a note or a board.
 #[derive(Clone, Debug)]
 pub(super) enum News {

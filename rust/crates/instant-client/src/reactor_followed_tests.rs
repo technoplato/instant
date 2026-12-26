@@ -20,6 +20,7 @@ use super::unsaid_tests::{boards_with, by_their_place, list_of_now, listing, min
 use super::unsaid_tests::{notes_and_boards, now, say, under_boards, News, ME, THEM};
 use crate::connection::{ClientOptions, NativeTransport, ServerFrame};
 use crate::persist::device::Scope;
+use crate::persist::page::Pred;
 use crate::persist::KeptResults;
 use crate::protocol::ServerMessage;
 use crate::reactor::followed::{self, Join, Joined, ListChange, ListWord, ListsTold, SavedRow};
@@ -1907,6 +1908,43 @@ async fn a_row_beside_a_list_goes_when_the_lists_count_has_passed_it() {
         assert_eq!(kept.server.device.told().await.as_deref(), Some(told), "joined: {is_joined}");
         kept.server.device.lists(&list, &now(), shown, "its count has passed it").await;
     }
+}
+
+/// The list had come to 20. The next session's server is behind that, and
+/// answers it whole as of 12. From then on its numbers count: note 2, whose
+/// text is gone as of 14, is shown until the list's questions stand as of 15.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_goes_on_by_the_numbers_of_the_server_that_answered_it() {
+    let without_a_text = |n: u32| says(&note(n), vec![("notes/owner", json!(ME)), ("notes/at", json!(n))]);
+    let question = by_their_place(json!({"and": [{"owner": ME}, {"text": {"$isNull": true}}]}));
+    let (hash, no_text) = (query_hash(&question), Pred::Null { attr: "notes/text".to_string(), one: true });
+    let list = listing(&question, my_notes(), Some(no_text));
+    let mut server = Server::new().await;
+    server.opens_a_session().await;
+    server.opens(&mine(), say(&[(2, ME, "a text")])).await;
+    server.closes(&mine()).await;
+    let mut kept = Kept::opens_list(server, question.clone(), false).await;
+    kept.server.answers(&question, answer(vec![without_a_text(1)], None)).await;
+    kept.is_done().await;
+    kept.stands_by_as_of(&hash, 20).await;
+    assert_eq!(kept.upto_of(&hash).await, Some(20));
+
+    kept.server.upto = 10;
+    kept.last_heard().await;
+    kept.server.answers(&since(1), answer(vec![], None)).await;
+    kept.reactor.ask_whole(&hash).await;
+    kept.server.answers(&question, answer(vec![without_a_text(1)], None)).await;
+    kept.is_done().await;
+    kept.reactor.stand_by(&hash).await;
+    kept.reactor.is_current(&hash, 2).await;
+    kept.is_done().await;
+    kept.server.upto = 13;
+    kept.server.opens(&one(2), answer(vec![without_a_text(2)], None)).await;
+    kept.server.closes(&one(2)).await;
+    kept.server.device.lists(&list, &question, &[1, 2], "nobody said more of it").await;
+
+    kept.goes_on(15).await;
+    kept.server.device.lists(&list, &question, &[1], "the server had it to tell, and did not").await;
 }
 
 /// The host counts its list, and there is more to come that it knew nothing of
