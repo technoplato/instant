@@ -138,6 +138,7 @@ pub use device_rt::DeviceChanged;
 /// file.
 #[path = "reactor_askings.rs"]
 mod askings;
+pub(crate) use askings::is_the_number_of_an_asking;
 use askings::{asks_later, send, Askings, GivenUp, Named};
 
 /// A question asked for one answer. In its own file.

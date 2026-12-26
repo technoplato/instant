@@ -25,6 +25,7 @@
 
 use std::cell::LazyCell;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -38,7 +39,7 @@ pub use tungstenite::Utf8Bytes;
 use tungstenite::Bytes;
 
 use crate::connection::{parse_frames, parse_value_to_incoming, Incoming};
-use crate::traffic::TrafficMeter;
+use crate::traffic::{Traffic, TrafficMeter};
 
 /// A frame of query results, with its rows left in its text.
 #[derive(Clone)]
@@ -94,6 +95,8 @@ pub struct Computation {
     /// The computation's keys, for a diagnostic; `None` when it was not an
     /// object at all.
     pub keys: Option<Vec<String>>,
+    /// Where the first of them lies in the frame's text.
+    pub(crate) begins: Option<usize>,
     /// Every part of the computation this reader does not read itself
     /// (`instaql-delta` and whatever a later server adds), as it arrived.
     pub rest: Map<String, Value>,
@@ -133,31 +136,32 @@ pub fn text_held_by<T: AsRef<[u8]> + Send + 'static>(owner: T) -> Option<Utf8Byt
 /// [`read_text_frame`], for a text that somebody else holds too: a frame of
 /// results holds this very text with them, and nothing is copied.
 pub fn read_shared_text_frame(text: Arc<Utf8Bytes>) -> Vec<Incoming> {
-    read(&text, || text.clone())
+    read(&text, None, || text.clone())
 }
 
 /// [`read_text_frame`], for a text that is only lent: it is read where it
 /// lies, and a frame of results keeps a copy of its own. A text with no
 /// such frame is not copied at all.
 pub fn read_borrowed_text_frame(text: &str) -> Vec<Incoming> {
-    read(text, || Arc::new(Utf8Bytes::from(text)))
+    read(text, None, || Arc::new(Utf8Bytes::from(text)))
 }
 
 /// [`read_shared_text_frame`], for a text that came over a connection: what
 /// it brought is counted.
-pub(crate) fn take_shared_text_frame(text: Arc<Utf8Bytes>, _: &TrafficMeter) -> Vec<Incoming> {
-    read_shared_text_frame(text)
+pub(crate) fn take_shared_text_frame(text: Arc<Utf8Bytes>, meter: &TrafficMeter) -> Vec<Incoming> {
+    read(&text, Some(meter), || text.clone())
 }
 
 /// [`read_borrowed_text_frame`], for a text that came over a connection:
 /// what it brought is counted.
-pub(crate) fn take_borrowed_text_frame(text: &str, _: &TrafficMeter) -> Vec<Incoming> {
-    read_borrowed_text_frame(text)
+pub(crate) fn take_borrowed_text_frame(text: &str, meter: &TrafficMeter) -> Vec<Incoming> {
+    read(text, Some(meter), || Arc::new(Utf8Bytes::from(text)))
 }
 
-/// Read `text`. `keep` makes the text that a frame of results holds. It is
-/// asked once at the most, and only for a text with such a frame in it.
-fn read(text: &str, keep: impl FnOnce() -> Arc<Utf8Bytes>) -> Vec<Incoming> {
+/// Read `text`, and count what it brings in `meter`. `keep` makes the text
+/// that a frame of results holds. It is asked once at the most, and only for
+/// a text with such a frame in it.
+fn read(text: &str, meter: Option<&TrafficMeter>, keep: impl FnOnce() -> Arc<Utf8Bytes>) -> Vec<Incoming> {
     // An offset into the text is 32 bits. A longer frame is read the old way.
     if text.len() > u32::MAX as usize {
         return parse_frames(text);
@@ -167,6 +171,9 @@ fn read(text: &str, keep: impl FnOnce() -> Arc<Utf8Bytes>) -> Vec<Incoming> {
         match Top(text).deserialize(&mut de).and_then(|top| de.end().map(|()| top)) {
             Ok(top) => top,
             Err(e) => {
+                if let Some(meter) = meter {
+                    meter.counts().received(Traffic::UNREAD, text.len());
+                }
                 return vec![Incoming::UnparsedFrame {
                     error: e.to_string(),
                     op: None,
@@ -177,11 +184,14 @@ fn read(text: &str, keep: impl FnOnce() -> Arc<Utf8Bytes>) -> Vec<Incoming> {
         }
     };
     let parts = match top {
-        TopIs::Other(value) => return vec![parse_value_to_incoming(value)],
         TopIs::Batch(items) if items.is_empty() => return vec![Incoming::Alive],
         TopIs::Batch(items) => items,
         TopIs::Frame(parts) => vec![ItemIs::Frame(parts)],
+        TopIs::Other(value) => vec![ItemIs::Other(value)],
     };
+    if let Some(meter) = meter {
+        count(text, &parts, &mut meter.counts());
+    }
 
     // The text the frames of results hold, made for the first of them.
     let kept = LazyCell::new(keep);
@@ -206,9 +216,58 @@ fn read(text: &str, keep: impl FnOnce() -> Arc<Utf8Bytes>) -> Vec<Incoming> {
     out
 }
 
+/// Count the messages that `text` holds, each with its own bytes. What stands
+/// around those of a batch goes with the first, so that together they are the
+/// text.
+fn count(text: &str, items: &[ItemIs], traffic: &mut Traffic) {
+    // From the last to the first: an object ends before the next begins.
+    let (mut left, mut next) = (text.len(), text.len());
+    for (place, item) in items.iter().enumerate().rev() {
+        let parts = match item {
+            ItemIs::Frame(parts) => Some(parts),
+            ItemIs::Other(_) => None,
+        };
+        let lies = parts.and_then(|parts| object_at(text, parts.begins?, next));
+        let own = lies.as_ref().map_or(0, Range::len);
+        let bytes = if place == 0 { left } else { own };
+        left = left.saturating_sub(own);
+        traffic.received(parts.and_then(FrameParts::op).unwrap_or(Traffic::UNREAD), bytes);
+        let (Some(parts), Some(lies)) = (parts, lies) else { continue };
+        next = lies.start;
+        match parts.op() {
+            Some("add-query-ok" | "add-query-exists") => {
+                traffic.answered(parts.rest.get("q").unwrap_or(&Value::Null), bytes)
+            }
+            Some("refresh-ok") => {
+                let mut next = parts.after_computations.unwrap_or(lies.end - 1);
+                for computation in parts.computations.iter().flatten().rev() {
+                    let lies = computation.begins.and_then(|begins| object_at(text, begins, next));
+                    let Some(lies) = lies else { continue };
+                    traffic.answered(computation.query.as_ref().unwrap_or(&Value::Null), lies.len());
+                    next = lies.start;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where an object of `text` lies whose first key lies at `begins`, when what
+/// comes after it lies at `next`: no other brace stands between its own and
+/// that key, or between its end and what comes after.
+fn object_at(text: &str, begins: usize, next: usize) -> Option<Range<usize>> {
+    let start = text.get(..begins)?.rfind('{')?;
+    let last = text.get(start..next)?.rfind('}')?;
+    Some(start..start + last + 1)
+}
+
 /// One object of a text frame, as the walk left it.
 #[derive(Default)]
 struct FrameParts {
+    /// Where its first key lies in the text.
+    begins: Option<usize>,
+    /// Where the key after `computations` does.
+    after_computations: Option<usize>,
     /// Every key the walk does not read specially, as a tree.
     rest: Map<String, Value>,
     /// `computations`, when the key was there.
@@ -239,6 +298,10 @@ fn optional_text(rest: &Map<String, Value>, key: &str) -> Option<String> {
 }
 
 impl FrameParts {
+    fn op(&self) -> Option<&str> {
+        self.rest.get("op").and_then(Value::as_str)
+    }
+
     /// The frame as the reactor takes it. `None` when this reader is not
     /// sure of the frame and the old reader must read it. `text` is asked
     /// for the frame's text only when the frame holds results.
@@ -391,8 +454,12 @@ impl<'de> Visitor<'de> for Item<'_> {
 
 fn read_frame<'de, A: MapAccess<'de>>(text: &str, mut map: A) -> Result<FrameParts, A::Error> {
     let mut parts = FrameParts::default();
-    while let Some(key) = map.next_key_seed(KeyOf(&["computations", "result"]))? {
-        match key {
+    while let Some(Key { is, lies_at }) = map.next_key_seed(KeyOf(&["computations", "result"], text))? {
+        parts.begins = parts.begins.or(lies_at);
+        if parts.computations.is_some() {
+            parts.after_computations = parts.after_computations.or(lies_at);
+        }
+        match is {
             KeyIs::Known("computations") => {
                 parts.unsure |= parts.computations.is_some();
                 parts.computations = Some(map.next_value_seed(Computations(text))?);
@@ -420,29 +487,41 @@ enum KeyIs {
     Other(String),
 }
 
-/// A map key: one of a few the reader knows (no copy), or any other.
-struct KeyOf(&'static [&'static str]);
+struct Key {
+    is: KeyIs,
+    /// Where in the text. A key that is written with an escape is read out of
+    /// a buffer, and not where it lies.
+    lies_at: Option<usize>,
+}
 
-impl<'de> DeserializeSeed<'de> for KeyOf {
-    type Value = KeyIs;
+/// A key of an object in this text: one of a few the reader knows (no copy),
+/// or any other.
+struct KeyOf<'t>(&'static [&'static str], &'t str);
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<KeyIs, D::Error> {
+impl<'de> DeserializeSeed<'de> for KeyOf<'_> {
+    type Value = Key;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Key, D::Error> {
         deserializer.deserialize_str(self)
     }
 }
 
-impl<'de> Visitor<'de> for KeyOf {
-    type Value = KeyIs;
+impl<'de> Visitor<'de> for KeyOf<'_> {
+    type Value = Key;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a key")
     }
 
-    fn visit_str<E: de::Error>(self, key: &str) -> Result<KeyIs, E> {
-        Ok(match self.0.iter().copied().find(|known| *known == key) {
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Key, E> {
+        let KeyOf(known, text) = self;
+        let is = match known.iter().copied().find(|known| *known == key) {
             Some(known) => KeyIs::Known(known),
             None => KeyIs::Other(key.to_string()),
-        })
+        };
+        // Only addresses are compared; nothing is read through them.
+        let lies_at = (key.as_ptr() as usize).checked_sub(text.as_ptr() as usize);
+        Ok(Key { is, lies_at: lies_at.filter(|at| *at < text.len()) })
     }
 }
 
@@ -581,7 +660,9 @@ impl<'de> Visitor<'de> for OneComputation<'_> {
             keys: Some(Vec::new()),
             ..Computation::default()
         };
-        while let Some(key) = map.next_key_seed(KeyOf(&["instaql-query", "instaql-result", "version"]))? {
+        let known = &["instaql-query", "instaql-result", "version"];
+        while let Some(Key { is: key, lies_at }) = map.next_key_seed(KeyOf(known, self.0))? {
+            computation.begins = computation.begins.or(lies_at);
             let name = match &key {
                 KeyIs::Known(known) => (*known).to_string(),
                 KeyIs::Other(other) => other.clone(),
@@ -844,7 +925,7 @@ mod tests {
             Arc::new(Utf8Bytes::from(""))
         };
         let other = r#"[{"op":"transact-ok","tx-id":1},{"op":"refresh-presence","room-id":"r","data":{}}]"#;
-        assert_eq!(read(other, keep).len(), 2);
+        assert_eq!(read(other, None, keep).len(), 2);
         assert_eq!(copies.get(), 0, "no frame of results, and still a copy");
     }
 

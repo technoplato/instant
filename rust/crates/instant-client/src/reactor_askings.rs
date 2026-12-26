@@ -90,6 +90,12 @@ pub(super) struct Named {
     pub(super) is_last: bool,
 }
 
+/// Whether this part of a text is there for the number of its asking alone,
+/// and is no part of the question.
+pub(crate) fn is_the_number_of_an_asking(name: &str, part: &Value) -> bool {
+    name == RULE_PARAMS && part.as_object().is_some_and(|rules| rules.len() == 1 && rules.contains_key(ASKED_AGAIN))
+}
+
 /// `question` as the asking of this number says it.
 fn text_of(mut question: Value, number: usize) -> Value {
     if number > 0 {

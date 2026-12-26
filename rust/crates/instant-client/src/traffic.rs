@@ -15,8 +15,10 @@
 //! A question stands here by its shape ([`shape_of`]), and never by a value
 //! that is in it: counts go into logs, and nobody's id belongs there.
 
+use crate::counts::under;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::sync::{Mutex, MutexGuard};
 
 /// Some messages, and the bytes of their text.
@@ -47,13 +49,19 @@ impl Traffic {
     pub(crate) const UNREAD: &'static str = "unread";
 
     pub(crate) fn received(&mut self, op: &str, bytes: usize) {
-        let _ = (op, bytes);
+        count(&mut self.received, op, bytes);
     }
 
     /// An answer to `question` took these of the bytes that came in.
     pub(crate) fn answered(&mut self, question: &Value, bytes: usize) {
-        let _ = (question, bytes);
+        count(&mut self.answers, &shape_of(question), bytes);
     }
+}
+
+fn count(counts: &mut BTreeMap<String, Carried>, name: &str, bytes: usize) {
+    let carried = under(counts, name);
+    carried.messages += 1;
+    carried.bytes += bytes as u64;
 }
 
 /// The count, which the transports add to and anybody reads.
@@ -68,7 +76,7 @@ impl TrafficMeter {
 
     /// A message of this client's went out.
     pub(crate) fn sent(&self, op: &str, bytes: usize) {
-        let _ = (op, bytes);
+        count(&mut self.counts().sent, op, bytes);
     }
 }
 
@@ -77,8 +85,54 @@ impl TrafficMeter {
 /// it compares. `notes/64[board]` is a page of sixty-four notes of one board.
 /// What is no question is `unknown`.
 pub fn shape_of(question: &Value) -> String {
-    let _ = question;
-    String::new()
+    let mut parts: Vec<_> = question
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, part)| !crate::reactor::is_the_number_of_an_asking(name, part))
+        .collect();
+    parts.sort_unstable_by_key(|(name, _)| name.as_str());
+    let mut shape = String::new();
+    for (name, part) in parts {
+        if !shape.is_empty() {
+            shape.push('+');
+        }
+        shape.push_str(name);
+        let Some(options) = part.get("$").and_then(Value::as_object) else { continue };
+        let size = ["limit", "first", "last"].iter().find_map(|key| options.get(*key)?.as_f64());
+        if let Some(size) = size {
+            let _ = write!(shape, "/{}", size as i64);
+        }
+        let mut tested = BTreeSet::new();
+        if let Some(condition) = options.get("where") {
+            tested_by(condition, &mut tested);
+        }
+        if !tested.is_empty() {
+            let _ = write!(shape, "[{}]", tested.into_iter().collect::<Vec<_>>().join(","));
+        }
+    }
+    if shape.is_empty() {
+        shape.push_str("unknown");
+    }
+    shape
+}
+
+/// The attributes a condition tests: its keys, and those inside `and` and
+/// `or`.
+fn tested_by<'q>(condition: &'q Value, names: &mut BTreeSet<&'q str>) {
+    match condition {
+        Value::Object(tests) => {
+            for (name, test) in tests {
+                if name == "and" || name == "or" {
+                    tested_by(test, names);
+                } else {
+                    names.insert(name);
+                }
+            }
+        }
+        Value::Array(parts) => parts.iter().for_each(|part| tested_by(part, names)),
+        _ => {}
+    }
 }
 
 #[cfg(test)]

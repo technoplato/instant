@@ -57,6 +57,7 @@ pub mod async_api;
 #[cfg(feature = "native-socket")]
 pub mod auth;
 pub mod connection;
+mod counts;
 pub mod error;
 mod failing;
 pub mod durable;
