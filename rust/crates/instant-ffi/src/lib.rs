@@ -153,6 +153,12 @@ pub struct FfiOpenOptions {
     /// `instant_client::ClientOptions`).
     pub reconnect_base_ms: u32,
     pub reconnect_max_ms: u32,
+    /// How long each step of an attempt to connect may take, in milliseconds:
+    /// the socket, and the server's answer to the init. 0: the client's own.
+    /// A host that has another way to its server when one leads nowhere says
+    /// how soon it wants to hear of that.
+    #[uniffi(default = 0)]
+    pub connect_timeout_ms: u32,
     /// The client's own socket asks the server to compress each message
     /// (RFC 7692, permessage-deflate): a query's result is rows that repeat
     /// each other, and crosses in about a tenth of its bytes. Off for
@@ -1622,6 +1628,10 @@ impl FfiStore {
                 Duration::from_millis(options.reconnect_base_ms.into()),
                 Duration::from_millis(options.reconnect_max_ms.into()),
             );
+        }
+        if options.connect_timeout_ms != 0 {
+            let limit = Duration::from_millis(options.connect_timeout_ms.into());
+            client_options = client_options.with_connect_timeout(limit);
         }
         if let Some(host) = &host {
             client_options = client_options.with_host_sockets(host.clone());

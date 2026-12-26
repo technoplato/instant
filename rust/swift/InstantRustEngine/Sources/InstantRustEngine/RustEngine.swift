@@ -70,12 +70,16 @@ public final class RustEngine: Sendable {
     /// already covered go when the store opens, each later one as it is covered. A refusal nothing covers is the
     /// only copy of what was written and always stays. Off, every refusal stays until the host discards it.
     public var retiresSupersededRefusals: Bool
+    /// How long each step of an attempt to connect may take: the socket, and the server's answer to the client's
+    /// hello. Nil: the client's own. A host that has another way to its server when one leads nowhere says how soon
+    /// it wants to hear of that.
+    public var connectTimeout: Duration?
 
     public init(
       appID: String, websocketURI: URL, sqlitePath: String, transport: Transport = .platformDefault,
       refreshDelta: Bool = true, emitWholeResult: Bool = false, refreshToken: String? = nil,
       socketCompression: Bool = true, localAnswers: Bool = false, declaredAttributes: String? = nil,
-      retiresSupersededRefusals: Bool = false
+      retiresSupersededRefusals: Bool = false, connectTimeout: Duration? = nil
     ) {
       self.appID = appID
       self.websocketURI = websocketURI
@@ -88,6 +92,13 @@ public final class RustEngine: Sendable {
       self.localAnswers = localAnswers
       self.declaredAttributes = declaredAttributes
       self.retiresSupersededRefusals = retiresSupersededRefusals
+      self.connectTimeout = connectTimeout
+    }
+
+    /// The limit as the client takes it: whole milliseconds, and 0 for its own.
+    var connectTimeoutMilliseconds: UInt32 {
+      guard let (seconds, attoseconds) = connectTimeout?.components else { return 0 }
+      return UInt32(clamping: max(1, seconds * 1_000 + attoseconds / 1_000_000_000_000_000))
     }
   }
 
@@ -143,6 +154,7 @@ public final class RustEngine: Sendable {
         runtimeThreads: 0,
         reconnectBaseMs: 0,
         reconnectMaxMs: 0,
+        connectTimeoutMs: options.connectTimeoutMilliseconds,
         socketCompression: options.socketCompression,
         localAnswers: options.localAnswers,
         declaredAttrs: options.declaredAttributes,

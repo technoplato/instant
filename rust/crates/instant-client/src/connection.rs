@@ -111,7 +111,8 @@ pub const DEFAULT_PING_INTERVAL: std::time::Duration = std::time::Duration::from
 /// the status reads `Errored`, and the client reconnects. Three missed pings.
 pub const DEFAULT_SILENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// How long one attempt to open the socket may take before it counts as failed.
+/// How long one attempt to open the socket may take before it counts as failed,
+/// and how long after that the server may take to answer the init.
 pub const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The first wait between two failed attempts to connect; it doubles each time.
@@ -259,7 +260,8 @@ pub struct ClientOptions {
     /// Silence longer than this means the connection is dead
     /// ([`DEFAULT_SILENCE_TIMEOUT`]).
     pub silence_timeout: std::time::Duration,
-    /// How long one connect attempt may take ([`DEFAULT_CONNECT_TIMEOUT`]).
+    /// How long each step of an attempt to connect may take: the socket, and
+    /// the server's answer to the init ([`DEFAULT_CONNECT_TIMEOUT`]).
     pub connect_timeout: std::time::Duration,
     /// First wait between failed attempts ([`DEFAULT_BACKOFF_BASE`]).
     pub backoff_base: std::time::Duration,
@@ -369,6 +371,12 @@ impl ClientOptions {
     ) -> Self {
         self.ping_interval = ping_interval;
         self.silence_timeout = silence_timeout;
+        self
+    }
+
+    /// Set how long each step of an attempt to connect may take.
+    pub fn with_connect_timeout(mut self, connect_timeout: std::time::Duration) -> Self {
+        self.connect_timeout = connect_timeout;
         self
     }
 

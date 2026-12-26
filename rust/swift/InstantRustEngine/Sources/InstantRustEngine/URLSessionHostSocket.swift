@@ -32,11 +32,19 @@ public final class URLSessionHostSocket: NSObject, RustEngineHostSocket, URLSess
   private var drainBuffer = Data(count: 64 * 1_024)
   private var session: URLSession!
   private let cause: @Sendable (any Error) -> FfiCause
+  private let prepare: @Sendable (inout URLRequest) -> Void
 
-  /// - Parameter cause: What stands in the way when URLSession gives a socket up with an error. A host that sorts
-  ///   such errors for itself gives its own answer, so that both say the same.
-  public init(cause: @escaping @Sendable (any Error) -> FfiCause = { URLSessionHostSocket.cause(of: $0) }) {
+  /// - Parameters:
+  ///   - cause: What stands in the way when URLSession gives a socket up with an error. A host that sorts such errors
+  ///     for itself gives its own answer, so that both say the same.
+  ///   - prepare: Has the last word on the request of each socket, the moment the client asks for one: a host that
+  ///     sees which networks there are says over which of them this one may go.
+  public init(
+    cause: @escaping @Sendable (any Error) -> FfiCause = { URLSessionHostSocket.cause(of: $0) },
+    prepare: @escaping @Sendable (inout URLRequest) -> Void = { _ in }
+  ) {
     self.cause = cause
+    self.prepare = prepare
     super.init()
     // The same session the Swift client's own socket uses (InstantURLSessionLiveWebSocket).
     let configuration = URLSessionConfiguration.ephemeral
@@ -85,9 +93,7 @@ public final class URLSessionHostSocket: NSObject, RustEngineHostSocket, URLSess
         connection: connection, failure: FfiSocketFailure(cause: .other, detail: "not a URL: \(uri)"))
       return
     }
-    var request = URLRequest(url: url)
-    request.timeoutInterval = session.configuration.timeoutIntervalForRequest
-    let task = session.webSocketTask(with: request)
+    let task = session.webSocketTask(with: request(for: url))
     task.maximumMessageSize = Int(clamping: maxMessageSize)
     lock.withLock {
       tasks[connection] = task
@@ -95,6 +101,14 @@ public final class URLSessionHostSocket: NSObject, RustEngineHostSocket, URLSess
     }
     task.resume()
     receive(on: task, connection: connection)
+  }
+
+  /// What the next socket is asked for with.
+  func request(for url: URL) -> URLRequest {
+    var request = URLRequest(url: url)
+    request.timeoutInterval = session.configuration.timeoutIntervalForRequest
+    prepare(&request)
+    return request
   }
 
   public func wake() {

@@ -456,6 +456,7 @@ fn options(path: &Path, url: &str, transport: FfiTransportMode) -> FfiOpenOption
         // Quick reconnects, so a test that cuts the socket does not wait.
         reconnect_base_ms: 20,
         reconnect_max_ms: 60,
+        connect_timeout_ms: 0,
         socket_compression: true,
         local_answers: false,
         declared_attrs: None,
@@ -1164,6 +1165,20 @@ fn a_host_that_goes_another_way_is_asked_for_another_socket() {
                 .any(|command| matches!(command, HostCommand::Text { connection, .. } if *connection == second))
     });
     assert_eq!(store.connection_health().interruption, None);
+    store.close();
+}
+
+/// Nobody opens the socket that this client asks for.
+#[test]
+fn an_attempt_takes_no_longer_than_the_host_says() {
+    let path = temp_store("how-long");
+    let mut options = options(&path, "ws://127.0.0.1:9/runtime/session", FfiTransportMode::HostTransport);
+    options.connect_timeout_ms = 200;
+    let (store, signals) = open(options);
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Errored);
+    let why = store.connection_health().interruption.expect("what is in the way");
+    assert_eq!((why.cause, why.detail.as_str()), (FfiCause::Link, "connect timed out after 200ms"));
     store.close();
 }
 

@@ -127,6 +127,7 @@ fn main() {
                 runtime_threads: 0,
                 reconnect_base_ms: 0,
                 reconnect_max_ms: 0,
+                connect_timeout_ms: 0,
                 socket_compression: true,
                 local_answers: false,
                 declared_attrs: None,
