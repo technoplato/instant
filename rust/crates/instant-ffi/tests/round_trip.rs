@@ -74,6 +74,9 @@ struct Recorder {
     /// What the host does inside the next `query_changed`, given its
     /// subscription.
     inside: Mutex<Option<Box<dyn FnOnce(u64) + Send>>>,
+    /// The next `connection_event` finds the host at something else, until
+    /// this says that it is done with it.
+    is_busy: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl Recorder {
@@ -131,6 +134,10 @@ impl FfiSignals for Recorder {
     }
 
     fn connection_event(&self, event: FfiConnectionEvent) {
+        let is_busy = self.is_busy.lock().unwrap().take();
+        if let Some(until) = is_busy {
+            let _ = until.recv();
+        }
         self.note(Signal::Did(event));
     }
 
@@ -1165,6 +1172,67 @@ fn a_host_that_goes_another_way_is_asked_for_another_socket() {
                 .any(|command| matches!(command, HostCommand::Text { connection, .. } if *connection == second))
     });
     assert_eq!(store.connection_health().interruption, None);
+    store.close();
+}
+
+/// A host that has a say in the next attempt decides by how the last one
+/// went. So by the time it is asked for a socket it has heard all of that.
+#[test]
+fn what_the_connection_did_is_told_before_the_host_is_asked_for_the_next_socket() {
+    let path = temp_store("told-first");
+    let (store, signals) = open(options(&path, "ws://127.0.0.1:9/runtime/session", FfiTransportMode::HostTransport));
+    let told = |seen: &[Signal]| -> Vec<String> {
+        let words = |signal: &Signal| match signal {
+            Signal::Did(FfiConnectionEvent::Opening { again }) => Some(format!("opening, again: {again}")),
+            Signal::Did(FfiConnectionEvent::Failed { why, .. }) => why.detail.rsplit(": ").next().map(str::to_owned),
+            Signal::HostOpen(connection, _) => Some(format!("asked for {connection}")),
+            _ => None,
+        };
+        seen.iter().filter_map(words).collect()
+    };
+    let mut expected = Vec::new();
+    store.connect().unwrap();
+    for attempt in 1..=20 {
+        expected.push(format!("opening, again: {}", attempt > 1));
+        expected.push(format!("asked for {attempt}"));
+        let seen = signals.until("the host is asked for the next socket", |seen| {
+            let seen = told(seen);
+            seen.contains(&format!("asked for {attempt}")).then_some(seen)
+        });
+        assert_eq!(seen, expected);
+        let end = format!("{attempt} broke");
+        store.host_closed(attempt, Some(broke(FfiCause::Link, &end)));
+        expected.push(end);
+    }
+    store.close();
+}
+
+/// Once a host has closed the connection, it has heard all that this one did:
+/// what came later it would take for the doings of the next. Here it is slow
+/// to hear of the first thing.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_host_that_disconnects_has_heard_all_that_the_connection_did() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    let path = temp_store("heard-all");
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let (is_done, until) = std::sync::mpsc::channel();
+    *signals.is_busy.lock().unwrap() = Some(until);
+    store.connect().unwrap();
+    signals.until_true("a session", || store.connection_health().state == FfiConnectionState::Authenticated);
+
+    let (tell, told) = std::sync::mpsc::channel();
+    let (closes, hears) = (store.clone(), signals.clone());
+    let closing = std::thread::spawn(move || {
+        closes.disconnect().unwrap();
+        let did = |signal| matches!(signal, Signal::Did(did) if !matches!(did, FfiConnectionEvent::Opening { .. }));
+        tell.send(hears.seen().into_iter().filter(|signal| did(signal.clone())).count()).unwrap();
+    });
+    assert!(told.recv_timeout(Duration::from_millis(500)).is_err(), "it is closed, and more is to be told of it");
+    is_done.send(()).unwrap();
+    assert_eq!(told.recv_timeout(Duration::from_secs(60)), Ok(1), "that it opened");
+    closing.join().unwrap();
     store.close();
 }
 

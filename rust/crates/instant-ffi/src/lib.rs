@@ -47,6 +47,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::task::{ready, Poll};
 use std::time::{Duration, Instant};
 
 use instant_client::persist::device::Facts;
@@ -61,7 +62,7 @@ use instant_client::{
 };
 use instant_core::compact::Eid;
 use tokio::runtime::Runtime;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Why a call failed.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -200,8 +201,9 @@ pub trait FfiSignals: Send + Sync {
     fn query_changed(&self, subscription: u64);
     /// The connection's state changed: read [`FfiStore::connection_health`].
     fn connection_changed(&self);
-    /// The connection did this: for a host that keeps a log. Each is told
-    /// once and in its order, however soon the next one comes.
+    /// The connection did this: for a host that keeps a log, or has a say in
+    /// the next attempt. Each is told once and in its order, however soon the
+    /// next one comes.
     fn connection_event(&self, event: FfiConnectionEvent);
     /// How many writes the server has not answered, now.
     fn outbox_changed(&self, unanswered: u64);
@@ -209,7 +211,9 @@ pub trait FfiSignals: Send + Sync {
     /// process or an earlier one.
     fn mutation_changed(&self, mutation_id: String, state: FfiMutationState);
     /// Host transport: open a WebSocket to `uri` for `connection`, and
-    /// answer with `host_opened` or `host_closed`.
+    /// answer with `host_opened` or `host_closed`. What the connection did
+    /// until now was told before this, as a `connection_event` each: how the
+    /// last attempt went, and that this one begins.
     fn host_open(&self, connection: u64, uri: String, max_message_size: u64);
     /// Host transport: there is something to send. Call `host_drain` until
     /// it returns 0.
@@ -1105,6 +1109,9 @@ struct Counters {
 struct Signals {
     host: Arc<dyn FfiSignals>,
     counters: Arc<Counters>,
+    /// What the connection did and the host has not heard yet. It is told
+    /// under this lock, so in its order, whichever of the two comes for it.
+    connection: Mutex<Option<mpsc::UnboundedReceiver<ConnectionEvent>>>,
 }
 
 impl Signals {
@@ -1112,10 +1119,33 @@ impl Signals {
         self.counters.signals_out.fetch_add(1, Ordering::Relaxed);
         &*self.host
     }
+
+    /// Tell what the connection did until now.
+    fn tell_what_it_did(&self) {
+        if let Some(told) = lock(&self.connection).as_mut() {
+            while let Ok(event) = told.try_recv() {
+                self.out().connection_event(event.into());
+            }
+        }
+    }
+
+    /// Tell what the connection does, each as it comes, until it does no more.
+    async fn tell_of_the_connection(&self) {
+        std::future::poll_fn(|cx| {
+            let mut connection = lock(&self.connection);
+            let Some(told) = connection.as_mut() else { return Poll::Ready(()) };
+            while let Some(event) = ready!(told.poll_recv(cx)) {
+                self.out().connection_event(event.into());
+            }
+            Poll::Ready(())
+        })
+        .await
+    }
 }
 
 impl HostSocketDriver for Signals {
     fn open(&self, connection: u64, uri: &str, max_message_size: u64) {
+        self.tell_what_it_did();
         self.out()
             .host_open(connection, uri.to_owned(), max_message_size);
     }
@@ -1227,10 +1257,10 @@ pub struct FfiStore {
     files_brought: AtomicBool,
 }
 
-fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    // Nothing panics while it holds this lock; a poisoned one still guards
-    // a state that is whole.
-    shared
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Nothing panics while it holds one of these locks; a poisoned one still
+    // guards a state that is whole.
+    state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -1565,6 +1595,7 @@ impl FfiStore {
         let signals = Arc::new(Signals {
             host: signals,
             counters: counters.clone(),
+            connection: Mutex::default(),
         });
         let log = log::listening({
             let signals = signals.clone();
@@ -1673,14 +1704,9 @@ impl FfiStore {
 
         // What the connection does, its state and the outbox's size, as
         // signals.
-        if let Some(mut events) = reactor.connection_events() {
-            let on_event = signals.clone();
-            runtime.spawn(async move {
-                while let Some(event) = events.recv().await {
-                    on_event.out().connection_event(event.into());
-                }
-            });
-        }
+        *lock(&signals.connection) = reactor.connection_events();
+        let on_event = signals.clone();
+        runtime.spawn(async move { on_event.tell_of_the_connection().await });
         let mut status = reactor.subscribe_connection_status();
         let on_status = signals.clone();
         runtime.spawn(async move {
@@ -1770,7 +1796,8 @@ impl FfiStore {
     /// rows it has, and a write the server has not answered stays in the
     /// outbox, as does one made while disconnected; the next connection
     /// sends them. Returns when the socket is closed and what came over it is
-    /// on disk, for a host that goes away after it.
+    /// on disk, for a host that goes away after it, and when the host has
+    /// heard all that the connection did.
     pub fn disconnect(&self) -> Result<(), FfiError> {
         self.called();
         if self.alive().is_err() {
@@ -1782,7 +1809,9 @@ impl FfiStore {
             // A read comes after every write sent before it, and writes
             // nothing. What the store could not keep it has said already.
             let _ = self.durable.read(|_| Ok(())).await;
-        })
+        })?;
+        self.signals.tell_what_it_did();
+        Ok(())
     }
 
     /// Say whether the device has a route to the network, whenever that
