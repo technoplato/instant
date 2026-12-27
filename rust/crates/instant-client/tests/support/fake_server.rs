@@ -90,6 +90,14 @@ pub(crate) enum Ctl {
     ReplyTransact { idx: usize, ok: bool },
     SendRaw(Value),
     SendText(String),
+    /// A shared room changed (`Opts::shared_rooms`). `members` were in it then.
+    SharedRoom {
+        room: String,
+        joined: Option<String>,
+        members: Vec<String>,
+        data: Value,
+        edits: Vec<Value>,
+    },
 }
 
 #[derive(Default, Clone)]
@@ -120,12 +128,18 @@ pub(crate) struct Opts {
     pub(crate) error_on_set_presence: bool,
     /// Never reply to `add-query` (tests in-flight resubscribe dedup).
     pub(crate) drop_add_query_ok: bool,
+    /// Every connection in a room hears of the others, as `process-event` in the real server's
+    /// `ephemeral.clj` tells them: whoever just joined gets the whole room, the rest get edits.
+    /// Off, a connection hears only of itself. A dropped socket does not leave its rooms here.
+    pub(crate) shared_rooms: bool,
 }
 
 pub(crate) struct MockState {
     pub(crate) db: Db,
     pub(crate) conns: Vec<ConnRecord>,
     pub(crate) tx_counter: i64,
+    /// room -> session -> the peer's entry (`Opts::shared_rooms`)
+    pub(crate) shared_rooms: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 #[derive(Clone)]
@@ -156,6 +170,7 @@ impl Mock {
             db: Db::new(),
             conns: vec![],
             tx_counter: 100,
+            shared_rooms: BTreeMap::new(),
         }));
         let (ctl, _) = broadcast::channel(1024);
         let mock = Mock { addr, state, ctl };
@@ -220,6 +235,33 @@ impl Mock {
 
     pub(crate) fn send(&self, c: Ctl) {
         let _ = self.ctl.send(c);
+    }
+
+    /// Puts what `session` says in a shared room, or takes it out (`None`), and tells everyone there.
+    fn change_shared_room(&self, room: &str, session: &str, data: Option<&Value>) {
+        let mut s = self.state.lock().unwrap();
+        let peers = s.shared_rooms.entry(room.to_string()).or_default();
+        let before = peers.get(session).map(|peer| peer["data"].clone());
+        let peer = data.map(|data| json!({"peer-id": session, "data": data}));
+        let edits = match (&before, data) {
+            (Some(before), Some(data)) => edits_between(before, data, &[session, "data"]),
+            (None, Some(_)) => vec![json!([[session], "+", peer])],
+            (Some(_), None) => vec![json!([[session], "-"])],
+            (None, None) => return,
+        };
+        match peer {
+            Some(peer) => peers.insert(session.to_string(), peer),
+            None => peers.remove(session),
+        };
+        let change = Ctl::SharedRoom {
+            room: room.to_string(),
+            joined: before.is_none().then(|| session.to_string()),
+            members: peers.keys().cloned().collect(),
+            data: json!(peers),
+            edits,
+        };
+        // Sent under the lock, so every connection hears the changes in the order they were made.
+        let _ = self.ctl.send(change);
     }
 
     fn result_for(&self, q: &Value) -> Value {
@@ -345,13 +387,20 @@ impl Mock {
                                     let data = v.get("data").cloned().unwrap_or(Value::Null);
                                     rooms.insert(room.clone(), data.clone());
                                     replies.push(json!({"op": "join-room-ok", "room-id": room}));
-                                    replies.push(json!({"op": "refresh-presence", "room-id": room,
-                                        "data": {sess_id.clone(): {"data": data, "peer-id": sess_id}}}));
+                                    if opts.shared_rooms {
+                                        self.change_shared_room(&room, &sess_id, Some(&data));
+                                    } else {
+                                        replies.push(json!({"op": "refresh-presence", "room-id": room,
+                                            "data": {sess_id.clone(): {"data": data, "peer-id": sess_id}}}));
+                                    }
                                 }
                                 "set-presence" => {
                                     let room = v["room-id"].as_str().unwrap_or("").to_string();
                                     let data = v.get("data").cloned().unwrap_or(Value::Null);
                                     rooms.insert(room.clone(), data.clone());
+                                    if opts.shared_rooms {
+                                        self.change_shared_room(&room, &sess_id, Some(&data));
+                                    }
                                     if opts.error_on_set_presence {
                                         replies.push(json!({
                                             "op": "error",
@@ -378,6 +427,9 @@ impl Mock {
                                 "leave-room" => {
                                     let room = v["room-id"].as_str().unwrap_or("").to_string();
                                     rooms.remove(&room);
+                                    if opts.shared_rooms {
+                                        self.change_shared_room(&room, &sess_id, None);
+                                    }
                                     if !opts.drop_leave_ok {
                                         let reply = with_event_id(
                                             json!({"op": "leave-room-ok", "room-id": room}),
@@ -487,6 +539,17 @@ impl Mock {
                         }
                         Ctl::SendRaw(v) => { let _ = write.send(Message::Text(v.to_string().into())).await; }
                         Ctl::SendText(t) => { let _ = write.send(Message::Text(t.into())).await; }
+                        Ctl::SharedRoom { room, joined, members, data, edits } => {
+                            if !members.contains(&sess_id) { continue; }
+                            let f = if joined.as_ref() == Some(&sess_id) {
+                                json!({"op": "refresh-presence", "room-id": room, "data": data})
+                            } else if edits.is_empty() {
+                                continue;
+                            } else {
+                                json!({"op": "patch-presence", "room-id": room, "edits": edits})
+                            };
+                            let _ = write.send(Message::Text(f.to_string().into())).await;
+                        }
                     }
                 }
             }
@@ -503,6 +566,30 @@ fn with_event_id(mut reply: Value, request: &Value) -> Value {
         obj.insert("client-event-id".to_string(), id.clone());
     }
     reply
+}
+
+/// The editscript edits that turn the value at `path` from `old` into `new`, one level deep.
+fn edits_between(old: &Value, new: &Value, path: &[&str]) -> Vec<Value> {
+    let (Some(from), Some(to)) = (old.as_object(), new.as_object()) else {
+        return if old == new {
+            vec![]
+        } else {
+            vec![json!([path, "r", new])]
+        };
+    };
+    let at = |key: &String| {
+        let mut at: Vec<&str> = path.to_vec();
+        at.push(key);
+        json!(at)
+    };
+    let gone = from.keys().filter(|key| !to.contains_key(*key));
+    let gone = gone.map(|key| json!([at(key), "-"]));
+    let put = to.iter().filter_map(|(key, value)| match from.get(key) {
+        Some(before) if before == value => None,
+        Some(_) => Some(json!([at(key), "r", value])),
+        None => Some(json!([at(key), "+", value])),
+    });
+    gone.chain(put).collect()
 }
 
 /// Simple evaluator: `{ns: {}}` or `{ns: {"$": {"where": {field: value}}}}`.
