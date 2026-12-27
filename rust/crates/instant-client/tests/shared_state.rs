@@ -34,7 +34,7 @@ async fn connect(mock: &Mock) -> Arc<InstantAsync> {
     Arc::new(client.expect("connect to the fake server"))
 }
 
-async fn next<S: Stream<Item = Value> + Unpin>(stream: &mut S) -> Value {
+async fn next<S: Stream + Unpin>(stream: &mut S) -> S::Item {
     tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
         .expect("a value within 5 s")
@@ -71,7 +71,8 @@ async fn one_row_written_twice_stays_one_row_whichever_write_is_confirmed_first(
     .await;
     let client = connect(&mock).await;
     let mut notes = client.subscribe(&json!({"notes": {}})).await;
-    assert_eq!(next(&mut notes).await["notes"], json!([]));
+    let first = next(&mut notes).await.expect("a result");
+    assert_eq!(first["notes"], json!([]));
 
     let step =
         |field: &str, value: Value| json!(["add-triple", "r1", attr_id("notes", field), value]);
@@ -115,7 +116,7 @@ async fn one_row_written_twice_stays_one_row_whichever_write_is_confirmed_first(
     });
 
     loop {
-        let view = next(&mut notes).await;
+        let view = next(&mut notes).await.expect("a result");
         let rows = view["notes"].as_array().expect("rows");
         let ours: Vec<&Value> = rows.iter().filter(|r| r["id"] == "r1").collect();
         assert_eq!(ours, [&row], "one row, the same in every view: {view}");
