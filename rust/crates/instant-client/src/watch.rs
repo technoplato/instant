@@ -58,8 +58,12 @@ pub struct InvalidRow {
 /// What changed between two results of a typed query.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowEvent<E> {
-    /// A row is in the result that was not, or was not valid, before.
+    /// The result holds a row that no handler was given yet: it is new, or
+    /// fits its type for the first time. A row is added once until it is
+    /// deleted.
     Added(Row<E>),
+    /// The row reads differently now. `before` is as it was last handed
+    /// over, also when it did not fit its type in between.
     Changed(Change<E>),
     /// A row left the result. It holds the row as it last was.
     Deleted(Row<E>),
@@ -129,14 +133,14 @@ impl<E: InstantEntity + Clone + PartialEq> RowDiffer<E> {
                 Err(problems)
             };
             match (decoded, self.rows.remove(id)) {
-                (Ok(value), None) | (Ok(value), Some(Held::Invalid { .. })) => {
+                (Ok(value), None | Some(Held::Invalid { last_valid: None, .. })) => {
                     events.push(RowEvent::Added(Row {
                         id: id.to_string(),
                         value: value.clone(),
                     }));
                     self.rows.insert(id.to_string(), Held::Valid(value));
                 }
-                (Ok(value), Some(Held::Valid(before))) => {
+                (Ok(value), Some(Held::Valid(before) | Held::Invalid { last_valid: Some(before), .. })) => {
                     if before != value {
                         events.push(RowEvent::Changed(Change {
                             before: Row {
