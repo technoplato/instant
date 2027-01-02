@@ -926,6 +926,84 @@ fn a_subscription_pulls_every_row_once_and_then_only_what_changed() {
     store.close();
 }
 
+// ---------------------------------------------------------------------------
+// What is nested under a row
+// ---------------------------------------------------------------------------
+
+/// A host needs no second read for what a query finds across a link: each
+/// row's patch has it, whole, whichever of the two changed.
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_patch_has_what_is_nested_under_a_row_also_when_only_that_changed() {
+    let rt = runtime();
+    let link = |name: &str, holds: &str, back: &str| {
+        json!({
+            "id": format!("a-todos-{name}"), "value-type": "ref", "cardinality": holds,
+            "forward-identity": [format!("f-todos-{name}"), "todos", name],
+            "reverse-identity": [format!("r-todos-{name}"), "notes", back],
+        })
+    };
+    let mock = rt.block_on(Mock::start(Opts {
+        drop_add_query_ok: true,
+        extra_attrs: vec![link("notes", "many", "todos"), link("main", "one", "mainOf")],
+        ..Opts::default()
+    }));
+    let (store, signals) = open(options(&temp_store("nested"), &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+
+    let fact = |id: &str, attr: &str, value: &str| json!([id, format!("a-{attr}"), value, 1]);
+    let rows = json!([
+        fact("t1", "todos-id", "t1"), fact("t1", "todos-title", "one"),
+        fact("t1", "todos-notes", "n1"), fact("t1", "todos-notes", "n2"), fact("t1", "todos-main", "n2"),
+        fact("t2", "todos-id", "t2"), fact("t2", "todos-title", "two"),
+        fact("n1", "notes-id", "n1"), fact("n1", "notes-title", "a note"),
+        fact("n2", "notes-id", "n2"), fact("n2", "notes-title", "another"),
+    ]);
+    // The notes whole, and as ids alone: a link's value, as a field has one.
+    for (form, title) in [(json!({}), Some("a note")), (json!({"$": {"fields": ["id"]}}), None)] {
+        let query = json!({"todos": {"notes": form, "main": form}});
+        let asked = mock.frames_with_op("add-query").len();
+        let subscription = store.subscribe(query.to_string()).unwrap();
+        signals.until_true("asked", || mock.frames_with_op("add-query").len() > asked);
+        mock.send(Ctl::SendRaw(json!({
+            "op": "add-query-ok", "q": mock.frames_with_op("add-query")[asked].1["q"], "processed-tx-id": 1,
+            "result": [{"data": {"datalog-result": {"join-rows": [rows]}}, "child-nodes": []}],
+        })));
+        let mut mirror = Mirror::default();
+        signals.until_true("the rows", || {
+            mirror.pull(&store, subscription);
+            mirror.rows.len() == 2
+        });
+        let under = |mirror: &Mirror, of: &str, label: &str| {
+            let row = mirror.rows.iter().find(|row| row.id == of).expect("the row").clone();
+            let child = row.children.into_iter().find(|child| child.label == label).expect("each row names each link");
+            let of_row = |row: &DecodedRow| (row.id.clone(), field(row, "title").map(|_| text_of(row, "title")));
+            let mut rows: Vec<_> = child.rows.iter().map(of_row).collect();
+            rows.sort();
+            (child.singular, rows)
+        };
+        let note = |id: &str, text: &str| (id.to_owned(), title.map(|_| text.to_owned()));
+        assert_eq!(under(&mirror, "t1", "notes"), (false, vec![note("n1", "a note"), note("n2", "another")]));
+        assert_eq!(under(&mirror, "t1", "main"), (true, vec![note("n2", "another")]));
+        assert_eq!(under(&mirror, "t2", "notes"), (false, vec![]), "none is said, and is not left out");
+        assert_eq!(under(&mirror, "t2", "main"), (true, vec![]));
+        if title.is_none() {
+            continue;
+        }
+
+        let (before, patches) = (store.telemetry(), mirror.patches.len());
+        let edit = WriteBuffer::new().update("notes", "n1", &[("title", Value::from("edited"))]).finish();
+        store.transact(new_id(), &edit).unwrap();
+        mirror.pull(&store, subscription);
+        assert_eq!(under(&mirror, "t1", "notes").1[0], note("n1", "edited"));
+        assert!(mirror.patches[patches..].iter().all(|patch| patch.kind == wire::PATCH_DELTA));
+        // The row above it and the three under that, and not the other row.
+        assert_eq!(store.telemetry().rows_encoded - before.rows_encoded, 4);
+    }
+    store.close();
+}
+
 #[cfg(feature = "rust-socket")]
 #[test]
 fn the_foil_restates_every_row_on_every_pull() {
