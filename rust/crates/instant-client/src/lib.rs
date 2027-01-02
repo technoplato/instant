@@ -71,6 +71,7 @@ pub mod persist;
 #[cfg(feature = "native-socket")]
 pub mod presence;
 pub mod protocol;
+pub mod push;
 pub mod query_data;
 pub mod reactor;
 #[cfg(feature = "native-socket")]
@@ -108,6 +109,7 @@ pub use presence::{
     DEFAULT_PRESENCE_FLUSH_TIMEOUT, PANIC_EXIT_CODE,
 };
 pub use protocol::{ClientMessage, ServerMessage};
+pub use push::{FetchResult, PushDelta, PushError, PushMark, PushOp, PushOutcome};
 pub use query_data::{QueryData, ResultInfo};
 pub use reactor::{
     query_hash, Answer, Answered, Clock, ConnectionEvent, ConnectionStatus, Counters, Join, Joined, ListChange,

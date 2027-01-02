@@ -36,12 +36,14 @@ uniffi::setup_scaffolding!();
 mod followed;
 mod hand_back;
 mod log;
+mod push;
 mod rows;
 pub mod wire;
 
 pub use followed::*;
 pub use hand_back::*;
 pub use log::{FfiLogLevel, FfiLogLine};
+pub use push::*;
 pub use rows::*;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};

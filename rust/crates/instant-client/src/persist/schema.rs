@@ -1216,6 +1216,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What version 15 adds stands beside what was there.
+    #[test]
+    fn a_version_14_file_gains_the_tables_of_push_notes_and_keeps_its_rows() {
+        let mut conn = a_version_1_file();
+        migrate(&mut conn).unwrap();
+        let push = ["push_deltas", "push_marks", "push_notes", "push_origins"];
+        for table in push {
+            conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 14).unwrap();
+        let as_it_was = tables(&conn);
+        let rows = |conn: &Connection| -> Vec<i64> {
+            let count = |table: &String| conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            as_it_was.iter().map(count).collect()
+        };
+        let rows_before = rows(&conn);
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(version(&conn), VERSION);
+        assert_eq!(rows(&conn), rows_before);
+        let mut with_them: Vec<String> = as_it_was.iter().cloned().chain(push.map(String::from)).collect();
+        with_them.sort();
+        assert_eq!(tables(&conn), with_them);
+    }
+
     #[test]
     fn a_file_from_a_newer_build_is_refused_and_left_alone() {
         let mut conn = Connection::open_in_memory().unwrap();

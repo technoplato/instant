@@ -37,7 +37,7 @@ use instant_ffi::wire::{self, DecodedChange, DecodedPage, DecodedPatch, DecodedR
 use instant_ffi::{
     FfiAnswer, FfiCarried, FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiFailure,
     FfiHeldFrame, FfiJoin, FfiJoined, FfiListChange, FfiListWord, FfiLogLevel, FfiLogLine, FfiMutationState,
-    FfiOpenOptions, FfiPageInfo, FfiPageOrder, FfiQueryFailure, FfiRefusal, FfiRow, FfiRowChange,
+    FfiOpenOptions, FfiPageInfo, FfiPageOrder, FfiPushOutcome, FfiQueryFailure, FfiRefusal, FfiRow, FfiRowChange,
     FfiRowChangeListener, FfiSaid, FfiSavedRow, FfiServerAnswer,
     FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode, FfiWriteAnswer,
 };
@@ -924,6 +924,94 @@ fn a_subscription_pulls_every_row_once_and_then_only_what_changed() {
     signals.until_true("the server is told", || {
         mock.frames_with_op("remove-query").len() == 1
     });
+    store.close();
+}
+
+// ---------------------------------------------------------------------------
+// Push notes
+// ---------------------------------------------------------------------------
+
+/// A push note of sender `seq`, whose ops are of a moment after every fact
+/// of the fake server's.
+fn push_note(seq: i64, ops: serde_json::Value) -> Vec<u8> {
+    let delta = json!({
+        "v": 1, "deltaId": format!("delta-{seq}"), "originDeviceId": "server-a", "seq": seq,
+        "sentAtMs": PUSHED_AT, "ops": ops,
+    });
+    json!({"aps": {"content-available": 1}, "instant_delta": delta}).to_string().into_bytes()
+}
+
+const PUSHED_AT: i64 = 1_800_000_000_000;
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_push_note_is_shown_with_no_connection_and_found_by_the_next_process() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start(Opts::default()));
+    mock.put("todos", "t1", json!({"title": "one", "status": "open"}));
+    mock.put("todos", "t2", json!({"title": "two"}));
+    let path = temp_store("push");
+    let query = json!({"todos": {}}).to_string();
+    {
+        let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+        let early = store.apply_push_delta(&push_note(1, json!([])), None).unwrap();
+        assert!(matches!(early, FfiPushOutcome::Failed { .. }), "{early:?}");
+        store.connect().unwrap();
+        let (todos, notes) = (store.subscribe(query.clone()).unwrap(), store.subscribe(json!({"notes": {}}).to_string()).unwrap());
+        let mut mirror = Mirror::default();
+        signals.until_true("the two rows", || {
+            mirror.pull(&store, todos);
+            mirror.titles() == pairs(&[("t1", "one"), ("t2", "two")])
+        });
+        let mut of_notes = Mirror::default();
+        signals.until_true("the notes are answered", || {
+            of_notes.pull(&store, notes);
+            of_notes.patches.last().is_some_and(|patch| patch.from_server)
+        });
+        store.disconnect().unwrap();
+
+        let (before, patches) = (signals.seen().len(), mirror.patches.len());
+        let note = push_note(
+            2,
+            json!([
+                {"op": "patch", "entity": "todos", "id": "t1", "attrs": {"title": "pushed"}, "updatedAtMs": PUSHED_AT},
+                {"op": "upsert", "entity": "todos", "id": "t3", "attrs": {"title": "three", "n": 3}, "updatedAtMs": PUSHED_AT},
+                {"op": "delete", "entity": "todos", "id": "t2", "updatedAtMs": PUSHED_AT},
+            ]),
+        );
+        assert_eq!(store.apply_push_delta(&note, Some(PUSHED_AT)).unwrap(), FfiPushOutcome::NewData { entity_count: 3 });
+        mirror.pull(&store, todos);
+        assert_eq!(mirror.titles(), pairs(&[("t1", "pushed"), ("t3", "three")]), "at once");
+        assert!(mirror.patches[patches..].iter().all(|patch| patch.kind == wire::PATCH_DELTA));
+        signals.until("the host hears of the list", |seen| seen[before..].contains(&Signal::Query(todos)).then_some(()));
+        assert!(!signals.seen()[before..].contains(&Signal::Query(notes)), "and of no other");
+
+        assert_eq!(store.apply_push_delta(&note, None).unwrap(), FfiPushOutcome::Duplicate);
+        let late = json!([{"op": "patch", "entity": "todos", "id": "t1", "attrs": {"title": "late"}, "updatedAtMs": PUSHED_AT - 1}]);
+        assert_eq!(store.apply_push_delta(&push_note(3, late), None).unwrap(), FfiPushOutcome::StaleWatermark);
+        assert_eq!(store.apply_push_delta(br#"{"aps":{"badge":1}}"#, None).unwrap(), FfiPushOutcome::NoData);
+        for broken in [&b"\xff"[..], b"", b"{\"instant_delta\":{\"v\":1}}"] {
+            let outcome = store.apply_push_delta(broken, None).unwrap();
+            assert!(matches!(outcome, FfiPushOutcome::Failed { .. }), "{outcome:?}");
+        }
+        mirror.pull(&store, todos);
+        assert_eq!(mirror.titles(), pairs(&[("t1", "pushed"), ("t3", "three")]));
+        store.close();
+        assert!(matches!(store.apply_push_delta(&note, None), Err(FfiError::Unavailable { .. })));
+    }
+
+    // The next process, which never connects.
+    let (store, signals) = open(options(&path, &mock.url(), FfiTransportMode::RustSocket));
+    let todos = store.subscribe(query).unwrap();
+    let mut mirror = Mirror::default();
+    signals.until_true("what the note told, from the disk", || {
+        mirror.pull(&store, todos);
+        mirror.titles() == pairs(&[("t1", "pushed"), ("t3", "three")])
+    });
+    let marks = store.push_marks().unwrap();
+    let of = |id: &str| marks.iter().find(|mark| mark.id == id).expect("a mark").clone();
+    assert_eq!((of("t1").entity.as_str(), of("t1").updated_at_ms, of("t1").applied_at_ms), ("todos", PUSHED_AT, PUSHED_AT));
+    assert!(of("t1").is_push_hydrated && of("t2").is_deleted && !of("t3").needs_full_hydration);
     store.close();
 }
 

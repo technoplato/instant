@@ -282,6 +282,39 @@ mod tests {
         assert!(Touched::of_steps(&none, &[step("add-triple", "seg-text")]).all);
     }
 
+    /// A delete that says of what: the row's own namespace, both ends of its
+    /// links, and the same of what goes with it. No more.
+    #[test]
+    fn a_delete_touches_what_goes_with_it_and_what_links_there() {
+        let delete = |attrs: &AttrsStore, ns: &str| {
+            let step = ["delete-entity", "e1", ns].map(CoreValue::from).to_vec();
+            let touched = Touched::of_steps(attrs, &[step]);
+            assert!(!touched.all);
+            let mut namespaces: Vec<String> = touched.namespaces.into_iter().collect();
+            namespaces.sort();
+            namespaces
+        };
+        let attrs = catalog();
+        assert_eq!(delete(&attrs, "tags"), ["tags"]);
+        assert_eq!(delete(&attrs, "$users"), ["$users", "recordings"]);
+        assert_eq!(delete(&attrs, "transcriptionSegments"), ["recordings", "transcriptionSegments"]);
+
+        // A recording goes with its owner, and its lines with it.
+        let with = |id: &str, rule: fn(&mut InstantDBAttr)| {
+            let mut all: HashMap<String, InstantDBAttr> = (*attrs.attrs).clone();
+            rule(all.get_mut(id).expect("an attribute"));
+            AttrsStore::new(all, None)
+        };
+        let all = ["$users", "recordings", "transcriptionSegments"];
+        let owned = with("rec-owner", |attr| attr.on_delete = Some("cascade".into()));
+        assert_eq!(delete(&owned, "$users"), all);
+        // The other way round, a line takes its recording along, whatever
+        // else has the line's id.
+        let owns = with("seg-rec", |attr| attr.on_delete_reverse = Some("cascade".into()));
+        assert_eq!(delete(&owns, "transcriptionSegments"), all);
+        assert_eq!(delete(&owns, "tags"), ["$users", "recordings", "tags", "transcriptionSegments"]);
+    }
+
     #[test]
     fn a_query_reads_its_keys_its_links_and_its_where_paths() {
         let attrs = catalog();
