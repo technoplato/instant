@@ -187,6 +187,7 @@ fn apart(rows: &Rows) -> Rows {
                     .map(|child| Child {
                         label: child.label.clone(),
                         singular: child.singular,
+                        holds_one: child.holds_one,
                         rows: apart(&child.rows),
                     })
                     .collect(),

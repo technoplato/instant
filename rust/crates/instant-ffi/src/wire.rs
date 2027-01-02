@@ -60,7 +60,9 @@
 //!
 //!   row := text16 id
 //!          u16 fields, each: u16 name index, value
-//!          u16 children, each: u16 name index, u8 singular, u32 rows, rows
+//!          u16 children, each: u16 name index,
+//!                              u8 1 when the link holds one at the most,
+//!                              u32 rows, rows
 //! ```
 //!
 //! Positions of inserted and updated rows are in the rows at `version`;
@@ -368,7 +370,7 @@ impl<'a> RowWriter<'a> {
         for child in &row.children {
             let index = self.names.index(&child.label);
             out.extend_from_slice(&index.to_le_bytes());
-            out.push(u8::from(child.singular));
+            out.push(u8::from(child.holds_one));
             put_u32(out, child.rows.rows.len());
             for nested in &child.rows.rows {
                 self.put_row(out, &child.rows, nested);

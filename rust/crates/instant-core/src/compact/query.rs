@@ -57,6 +57,9 @@ pub struct Child {
     pub rows: Rows,
     /// The link holds one entity: shown as that row (or null), not a list.
     pub singular: bool,
+    /// The catalog says that the link holds one entity at the most, however
+    /// it is shown.
+    pub holds_one: bool,
 }
 
 /// The rows of one entity type, in the query's order.
@@ -351,7 +354,7 @@ impl Row {
         };
         same_fields
             && self.children.iter().zip(&other.children).all(|(a, b)| {
-                a.label == b.label && a.singular == b.singular && a.rows == b.rows
+                a.label == b.label && a.singular == b.singular && a.holds_one == b.holds_one && a.rows == b.rows
             })
     }
 }
@@ -1166,6 +1169,7 @@ struct ChildJoin {
 struct ChildPlan {
     label: Arc<str>,
     singular: bool,
+    holds_one: bool,
     join: Option<ChildJoin>,
     /// `None`: the link does not exist; every parent has no rows under it.
     plan: Option<Plan>,
@@ -1226,7 +1230,7 @@ fn plan(
                     .and_then(|labels| labels.get(label.as_str()))
                     .is_some_and(|info| info.is_singular);
             let child_form = form.get(label.as_str()).and_then(Value::as_object).unwrap_or(NO_FORM);
-            let (join_info, plan) = match iq::ref_attr_pat(attrs, etype, level, label) {
+            let (join_info, holds_one, plan) = match iq::ref_attr_pat(attrs, etype, level, label) {
                 Ok((next_etype, next_level, pat, attr, forward)) => {
                     let parent_var = iq::make_var(etype, level);
                     let join_info = ChildJoin {
@@ -1242,13 +1246,17 @@ fn plan(
                         Some((&pat, &parent_var)),
                         None,
                     );
-                    (Some(join_info), Some(child_plan))
+                    // Read backwards, a link leads to one when no two
+                    // entities may hold the same.
+                    let holds_one = if forward { attr.cardinality == "one" } else { attr.unique };
+                    (Some(join_info), holds_one, Some(child_plan))
                 }
-                Err(iq::AttrNotFoundError) => (None, None),
+                Err(iq::AttrNotFoundError) => (None, false, None),
             };
             children.push(ChildPlan {
                 label: Arc::from(label.as_str()),
                 singular,
+                holds_one,
                 join: join_info,
                 plan,
             });
@@ -1517,6 +1525,7 @@ fn run(store: &CompactStore, plan: &Plan, parent: Option<&Eid>) -> Rows {
                 .map(|child| Child {
                     label: child.label.clone(),
                     singular: child.singular,
+                    holds_one: child.holds_one,
                     rows: match &child.plan {
                         Some(plan) => run(store, plan, Some(&row.id)),
                         None => Rows::default(),
@@ -1878,6 +1887,7 @@ fn child_of(spec: &KeptChildSpec, set: &[Row]) -> Child {
     Child {
         label: spec.label.clone(),
         singular: spec.singular,
+        holds_one: spec.holds_one,
         rows,
     }
 }
@@ -1886,6 +1896,7 @@ fn child_of(spec: &KeptChildSpec, set: &[Row]) -> Child {
 struct KeptChildSpec {
     label: Arc<str>,
     singular: bool,
+    holds_one: bool,
     kind: KeptChildKind,
 }
 
@@ -2808,6 +2819,7 @@ fn try_keep_children(store: &CompactStore, children: Vec<ChildPlan>) -> Result<V
                 specs.push(KeptChildSpec {
                     label: child.label,
                     singular: child.singular,
+                    holds_one: child.holds_one,
                     kind: KeptChildKind::Empty,
                 });
             }
@@ -2815,6 +2827,7 @@ fn try_keep_children(store: &CompactStore, children: Vec<ChildPlan>) -> Result<V
                 specs.push(KeptChildSpec {
                     label: child.label,
                     singular: child.singular,
+                    holds_one: child.holds_one,
                     kind: KeptChildKind::Empty,
                 });
             }
@@ -2827,6 +2840,7 @@ fn try_keep_children(store: &CompactStore, children: Vec<ChildPlan>) -> Result<V
                     kept_originals.push(ChildPlan {
                         label: child.label,
                         singular: child.singular,
+                        holds_one: child.holds_one,
                         join: child.join,
                         plan: Some(Plan {
                             exec: Some(child_exec),
@@ -2840,6 +2854,7 @@ fn try_keep_children(store: &CompactStore, children: Vec<ChildPlan>) -> Result<V
                     kept_originals.push(ChildPlan {
                         label: child.label,
                         singular: child.singular,
+                        holds_one: child.holds_one,
                         join: None,
                         plan: Some(Plan {
                             exec: Some(child_exec),
@@ -2854,6 +2869,7 @@ fn try_keep_children(store: &CompactStore, children: Vec<ChildPlan>) -> Result<V
                         specs.push(KeptChildSpec {
                             label: child.label,
                             singular: child.singular,
+                            holds_one: child.holds_one,
                             kind: KeptChildKind::Local {
                                 local,
                                 link_sym: join.link_sym,
@@ -2866,6 +2882,7 @@ fn try_keep_children(store: &CompactStore, children: Vec<ChildPlan>) -> Result<V
                         kept_originals.push(ChildPlan {
                             label: child.label,
                             singular: child.singular,
+                            holds_one: child.holds_one,
                             join: Some(join),
                             plan: Some(Plan {
                                 exec: Some(child_exec),
@@ -2904,6 +2921,7 @@ fn reconstruct_children(specs: Vec<KeptChildSpec>, tail: Vec<ChildPlan>) -> Vec<
         out.push(ChildPlan {
             label: spec.label,
             singular: spec.singular,
+            holds_one: spec.holds_one,
             join,
             plan,
         });
@@ -3139,6 +3157,7 @@ impl KeptKey {
                         .map(|child| Child {
                             label: child.label.clone(),
                             singular: child.singular,
+                            holds_one: child.holds_one,
                             rows: match &child.plan {
                                 Some(plan) => run(store, plan, Some(&row.id)),
                                 None => Rows::default(),

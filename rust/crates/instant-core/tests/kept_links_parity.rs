@@ -318,6 +318,7 @@ fn assert_same_answer(got: &compact::Snapshot, want: &compact::Snapshot, name: &
             for (gc, wc) in g.children.iter().zip(&w.children) {
                 assert_eq!(gc.label, wc.label, "{name}: {what}: row {i}");
                 assert_eq!(gc.singular, wc.singular, "{name}: {what}: row {i}: {}", gc.label);
+                assert_eq!(gc.holds_one, wc.holds_one, "{name}: {what}: row {i}: {}", gc.label);
                 assert_eq!(
                     ids(&gc.rows),
                     ids(&wc.rows),
