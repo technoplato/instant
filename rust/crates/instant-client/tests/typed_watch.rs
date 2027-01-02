@@ -4,13 +4,17 @@
 //! collection comes from the entity type, a filter from the entity's typed
 //! fields, and each handler receives the entity itself.
 
+#[path = "support/by_hand.rs"]
+#[allow(dead_code)]
+mod by_hand;
 mod support;
 
-use instant_client::watch::{RowDiffer, RowEvent};
+use by_hand::{answer, asking, fail, open, quick, request, todo as titled, waiting_for_the_test};
+use instant_client::watch::{RowDiffer, RowEvent, Watch};
 use instant_client::{ClientOptions, ConnectionConfig, Reactor};
 use instant_core::typed::InstantEntity;
 use instant_schema::InstantEntity;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::*;
@@ -126,6 +130,180 @@ fn a_row_that_stops_fitting_its_type_is_reported_and_its_last_good_value_kept_fo
     assert_eq!(told(&broke), ["invalid t1 title: expected string, found boolean"]);
     let gone = differ.diff(&json!({"todos": []}));
     assert_eq!(told(&gone), ["deleted t1 \"good\""]);
+}
+
+/// A host that keeps a list by these events holds the row all along: it was
+/// given it, and nothing took it away. A second addition would be a second
+/// row there.
+#[test]
+fn a_row_that_fits_again_is_a_change_of_the_row_a_handler_holds_and_no_second_addition() {
+    let mut differ = RowDiffer::<Todo>::new();
+    let shows = |title: Value| json!({"todos": [{"id": "t1", "title": title}]});
+    differ.diff(&shows(json!("good")));
+    differ.diff(&shows(json!(7)));
+    assert_eq!(told(&differ.diff(&shows(json!("better")))), ["changed t1 \"good\" -> \"better\""]);
+    differ.diff(&shows(json!(7)));
+    assert!(differ.diff(&shows(json!("better"))).is_empty(), "as the handler holds it");
+}
+
+// ---------------------------------------------------------------------------
+// Against a server
+// ---------------------------------------------------------------------------
+
+/// A watch of every todo, and what it was told of the server's failures.
+async fn watched(reactor: &Arc<Reactor>) -> (Watch<Todo>, Arc<Mutex<Vec<String>>>) {
+    let failures: Arc<Mutex<Vec<String>>> = Arc::default();
+    let tell = failures.clone();
+    let watch = reactor.watch(Todo::query()).await.on_error(move |why| tell.lock().unwrap().push(why));
+    (watch, failures)
+}
+
+/// The next events there are, as text. A result that changed no row is none.
+async fn next(watch: &mut Watch<Todo>) -> Vec<String> {
+    let events = async {
+        loop {
+            let events = watch.next().await.expect("the client runs");
+            if !events.is_empty() {
+                return told(&events);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), events).await.expect("an event in time")
+}
+
+/// What a write did at once is undone event by event when the server refuses
+/// it: each handler is told the reverse of what it was told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_write_is_taken_back_by_the_reverse_of_each_event_it_made() {
+    let mock = Mock::start(waiting_for_the_test()).await;
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let (reactor, _durable) = open("watch-refused", &mock, quick()).await;
+    let reactor = Arc::new(reactor);
+    let (mut watch, failures) = watched(&reactor).await;
+    answer(&mock, &asking(&mock, "todos", 0).await, 1);
+    assert_eq!(next(&mut watch).await, ["added t1 \"one\""]);
+
+    let writes = [
+        (titled("t1", "mine"), "changed t1 \"one\" -> \"mine\"", "changed t1 \"mine\" -> \"one\""),
+        (titled("t2", "mine too"), "added t2 \"mine too\"", "deleted t2 \"mine too\""),
+        (json!([["delete-entity", "t1", "todos"]]), "deleted t1 \"one\"", "added t1 \"one\""),
+    ];
+    for (nth, (write, does, undoes)) in writes.into_iter().enumerate() {
+        let write = reactor.enqueue_write(write).await.expect("held");
+        assert_eq!(next(&mut watch).await, [does], "before any server");
+        let (_, _, sent) = request(&mock, "transact", nth).await;
+        fail(&mock, &sent, 400, "permission-denied", "not for you", Value::Null);
+        assert!(write.confirmed().await.is_err());
+        assert_eq!(next(&mut watch).await, [undoes]);
+    }
+
+    // One the server takes is told once: its answer restates it.
+    let write = reactor.enqueue_write(titled("t1", "taken")).await.expect("held");
+    assert_eq!(next(&mut watch).await, ["changed t1 \"one\" -> \"taken\""]);
+    request(&mock, "transact", 3).await;
+    mock.send(Ctl::ReplyTransact { idx: 3, ok: true });
+    let tx_id = write.confirmed().await.expect("taken").expect("its number");
+    mock.put("todos", "t1", json!({"title": "taken"}));
+    mock.put("todos", "t3", json!({"title": "three"}));
+    mock.send(Ctl::RefreshWithTx { only: vec![], tx_id });
+    assert_eq!(next(&mut watch).await, ["added t3 \"three\""]);
+    assert!(failures.lock().unwrap().is_empty());
+    reactor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_connection_adds_no_row_again_and_tells_only_what_changed_meanwhile() {
+    let mock = Mock::start(waiting_for_the_test()).await;
+    for id in ["t1", "t2", "t3"] {
+        mock.put("todos", id, json!({"title": id}));
+    }
+    let (reactor, _durable) = open("watch-reconnect", &mock, quick()).await;
+    let reactor = Arc::new(reactor);
+    let (mut watch, failures) = watched(&reactor).await;
+    answer(&mock, &asking(&mock, "todos", 0).await, 1);
+    assert_eq!(next(&mut watch).await, ["added t1 \"t1\"", "added t2 \"t2\"", "added t3 \"t3\""]);
+
+    // The same rows over a second connection, then others over a third.
+    mock.send(Ctl::DropAll);
+    answer(&mock, &asking(&mock, "todos", 1).await, 2);
+    mock.send(Ctl::DropAll);
+    let asked = asking(&mock, "todos", 2).await;
+    mock.put("todos", "t1", json!({"title": "edited"}));
+    mock.delete("todos", "t2");
+    mock.put("todos", "t4", json!({"title": "t4"}));
+    answer(&mock, &asked, 3);
+    assert_eq!(
+        next(&mut watch).await,
+        ["changed t1 \"t1\" -> \"edited\"", "added t4 \"t4\"", "deleted t2 \"t2\""]
+    );
+    assert!(failures.lock().unwrap().is_empty(), "a cut is no failure of the query");
+    reactor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_the_server_fails_deletes_no_row_and_what_is_written_still_shows() {
+    let mock = Mock::start(waiting_for_the_test()).await;
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let (reactor, _durable) = open("watch-failed", &mock, quick()).await;
+    let reactor = Arc::new(reactor);
+    let (mut watch, failures) = watched(&reactor).await;
+    answer(&mock, &asking(&mock, "todos", 0).await, 1);
+    assert_eq!(next(&mut watch).await, ["added t1 \"one\""]);
+
+    mock.send(Ctl::DropAll);
+    let (_, asked) = asking(&mock, "todos", 1).await;
+    fail(&mock, &asked, 400, "permission-denied", "not for you", Value::Null);
+    while failures.lock().unwrap().is_empty() {
+        let quiet = tokio::time::timeout(Duration::from_secs(20), watch.next()).await.expect("the failure in time");
+        assert_eq!(quiet.as_deref().map(told), Some(vec![]), "no row went for it");
+    }
+    assert_eq!(failures.lock().unwrap().len(), 1);
+    assert!(failures.lock().unwrap()[0].contains("not for you"));
+
+    let _write = reactor.enqueue_write(titled("t2", "mine")).await.expect("held");
+    assert_eq!(next(&mut watch).await, ["added t2 \"mine\""]);
+    assert_eq!(failures.lock().unwrap().len(), 1, "said once for as long as it lasts");
+
+    mock.send(Ctl::DropAll);
+    mock.delete("todos", "t1");
+    answer(&mock, &asking(&mock, "todos", 2).await, 2);
+    assert_eq!(next(&mut watch).await, ["deleted t1 \"one\""]);
+    reactor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_invalid_names_the_row_and_the_handlers_of_good_rows_are_not_told_of_it() {
+    let mock = Mock::start(Opts::default()).await;
+    mock.put("todos", "t1", json!({"title": "one"}));
+    let (reactor, _durable) = open("watch-invalid", &mock, quick()).await;
+    let reactor = Arc::new(reactor);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let note = |kind: &'static str| {
+        let seen = seen.clone();
+        move |what: String| seen.lock().unwrap().push(format!("{kind} {what}"))
+    };
+    let (added, changed, deleted, invalid) = (note("add"), note("change"), note("delete"), note("invalid"));
+    let _handle = reactor
+        .watch(Todo::query())
+        .await
+        .on_add(move |row| added(row.id))
+        .on_change(move |change| changed(format!("{} {}", change.before.value.title, change.after.value.title)))
+        .on_delete(move |row| deleted(row.id))
+        .on_invalid(move |row| invalid(format!("{} {} {}", row.id, row.problems[0].field, row.problems[0].found)))
+        .run();
+    let mut expected = Vec::new();
+    for (title, is_told) in [
+        (json!("one"), vec!["add t1"]),
+        (json!(5), vec!["invalid t1 title number"]),
+        (json!("two"), vec!["change one two"]),
+    ] {
+        mock.put("todos", "t1", json!({"title": title}));
+        mock.send(Ctl::Refresh { only: vec![] });
+        expected.extend(is_told);
+        let as_expected = wait_until(20_000, || *seen.lock().unwrap() == expected).await;
+        assert!(as_expected.is_some(), "told {:?}, not {expected:?}", seen.lock().unwrap());
+    }
+    reactor.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
