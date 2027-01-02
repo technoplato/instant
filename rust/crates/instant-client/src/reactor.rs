@@ -132,6 +132,10 @@ mod writes;
 // The device's one copy of every entity, as the reactor feeds and reads it.
 #[path = "reactor_device.rs"]
 mod device_rt;
+
+/// What a push note changes: see `reactor_push.rs`.
+#[path = "reactor_push.rs"]
+mod push_rt;
 pub use device_rt::DeviceChanged;
 
 /// The texts the server is asked under, and what is asked again. In its own
@@ -2820,6 +2824,12 @@ impl Reactor {
         s.catalogs.stated().is_some_and(|catalog| {
             catalog.attrs.values().any(|attr| is(&attr.forward_identity) || attr.reverse_identity.as_ref().is_some_and(is))
         })
+    }
+
+    /// Every attribute this client knows, by its id. The same object until
+    /// there are others.
+    pub(crate) async fn known_attrs(&self) -> Arc<HashMap<String, InstantDBAttr>> {
+        self.state.read().await.catalogs.all().attrs.clone()
     }
 
     /// Wait until the session is authenticated (attrs catalog loaded AND resume

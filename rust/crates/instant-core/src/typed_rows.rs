@@ -83,6 +83,30 @@ pub fn integer_field<T: TryFrom<i64> + Default>(value: &Value, field: &str) -> R
     })
 }
 
+/// Whether a value of this kind is one of the declared type.
+fn is_of(found: &str, declared: &str) -> bool {
+    match (found, declared) {
+        (_, "json" | "any") => true,
+        ("string", "string") | ("number", "number") | ("boolean", "boolean") => true,
+        // A date is stored as text or as a number of milliseconds.
+        ("string" | "number", "date") => true,
+        _ => false,
+    }
+}
+
+/// What is wrong with a value in a field that is `declared` to be `string`,
+/// `number`, `boolean` or `date`. Nothing is, when there is no value, or for
+/// a type that is not one of these.
+pub fn check_value(field: &str, value: &Value, declared: &str) -> Option<FieldProblem> {
+    let found = kind(Some(value));
+    let is_known = matches!(declared, "string" | "number" | "boolean" | "date");
+    (is_known && found != "nothing" && !is_of(found, declared)).then(|| FieldProblem {
+        field: field.to_string(),
+        expected: declared.to_string(),
+        found,
+    })
+}
+
 /// What in `row` does not fit `E`: a required field that is missing or null,
 /// a field whose value is not of the declared type, or a number with a
 /// fraction in a field that holds whole numbers
@@ -105,13 +129,9 @@ pub fn check_row<E: InstantEntity>(row: &Value) -> Vec<FieldProblem> {
     for (name, attr) in declared {
         let value = fields.get(name);
         let found = kind(value);
-        let fits = match (found, attr.value_type.as_str()) {
-            ("nothing", _) => !attr.required,
-            (_, "json" | "any") => true,
-            ("string", "string") | ("number", "number") | ("boolean", "boolean") => true,
-            // A date is stored as text or as a number of milliseconds.
-            ("string" | "number", "date") => true,
-            _ => false,
+        let fits = match found {
+            "nothing" => !attr.required,
+            _ => is_of(found, &attr.value_type),
         };
         if !fits {
             problems.push(FieldProblem {
