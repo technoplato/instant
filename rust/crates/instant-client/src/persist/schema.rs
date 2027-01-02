@@ -11,7 +11,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use std::collections::BTreeMap;
 
 /// The newest schema this build writes.
-const VERSION: i64 = 14;
+const VERSION: i64 = 15;
 
 const V1: &str = r#"
 CREATE TABLE meta (
@@ -702,6 +702,40 @@ END;
 ///   since, that one is the count ([`super::answered`]).
 const V14: &str = "ALTER TABLE queries ADD COLUMN whole_tx_id INTEGER;";
 
+/// Version 15: what is kept of push notes ([`super::push`]). Nothing that
+/// was there is changed.
+const V15: &str = r#"
+CREATE TABLE push_deltas (
+  n    INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+) STRICT;
+
+CREATE TABLE push_origins (
+  origin TEXT PRIMARY KEY NOT NULL,
+  seq    INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE push_marks (
+  id            TEXT NOT NULL,
+  entity        TEXT NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  tx_id         TEXT,
+  hydrated      INTEGER NOT NULL CHECK (hydrated IN (0, 1)),
+  needs_full    INTEGER NOT NULL CHECK (needs_full IN (0, 1)),
+  deleted       INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+  applied_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (id, entity)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE push_notes (
+  n          INTEGER PRIMARY KEY,
+  event_id   TEXT NOT NULL UNIQUE,
+  tx_id      INTEGER NOT NULL,
+  made_at_ms INTEGER NOT NULL,
+  steps      TEXT NOT NULL
+) STRICT;
+"#;
+
 /// Put each write of the tables version 12 had in a row of its own.
 fn one_row_a_write(tx: &Connection) -> Result<()> {
     tx.execute_batch(V13)?;
@@ -829,6 +863,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     }
     if found < 14 {
         tx.execute_batch(V14)?;
+    }
+    if found < 15 {
+        tx.execute_batch(V15)?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;

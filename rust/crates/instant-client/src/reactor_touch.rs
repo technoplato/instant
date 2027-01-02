@@ -15,8 +15,8 @@
 //! writes that can change it.
 //!
 //! When in doubt the answer is "it can": a step this cannot place (an
-//! attribute it does not know, a change of the catalog, a delete that may
-//! cascade) touches everything, and a query whose shape it cannot read reads
+//! attribute it does not know, a change of the catalog, a delete that does not
+//! say of what) touches everything, and a query whose shape it cannot read reads
 //! everything.
 
 use super::PendingMutation;
@@ -87,11 +87,44 @@ impl Touched {
                     None => self.all = true,
                 }
             }
-            // A catalog change can change any query's plan; a delete can
-            // cascade through links this does not follow.
-            Some("add-attr" | "delete-attr" | "update-attr" | "delete-entity") => self.all = true,
+            Some("delete-entity") => match step.get(2).and_then(CoreValue::as_str) {
+                Some(namespace) => self.add_delete(attrs, namespace),
+                // Of what it is a row, and so what goes with it, is not said.
+                None => self.all = true,
+            },
+            // A catalog change can change any query's plan.
+            Some("add-attr" | "delete-attr" | "update-attr") => self.all = true,
             // A step the store does not apply (rule params…) changes no answer.
             _ => {}
+        }
+    }
+
+    /// A row of `namespace` goes: it, the links at either end of it, and the
+    /// rows that the catalog says go with it, each in the same way.
+    fn add_delete(&mut self, attrs: &AttrsStore, namespace: &str) {
+        let cascades = |rule: &Option<String>| rule.as_deref() == Some("cascade");
+        let mut going: Vec<&str> = vec![namespace];
+        // What a row owns goes with it whatever it is deleted as, and one id
+        // can be a row of several namespaces.
+        going.extend(attrs.attrs.values().filter(|attr| cascades(&attr.on_delete_reverse)).filter_map(|attr| attr.rev_etype()));
+        let mut gone: HashSet<&str> = HashSet::new();
+        while let Some(namespace) = going.pop() {
+            if !gone.insert(namespace) {
+                continue;
+            }
+            self.namespaces.insert(namespace.to_owned());
+            for attr in attrs.attrs.values() {
+                let (holder, held) = (attr.fwd_etype(), attr.rev_etype());
+                if holder == namespace {
+                    self.namespaces.extend(held.map(str::to_owned));
+                }
+                if held == Some(namespace) {
+                    self.namespaces.insert(holder.to_owned());
+                    if cascades(&attr.on_delete) {
+                        going.push(holder);
+                    }
+                }
+            }
         }
     }
 

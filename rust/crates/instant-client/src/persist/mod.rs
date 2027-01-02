@@ -65,6 +65,7 @@ pub(crate) mod older_rows;
 mod outbox;
 pub mod page;
 mod peer;
+pub(crate) mod push;
 mod schema;
 mod swift_body;
 

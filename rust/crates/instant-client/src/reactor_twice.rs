@@ -217,10 +217,12 @@ pub(super) fn said_again_before(s: &mut ReactorState) {
     let taken: Vec<String> = s
         .pending_mutations
         .iter()
-        .filter(|write| write.tx_id.is_some())
+        // What a push note told is another's: this device's own is said all
+        // the same.
+        .filter(|write| write.tx_id.is_some() && !write.pushed)
         .map(|write| write.client_event_id.clone())
         .collect();
-    let newest = s.pending_mutations.iter().filter_map(|write| write.tx_id).max();
+    let newest = s.pending_mutations.iter().filter(|write| !write.pushed).filter_map(|write| write.tx_id).max();
     let known = taken.len();
     let done = said_again(s, taken).split_off(known);
     if !done.is_empty() {

@@ -85,6 +85,8 @@ pub(super) struct Writes {
     /// Who hears what came of the writes an earlier process made
     /// ([`Reactor::earlier_answers`]).
     earlier: Option<mpsc::UnboundedSender<Answer>>,
+    /// What push notes brought (`reactor_push.rs`).
+    pub(super) notes: super::push_rt::Notes,
     /// The attributes a write waited for that the log has named already.
     said_lacking: HashSet<Arc<str>>,
 }
@@ -578,17 +580,19 @@ impl Reactor {
                     if !tx.is_bound_to(&app_id, &origin)? {
                         return Ok(None);
                     }
-                    Ok(Some((tx.load_outbox()?, (tx.load_attrs()?, tx.attrs_name()?), tx.load_user()?)))
+                    let told = (tx.pushed_writes()?, tx.open_marks()?);
+                    Ok(Some((tx.load_outbox()?, (tx.load_attrs()?, tx.attrs_name()?), tx.load_user()?, told)))
                 })
                 .await?
         };
-        let (mut outbox, (attrs, name), user) = match held {
+        let (mut outbox, (attrs, name), user, (pushed, open_marks)) = match held {
             Some(held) => held,
             None => {
                 durable
                     .run(move |tx| {
                         tx.bind(&app_id, &origin)?;
-                        Ok((tx.load_outbox()?, (tx.load_attrs()?, tx.attrs_name()?), tx.load_user()?))
+                        let told = (tx.pushed_writes()?, tx.open_marks()?);
+                        Ok((tx.load_outbox()?, (tx.load_attrs()?, tx.attrs_name()?), tx.load_user()?, told))
                     })
                     .await?
             }
@@ -660,6 +664,8 @@ impl Reactor {
             // wait for.
             s.pending_mutations
                 .retain(|m| m.confirmed_at.is_none() || m.tx_id.is_some());
+            super::push_rt::enter(s, pushed);
+            s.writes.notes.opens_with(open_marks);
             s.writes.durable = Some(durable);
             reconcile(s);
             count_unanswered(s);
@@ -1145,7 +1151,7 @@ impl Reactor {
         Ok(Some(queued))
     }
 
-    async fn store(&self) -> Result<Durable> {
+    pub(super) async fn store(&self) -> Result<Durable> {
         self.state.read().await.writes.durable.clone().ok_or_else(|| {
             ClientError::Persistence(
                 "this client was made without a store; open it with Reactor::open".into(),
@@ -2296,9 +2302,13 @@ fn refuse(
 /// disk. Called wherever the line shrinks.
 pub(super) fn reconcile(s: &mut ReactorState) {
     let Some(durable) = &s.writes.durable else { return };
-    if s.writes.held.len() == s.pending_mutations.len()
-        && s.pending_mutations
-            .iter()
+    let told = s.writes.notes.left(s.pending_mutations.iter());
+    if !told.is_empty() {
+        durable.submit("remove what push notes told", move |tx| tx.remove_pushed(&told));
+    }
+    let own = || s.pending_mutations.iter().filter(|m| !m.pushed);
+    if s.writes.held.len() == own().count()
+        && own()
             .all(|m| s.writes.held.contains(&m.client_event_id))
     {
         return;
@@ -2828,6 +2838,7 @@ fn base_says(s: &mut ReactorState, hash: &str, diff: Option<CompactDiff>, asked:
         None => Word::Next,
     };
     let upto = join.as_ref().filter(|_| !is_whole).map_or(come_to, |join| join.upto);
+    super::push_rt::named(s, hash, says, upto, join.is_none());
     let join = join.unwrap_or_default();
     let device = super::device_rt::gather(s, hash, says, &left, upto, word);
     let Some(durable) = &s.writes.durable else { return };

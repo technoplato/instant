@@ -415,6 +415,13 @@ pub(super) fn look_with(s: &mut ReactorState, write: &PendingMutation) -> Option
     Some(s.beneath.look_for(ids, attrs))
 }
 
+/// What the device holds of these rows, to be read behind a job that changes
+/// them.
+pub(super) fn look_at(s: &mut ReactorState, ids: HashSet<Eid>) -> Look {
+    s.beneath.sweep(&s.pending_mutations);
+    s.beneath.look_for(ids, s.catalogs.all())
+}
+
 /// Look for what is wanted, if anything is, and show it where it lies
 /// beneath a write. Called once every job was sent that it is to be read
 /// after.

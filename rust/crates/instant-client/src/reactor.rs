@@ -709,6 +709,9 @@ struct PendingMutation {
     /// them, by their event ids: whoever waits for one is told what came of
     /// this one (`reactor_writes.rs`, "The order of the line").
     replaced: Vec<u64>,
+    /// A push note brought it: the server has it, and it was nobody's here
+    /// (`reactor_push.rs`).
+    pushed: bool,
     /// An earlier process made it, so nobody here waits for its answer: the
     /// host is told by its id ([`Reactor::earlier_answers`]).
     earlier: bool,
@@ -1308,7 +1311,7 @@ fn user_from_init_ok(user: Option<Value>, auth: Option<Value>) -> Option<Value> 
 }
 
 /// Convert instant_core::value::Value → serde_json::Value.
-fn core_value_to_json(v: &instant_core::value::Value) -> serde_json::Value {
+pub(crate) fn core_value_to_json(v: &instant_core::value::Value) -> serde_json::Value {
     match v {
         instant_core::value::Value::Null => serde_json::Value::Null,
         instant_core::value::Value::Bool(b) => serde_json::Value::Bool(*b),

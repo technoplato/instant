@@ -162,6 +162,24 @@ impl PushOp {
             | PushOp::Invalidate { tx_id, .. } => tx_id.as_deref(),
         }
     }
+
+    fn attrs_mut(&mut self) -> Option<&mut Map<String, Value>> {
+        match self {
+            PushOp::Upsert { attrs, .. } | PushOp::Patch { attrs, .. } => Some(attrs),
+            PushOp::Delete { .. } | PushOp::Invalidate { .. } => None,
+        }
+    }
+
+    /// The same row, with only the word that it changed.
+    fn as_invalidate(&self) -> PushOp {
+        PushOp::Invalidate {
+            entity: self.entity().to_owned(),
+            id: self.id().to_owned(),
+            updated_at_ms: self.updated_at_ms(),
+            tx_id: self.tx_id().map(str::to_owned),
+            reason: Some("payload_too_large".to_owned()),
+        }
+    }
 }
 
 /// A note.
@@ -225,14 +243,59 @@ impl PushDelta {
     /// Read a payload as it was delivered: a JSON object with the change
     /// under [`PAYLOAD_KEY`], as an object or as its JSON text. `None` for a
     /// note that carries no change: another kind of note.
-    pub fn from_payload(_payload: &[u8]) -> Result<Option<PushDelta>, PushError> {
-        Err(PushError::Unreadable("not yet".to_owned()))
+    pub fn from_payload(payload: &[u8]) -> Result<Option<PushDelta>, PushError> {
+        if payload.len() > HARD_LIMIT_BYTES {
+            return Err(PushError::TooLarge { bytes: payload.len(), max: HARD_LIMIT_BYTES });
+        }
+        let unreadable = |why: serde_json::Error| PushError::Unreadable(why.to_string());
+        let Value::Object(mut payload) = serde_json::from_slice(payload).map_err(unreadable)? else {
+            return Err(PushError::Unreadable("it is not a JSON object".to_owned()));
+        };
+        let delta: PushDelta = match payload.remove(PAYLOAD_KEY) {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::String(text)) => serde_json::from_str(&text),
+            Some(delta) => serde_json::from_value(delta),
+        }
+        .map_err(unreadable)?;
+        delta.is_well_formed()?;
+        Ok(Some(PushDelta { delta_id: Some(delta.name()), ..delta }))
+    }
+
+    /// Whether everything a note has to say is there.
+    fn is_well_formed(&self) -> Result<(), PushError> {
+        if self.v != VERSION {
+            return Err(PushError::UnsupportedVersion(self.v));
+        }
+        if is_blank(&self.origin_device_id) {
+            return Err(PushError::EmptyOrigin);
+        }
+        if self.seq < 1 {
+            return Err(PushError::InvalidSeq(self.seq));
+        }
+        if self.ops.is_empty() {
+            return Err(PushError::NoOps);
+        }
+        match self.ops.iter().position(|op| is_blank(op.entity()) || is_blank(op.id())) {
+            Some(at) => Err(PushError::EmptyEntityOrId(at)),
+            None => Ok(()),
+        }
+    }
+
+    fn written(&self) -> Result<Vec<u8>, PushError> {
+        let named = PushDelta { delta_id: Some(self.name()), ..self.clone() };
+        let delta = serde_json::to_value(named).map_err(|why| PushError::Unreadable(why.to_string()))?;
+        Ok(json!({"aps": {"content-available": 1}, PAYLOAD_KEY: delta}).to_string().into_bytes())
     }
 
     /// The note as bytes to send, whole, or an error when it is longer than
     /// `max`.
-    pub fn to_payload(&self, _max: usize) -> Result<Vec<u8>, PushError> {
-        Err(PushError::Unreadable("not yet".to_owned()))
+    pub fn to_payload(&self, max: usize) -> Result<Vec<u8>, PushError> {
+        self.is_well_formed()?;
+        let bytes = self.written()?;
+        if bytes.len() > max {
+            return Err(PushError::TooLarge { bytes: bytes.len(), max });
+        }
+        Ok(bytes)
     }
 
     /// The note as bytes to send, with as much left out as it takes to keep
@@ -244,12 +307,89 @@ impl PushDelta {
     ///            ▶ of the largest rows, only that they changed
     ///            ▶ only the rows changed last
     /// ```
-    pub fn to_compact_payload(&self, _max: usize, _protected: &[&str]) -> Result<PushPayload, PushError> {
-        Err(PushError::Unreadable("not yet".to_owned()))
+    pub fn to_compact_payload(&self, max: usize, protected: &[&str]) -> Result<PushPayload, PushError> {
+        self.is_well_formed()?;
+        let fits = |delta: &PushDelta, compaction: Compaction| -> Result<Result<PushPayload, usize>, PushError> {
+            let bytes = delta.written()?;
+            Ok(if bytes.len() <= max {
+                Ok(PushPayload { bytes, delta: delta.clone(), compaction })
+            } else {
+                Err(bytes.len())
+            })
+        };
+        if let Ok(whole) = fits(self, Compaction::None)? {
+            return Ok(whole);
+        }
+
+        let mut less = self.clone();
+        for attrs in less.ops.iter_mut().filter_map(PushOp::attrs_mut) {
+            attrs.retain(|field, value| is_scalar(value) || protected.contains(&field.as_str()));
+            let others = attrs.iter_mut().filter(|(field, _)| !protected.contains(&field.as_str()));
+            others.for_each(|(_, value)| cut(value));
+        }
+        if let Ok(less) = fits(&less, Compaction::TruncatedStringsAndDroppedBulk)? {
+            return Ok(less);
+        }
+
+        let mut least = self.clone();
+        for attrs in least.ops.iter_mut().filter_map(PushOp::attrs_mut) {
+            attrs.retain(|field, value| is_scalar(value) && protected.contains(&field.as_str()));
+            attrs.iter_mut().for_each(|(_, value)| cut(value));
+        }
+        if let Ok(least) = fits(&least, Compaction::KeptProtectedFieldsOnly)? {
+            return Ok(least);
+        }
+
+        let size = |op: &PushOp| serde_json::to_string(op).map_or(0, |text| text.len());
+        let is_row = |op: &PushOp| matches!(op, PushOp::Upsert { .. } | PushOp::Patch { .. });
+        let mut largest: Vec<(usize, usize)> =
+            least.ops.iter().enumerate().filter(|(_, op)| is_row(op)).map(|(at, op)| (at, size(op))).collect();
+        largest.sort_by_key(|(at, size)| (std::cmp::Reverse(*size), *at));
+        for (at, _) in largest {
+            least.ops[at] = least.ops[at].as_invalidate();
+            if let Ok(least) = fits(&least, Compaction::CompactedToInvalidates)? {
+                return Ok(least);
+            }
+        }
+        for op in &mut least.ops {
+            if let PushOp::Invalidate { reason, .. } = op {
+                *reason = None;
+            }
+        }
+        let bytes = match fits(&least, Compaction::CompactedToInvalidates)? {
+            Ok(least) => return Ok(least),
+            Err(bytes) => bytes,
+        };
+
+        let mut newest: Vec<usize> = (0..least.ops.len()).collect();
+        newest.sort_by_key(|at| std::cmp::Reverse((least.ops[*at].updated_at_ms(), *at)));
+        for kept in (1..newest.len()).rev() {
+            let mut kept = newest[..kept].to_vec();
+            kept.sort_unstable();
+            let ops = kept.into_iter().map(|at| least.ops[at].clone()).collect();
+            if let Ok(some) = fits(&PushDelta { ops, ..least.clone() }, Compaction::TrimmedOperations)? {
+                return Ok(some);
+            }
+        }
+        Err(PushError::TooLarge { bytes, max })
     }
 }
 
-fn cut(_value: &mut Value) {}
+fn is_scalar(value: &Value) -> bool {
+    !value.is_array() && !value.is_object()
+}
+
+/// A text of more than [`MAX_STRING_LENGTH`] characters is cut to that many,
+/// the last of them "…".
+fn cut(value: &mut Value) {
+    let Value::String(text) = value else { return };
+    if let Some((end, _)) = text.char_indices().nth(MAX_STRING_LENGTH - 1) {
+        if text[end..].chars().nth(1).is_some() {
+            text.truncate(end);
+            text.push('…');
+        }
+    }
+}
 
 /// What came of a note.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,6 +447,14 @@ impl PushMark {
     /// Whether an answer of the server has named the row since the note.
     pub fn is_closed(&self) -> bool {
         !self.is_push_hydrated && !self.needs_full_hydration && !self.is_deleted
+    }
+
+    /// Whether what a note says as of this time and transaction is older
+    /// than what the mark is of, or the same.
+    pub(crate) fn is_newer_than(&self, updated_at_ms: i64, tx_id: Option<&str>) -> bool {
+        let number = |tx_id: Option<&str>| tx_id.and_then(|tx_id| tx_id.parse::<i64>().ok());
+        let is_as_new = || matches!((number(tx_id), number(self.tx_id.as_deref())), (Some(new), Some(held)) if new <= held);
+        updated_at_ms < self.updated_at_ms || (updated_at_ms == self.updated_at_ms && is_as_new())
     }
 }
 

@@ -877,6 +877,26 @@ pub(super) fn took(s: &mut ReactorState, members: &[String], tx_id: Option<i64>)
     restate(s);
 }
 
+/// Where a job that changes the device's rows says which.
+pub(super) struct Noting(Arc<Changes>);
+
+impl Noting {
+    pub(super) fn changed(&self, ids: Vec<Eid>) {
+        self.0.note(ids);
+    }
+}
+
+pub(super) fn noting(s: &ReactorState) -> Noting {
+    Noting(s.device.changes.clone())
+}
+
+/// What a push note says, as of transaction `upto`, went into the device's
+/// copy and is in the line: an answer that holds it may have come first.
+pub(super) fn pushed(s: &mut ReactorState, upto: i64) {
+    hold(s, upto - 1, upto);
+    restate(s);
+}
+
 /// The entities `steps` name.
 fn named_by<'s>(steps: impl Iterator<Item = &'s Vec<CoreValue>>) -> Vec<Eid> {
     let mut seen: HashSet<&str> = HashSet::new();
