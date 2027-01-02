@@ -1594,6 +1594,10 @@ mod newest_tests;
 mod once_tests;
 
 #[cfg(test)]
+#[path = "reactor_rows_tests.rs"]
+mod rows_tests;
+
+#[cfg(test)]
 #[path = "reactor_said_tests.rs"]
 mod said_tests;
 

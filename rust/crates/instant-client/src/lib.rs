@@ -75,6 +75,7 @@ pub mod query_data;
 pub mod reactor;
 #[cfg(feature = "native-socket")]
 pub mod rooms;
+pub mod rows;
 #[cfg(feature = "native-socket")]
 pub mod storage;
 pub mod streams;
@@ -115,6 +116,7 @@ pub use reactor::{
 };
 #[cfg(feature = "native-socket")]
 pub use rooms::Room;
+pub use rows::{HeldRow, RowChange, RowNews, RowWatch};
 #[cfg(feature = "native-socket")]
 pub use sync_api::InstantSync;
 pub use traffic::{shape_of, Carried, Traffic};

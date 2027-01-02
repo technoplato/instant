@@ -33,6 +33,12 @@ pub struct FieldProblem {
     pub found: &'static str,
 }
 
+impl std::fmt::Display for FieldProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: expected {}, found {}", self.field, self.expected, self.found)
+    }
+}
+
 fn kind(value: Option<&Value>) -> &'static str {
     match value {
         None | Some(Value::Null) => "nothing",

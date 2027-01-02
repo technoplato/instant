@@ -37,7 +37,8 @@ use instant_ffi::wire::{self, DecodedChange, DecodedPage, DecodedPatch, DecodedR
 use instant_ffi::{
     FfiAnswer, FfiCarried, FfiCause, FfiConnectionEvent, FfiConnectionState, FfiDurability, FfiError, FfiFailure,
     FfiHeldFrame, FfiJoin, FfiJoined, FfiListChange, FfiListWord, FfiLogLevel, FfiLogLine, FfiMutationState,
-    FfiOpenOptions, FfiPageInfo, FfiPageOrder, FfiQueryFailure, FfiRefusal, FfiSaid, FfiSavedRow, FfiServerAnswer,
+    FfiOpenOptions, FfiPageInfo, FfiPageOrder, FfiQueryFailure, FfiRefusal, FfiRow, FfiRowChange,
+    FfiRowChangeListener, FfiSaid, FfiSavedRow, FfiServerAnswer,
     FfiSignals, FfiSocketFailure, FfiSocketTotals, FfiStore, FfiTransportMode, FfiWriteAnswer,
 };
 use serde_json::json;
@@ -924,6 +925,120 @@ fn a_subscription_pulls_every_row_once_and_then_only_what_changed() {
         mock.frames_with_op("remove-query").len() == 1
     });
     store.close();
+}
+
+// ---------------------------------------------------------------------------
+// The rows of a query, as events
+// ---------------------------------------------------------------------------
+
+/// What a listener of rows was told, as text, and by which watch.
+#[derive(Default)]
+struct RowsHeard {
+    told: Mutex<Vec<(u64, String)>>,
+    calls: AtomicUsize,
+}
+
+impl RowsHeard {
+    fn of(&self, watch: u64) -> Vec<String> {
+        self.told.lock().unwrap().iter().filter(|(by, _)| *by == watch).map(|(_, text)| text.clone()).collect()
+    }
+}
+
+fn row_text(row: &FfiRow) -> String {
+    let decoded = wire::decode_row(&row.bytes).expect("a row the reader takes");
+    assert_eq!(decoded.id, row.id);
+    format!("{} {}", row.id, text_of(&decoded, "title"))
+}
+
+impl FfiRowChangeListener for RowsHeard {
+    fn rows_changed(&self, watch: u64, changes: Vec<FfiRowChange>) {
+        assert!(!changes.is_empty(), "a result that changed no row is not told");
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let text = |change: FfiRowChange| match change {
+            FfiRowChange::Added { row } => format!("added {}", row_text(&row)),
+            FfiRowChange::Changed { before, after } => format!("changed {} -> {}", row_text(&before), row_text(&after)),
+            FfiRowChange::Deleted { before } => format!("deleted {}", row_text(&before)),
+            FfiRowChange::Invalid { row_id, reason } => format!("invalid {row_id} {reason}"),
+        };
+        self.told.lock().unwrap().extend(changes.into_iter().map(|change| (watch, text(change))));
+    }
+
+    fn query_failed(&self, watch: u64, failure: FfiQueryFailure) {
+        self.told.lock().unwrap().push((watch, format!("failed {}", failure.message)));
+    }
+}
+
+#[cfg(feature = "rust-socket")]
+#[test]
+fn a_host_is_told_of_each_row_that_comes_changes_and_goes() {
+    let rt = runtime();
+    let count = json!({
+        "id": "a-todos-count", "value-type": "blob", "cardinality": "one", "checked-data-type": "number",
+        "forward-identity": ["f-todos-count", "todos", "count"],
+    });
+    let mock = rt.block_on(Mock::start(Opts {
+        refuse_writes_touching: Some("bad".into()),
+        error_for_ns: Some("notes".into()),
+        extra_attrs: vec![count],
+        ..Opts::default()
+    }));
+    mock.put("todos", "bad", json!({"title": "one", "status": "open"}));
+    mock.put("todos", "t2", json!({"title": "two", "status": "open"}));
+    mock.put("todos", "t3", json!({"title": "three", "status": "done"}));
+    let (store, signals) = open(options(&temp_store("row-events"), &mock.url(), FfiTransportMode::RustSocket));
+    store.connect().unwrap();
+    wait_for_state(&store, &signals, FfiConnectionState::Authenticated);
+
+    let heard = Arc::new(RowsHeard::default());
+    let is_open = json!({"todos": {"$": {"where": {"status": "open"}}}}).to_string();
+    let watch = store.watch_rows(is_open, heard.clone()).unwrap();
+    let mut expected: Vec<String> = Vec::new();
+    let mut until = |more: &[&str]| {
+        expected.extend(more.iter().map(|text| text.to_string()));
+        signals.until("the listener is told", |_| (heard.of(watch).len() >= expected.len()).then_some(()));
+        assert_eq!(heard.of(watch), expected);
+    };
+    until(&["added bad one", "added t2 two"]);
+
+    // One edited, one that meets the condition now, one that does not.
+    mock.put("todos", "bad", json!({"title": "ONE", "status": "open"}));
+    mock.put("todos", "t3", json!({"title": "three", "status": "open"}));
+    mock.put("todos", "t2", json!({"title": "two", "status": "done"}));
+    mock.send(Ctl::Refresh { only: vec![] });
+    until(&["changed bad one -> bad ONE", "added t3 three", "deleted t2 two"]);
+
+    // A write the server refuses, there and back.
+    let refused = WriteBuffer::new().update("todos", "bad", &[("title", Value::from("mine"))]).finish();
+    store.transact(new_id(), &refused).unwrap();
+    until(&["changed bad ONE -> bad mine", "changed bad mine -> bad ONE"]);
+
+    // A new connection says the same again: nothing to tell.
+    mock.send(Ctl::DropAll);
+    signals.until_true("asked again", || {
+        mock.conn_count() == 2 && mock.frames_with_op("add-query").iter().any(|(conn, _)| *conn == 1)
+    });
+    mock.put("todos", "t4", json!({"title": "four", "status": "open", "count": "many"}));
+    mock.put("todos", "t5", json!({"title": "five", "status": "open", "count": 5}));
+    mock.send(Ctl::Refresh { only: vec![] });
+    until(&["invalid t4 count: expected number, found string", "added t5 five"]);
+
+    // What the server fails is told beside what stands.
+    let of_notes = store.watch_rows(json!({"notes": {}}).to_string(), heard.clone()).unwrap();
+    signals.until_true("the failure", || !heard.of(of_notes).is_empty());
+    assert!(heard.of(of_notes)[0].starts_with("failed ") && heard.of(of_notes)[0].contains("bad query on notes"));
+
+    for several in [json!({"todos": {}, "notes": {}}), json!({})] {
+        assert!(matches!(store.watch_rows(several.to_string(), heard.clone()), Err(FfiError::BadInput { .. })));
+    }
+
+    let asked_to_end = || mock.frames_with_op("remove-query").len();
+    store.unwatch_rows(watch);
+    signals.until_true("the query is ended at the server", || asked_to_end() >= 1);
+    mock.delete("todos", "t3");
+    mock.send(Ctl::Refresh { only: vec![] });
+    store.close();
+    until(&[]);
+    assert!(matches!(store.watch_rows(json!({"todos": {}}).to_string(), heard), Err(FfiError::Unavailable { .. })));
 }
 
 // ---------------------------------------------------------------------------

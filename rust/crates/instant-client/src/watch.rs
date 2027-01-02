@@ -207,9 +207,15 @@ impl<E: InstantEntity + Clone + PartialEq> RowDiffer<E> {
 }
 
 /// Ends the subscription when the watch is dropped.
-struct Subscription {
+pub(crate) struct Subscription {
     reactor: Arc<Reactor>,
     query: Value,
+}
+
+impl Subscription {
+    pub(crate) fn of(reactor: &Arc<Reactor>, query: Value) -> Subscription {
+        Subscription { reactor: reactor.clone(), query }
+    }
 }
 
 impl Drop for Subscription {
@@ -271,10 +277,7 @@ impl Reactor {
             on_error: Vec::new(),
             told: None,
             started: false,
-            _subscription: Subscription {
-                reactor: self.clone(),
-                query,
-            },
+            _subscription: Subscription::of(self, query),
         }
     }
 }

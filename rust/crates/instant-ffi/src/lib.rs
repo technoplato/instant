@@ -36,11 +36,13 @@ uniffi::setup_scaffolding!();
 mod followed;
 mod hand_back;
 mod log;
+mod rows;
 pub mod wire;
 
 pub use followed::*;
 pub use hand_back::*;
 pub use log::{FfiLogLevel, FfiLogLine};
+pub use rows::*;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -1173,8 +1175,13 @@ struct Signals {
 
 impl Signals {
     fn out(&self) -> &dyn FfiSignals {
-        self.counters.signals_out.fetch_add(1, Ordering::Relaxed);
+        self.count_out();
         &*self.host
+    }
+
+    /// One more call goes out to the host.
+    fn count_out(&self) {
+        self.counters.signals_out.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Tell what the connection did until now.
@@ -1285,6 +1292,8 @@ struct Shared {
     /// The rooms joined through [`FfiStore::join_room`], by type and id,
     /// each with what stops its listener.
     rooms: HashMap<(String, String), oneshot::Sender<()>>,
+    /// What ends each watch of a query's rows ([`FfiStore::watch_rows`]).
+    row_watches: HashMap<u64, oneshot::Sender<()>>,
 }
 
 /// One client over one store on disk.
@@ -1819,6 +1828,7 @@ impl FfiStore {
         }
         let mut shared = lock(&self.shared);
         shared.subscriptions.clear();
+        shared.row_watches.clear();
         shared.host_commands.clear();
         let unanswered = std::mem::take(&mut shared.questions);
         drop(shared);

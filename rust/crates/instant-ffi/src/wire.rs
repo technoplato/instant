@@ -69,6 +69,16 @@
 //! each list rises. A field's name is written once a patch, in the names
 //! table, and a row names it by its index there.
 //!
+//! **A row** (`IRW1`): one row by itself, as a watch of rows hands it over
+//! ([`crate::FfiRowChange`]).
+//!
+//! ```text
+//!   u32 "IRW1"
+//!   u32 names offset from the start of the buffer
+//!   row, as in a patch
+//!   at the names offset: u16 count, then each name as text16
+//! ```
+//!
 //! **A write** (`ITX1`): what `transact` takes.
 //!
 //! ```text
@@ -116,6 +126,7 @@ use instant_core::value::{OrderedFloat, Value};
 use crate::FfiPageInfo;
 
 pub const PATCH_MAGIC: [u8; 4] = *b"IQP4";
+pub const ROW_MAGIC: [u8; 4] = *b"IRW1";
 pub const WRITE_MAGIC: [u8; 4] = *b"ITX1";
 pub const DEVICE_MAGIC: [u8; 4] = *b"IDR1";
 
@@ -327,6 +338,18 @@ impl<'a> Names<'a> {
     }
 }
 
+impl Names<'_> {
+    /// The table, behind all that is written, and where it is, at `offset_at`.
+    fn put_at_the_end(&self, out: &mut Vec<u8>, offset_at: usize) {
+        let names_at = out.len().min(u32::MAX as usize) as u32;
+        out[offset_at..offset_at + 4].copy_from_slice(&names_at.to_le_bytes());
+        put_u16(out, self.list.len());
+        for name in &self.list {
+            put_text16(out, name);
+        }
+    }
+}
+
 /// What encoding one patch took.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Encoded {
@@ -336,6 +359,7 @@ pub struct Encoded {
     pub whole: bool,
 }
 
+#[derive(Default)]
 struct RowWriter<'a> {
     names: Names<'a>,
     /// A row's fields while they are gathered: an attribute with several
@@ -377,6 +401,17 @@ impl<'a> RowWriter<'a> {
             }
         }
     }
+}
+
+/// One row by itself, as `IRW1`. `rows` names its fields.
+pub fn encode_row(rows: &Rows, row: &instant_core::compact::query::Row) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(&ROW_MAGIC);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let mut writer = RowWriter::default();
+    writer.put_row(&mut out, rows, row);
+    writer.names.put_at_the_end(&mut out, ROW_MAGIC.len());
+    out
 }
 
 /// Where a key's rows start and end, when that is to be said.
@@ -440,11 +475,7 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
         }
     }
 
-    let mut writer = RowWriter {
-        names: Names::default(),
-        fields: Vec::new(),
-        rows: 0,
-    };
+    let mut writer = RowWriter::default();
     for (index, collection) in patch.collections.iter().enumerate() {
         put_text16(out, &collection.key);
         let Some(rows) = patch.rows(index) else {
@@ -488,12 +519,7 @@ pub fn encode_patch(patch: &QueryPatch, out: &mut Vec<u8>) -> Encoded {
             }
         }
     }
-    let names_at = out.len().min(u32::MAX as usize) as u32;
-    out[NAMES_OFFSET_AT..NAMES_OFFSET_AT + 4].copy_from_slice(&names_at.to_le_bytes());
-    put_u16(out, writer.names.list.len());
-    for name in &writer.names.list {
-        put_text16(out, name);
-    }
+    writer.names.put_at_the_end(out, NAMES_OFFSET_AT);
     Encoded {
         rows: writer.rows,
         whole,
@@ -844,6 +870,26 @@ fn read_row(reader: &mut Reader<'_>, names: &[String], depth: u32) -> Read<Decod
     })
 }
 
+/// The names table at `names_at`. The reader stays where it is.
+fn read_names(reader: &mut Reader<'_>, names_at: usize) -> Read<Vec<String>> {
+    let body_at = reader.at();
+    reader.seek(names_at)?;
+    let names = (0..reader.u16()?).map(|_| reader.text16().map(str::to_owned)).collect::<Read<_>>()?;
+    reader.seek(body_at)?;
+    Ok(names)
+}
+
+/// A row that was handed over by itself ([`crate::FfiRow`]).
+pub fn decode_row(bytes: &[u8]) -> Read<DecodedRow> {
+    let mut reader = Reader::new(bytes);
+    if reader.take(4)? != ROW_MAGIC {
+        return Err("not a row: it does not start with IRW1".to_owned());
+    }
+    let names_at = reader.u32()? as usize;
+    let names = read_names(&mut reader, names_at)?;
+    read_row(&mut reader, &names, 0)
+}
+
 fn read_page(reader: &mut Reader<'_>) -> Read<DecodedPage> {
     let bits = reader.u8()?;
     let has = |bit: u8| bits & bit != 0;
@@ -915,13 +961,7 @@ pub fn decode_patch(bytes: &[u8]) -> Read<DecodedPatch> {
         failure,
         collections: Vec::new(),
     };
-    let body_at = reader.at();
-    reader.seek(names_at)?;
-    let mut names = Vec::new();
-    for _ in 0..reader.u16()? {
-        names.push(reader.text16()?.to_owned());
-    }
-    reader.seek(body_at)?;
+    let names = read_names(&mut reader, names_at)?;
     for _ in 0..collection_count {
         let key = reader.text16()?.to_owned();
         let change = reader.u8()?;
